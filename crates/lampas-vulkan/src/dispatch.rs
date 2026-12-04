@@ -12,6 +12,8 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDestroyImage" => entry(crate::object::destroy_image as *const ()),
         b"vkCreateImageView" => entry(crate::object::create_image_view as *const ()),
         b"vkDestroyImageView" => entry(crate::object::destroy_image_view as *const ()),
+        b"vkCreateBufferView" => entry(crate::object::create_buffer_view as *const ()),
+        b"vkDestroyBufferView" => entry(crate::object::destroy_buffer_view as *const ()),
         b"vkCreateSampler" => entry(crate::object::create_sampler as *const ()),
         b"vkDestroySampler" => entry(crate::object::destroy_sampler as *const ()),
         b"vkCreateShaderModule" => entry(crate::object::create_shader_module as *const ()),
@@ -178,6 +180,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetDepthBoundsTestEnable" | b"vkCmdSetDepthBoundsTestEnableEXT" => {
             entry(crate::command::set_depth_bounds_test_enable as *const ())
         }
+        b"vkCmdSetDepthBounds" => entry(crate::command::set_depth_bounds as *const ()),
         b"vkCmdSetDepthBias" => entry(crate::command::set_depth_bias as *const ()),
         b"vkCmdSetDepthBiasEnable" | b"vkCmdSetDepthBiasEnableEXT" => {
             entry(crate::command::set_depth_bias_enable as *const ())

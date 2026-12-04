@@ -46,7 +46,12 @@ fn subresource_layers(layers: &vk::ImageSubresourceLayers) -> SubresourceLayers 
     }
 }
 
-fn image_barrier_one(layer: &mut Layer, barrier: &vk::ImageMemoryBarrier) -> ImageBarrier {
+fn image_barrier_one(
+    layer: &mut Layer,
+    barrier: &vk::ImageMemoryBarrier,
+    source_stage: u64,
+    destination_stage: u64,
+) -> ImageBarrier {
     let image = if barrier.image.is_null() {
         None
     } else {
@@ -57,7 +62,9 @@ fn image_barrier_one(layer: &mut Layer, barrier: &vk::ImageMemoryBarrier) -> Ima
         old_layout: barrier.old_layout.as_raw() as u32,
         new_layout: barrier.new_layout.as_raw() as u32,
         range: subresource_range(&barrier.subresource_range),
+        source_stage,
         source_access: u64::from(barrier.src_access_mask.as_raw()),
+        destination_stage,
         destination_access: u64::from(barrier.dst_access_mask.as_raw()),
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
@@ -75,14 +82,21 @@ fn image_barrier_two(layer: &mut Layer, barrier: &vk::ImageMemoryBarrier2<'_>) -
         old_layout: barrier.old_layout.as_raw() as u32,
         new_layout: barrier.new_layout.as_raw() as u32,
         range: subresource_range(&barrier.subresource_range),
+        source_stage: barrier.src_stage_mask.as_raw(),
         source_access: barrier.src_access_mask.as_raw(),
+        destination_stage: barrier.dst_stage_mask.as_raw(),
         destination_access: barrier.dst_access_mask.as_raw(),
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
     }
 }
 
-fn buffer_barrier_one(layer: &mut Layer, barrier: &vk::BufferMemoryBarrier) -> BufferBarrier {
+fn buffer_barrier_one(
+    layer: &mut Layer,
+    barrier: &vk::BufferMemoryBarrier,
+    source_stage: u64,
+    destination_stage: u64,
+) -> BufferBarrier {
     BufferBarrier {
         buffer: if barrier.buffer.is_null() {
             None
@@ -91,7 +105,9 @@ fn buffer_barrier_one(layer: &mut Layer, barrier: &vk::BufferMemoryBarrier) -> B
         },
         offset: barrier.offset,
         size: barrier.size,
+        source_stage,
         source_access: u64::from(barrier.src_access_mask.as_raw()),
+        destination_stage,
         destination_access: u64::from(barrier.dst_access_mask.as_raw()),
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
@@ -107,7 +123,9 @@ fn buffer_barrier_two(layer: &mut Layer, barrier: &vk::BufferMemoryBarrier2<'_>)
         },
         offset: barrier.offset,
         size: barrier.size,
+        source_stage: barrier.src_stage_mask.as_raw(),
         source_access: barrier.src_access_mask.as_raw(),
+        destination_stage: barrier.dst_stage_mask.as_raw(),
         destination_access: barrier.dst_access_mask.as_raw(),
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
@@ -470,6 +488,7 @@ pub unsafe extern "system" fn begin_rendering(
         command_buffer,
         Command::BeginRendering {
             area,
+            view_mask: info.view_mask,
             colors,
             depth,
             stencil,
@@ -2540,6 +2559,27 @@ pub unsafe extern "system" fn set_rasterizer_discard_enable(
     );
 }
 
+pub unsafe extern "system" fn set_depth_bounds(
+    command_buffer: vk::CommandBuffer,
+    min_depth_bounds: f32,
+    max_depth_bounds: f32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_depth_bounds else {
+        return;
+    };
+    unsafe { set(command_buffer, min_depth_bounds, max_depth_bounds) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DepthBounds {
+            min: min_depth_bounds,
+            max: max_depth_bounds,
+        },
+    );
+}
+
 pub unsafe extern "system" fn set_blend_constants(
     command_buffer: vk::CommandBuffer,
     constants: *const [f32; 4],
@@ -2615,7 +2655,10 @@ pub unsafe extern "system" fn set_color_write_enable(
     }
     record_dynamic(
         command_buffer,
-        lampas_model::vulkan::DynamicState::ColorWriteEnable(mask),
+        lampas_model::vulkan::DynamicState::ColorWriteEnable {
+            attachment_count,
+            mask,
+        },
     );
 }
 
@@ -2796,13 +2839,17 @@ pub unsafe extern "system" fn pipeline_barrier(
     if !layer.capturing() {
         return;
     }
+    let source_stage = u64::from(source_stage.as_raw());
+    let destination_stage = u64::from(destination_stage.as_raw());
     let memories: Vec<MemoryBarrier> = if memory_barriers.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(memory_barriers, memory_barrier_count as usize) }
             .iter()
             .map(|barrier| MemoryBarrier {
+                source_stage,
                 source_access: u64::from(barrier.src_access_mask.as_raw()),
+                destination_stage,
                 destination_access: u64::from(barrier.dst_access_mask.as_raw()),
             })
             .collect()
@@ -2812,7 +2859,7 @@ pub unsafe extern "system" fn pipeline_barrier(
     } else {
         unsafe { std::slice::from_raw_parts(buffer_barriers, buffer_barrier_count as usize) }
             .iter()
-            .map(|barrier| buffer_barrier_one(&mut layer, barrier))
+            .map(|barrier| buffer_barrier_one(&mut layer, barrier, source_stage, destination_stage))
             .collect()
     };
     let images: Vec<ImageBarrier> = if image_barriers.is_null() {
@@ -2820,14 +2867,12 @@ pub unsafe extern "system" fn pipeline_barrier(
     } else {
         unsafe { std::slice::from_raw_parts(image_barriers, image_barrier_count as usize) }
             .iter()
-            .map(|barrier| image_barrier_one(&mut layer, barrier))
+            .map(|barrier| image_barrier_one(&mut layer, barrier, source_stage, destination_stage))
             .collect()
     };
     layer.record_command(
         command_buffer,
-        Command::PipelineBarrier {
-            source_stage: u64::from(source_stage.as_raw()),
-            destination_stage: u64::from(destination_stage.as_raw()),
+        Command::Barrier {
             dependency_flags: dependency_flags.as_raw(),
             memory_barriers: memories,
             buffer_barriers: buffers,
@@ -2863,7 +2908,9 @@ pub unsafe extern "system" fn pipeline_barrier2(
         }
         .iter()
         .map(|barrier| MemoryBarrier {
+            source_stage: barrier.src_stage_mask.as_raw(),
             source_access: barrier.src_access_mask.as_raw(),
+            destination_stage: barrier.dst_stage_mask.as_raw(),
             destination_access: barrier.dst_access_mask.as_raw(),
         })
         .collect()
@@ -2896,9 +2943,7 @@ pub unsafe extern "system" fn pipeline_barrier2(
     };
     layer.record_command(
         command_buffer,
-        Command::PipelineBarrier {
-            source_stage: 0,
-            destination_stage: 0,
+        Command::Barrier {
             dependency_flags: info.dependency_flags.as_raw(),
             memory_barriers: memories,
             buffer_barriers: buffers,

@@ -11,8 +11,8 @@ use lampas_model::vulkan::{Content, ContentLayer, ContentStage};
 use crate::ffi::{DeviceNext, InstanceNext};
 use crate::state::DeviceFeatures;
 
-pub const CONTENT_BUDGET: u64 = lampas_capture::MAX_CHUNK_BYTES - 4096;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
+const STAGING_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
 const RESOLVE_AVERAGE: u32 = 2;
 const RESOLVE_SAMPLE_ZERO: u32 = 1;
@@ -87,6 +87,8 @@ struct Placement<T> {
     array_layer: u32,
     offset: u64,
     size: u64,
+    block: usize,
+    block_offset: u64,
 }
 
 struct ImageGroup<'a> {
@@ -99,6 +101,7 @@ struct Staging {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     host_coherent: bool,
+    size: u64,
 }
 
 struct ResolveTarget {
@@ -110,7 +113,7 @@ struct ResolveTarget {
 
 impl Snapshot {
     fn execute(&self, warnings: &mut Vec<String>) -> Vec<Captured> {
-        let (buffers, images, total) = self.plan();
+        let (mut buffers, mut images, total) = self.plan();
         if total == 0 {
             return Vec::new();
         }
@@ -123,7 +126,10 @@ impl Snapshot {
                 self.device,
             )
         };
-        let Some(staging) = Staging::create(&device, self, total, warnings) else {
+        let mut packer = Packer::default();
+        packer.assign(&mut buffers);
+        packer.assign(&mut images);
+        let Some(stagings) = Staging::create_all(&device, self, &packer.blocks, warnings) else {
             return Vec::new();
         };
         let groups = group_images(&images);
@@ -143,18 +149,9 @@ impl Snapshot {
                 }
             }
         }
-        let executed = self.record(
-            &device,
-            staging.buffer,
-            &buffers,
-            &groups,
-            &targets,
-            warnings,
-        );
+        let executed = self.record(&device, &stagings, &buffers, &groups, &targets, warnings);
         let captured = match executed {
-            Execution::Done => self.read(
-                &device, &staging, total, &buffers, &groups, &targets, warnings,
-            ),
+            Execution::Done => self.read(&device, &stagings, &buffers, &groups, &targets, warnings),
             Execution::Failed => {
                 warnings.push(format!(
                     "content snapshot on vk device 0x{:x} failed to execute",
@@ -173,9 +170,11 @@ impl Snapshot {
         for target in targets.into_values() {
             self.destroy_resolve_target(&device, target);
         }
-        unsafe {
-            device.destroy_buffer(staging.buffer, None);
-            device.free_memory(staging.memory, None);
+        for staging in stagings {
+            unsafe {
+                device.destroy_buffer(staging.buffer, None);
+                device.free_memory(staging.memory, None);
+            }
         }
         captured
     }
@@ -197,6 +196,8 @@ impl Snapshot {
                 array_layer: 0,
                 offset,
                 size,
+                block: 0,
+                block_offset: 0,
             });
             offset = align(offset + size);
         }
@@ -219,6 +220,8 @@ impl Snapshot {
                         array_layer,
                         offset,
                         size,
+                        block: 0,
+                        block_offset: 0,
                     });
                     offset = align(offset + size);
                 }
@@ -230,7 +233,7 @@ impl Snapshot {
     fn record(
         &self,
         device: &ash::Device,
-        staging: vk::Buffer,
+        stagings: &[Staging],
         buffers: &[Placement<BufferRequest>],
         groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
         targets: &BTreeMap<ObjectId, ResolveTarget>,
@@ -270,22 +273,22 @@ impl Snapshot {
             for placement in buffers {
                 let region = vk::BufferCopy::default()
                     .src_offset(0)
-                    .dst_offset(placement.offset)
+                    .dst_offset(placement.block_offset)
                     .size(placement.size);
                 unsafe {
                     device.cmd_copy_buffer(
                         command_buffer,
                         placement.request.buffer,
-                        staging,
+                        stagings[placement.block].buffer,
                         &[region],
                     )
                 };
             }
             for (id, group) in groups {
                 if group.request.samples <= 1 {
-                    self.record_single_sample(device, command_buffer, staging, group);
+                    self.record_single_sample(device, command_buffer, stagings, group);
                 } else if let Some(target) = targets.get(id) {
-                    self.record_resolve(device, command_buffer, staging, group, target);
+                    self.record_resolve(device, command_buffer, stagings, group, target);
                 }
             }
             recorded = unsafe { device.end_command_buffer(command_buffer) }.is_ok();
@@ -338,12 +341,12 @@ impl Snapshot {
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
-        staging: vk::Buffer,
+        stagings: &[Staging],
         group: &ImageGroup<'_>,
     ) {
         self.record_source_layouts(device, command_buffer, group, true);
         for placement in &group.placements {
-            self.record_image_copy(device, command_buffer, staging, placement);
+            self.record_image_copy(device, command_buffer, stagings, placement);
         }
         self.record_source_layouts(device, command_buffer, group, false);
     }
@@ -352,7 +355,7 @@ impl Snapshot {
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
-        staging: vk::Buffer,
+        stagings: &[Staging],
         group: &ImageGroup<'_>,
         target: &ResolveTarget,
     ) {
@@ -441,7 +444,7 @@ impl Snapshot {
         for placement in &group.placements {
             let mut resolved = (*placement).clone();
             resolved.request.image = target.image;
-            self.record_image_copy(device, command_buffer, staging, &resolved);
+            self.record_image_copy(device, command_buffer, stagings, &resolved);
         }
         self.record_group_layouts(device, command_buffer, group, source_layout, false);
     }
@@ -559,13 +562,13 @@ impl Snapshot {
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
-        staging: vk::Buffer,
+        stagings: &[Staging],
         placement: &Placement<ImageRequest>,
     ) {
         let request = placement.request.clone();
         let extent = mip_extent(request.extent, placement.mip_level);
         let region = vk::BufferImageCopy::default()
-            .buffer_offset(placement.offset)
+            .buffer_offset(placement.block_offset)
             .buffer_row_length(0)
             .buffer_image_height(0)
             .image_subresource(
@@ -586,7 +589,7 @@ impl Snapshot {
                 command_buffer,
                 request.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                staging,
+                stagings[placement.block].buffer,
                 &[region],
             )
         };
@@ -791,36 +794,93 @@ impl Snapshot {
     fn read(
         &self,
         device: &ash::Device,
-        staging: &Staging,
-        total: u64,
+        stagings: &[Staging],
         buffers: &[Placement<BufferRequest>],
         groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
         targets: &BTreeMap<ObjectId, ResolveTarget>,
         warnings: &mut Vec<String>,
     ) -> Vec<Captured> {
-        let memory = staging.memory;
-        let pointer =
-            match unsafe { device.map_memory(memory, 0, total, vk::MemoryMapFlags::empty()) } {
+        let mut buffer_data: Vec<Vec<u8>> = buffers.iter().map(|_| Vec::new()).collect();
+        let mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>> = BTreeMap::new();
+        for (block, staging) in stagings.iter().enumerate() {
+            let pointer = match unsafe {
+                device.map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
+            } {
                 Ok(pointer) => pointer,
                 Err(error) => {
                     warnings.push(format!("content snapshot staging map failed: {error}"));
                     return Vec::new();
                 }
             };
-        if !staging.host_coherent {
-            let range = vk::MappedMemoryRange::default()
-                .memory(memory)
-                .offset(0)
-                .size(vk::WHOLE_SIZE);
-            if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
-                warnings.push(format!(
-                    "content snapshot staging invalidate failed: {error}"
-                ));
+            if !staging.host_coherent {
+                let range = vk::MappedMemoryRange::default()
+                    .memory(staging.memory)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE);
+                if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
+                    warnings.push(format!(
+                        "content snapshot staging invalidate failed: {error}"
+                    ));
+                }
             }
+            let base = pointer.cast::<u8>();
+            for (index, placement) in buffers.iter().enumerate() {
+                if placement.block != block {
+                    continue;
+                }
+                buffer_data[index] = read_bytes(base, placement.block_offset, placement.size);
+            }
+            for (id, group) in groups {
+                for (index, placement) in group.placements.iter().enumerate() {
+                    if placement.block != block {
+                        continue;
+                    }
+                    image_data.insert(
+                        (*id, index),
+                        read_bytes(base, placement.block_offset, placement.size),
+                    );
+                }
+            }
+            unsafe { device.unmap_memory(staging.memory) };
         }
-        let captured = collect(pointer, buffers, groups, targets);
-        unsafe { device.unmap_memory(memory) };
-        captured
+        collect(&buffer_data, &image_data, buffers, groups, targets)
+    }
+}
+
+fn read_bytes(base: *const u8, offset: u64, size: u64) -> Vec<u8> {
+    unsafe { std::slice::from_raw_parts(base.add(offset as usize), size as usize) }.to_vec()
+}
+
+#[derive(Clone, Copy, Default)]
+struct Block {
+    base: u64,
+    size: u64,
+}
+
+#[derive(Default)]
+struct Packer {
+    blocks: Vec<Block>,
+}
+
+impl Packer {
+    fn assign<T>(&mut self, placements: &mut [Placement<T>]) {
+        for placement in placements {
+            let overflow = self
+                .blocks
+                .last()
+                .is_some_and(|block| block.size + placement.size > STAGING_BLOCK_BYTES);
+            if self.blocks.is_empty() || overflow {
+                self.blocks.push(Block {
+                    base: placement.offset,
+                    size: 0,
+                });
+            }
+            let block_index = self.blocks.len() - 1;
+            let block = self.blocks.last_mut().expect("lampas staging block exists");
+            placement.block = block_index;
+            placement.block_offset = placement.offset - block.base;
+            block.size += placement.size;
+        }
     }
 }
 
@@ -852,14 +912,38 @@ fn create_view(
 }
 
 impl Staging {
+    fn create_all(
+        device: &ash::Device,
+        snapshot: &Snapshot,
+        blocks: &[Block],
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<Staging>> {
+        let mut stagings = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            match Staging::create(device, snapshot, block, warnings) {
+                Some(staging) => stagings.push(staging),
+                None => {
+                    for staging in stagings {
+                        unsafe {
+                            device.destroy_buffer(staging.buffer, None);
+                            device.free_memory(staging.memory, None);
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(stagings)
+    }
+
     fn create(
         device: &ash::Device,
         snapshot: &Snapshot,
-        total: u64,
+        block: &Block,
         warnings: &mut Vec<String>,
     ) -> Option<Staging> {
         let buffer_info = vk::BufferCreateInfo::default()
-            .size(total)
+            .size(block.size.max(1))
             .usage(vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = match unsafe { device.create_buffer(&buffer_info, None) } {
@@ -911,6 +995,7 @@ impl Staging {
                 buffer,
                 memory,
                 host_coherent,
+                size: block.size.max(1),
             }),
             Err(error) => {
                 warnings.push(format!("content snapshot staging bind failed: {error}"));
@@ -958,21 +1043,18 @@ fn group_images<'a>(
 }
 
 fn collect(
-    pointer: *mut c_void,
+    buffer_data: &[Vec<u8>],
+    image_data: &BTreeMap<(ObjectId, usize), Vec<u8>>,
     buffers: &[Placement<BufferRequest>],
     groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
     targets: &BTreeMap<ObjectId, ResolveTarget>,
 ) -> Vec<Captured> {
-    let base = pointer.cast::<u8>();
     let mut captured = Vec::with_capacity(buffers.len() + groups.len());
-    for placement in buffers {
-        let data = unsafe {
-            std::slice::from_raw_parts(base.add(placement.offset as usize), placement.size as usize)
-        };
+    for (index, placement) in buffers.iter().enumerate() {
         captured.push(Captured {
             content: Content::Buffer {
                 buffer: placement.request.id,
-                data: data.to_vec(),
+                data: buffer_data[index].clone(),
             },
             layouts: Vec::new(),
         });
@@ -980,13 +1062,7 @@ fn collect(
     for (id, group) in groups {
         let request = group.request;
         let mut layers = Vec::with_capacity(group.placements.len());
-        for placement in &group.placements {
-            let data = unsafe {
-                std::slice::from_raw_parts(
-                    base.add(placement.offset as usize),
-                    placement.size as usize,
-                )
-            };
+        for (index, placement) in group.placements.iter().enumerate() {
             let extent = mip_extent(request.extent, placement.mip_level);
             layers.push(ContentLayer {
                 mip_level: placement.mip_level,
@@ -997,7 +1073,7 @@ fn collect(
                     .format
                     .aspect_row_pitch(extent[0], placement.request.aspect)
                     .expect("lampas image request uses a supported aspect"),
-                data: data.to_vec(),
+                data: image_data.get(&(*id, index)).cloned().unwrap_or_default(),
             });
         }
         let resolved = targets.contains_key(id);

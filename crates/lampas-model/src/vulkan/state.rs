@@ -97,6 +97,7 @@ pub enum DynamicKind {
     LogicOp,
     LineWidth,
     ColorWriteEnable,
+    DepthBounds,
 }
 
 impl DynamicKind {
@@ -122,6 +123,7 @@ impl DynamicKind {
             Self::LogicOp => 17,
             Self::LineWidth => 18,
             Self::ColorWriteEnable => 19,
+            Self::DepthBounds => 20,
         }
     }
 
@@ -147,6 +149,7 @@ impl DynamicKind {
             Self::LogicOp => "logic op",
             Self::LineWidth => "line width",
             Self::ColorWriteEnable => "color write enable",
+            Self::DepthBounds => "depth bounds",
         }
     }
 }
@@ -191,7 +194,14 @@ pub enum DynamicState {
     BlendConstants([f32; 4]),
     LogicOp(u32),
     LineWidth(f32),
-    ColorWriteEnable(u32),
+    ColorWriteEnable {
+        attachment_count: u32,
+        mask: u32,
+    },
+    DepthBounds {
+        min: f32,
+        max: f32,
+    },
 }
 
 impl DynamicState {
@@ -216,7 +226,8 @@ impl DynamicState {
             Self::BlendConstants(_) => DynamicKind::BlendConstants,
             Self::LogicOp(_) => DynamicKind::LogicOp,
             Self::LineWidth(_) => DynamicKind::LineWidth,
-            Self::ColorWriteEnable(_) => DynamicKind::ColorWriteEnable,
+            Self::ColorWriteEnable { .. } => DynamicKind::ColorWriteEnable,
+            Self::DepthBounds { .. } => DynamicKind::DepthBounds,
         }
     }
 
@@ -226,9 +237,22 @@ impl DynamicState {
                 writer.u8(state_tag(self.kind()));
                 writer.u32(*value);
             }
-            Self::DepthCompareOp(value) | Self::LogicOp(value) | Self::ColorWriteEnable(value) => {
+            Self::DepthCompareOp(value) | Self::LogicOp(value) => {
                 writer.u8(state_tag(self.kind()));
                 writer.u32(*value);
+            }
+            Self::ColorWriteEnable {
+                attachment_count,
+                mask,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*attachment_count);
+                writer.u32(*mask);
+            }
+            Self::DepthBounds { min, max } => {
+                writer.u8(state_tag(self.kind()));
+                writer.f32(*min);
+                writer.f32(*max);
             }
             Self::DepthTestEnable(value)
             | Self::DepthWriteEnable(value)
@@ -334,7 +358,14 @@ impl DynamicState {
             }
             17 => Self::LogicOp(reader.u32()?),
             18 => Self::LineWidth(reader.f32()?),
-            19 => Self::ColorWriteEnable(reader.u32()?),
+            19 => Self::ColorWriteEnable {
+                attachment_count: reader.u32()?,
+                mask: reader.u32()?,
+            },
+            20 => Self::DepthBounds {
+                min: reader.f32()?,
+                max: reader.f32()?,
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",

@@ -20,6 +20,12 @@ pub enum Error {
     NoPhysicalDevice,
     #[error("the captured queue family {0} is not available")]
     MissingQueueFamily(u32),
+    #[error("the captured queue {0} is not available")]
+    MissingQueue(u32),
+    #[error("the capture contains no queue to replay")]
+    NoQueue,
+    #[error("the capture contains no descriptor set snapshot for set {0}")]
+    MissingDescriptorSnapshot(ObjectId),
     #[error("capture object {0} is missing for replay")]
     MissingObject(u32),
     #[error("object {id} has an unsupported kind for {operation}")]

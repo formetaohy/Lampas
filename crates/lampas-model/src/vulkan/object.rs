@@ -2,7 +2,7 @@ use lampas_core::ObjectId;
 use lampas_core::ObjectKind;
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
+use crate::codec::{get_bytes, get_option_u32, get_vec, put_bytes, put_option_u32, put_vec};
 use crate::error::{Error, Result};
 use crate::vulkan::command::{Rect, Viewport};
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
@@ -30,6 +30,7 @@ impl MemoryBinding {
 #[derive(Clone, Debug)]
 pub enum Object {
     Buffer(Buffer),
+    BufferView(BufferView),
     Image(Image),
     ImageView(ImageView),
     Sampler(Sampler),
@@ -52,6 +53,7 @@ impl Object {
     pub fn kind(&self) -> ObjectKind {
         match self {
             Self::Buffer(_) => ObjectKind::Buffer,
+            Self::BufferView(_) => ObjectKind::BufferView,
             Self::Image(_) => ObjectKind::Image,
             Self::ImageView(_) => ObjectKind::ImageView,
             Self::Sampler(_) => ObjectKind::Sampler,
@@ -141,6 +143,10 @@ impl Object {
                 writer.u8(16);
                 value.encode(writer)
             }
+            Self::BufferView(value) => {
+                writer.u8(17);
+                value.encode(writer)
+            }
         }
     }
 
@@ -163,6 +169,7 @@ impl Object {
             14 => Self::Semaphore(Semaphore::decode(reader)?),
             15 => Self::CommandBuffer(CommandBuffer::decode(reader)?),
             16 => Self::CommandPool(CommandPool::decode(reader)?),
+            17 => Self::BufferView(BufferView::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -177,6 +184,8 @@ impl Object {
 pub struct Buffer {
     pub size: u64,
     pub usage: u32,
+    pub sharing_mode: u32,
+    pub queue_families: Vec<u32>,
     pub memory: MemoryBinding,
 }
 
@@ -184,6 +193,11 @@ impl Buffer {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.size);
         writer.u32(self.usage);
+        writer.u32(self.sharing_mode);
+        put_vec(writer, &self.queue_families, |writer, value| {
+            writer.u32(*value);
+            Ok(())
+        })?;
         self.memory.encode(writer);
         Ok(())
     }
@@ -192,6 +206,8 @@ impl Buffer {
         Ok(Self {
             size: reader.u64()?,
             usage: reader.u32()?,
+            sharing_mode: reader.u32()?,
+            queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
             memory: MemoryBinding::decode(reader)?,
         })
     }
@@ -208,6 +224,8 @@ pub struct Image {
     pub flags: u32,
     pub tiling: u32,
     pub image_type: u32,
+    pub sharing_mode: u32,
+    pub queue_families: Vec<u32>,
     pub memory: MemoryBinding,
 }
 
@@ -224,6 +242,11 @@ impl Image {
         writer.u32(self.flags);
         writer.u32(self.tiling);
         writer.u32(self.image_type);
+        writer.u32(self.sharing_mode);
+        put_vec(writer, &self.queue_families, |writer, value| {
+            writer.u32(*value);
+            Ok(())
+        })?;
         self.memory.encode(writer);
         Ok(())
     }
@@ -239,7 +262,36 @@ impl Image {
             flags: reader.u32()?,
             tiling: reader.u32()?,
             image_type: reader.u32()?,
+            sharing_mode: reader.u32()?,
+            queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
             memory: MemoryBinding::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BufferView {
+    pub buffer: ObjectId,
+    pub format: u32,
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl BufferView {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.buffer.raw());
+        writer.u32(self.format);
+        writer.u64(self.offset);
+        writer.u64(self.size);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            buffer: ObjectId::from_raw(reader.u32()?),
+            format: reader.u32()?,
+            offset: reader.u64()?,
+            size: reader.u64()?,
         })
     }
 }
@@ -373,10 +425,61 @@ impl Shader {
 }
 
 #[derive(Clone, Debug)]
+pub struct SpecializationConstant {
+    pub id: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Specialization {
+    pub constants: Vec<SpecializationConstant>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct PipelineStage {
     pub stage: u32,
     pub module: ObjectId,
     pub entry_point: String,
+    pub specialization: Specialization,
+}
+
+impl PipelineStage {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.stage);
+        writer.u32(self.module.raw());
+        writer.string(&self.entry_point)?;
+        put_vec(
+            writer,
+            &self.specialization.constants,
+            |writer, constant| {
+                writer.u32(constant.id);
+                writer.u32(constant.offset);
+                writer.u32(constant.size);
+                Ok(())
+            },
+        )?;
+        put_bytes(writer, &self.specialization.data)
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            stage: reader.u32()?,
+            module: ObjectId::from_raw(reader.u32()?),
+            entry_point: reader.string()?,
+            specialization: Specialization {
+                constants: get_vec(reader, |reader| {
+                    Ok(SpecializationConstant {
+                        id: reader.u32()?,
+                        offset: reader.u32()?,
+                        size: reader.u32()?,
+                    })
+                })?,
+                data: get_bytes(reader)?,
+            },
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -449,12 +552,7 @@ impl GraphicsPipeline {
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.layout.raw());
-        put_vec(writer, &self.stages, |writer, stage| {
-            writer.u32(stage.stage);
-            writer.u32(stage.module.raw());
-            writer.string(&stage.entry_point)?;
-            Ok(())
-        })?;
+        put_vec(writer, &self.stages, |writer, stage| stage.encode(writer))?;
         put_option_u32(writer, self.render_pass.map(|id| id.raw()));
         writer.u32(self.subpass);
         put_vec(writer, &self.rendering_color_formats, |writer, value| {
@@ -537,13 +635,7 @@ impl GraphicsPipeline {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let layout = ObjectId::from_raw(reader.u32()?);
-        let stages = get_vec(reader, |reader| {
-            Ok(PipelineStage {
-                stage: reader.u32()?,
-                module: ObjectId::from_raw(reader.u32()?),
-                entry_point: reader.string()?,
-            })
-        })?;
+        let stages = get_vec(reader, PipelineStage::decode)?;
         let render_pass = get_option_u32(reader)?.map(ObjectId::from_raw);
         let subpass = reader.u32()?;
         let rendering_color_formats = get_vec(reader, |reader| Ok(reader.u32()?))?;
@@ -670,20 +762,13 @@ pub struct ComputePipeline {
 impl ComputePipeline {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.layout.raw());
-        writer.u32(self.stage.stage);
-        writer.u32(self.stage.module.raw());
-        writer.string(&self.stage.entry_point)?;
-        Ok(())
+        self.stage.encode(writer)
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             layout: ObjectId::from_raw(reader.u32()?),
-            stage: PipelineStage {
-                stage: reader.u32()?,
-                module: ObjectId::from_raw(reader.u32()?),
-                entry_point: reader.string()?,
-            },
+            stage: PipelineStage::decode(reader)?,
         })
     }
 }
@@ -713,11 +798,23 @@ pub struct RenderPassSubpass {
     pub preserve: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubpassDependency {
+    pub source_subpass: u32,
+    pub destination_subpass: u32,
+    pub source_stage: u64,
+    pub destination_stage: u64,
+    pub source_access: u64,
+    pub destination_access: u64,
+    pub dependency_flags: u32,
+    pub view_offset: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct RenderPass {
     pub attachments: Vec<RenderPassAttachment>,
     pub subpasses: Vec<RenderPassSubpass>,
-    pub dependencies: u32,
+    pub dependencies: Vec<SubpassDependency>,
 }
 
 impl RenderPass {
@@ -741,8 +838,17 @@ impl RenderPass {
                 Ok(())
             })
         })?;
-        writer.u32(self.dependencies);
-        Ok(())
+        put_vec(writer, &self.dependencies, |writer, dependency| {
+            writer.u32(dependency.source_subpass);
+            writer.u32(dependency.destination_subpass);
+            writer.u64(dependency.source_stage);
+            writer.u64(dependency.destination_stage);
+            writer.u64(dependency.source_access);
+            writer.u64(dependency.destination_access);
+            writer.u32(dependency.dependency_flags);
+            writer.i32(dependency.view_offset);
+            Ok(())
+        })
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -766,7 +872,18 @@ impl RenderPass {
                     preserve: get_vec(reader, |reader| Ok(reader.u32()?))?,
                 })
             })?,
-            dependencies: reader.u32()?,
+            dependencies: get_vec(reader, |reader| {
+                Ok(SubpassDependency {
+                    source_subpass: reader.u32()?,
+                    destination_subpass: reader.u32()?,
+                    source_stage: reader.u64()?,
+                    destination_stage: reader.u64()?,
+                    source_access: reader.u64()?,
+                    destination_access: reader.u64()?,
+                    dependency_flags: reader.u32()?,
+                    view_offset: reader.i32()?,
+                })
+            })?,
         })
     }
 }
@@ -817,6 +934,7 @@ pub struct Framebuffer {
     pub render_pass: ObjectId,
     pub attachments: Vec<ObjectId>,
     pub extent: [u32; 2],
+    pub layers: u32,
 }
 
 impl Framebuffer {
@@ -828,6 +946,7 @@ impl Framebuffer {
         })?;
         writer.u32(self.extent[0]);
         writer.u32(self.extent[1]);
+        writer.u32(self.layers);
         Ok(())
     }
 
@@ -836,6 +955,7 @@ impl Framebuffer {
             render_pass: ObjectId::from_raw(reader.u32()?),
             attachments: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
             extent: [reader.u32()?, reader.u32()?],
+            layers: reader.u32()?,
         })
     }
 }
@@ -846,6 +966,7 @@ pub struct DescriptorBinding {
     pub descriptor_type: u32,
     pub count: u32,
     pub stages: u32,
+    pub immutable_samplers: Vec<ObjectId>,
 }
 
 #[derive(Clone, Debug)]
@@ -860,7 +981,10 @@ impl DescriptorSetLayout {
             writer.u32(binding.descriptor_type);
             writer.u32(binding.count);
             writer.u32(binding.stages);
-            Ok(())
+            put_vec(writer, &binding.immutable_samplers, |writer, sampler| {
+                writer.u32(sampler.raw());
+                Ok(())
+            })
         })
     }
 
@@ -872,6 +996,9 @@ impl DescriptorSetLayout {
                     descriptor_type: reader.u32()?,
                     count: reader.u32()?,
                     stages: reader.u32()?,
+                    immutable_samplers: get_vec(reader, |reader| {
+                        Ok(ObjectId::from_raw(reader.u32()?))
+                    })?,
                 })
             })?,
         })

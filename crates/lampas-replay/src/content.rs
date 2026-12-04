@@ -29,6 +29,8 @@ enum Placement {
 pub fn upload(
     scene: &mut Scene,
     context: &Context,
+    queue: vk::Queue,
+    family: u32,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let mut placements = Vec::new();
@@ -86,7 +88,7 @@ pub fn upload(
     write_contents(pointer, &placements, &contents);
     unsafe { context.device.unmap_memory(staging.memory) };
     unsafe {
-        context.one_shot(|command_buffer| {
+        context.one_shot(queue, family, |command_buffer| {
             record_uploads(
                 &context.device,
                 command_buffer,

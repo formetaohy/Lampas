@@ -101,7 +101,9 @@ pub struct ImageResolve {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryBarrier {
+    pub source_stage: u64,
     pub source_access: u64,
+    pub destination_stage: u64,
     pub destination_access: u64,
 }
 
@@ -110,7 +112,9 @@ pub struct BufferBarrier {
     pub buffer: Option<ObjectId>,
     pub offset: u64,
     pub size: u64,
+    pub source_stage: u64,
     pub source_access: u64,
+    pub destination_stage: u64,
     pub destination_access: u64,
     pub source_queue_family: u32,
     pub destination_queue_family: u32,
@@ -122,7 +126,9 @@ pub struct ImageBarrier {
     pub old_layout: u32,
     pub new_layout: u32,
     pub range: SubresourceRange,
+    pub source_stage: u64,
     pub source_access: u64,
+    pub destination_stage: u64,
     pub destination_access: u64,
     pub source_queue_family: u32,
     pub destination_queue_family: u32,
@@ -154,6 +160,7 @@ pub enum Command {
     EndRenderPass,
     BeginRendering {
         area: Rect,
+        view_mask: u32,
         colors: Vec<Attachment>,
         depth: Option<Attachment>,
         stencil: Option<Attachment>,
@@ -291,9 +298,7 @@ pub enum Command {
         offset: u64,
         data: Vec<u8>,
     },
-    PipelineBarrier {
-        source_stage: u64,
-        destination_stage: u64,
+    Barrier {
         dependency_flags: u32,
         memory_barriers: Vec<MemoryBarrier>,
         buffer_barriers: Vec<BufferBarrier>,
@@ -492,13 +497,17 @@ fn get_optional_attachment(reader: &mut Reader<'_>) -> Result<Option<Attachment>
 }
 
 fn put_memory_barrier(writer: &mut Writer, barrier: &MemoryBarrier) {
+    writer.u64(barrier.source_stage);
     writer.u64(barrier.source_access);
+    writer.u64(barrier.destination_stage);
     writer.u64(barrier.destination_access);
 }
 
 fn get_memory_barrier(reader: &mut Reader<'_>) -> Result<MemoryBarrier> {
     Ok(MemoryBarrier {
+        source_stage: reader.u64()?,
         source_access: reader.u64()?,
+        destination_stage: reader.u64()?,
         destination_access: reader.u64()?,
     })
 }
@@ -507,7 +516,9 @@ fn put_buffer_barrier(writer: &mut Writer, barrier: &BufferBarrier) {
     put_optional_object(writer, barrier.buffer);
     writer.u64(barrier.offset);
     writer.u64(barrier.size);
+    writer.u64(barrier.source_stage);
     writer.u64(barrier.source_access);
+    writer.u64(barrier.destination_stage);
     writer.u64(barrier.destination_access);
     writer.u32(barrier.source_queue_family);
     writer.u32(barrier.destination_queue_family);
@@ -518,7 +529,9 @@ fn get_buffer_barrier(reader: &mut Reader<'_>) -> Result<BufferBarrier> {
         buffer: get_optional_object(reader)?,
         offset: reader.u64()?,
         size: reader.u64()?,
+        source_stage: reader.u64()?,
         source_access: reader.u64()?,
+        destination_stage: reader.u64()?,
         destination_access: reader.u64()?,
         source_queue_family: reader.u32()?,
         destination_queue_family: reader.u32()?,
@@ -530,7 +543,9 @@ fn put_image_barrier(writer: &mut Writer, barrier: &ImageBarrier) {
     writer.u32(barrier.old_layout);
     writer.u32(barrier.new_layout);
     put_range(writer, &barrier.range);
+    writer.u64(barrier.source_stage);
     writer.u64(barrier.source_access);
+    writer.u64(barrier.destination_stage);
     writer.u64(barrier.destination_access);
     writer.u32(barrier.source_queue_family);
     writer.u32(barrier.destination_queue_family);
@@ -542,7 +557,9 @@ fn get_image_barrier(reader: &mut Reader<'_>) -> Result<ImageBarrier> {
         old_layout: reader.u32()?,
         new_layout: reader.u32()?,
         range: get_range(reader)?,
+        source_stage: reader.u64()?,
         source_access: reader.u64()?,
+        destination_stage: reader.u64()?,
         destination_access: reader.u64()?,
         source_queue_family: reader.u32()?,
         destination_queue_family: reader.u32()?,
@@ -688,12 +705,14 @@ impl Command {
             Self::EndRenderPass => writer.u8(1),
             Self::BeginRendering {
                 area,
+                view_mask,
                 colors,
                 depth,
                 stencil,
             } => {
                 writer.u8(2);
                 put_rect(writer, area);
+                writer.u32(*view_mask);
                 put_vec(writer, colors, |writer, attachment| {
                     put_attachment(writer, attachment);
                     Ok(())
@@ -929,17 +948,13 @@ impl Command {
                     Ok(())
                 })?;
             }
-            Self::PipelineBarrier {
-                source_stage,
-                destination_stage,
+            Self::Barrier {
                 dependency_flags,
                 memory_barriers,
                 buffer_barriers,
                 image_barriers,
             } => {
                 writer.u8(22);
-                writer.u64(*source_stage);
-                writer.u64(*destination_stage);
                 writer.u32(*dependency_flags);
                 put_vec(writer, memory_barriers, |writer, barrier| {
                     put_memory_barrier(writer, barrier);
@@ -1142,6 +1157,7 @@ impl Command {
             1 => Self::EndRenderPass,
             2 => Self::BeginRendering {
                 area: get_rect(reader)?,
+                view_mask: reader.u32()?,
                 colors: get_vec(reader, get_attachment)?,
                 depth: get_optional_attachment(reader)?,
                 stencil: get_optional_attachment(reader)?,
@@ -1252,9 +1268,7 @@ impl Command {
                 stencil: reader.u32()?,
                 ranges: get_vec(reader, get_range)?,
             },
-            22 => Self::PipelineBarrier {
-                source_stage: reader.u64()?,
-                destination_stage: reader.u64()?,
+            22 => Self::Barrier {
                 dependency_flags: reader.u32()?,
                 memory_barriers: get_vec(reader, get_memory_barrier)?,
                 buffer_barriers: get_vec(reader, get_buffer_barrier)?,

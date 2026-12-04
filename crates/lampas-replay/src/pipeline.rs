@@ -4,7 +4,7 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
-    DescriptorSetLayout, GraphicsPipeline, Object, PipelineLayout, StencilOpState,
+    DescriptorSetLayout, GraphicsPipeline, Object, PipelineLayout, PipelineStage, StencilOpState,
 };
 
 use crate::context::{Context, c_string, raw_stage_flags};
@@ -37,15 +37,37 @@ impl Scene {
         id: ObjectId,
         layout: &DescriptorSetLayout,
     ) -> Result<(), Error> {
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = layout
+        let immutable: Vec<Vec<vk::Sampler>> = layout
             .bindings
             .iter()
             .map(|binding| {
-                vk::DescriptorSetLayoutBinding::default()
+                binding
+                    .immutable_samplers
+                    .iter()
+                    .map(|sampler| {
+                        self.samplers
+                            .get(sampler)
+                            .copied()
+                            .ok_or(Error::MissingObject(sampler.raw()))
+                    })
+                    .collect()
+            })
+            .collect::<Result<_, Error>>()?;
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = layout
+            .bindings
+            .iter()
+            .zip(immutable.iter())
+            .map(|(binding, samplers)| {
+                let binding = vk::DescriptorSetLayoutBinding::default()
                     .binding(binding.binding)
                     .descriptor_type(vk::DescriptorType::from_raw(binding.descriptor_type as i32))
                     .descriptor_count(binding.count)
-                    .stage_flags(raw_stage_flags(binding.stages))
+                    .stage_flags(raw_stage_flags(binding.stages));
+                if samplers.is_empty() {
+                    binding
+                } else {
+                    binding.immutable_samplers(samplers)
+                }
             })
             .collect();
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
@@ -106,20 +128,34 @@ impl Scene {
             .iter()
             .map(|stage| c_string(&stage.entry_point))
             .collect();
+        let specializations: Vec<SpecializationBuild> = pipeline
+            .stages
+            .iter()
+            .map(SpecializationBuild::from)
+            .collect();
+        let specialization_infos: Vec<Option<vk::SpecializationInfo<'_>>> = specializations
+            .iter()
+            .map(SpecializationBuild::info)
+            .collect();
         let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
             .stages
             .iter()
             .zip(entry_points.iter())
-            .map(|(stage, entry)| {
+            .zip(specialization_infos.iter())
+            .map(|((stage, entry), specialization)| {
                 let module = self
                     .shaders
                     .get(&stage.module)
                     .copied()
                     .ok_or(Error::MissingObject(stage.module.raw()))?;
-                Ok(vk::PipelineShaderStageCreateInfo::default()
+                let mut info = vk::PipelineShaderStageCreateInfo::default()
                     .stage(raw_stage_flags(stage.stage))
                     .module(module)
-                    .name(entry.as_c_str()))
+                    .name(entry.as_c_str());
+                if let Some(specialization) = specialization.as_ref() {
+                    info = info.specialization_info(specialization);
+                }
+                Ok(info)
             })
             .collect::<Result<_, Error>>()?;
         let bindings: Vec<vk::VertexInputBindingDescription> = pipeline
@@ -336,13 +372,19 @@ impl Scene {
             .copied()
             .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
         let entry = c_string(&pipeline.stage.entry_point);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(raw_stage_flags(pipeline.stage.stage))
-            .module(module)
-            .name(entry.as_c_str());
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
+        let specialization = SpecializationBuild::from(&pipeline.stage);
+        let specialization_info = specialization.info();
+        let mut info = vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(raw_stage_flags(pipeline.stage.stage))
+                    .module(module)
+                    .name(entry.as_c_str()),
+            )
             .layout(layout);
+        if let Some(specialization) = specialization_info.as_ref() {
+            info = info.stage(info.stage.specialization_info(specialization));
+        }
         let pipelines = unsafe {
             context.device.create_compute_pipelines(
                 vk::PipelineCache::null(),
@@ -356,6 +398,40 @@ impl Scene {
         })?;
         self.compute_pipelines.insert(id, pipelines[0]);
         Ok(())
+    }
+}
+
+struct SpecializationBuild {
+    entries: Vec<vk::SpecializationMapEntry>,
+    data: Vec<u8>,
+}
+
+impl SpecializationBuild {
+    fn from(stage: &PipelineStage) -> Self {
+        Self {
+            entries: stage
+                .specialization
+                .constants
+                .iter()
+                .map(|constant| vk::SpecializationMapEntry {
+                    constant_id: constant.id,
+                    offset: constant.offset,
+                    size: constant.size as usize,
+                })
+                .collect(),
+            data: stage.specialization.data.clone(),
+        }
+    }
+
+    fn info(&self) -> Option<vk::SpecializationInfo<'_>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(
+            vk::SpecializationInfo::default()
+                .map_entries(&self.entries)
+                .data(&self.data),
+        )
     }
 }
 

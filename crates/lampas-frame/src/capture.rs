@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lampas_capture::CaptureReader;
@@ -175,7 +175,7 @@ pub struct Capture {
     pub commands: BTreeMap<u32, Vec<Command>>,
     pub contents: BTreeMap<ObjectId, ResourceContent>,
     pub content_sizes: BTreeMap<(ObjectId, ContentStage), u64>,
-    pub content_resources: std::collections::BTreeSet<ObjectId>,
+    pub content_resources: BTreeSet<ObjectId>,
     pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
@@ -192,6 +192,49 @@ impl Capture {
 
     pub fn load_metadata(path: &Path) -> Result<Self, Error> {
         Self::load_with(path, true)
+    }
+
+    pub fn load_content(path: &Path, resources: &BTreeSet<ObjectId>) -> Result<Self, Error> {
+        let mut capture = Self::load_metadata(path)?;
+        let mut reader = CaptureReader::open(path)?;
+        for location in reader.scan_content()? {
+            let resource = ObjectId::from_raw(location.resource);
+            if !resources.contains(&resource) {
+                continue;
+            }
+            let chunk = reader.read_record_at(location.offset)?;
+            capture.insert_content(Record::decode(chunk.id, &chunk.data).map_err(|source| {
+                Error::Record {
+                    chunk: chunk.id,
+                    source,
+                }
+            })?);
+        }
+        Ok(capture)
+    }
+
+    fn insert_content(&mut self, record: Record) {
+        match record {
+            Record::Content(content) => {
+                self.content_sizes
+                    .insert((content.resource(), content.stage), content.byte_len());
+                self.content_resources.insert(content.resource());
+                self.contents
+                    .entry(content.resource())
+                    .or_default()
+                    .insert(content);
+            }
+            Record::ContentSummary {
+                resource,
+                stage,
+                bytes,
+            } => {
+                self.content_sizes.entry((resource, stage)).or_insert(bytes);
+                self.content_resources.insert(resource);
+            }
+            Record::ContentHeader { .. } => {}
+            _ => {}
+        }
     }
 
     fn load_with(path: &Path, metadata: bool) -> Result<Self, Error> {
@@ -211,7 +254,7 @@ impl Capture {
             commands: BTreeMap::new(),
             contents: BTreeMap::new(),
             content_sizes: BTreeMap::new(),
-            content_resources: std::collections::BTreeSet::new(),
+            content_resources: BTreeSet::new(),
             image_layouts: BTreeMap::new(),
             frame_ops: Vec::new(),
             warnings: Vec::new(),
@@ -285,6 +328,7 @@ impl Capture {
                         .or_insert(bytes);
                     capture.content_resources.insert(resource);
                 }
+                Record::ContentHeader { .. } => {}
                 Record::CommandBuffer {
                     id,
                     recording,

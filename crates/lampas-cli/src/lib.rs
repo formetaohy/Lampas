@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -315,11 +316,13 @@ pub fn run() -> Result<(), Error> {
             aspect,
             out,
         } => {
-            let data = Capture::load(&capture)?;
+            let metadata = Capture::load_metadata(&capture)?;
+            let target = content::target(&metadata, &capture, id)?;
+            let data = Capture::load_content(&capture, &BTreeSet::from([target]))?;
             let exported = content::export(
                 &data,
                 &capture,
-                id,
+                Some(target.raw()),
                 stage.into(),
                 mip,
                 layer,
@@ -334,7 +337,9 @@ pub fn run() -> Result<(), Error> {
             )
         }
         Command::Screenshot { capture, out } => {
-            let data = Capture::load(&capture)?;
+            let metadata = Capture::load_metadata(&capture)?;
+            let image = content::target(&metadata, &capture, None)?;
+            let data = Capture::load_content(&capture, &BTreeSet::from([image]))?;
             let exported = content::export_presented(&data, &capture, &out)?;
             format!(
                 "wrote {} bytes to {} ({})\n",

@@ -51,6 +51,7 @@ pub mod ids {
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
     pub const IMAGE_STATE: ChunkId = chunk_id(b"IMGS");
     pub const CONTENT: ChunkId = chunk_id(b"CONT");
+    pub const CONTENT_HEADER: ChunkId = chunk_id(b"CNTH");
     pub const CONTENT_SUMMARY: ChunkId = chunk_id(b"CNTS");
     pub const QUEUE: ChunkId = chunk_id(b"QUEU");
     pub const WARNING: ChunkId = chunk_id(b"WARN");

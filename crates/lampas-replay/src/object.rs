@@ -12,6 +12,7 @@ use crate::error::{Error, check};
 
 pub struct Scene {
     pub buffers: HashMap<ObjectId, vk::Buffer>,
+    pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
     pub image_formats: HashMap<ObjectId, vk::Format>,
     pub views: HashMap<ObjectId, vk::ImageView>,
@@ -25,10 +26,12 @@ pub struct Scene {
     pub pipeline_layouts: HashMap<ObjectId, vk::PipelineLayout>,
     pub graphics_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub compute_pipelines: HashMap<ObjectId, vk::Pipeline>,
-    pub descriptor_sets: HashMap<ObjectId, vk::DescriptorSet>,
+    pub descriptor_sets: HashMap<(ObjectId, u64), vk::DescriptorSet>,
+    pub descriptor_sequences: HashMap<ObjectId, Vec<u64>>,
     pub descriptor_pool: Option<vk::DescriptorPool>,
     pub push_sets: HashMap<(u32, usize), vk::DescriptorSet>,
     pub push_layouts: HashMap<(u32, usize), ObjectId>,
+    pub semaphores: HashMap<ObjectId, vk::Semaphore>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
     memory: HashMap<ObjectId, vk::DeviceMemory>,
@@ -38,6 +41,7 @@ impl Scene {
     pub fn create(context: &Context, capture: &Capture) -> Result<Self, Error> {
         let mut scene = Self {
             buffers: HashMap::new(),
+            texel_views: HashMap::new(),
             images: HashMap::new(),
             image_formats: HashMap::new(),
             views: HashMap::new(),
@@ -52,9 +56,11 @@ impl Scene {
             graphics_pipelines: HashMap::new(),
             compute_pipelines: HashMap::new(),
             descriptor_sets: HashMap::new(),
+            descriptor_sequences: HashMap::new(),
             descriptor_pool: None,
             push_sets: HashMap::new(),
             push_layouts: HashMap::new(),
+            semaphores: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
             memory: HashMap::new(),
@@ -62,16 +68,22 @@ impl Scene {
         for entry in capture.objects.iter() {
             match &entry.object {
                 Object::Buffer(buffer) => {
-                    scene.create_buffer(context, entry.id, buffer.size, buffer.usage)?;
+                    scene.create_buffer(context, entry.id, buffer)?;
                 }
                 Object::Image(image) => {
                     scene.create_image(context, entry.id, image)?;
+                }
+                Object::Semaphore(semaphore) => {
+                    scene.create_semaphore(context, entry.id, semaphore)?;
                 }
                 _ => {}
             }
         }
         for entry in capture.objects.iter() {
             match &entry.object {
+                Object::BufferView(view) => {
+                    scene.create_buffer_view(context, entry.id, view)?;
+                }
                 Object::ImageView(view) => {
                     scene.create_view(context, entry.id, view)?;
                 }
@@ -120,21 +132,36 @@ impl Scene {
         &mut self,
         context: &Context,
         id: ObjectId,
-        size: u64,
-        usage: u32,
+        buffer: &lampas_model::vulkan::Buffer,
     ) -> Result<(), Error> {
         let info = vk::BufferCreateInfo::default()
-            .size(size)
+            .size(buffer.size)
             .usage(
-                vk::BufferUsageFlags::from_raw(usage)
+                vk::BufferUsageFlags::from_raw(buffer.usage)
                     | vk::BufferUsageFlags::TRANSFER_SRC
                     | vk::BufferUsageFlags::TRANSFER_DST,
             )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = check("vkCreateBuffer", unsafe {
+            .sharing_mode(
+                if buffer.sharing_mode == vk::SharingMode::CONCURRENT.as_raw() as u32 {
+                    vk::SharingMode::CONCURRENT
+                } else {
+                    vk::SharingMode::EXCLUSIVE
+                },
+            )
+            .queue_family_indices(&buffer.queue_families);
+        let handle = check("vkCreateBuffer", unsafe {
             context.device.create_buffer(&info, None)
         })?;
-        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+        self.allocate_and_bind_buffer(context, id, handle)
+    }
+
+    fn allocate_and_bind_buffer(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        handle: vk::Buffer,
+    ) -> Result<(), Error> {
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(handle) };
         let memory_type = context
             .find_memory_type(
                 requirements.memory_type_bits,
@@ -149,10 +176,32 @@ impl Scene {
             context.device.allocate_memory(&allocate, None)
         })?;
         check("vkBindBufferMemory", unsafe {
-            context.device.bind_buffer_memory(buffer, memory, 0)
+            context.device.bind_buffer_memory(handle, memory, 0)
         })?;
-        self.buffers.insert(id, buffer);
+        self.buffers.insert(id, handle);
         self.memory.insert(id, memory);
+        Ok(())
+    }
+
+    fn create_buffer_view(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        view: &lampas_model::vulkan::BufferView,
+    ) -> Result<(), Error> {
+        let buffer = *self
+            .buffers
+            .get(&view.buffer)
+            .ok_or(Error::MissingObject(view.buffer.raw()))?;
+        let info = vk::BufferViewCreateInfo::default()
+            .buffer(buffer)
+            .format(vk::Format::from_raw(view.format as i32))
+            .offset(view.offset)
+            .range(view.size);
+        let handle = check("vkCreateBufferView", unsafe {
+            context.device.create_buffer_view(&info, None)
+        })?;
+        self.texel_views.insert(id, handle);
         Ok(())
     }
 
@@ -180,7 +229,14 @@ impl Scene {
                     | vk::ImageUsageFlags::TRANSFER_SRC
                     | vk::ImageUsageFlags::TRANSFER_DST,
             )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .sharing_mode(
+                if image.sharing_mode == vk::SharingMode::CONCURRENT.as_raw() as u32 {
+                    vk::SharingMode::CONCURRENT
+                } else {
+                    vk::SharingMode::EXCLUSIVE
+                },
+            )
+            .queue_family_indices(&image.queue_families)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
@@ -312,6 +368,30 @@ impl Scene {
         Ok(())
     }
 
+    fn create_semaphore(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        semaphore: &lampas_model::vulkan::Semaphore,
+    ) -> Result<(), Error> {
+        let info = vk::SemaphoreCreateInfo::default();
+        let handle = if semaphore.timeline {
+            let mut timeline = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(semaphore.initial_value);
+            let info = info.push_next(&mut timeline);
+            check("vkCreateSemaphore", unsafe {
+                context.device.create_semaphore(&info, None)
+            })?
+        } else {
+            check("vkCreateSemaphore", unsafe {
+                context.device.create_semaphore(&info, None)
+            })?
+        };
+        self.semaphores.insert(id, handle);
+        Ok(())
+    }
+
     fn create_render_pass(
         &mut self,
         context: &Context,
@@ -401,9 +481,30 @@ impl Scene {
                 ..Default::default()
             })
             .collect();
+        let dependencies: Vec<vk::SubpassDependency> = render_pass
+            .dependencies
+            .iter()
+            .map(|dependency| {
+                vk::SubpassDependency::default()
+                    .src_subpass(dependency.source_subpass)
+                    .dst_subpass(dependency.destination_subpass)
+                    .src_stage_mask(vk::PipelineStageFlags::from_raw(
+                        dependency.source_stage as u32,
+                    ))
+                    .dst_stage_mask(vk::PipelineStageFlags::from_raw(
+                        dependency.destination_stage as u32,
+                    ))
+                    .src_access_mask(vk::AccessFlags::from_raw(dependency.source_access as u32))
+                    .dst_access_mask(vk::AccessFlags::from_raw(
+                        dependency.destination_access as u32,
+                    ))
+                    .dependency_flags(vk::DependencyFlags::from_raw(dependency.dependency_flags))
+            })
+            .collect();
         let info = vk::RenderPassCreateInfo::default()
             .attachments(&attachments)
-            .subpasses(&descriptions);
+            .subpasses(&descriptions)
+            .dependencies(&dependencies);
         let handle = check("vkCreateRenderPass", unsafe {
             context.device.create_render_pass(&info, None)
         })?;
@@ -436,7 +537,7 @@ impl Scene {
             .attachments(&attachments)
             .width(framebuffer.extent[0])
             .height(framebuffer.extent[1])
-            .layers(1);
+            .layers(framebuffer.layers.max(1));
         let handle = check("vkCreateFramebuffer", unsafe {
             context.device.create_framebuffer(&info, None)
         })?;
@@ -525,10 +626,28 @@ impl Scene {
             .filter(|snapshot| matches!(snapshot.content, Content::Image { .. }))
     }
 
+    pub fn descriptor_set(&self, set: ObjectId, sequence: u64) -> Result<vk::DescriptorSet, Error> {
+        let sequences = self
+            .descriptor_sequences
+            .get(&set)
+            .ok_or(Error::MissingDescriptorSnapshot(set))?;
+        let index = sequences.partition_point(|candidate| *candidate <= sequence);
+        if index == 0 {
+            return Err(Error::MissingDescriptorSnapshot(set));
+        }
+        self.descriptor_sets
+            .get(&(set, sequences[index - 1]))
+            .copied()
+            .ok_or(Error::MissingDescriptorSnapshot(set))
+    }
+
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             if let Some(pool) = self.descriptor_pool.take() {
                 device.destroy_descriptor_pool(pool, None);
+            }
+            for semaphore in std::mem::take(&mut self.semaphores).into_values() {
+                device.destroy_semaphore(semaphore, None);
             }
             for pipeline in std::mem::take(&mut self.graphics_pipelines).into_values() {
                 device.destroy_pipeline(pipeline, None);
@@ -547,6 +666,9 @@ impl Scene {
             }
             for layout in std::mem::take(&mut self.set_layouts).into_values() {
                 device.destroy_descriptor_set_layout(layout, None);
+            }
+            for view in std::mem::take(&mut self.texel_views).into_values() {
+                device.destroy_buffer_view(view, None);
             }
             for view in std::mem::take(&mut self.views).into_values() {
                 device.destroy_image_view(view, None);
@@ -568,6 +690,7 @@ impl Scene {
             }
         }
         self.descriptor_sets.clear();
+        self.descriptor_sequences.clear();
         self.push_sets.clear();
         self.push_layouts.clear();
     }

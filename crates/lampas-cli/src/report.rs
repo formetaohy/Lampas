@@ -291,7 +291,11 @@ pub fn dynamic_label(state: DynamicState) -> String {
             format!("logic op {}", names::logic_op(value).unwrap_or("unknown"))
         }
         DynamicState::LineWidth(value) => format!("line width {value}"),
-        DynamicState::ColorWriteEnable(mask) => format!("color write mask {mask:#010x}"),
+        DynamicState::ColorWriteEnable {
+            attachment_count,
+            mask,
+        } => format!("color write mask {attachment_count} attachments {mask:#010x}"),
+        DynamicState::DepthBounds { min, max } => format!("depth bounds {min}..{max}"),
     }
 }
 
@@ -711,6 +715,13 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             format_bytes(buffer.size),
             names::buffer_usage(buffer.usage),
             memory_label(capture, &buffer.memory)
+        ),
+        Object::BufferView(view) => format!(
+            "{}  {}  offset {}  size {}",
+            capture.object_label(view.buffer),
+            names::format(view.format).unwrap_or("unknown"),
+            view.offset,
+            format_bytes(view.size)
         ),
         Object::Image(image) => format!(
             "{}x{}x{}  {}  {} mips  {} layers  {} samples  {}  {}  memory {}",

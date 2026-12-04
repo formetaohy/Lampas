@@ -447,6 +447,7 @@ impl<'a> Walker<'a> {
             }
             Command::BeginRendering {
                 area,
+                view_mask: _,
                 colors,
                 depth,
                 stencil,
@@ -775,7 +776,7 @@ impl<'a> Walker<'a> {
                 );
                 self.push_leaf(EventKind::Copy, label);
             }
-            Command::PipelineBarrier {
+            Command::Barrier {
                 buffer_barriers,
                 image_barriers,
                 memory_barriers,

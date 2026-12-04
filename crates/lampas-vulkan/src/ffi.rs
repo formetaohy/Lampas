@@ -334,6 +334,17 @@ pub type FnDestroyImageView = for<'a> unsafe extern "system" fn(
     vk::ImageView,
     *const vk::AllocationCallbacks<'a>,
 );
+pub type FnCreateBufferView = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::BufferViewCreateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::BufferView,
+) -> vk::Result;
+pub type FnDestroyBufferView = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::BufferView,
+    *const vk::AllocationCallbacks<'a>,
+);
 pub type FnCreateSampler = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::SamplerCreateInfo<'a>,
@@ -763,6 +774,7 @@ pub type FnCmdSetStencilOp = unsafe extern "system" fn(
 pub type FnCmdSetStencilMask =
     unsafe extern "system" fn(vk::CommandBuffer, vk::StencilFaceFlags, u32);
 pub type FnCmdSetBlendConstants = unsafe extern "system" fn(vk::CommandBuffer, *const [f32; 4]);
+pub type FnCmdSetDepthBounds = unsafe extern "system" fn(vk::CommandBuffer, f32, f32);
 pub type FnCmdSetLogicOp = unsafe extern "system" fn(vk::CommandBuffer, vk::LogicOp);
 pub type FnCmdSetLineWidth = unsafe extern "system" fn(vk::CommandBuffer, f32);
 pub type FnCmdSetColorWriteEnableEXT =
@@ -820,6 +832,8 @@ pub struct DeviceNext {
     pub create_image_view: FnCreateImageView,
     pub destroy_image_view: FnDestroyImageView,
     pub create_sampler: FnCreateSampler,
+    pub create_buffer_view: FnCreateBufferView,
+    pub destroy_buffer_view: FnDestroyBufferView,
     pub destroy_sampler: FnDestroySampler,
     pub create_shader_module: FnCreateShaderModule,
     pub destroy_shader_module: FnDestroyShaderModule,
@@ -922,6 +936,7 @@ pub struct DeviceNext {
     pub cmd_set_depth_write_enable: Option<FnCmdSetBool>,
     pub cmd_set_depth_compare_op: Option<FnCmdSetDepthCompareOp>,
     pub cmd_set_depth_bounds_test_enable: Option<FnCmdSetBool>,
+    pub cmd_set_depth_bounds: Option<FnCmdSetDepthBounds>,
     pub cmd_set_depth_bias: Option<FnCmdSetDepthBias>,
     pub cmd_set_depth_bias_enable: Option<FnCmdSetBool>,
     pub cmd_set_stencil_test_enable: Option<FnCmdSetBool>,
@@ -967,6 +982,8 @@ impl DeviceNext {
                 create_image_view: load!(c"vkCreateImageView"),
                 destroy_image_view: load!(c"vkDestroyImageView"),
                 create_sampler: load!(c"vkCreateSampler"),
+                create_buffer_view: load!(c"vkCreateBufferView"),
+                destroy_buffer_view: load!(c"vkDestroyBufferView"),
                 destroy_sampler: load!(c"vkDestroySampler"),
                 create_shader_module: load!(c"vkCreateShaderModule"),
                 destroy_shader_module: load!(c"vkDestroyShaderModule"),
@@ -1069,6 +1086,7 @@ impl DeviceNext {
                 cmd_set_depth_write_enable: load_optional!(c"vkCmdSetDepthWriteEnable"),
                 cmd_set_depth_compare_op: load_optional!(c"vkCmdSetDepthCompareOp"),
                 cmd_set_depth_bounds_test_enable: load_optional!(c"vkCmdSetDepthBoundsTestEnable"),
+                cmd_set_depth_bounds: load_optional!(c"vkCmdSetDepthBounds"),
                 cmd_set_depth_bias: load_optional!(c"vkCmdSetDepthBias"),
                 cmd_set_depth_bias_enable: load_optional!(c"vkCmdSetDepthBiasEnable"),
                 cmd_set_stencil_test_enable: load_optional!(c"vkCmdSetStencilTestEnable"),

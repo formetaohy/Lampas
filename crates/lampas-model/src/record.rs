@@ -36,6 +36,10 @@ pub enum Record {
     },
     ImageLayout(ImageLayout),
     Content(ContentSnapshot),
+    ContentHeader {
+        resource: ObjectId,
+        stage: ContentStage,
+    },
     ContentSummary {
         resource: ObjectId,
         stage: ContentStage,
@@ -72,6 +76,7 @@ impl Record {
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
             Self::Content(_) => ids::CONTENT,
+            Self::ContentHeader { .. } => ids::CONTENT_HEADER,
             Self::ContentSummary { .. } => ids::CONTENT_SUMMARY,
             Self::CommandBuffer { .. } => ids::COMMAND_BUFFER,
             Self::Command { .. } => ids::COMMAND,
@@ -114,6 +119,10 @@ impl Record {
             }
             Self::ImageLayout(layout) => layout.encode(&mut writer)?,
             Self::Content(content) => content.encode(&mut writer)?,
+            Self::ContentHeader { resource, stage } => {
+                writer.u32(resource.raw());
+                stage.encode(&mut writer);
+            }
             Self::ContentSummary {
                 resource,
                 stage,
@@ -181,6 +190,11 @@ impl Record {
             Self::ImageLayout(ImageLayout::decode(&mut reader)?)
         } else if id == ids::CONTENT {
             Self::Content(ContentSnapshot::decode(&mut reader)?)
+        } else if id == ids::CONTENT_HEADER {
+            Self::ContentHeader {
+                resource: ObjectId::from_raw(reader.u32()?),
+                stage: ContentStage::decode(&mut reader)?,
+            }
         } else if id == ids::CONTENT_SUMMARY {
             Self::ContentSummary {
                 resource: ObjectId::from_raw(reader.u32()?),

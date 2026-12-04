@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 
 use ash::vk;
@@ -13,15 +14,25 @@ pub fn image_layout(raw: u32) -> vk::ImageLayout {
         layout => layout,
     }
 }
+
+pub struct OptionalCommands {
+    pub set_logic_op: Option<FnCmdSetLogicOp>,
+    pub set_color_write_enable: Option<FnCmdSetColorWriteEnable>,
+}
+
+pub type FnCmdSetLogicOp = unsafe extern "system" fn(vk::CommandBuffer, vk::LogicOp);
+pub type FnCmdSetColorWriteEnable =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Bool32);
+
 pub struct Context {
     entry: ash::Entry,
     instance: ash::Instance,
     pub device: ash::Device,
     pub physical: vk::PhysicalDevice,
-    pub queue: vk::Queue,
-    pub queue_family: u32,
+    pub queues: BTreeMap<u32, vk::Queue>,
+    pub pools: BTreeMap<u32, vk::CommandPool>,
+    pub optional: OptionalCommands,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
-    pub pool: vk::CommandPool,
     pub name: String,
 }
 
@@ -66,54 +77,53 @@ impl Context {
             .to_string_lossy()
             .into_owned();
         trace(&format!("device {name}"));
-        let family = capture
-            .queues
+        let families = queue_families(&instance, physical, capture)?;
+        let family_count =
+            unsafe { instance.get_physical_device_queue_family_properties(physical) }.len() as u32;
+        for family in families.keys() {
+            if *family >= family_count {
+                unsafe { instance.destroy_instance(None) };
+                return Err(Error::MissingQueueFamily(*family));
+            }
+        }
+        let priorities: Vec<Vec<f32>> = families
             .values()
-            .next()
-            .map(|queue| queue.family)
-            .unwrap_or(0);
-        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        if families.get(family as usize).is_none() {
-            unsafe { instance.destroy_instance(None) };
-            return Err(Error::MissingQueueFamily(family));
-        }
-        trace("queue family checked");
-        let priorities = [1.0f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities);
-        let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
-            .map_err(|source| Error::Vulkan {
-                call: "vkEnumerateDeviceExtensionProperties",
-                source,
-            })?;
-        if !extensions.iter().any(|extension| {
-            unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_bytes()
-                == b"VK_KHR_swapchain"
-        }) {
-            unsafe { instance.destroy_instance(None) };
-            return Err(Error::MissingExtension("VK_KHR_swapchain"));
-        }
-        let extension_names: [*const std::ffi::c_char; 1] = [c"VK_KHR_swapchain".as_ptr()];
+            .map(|count| vec![1.0f32; *count as usize])
+            .collect();
+        let create_infos: Vec<vk::DeviceQueueCreateInfo<'_>> = families
+            .keys()
+            .zip(priorities.iter())
+            .map(|(family, priorities)| {
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(*family)
+                    .queue_priorities(priorities)
+            })
+            .collect();
         let supported = unsafe { instance.get_physical_device_features(physical) };
-        let mut features11 = vk::PhysicalDeviceVulkan11Features::default();
-        let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut query = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut features11)
-            .push_next(&mut features12)
-            .push_next(&mut features13);
+            .push_next(&mut supported11)
+            .push_next(&mut supported12)
+            .push_next(&mut supported13);
         unsafe { instance.get_physical_device_features2(physical, &mut query) };
-        features11.p_next = std::ptr::null_mut();
-        features12.p_next = std::ptr::null_mut();
-        features13.p_next = std::ptr::null_mut();
-        let separate_depth_stencil_layouts = features12.separate_depth_stencil_layouts;
+        supported11.p_next = std::ptr::null_mut();
+        supported12.p_next = std::ptr::null_mut();
+        supported13.p_next = std::ptr::null_mut();
+        let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
+            .multiview(supported11.multiview != vk::FALSE);
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
-            .separate_depth_stencil_layouts(separate_depth_stencil_layouts == vk::TRUE);
+            .separate_depth_stencil_layouts(supported12.separate_depth_stencil_layouts != vk::FALSE)
+            .timeline_semaphore(supported12.timeline_semaphore != vk::FALSE)
+            .host_query_reset(supported12.host_query_reset != vk::FALSE);
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(supported13.synchronization2 != vk::FALSE)
+            .dynamic_rendering(supported13.dynamic_rendering != vk::FALSE)
+            .maintenance4(supported13.maintenance4 != vk::FALSE);
         trace("features queried");
         let create_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(std::slice::from_ref(&queue_info))
-            .enabled_extension_names(&extension_names)
+            .queue_create_infos(&create_infos)
             .enabled_features(&supported)
             .push_next(&mut features11)
             .push_next(&mut features12)
@@ -128,31 +138,91 @@ impl Context {
                 }
             })?;
         trace("device created");
-        let queue = unsafe { device.get_device_queue(family, 0) };
+        let mut queues = BTreeMap::new();
+        for (family, count) in &families {
+            for index in 0..*count {
+                let queue = unsafe { device.get_device_queue(*family, index) };
+                if let Some(id) = capture
+                    .queues
+                    .values()
+                    .find(|info| info.family == *family && info.index == index)
+                    .map(|info| info.id)
+                {
+                    queues.insert(id, queue);
+                }
+            }
+        }
+        let mut pools = BTreeMap::new();
+        for family in families.keys() {
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(*family)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+            let pool = check("vkCreateCommandPool", unsafe {
+                device.create_command_pool(&pool_info, None)
+            })?;
+            pools.insert(*family, pool);
+        }
+        trace("command pools created");
+        let handle = device.handle();
+        let optional = OptionalCommands {
+            set_logic_op: command_pointer(&instance, handle, c"vkCmdSetLogicOpEXT")
+                .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+            set_color_write_enable: command_pointer(
+                &instance,
+                handle,
+                c"vkCmdSetColorWriteEnableEXT",
+            )
+            .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+        };
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(family)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let pool = check("vkCreateCommandPool", unsafe {
-            device.create_command_pool(&pool_info, None)
-        })?;
-        trace("command pool created");
         Ok(Self {
             entry,
             instance,
             device,
             physical,
-            queue,
-            queue_family: family,
+            queues,
+            pools,
+            optional,
             memory_properties,
-            pool,
             name,
         })
     }
 
-    pub fn one_shot(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<(), Error> {
+    pub fn queue(&self, id: u32) -> Result<vk::Queue, Error> {
+        self.queues.get(&id).copied().ok_or(Error::MissingQueue(id))
+    }
+
+    pub fn upload_queue(&self, capture: &Capture) -> Result<(vk::Queue, u32), Error> {
+        let id = capture
+            .submissions()
+            .next()
+            .map(|submission| submission.queue)
+            .or_else(|| capture.queues.keys().next().copied())
+            .ok_or(Error::NoQueue)?;
+        let family = capture
+            .queues
+            .get(&id)
+            .map(|info| info.family)
+            .ok_or(Error::MissingQueue(id))?;
+        Ok((self.queue(id)?, family))
+    }
+
+    pub fn pool(&self, family: u32) -> Result<vk::CommandPool, Error> {
+        self.pools
+            .get(&family)
+            .copied()
+            .ok_or(Error::MissingQueueFamily(family))
+    }
+
+    pub fn one_shot(
+        &self,
+        queue: vk::Queue,
+        family: u32,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<(), Error> {
+        let pool = self.pool(family)?;
         let allocate = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool)
+            .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         let buffers = check("vkAllocateCommandBuffers", unsafe {
@@ -173,14 +243,14 @@ impl Context {
                 .create_fence(&vk::FenceCreateInfo::default(), None)
         })?;
         check("vkQueueSubmit", unsafe {
-            self.device.queue_submit(self.queue, &[submit], fence)
+            self.device.queue_submit(queue, &[submit], fence)
         })?;
         check("vkWaitForFences", unsafe {
             self.device.wait_for_fences(&[fence], true, 10_000_000_000)
         })?;
         unsafe {
             self.device.destroy_fence(fence, None);
-            self.device.free_command_buffers(self.pool, &buffers);
+            self.device.free_command_buffers(pool, &buffers);
         }
         Ok(())
     }
@@ -210,12 +280,52 @@ impl Drop for Context {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device.destroy_command_pool(self.pool, None);
+            for pool in std::mem::take(&mut self.pools).into_values() {
+                self.device.destroy_command_pool(pool, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
         let _ = &self.entry;
     }
+}
+
+fn command_pointer(
+    instance: &ash::Instance,
+    device: vk::Device,
+    name: &std::ffi::CStr,
+) -> vk::PFN_vkVoidFunction {
+    unsafe { instance.get_device_proc_addr(device, name.as_ptr()) }
+}
+
+fn queue_families(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    capture: &Capture,
+) -> Result<BTreeMap<u32, u32>, Error> {
+    let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+    let mut required: BTreeMap<u32, u32> = BTreeMap::new();
+    for info in capture.queues.values() {
+        let entry = required.entry(info.family).or_default();
+        *entry = (*entry).max(info.index + 1);
+    }
+    if required.is_empty() {
+        let fallback = families
+            .iter()
+            .position(|family| family.queue_count > 0)
+            .ok_or(Error::NoQueue)? as u32;
+        required.insert(fallback, 1);
+    }
+    for (family, count) in &required {
+        let available = families
+            .get(*family as usize)
+            .map(|properties| properties.queue_count)
+            .ok_or(Error::MissingQueueFamily(*family))?;
+        if *count > available {
+            return Err(Error::MissingQueueFamily(*family));
+        }
+    }
+    Ok(required)
 }
 
 fn select_physical_device(

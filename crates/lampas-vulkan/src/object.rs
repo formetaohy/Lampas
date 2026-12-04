@@ -189,6 +189,48 @@ pub unsafe extern "system" fn destroy_image_view(
     layer.destroy_object(ObjectKind::ImageView, handle_of(image_view));
 }
 
+pub unsafe extern "system" fn create_buffer_view(
+    device: vk::Device,
+    create_info: *const vk::BufferViewCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    buffer_view: *mut vk::BufferView,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.create_buffer_view)(device, create_info, allocator, buffer_view) };
+    if result != vk::Result::SUCCESS || buffer_view.is_null() || create_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(info.buffer));
+    let object = Object::BufferView(translate::buffer_view(info, buffer));
+    layer.register_object(
+        ObjectKind::BufferView,
+        handle_of(unsafe { *buffer_view }),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_buffer_view(
+    device: vk::Device,
+    buffer_view: vk::BufferView,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.destroy_buffer_view)(device, buffer_view, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_object(ObjectKind::BufferView, handle_of(buffer_view));
+}
+
 pub unsafe extern "system" fn create_sampler(
     device: vk::Device,
     create_info: *const vk::SamplerCreateInfo<'_>,
@@ -434,7 +476,9 @@ pub unsafe extern "system" fn create_descriptor_set_layout(
         return result;
     }
     let object =
-        Object::DescriptorSetLayout(translate::descriptor_set_layout(unsafe { &*create_info }));
+        Object::DescriptorSetLayout(translate::descriptor_set_layout(&mut layer, unsafe {
+            &*create_info
+        }));
     layer.register_object(
         ObjectKind::DescriptorSetLayout,
         handle_of(unsafe { *layout }),
@@ -781,7 +825,7 @@ pub(crate) fn descriptor_writes(
                     binding: write.dst_binding,
                     array_index: write.dst_array_element + index as u32,
                     content: DescriptorContent::TexelBuffer {
-                        view: layer.object_id(ObjectKind::ImageView, handle_of(*view)),
+                        view: layer.object_id(ObjectKind::BufferView, handle_of(*view)),
                     },
                 });
             }
@@ -1071,6 +1115,8 @@ pub unsafe extern "system" fn get_swapchain_images(
             flags: 0,
             tiling: vk::ImageTiling::OPTIMAL.as_raw() as u32,
             image_type: vk::ImageType::TYPE_2D.as_raw() as u32,
+            sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,
+            queue_families: Vec::new(),
             memory: lampas_model::vulkan::MemoryBinding::default(),
         });
         let entry = ResourceEntry::Image {

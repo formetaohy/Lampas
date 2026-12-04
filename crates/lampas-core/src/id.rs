@@ -55,6 +55,7 @@ impl fmt::Display for EventId {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ObjectKind {
     Buffer,
+    BufferView,
     Image,
     ImageView,
     Sampler,
@@ -78,6 +79,7 @@ impl ObjectKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Buffer => "buffer",
+            Self::BufferView => "buffer view",
             Self::Image => "image",
             Self::ImageView => "image view",
             Self::Sampler => "sampler",

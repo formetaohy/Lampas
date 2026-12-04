@@ -1,14 +1,15 @@
 use std::ffi::CStr;
 
 use ash::vk::{self, Handle};
-use lampas_core::ObjectKind;
+use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
-    AttachmentReference, Buffer, ColorBlendAttachment, ComputePipeline, DescriptorBinding,
-    DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType,
-    PipelineLayout, PipelineStage, QueueFamilyInfo, Rect, RenderPass, RenderPassAttachment,
-    RenderPassSubpass, Sampler, Shader, StencilOpState, Swapchain, VertexAttribute, VertexBinding,
-    Viewport,
+    AttachmentReference, Buffer, BufferView, ColorBlendAttachment, ComputePipeline,
+    DescriptorBinding, DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView,
+    MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo, Rect, RenderPass,
+    RenderPassAttachment, RenderPassSubpass, Sampler, Shader, Specialization,
+    SpecializationConstant, StencilOpState, SubpassDependency, Swapchain, VertexAttribute,
+    VertexBinding, Viewport,
 };
 
 use crate::state::Layer;
@@ -136,8 +137,25 @@ pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
     Buffer {
         size: info.size,
         usage: info.usage.as_raw(),
+        sharing_mode: info.sharing_mode.as_raw() as u32,
+        queue_families: sharing_queue_families(
+            info.sharing_mode,
+            info.p_queue_family_indices,
+            info.queue_family_index_count,
+        ),
         memory: lampas_model::vulkan::MemoryBinding::default(),
     }
+}
+
+fn sharing_queue_families(
+    sharing_mode: vk::SharingMode,
+    indices: *const u32,
+    count: u32,
+) -> Vec<u32> {
+    if sharing_mode != vk::SharingMode::CONCURRENT || indices.is_null() {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(indices, count as usize) }.to_vec()
 }
 
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
@@ -151,7 +169,22 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         flags: info.flags.as_raw(),
         tiling: info.tiling.as_raw() as u32,
         image_type: info.image_type.as_raw() as u32,
+        sharing_mode: info.sharing_mode.as_raw() as u32,
+        queue_families: sharing_queue_families(
+            info.sharing_mode,
+            info.p_queue_family_indices,
+            info.queue_family_index_count,
+        ),
         memory: lampas_model::vulkan::MemoryBinding::default(),
+    }
+}
+
+pub fn buffer_view(info: &vk::BufferViewCreateInfo<'_>, buffer: ObjectId) -> BufferView {
+    BufferView {
+        buffer,
+        format: info.format.as_raw() as u32,
+        offset: info.offset,
+        size: info.range,
     }
 }
 
@@ -239,10 +272,27 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
             })
             .collect()
     };
+    let dependencies = if info.p_dependencies.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_dependencies, info.dependency_count as usize) }
+            .iter()
+            .map(|dependency| SubpassDependency {
+                source_subpass: dependency.src_subpass,
+                destination_subpass: dependency.dst_subpass,
+                source_stage: u64::from(dependency.src_stage_mask.as_raw()),
+                destination_stage: u64::from(dependency.dst_stage_mask.as_raw()),
+                source_access: u64::from(dependency.src_access_mask.as_raw()),
+                destination_access: u64::from(dependency.dst_access_mask.as_raw()),
+                dependency_flags: dependency.dependency_flags.as_raw(),
+                view_offset: 0,
+            })
+            .collect()
+    };
     RenderPass {
         attachments,
         subpasses,
-        dependencies: info.dependency_count,
+        dependencies,
     }
 }
 
@@ -288,10 +338,27 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
             })
             .collect()
     };
+    let dependencies = if info.p_dependencies.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_dependencies, info.dependency_count as usize) }
+            .iter()
+            .map(|dependency| SubpassDependency {
+                source_subpass: dependency.src_subpass,
+                destination_subpass: dependency.dst_subpass,
+                source_stage: u64::from(dependency.src_stage_mask.as_raw()),
+                destination_stage: u64::from(dependency.dst_stage_mask.as_raw()),
+                source_access: u64::from(dependency.src_access_mask.as_raw()),
+                destination_access: u64::from(dependency.dst_access_mask.as_raw()),
+                dependency_flags: dependency.dependency_flags.as_raw(),
+                view_offset: dependency.view_offset,
+            })
+            .collect()
+    };
     RenderPass {
         attachments,
         subpasses,
-        dependencies: info.dependency_count,
+        dependencies,
     }
 }
 
@@ -384,10 +451,14 @@ pub fn framebuffer(layer: &mut Layer, info: &vk::FramebufferCreateInfo<'_>) -> F
         render_pass: layer.object_id(ObjectKind::RenderPass, info.render_pass.as_raw() as usize),
         attachments,
         extent: [info.width, info.height],
+        layers: info.layers,
     }
 }
 
-pub fn descriptor_set_layout(info: &vk::DescriptorSetLayoutCreateInfo<'_>) -> DescriptorSetLayout {
+pub fn descriptor_set_layout(
+    layer: &mut Layer,
+    info: &vk::DescriptorSetLayoutCreateInfo<'_>,
+) -> DescriptorSetLayout {
     let bindings = if info.p_bindings.is_null() {
         Vec::new()
     } else {
@@ -398,10 +469,35 @@ pub fn descriptor_set_layout(info: &vk::DescriptorSetLayoutCreateInfo<'_>) -> De
                 descriptor_type: binding.descriptor_type.as_raw() as u32,
                 count: binding.descriptor_count,
                 stages: binding.stage_flags.as_raw(),
+                immutable_samplers: immutable_samplers(layer, binding),
             })
             .collect()
     };
     DescriptorSetLayout { bindings }
+}
+
+fn immutable_samplers(
+    layer: &mut Layer,
+    binding: &vk::DescriptorSetLayoutBinding<'_>,
+) -> Vec<ObjectId> {
+    if binding.p_immutable_samplers.is_null() || binding.descriptor_count == 0 {
+        return Vec::new();
+    }
+    unsafe {
+        std::slice::from_raw_parts(
+            binding.p_immutable_samplers,
+            binding.descriptor_count as usize,
+        )
+    }
+    .iter()
+    .map(|sampler| {
+        if sampler.is_null() {
+            ObjectId::NONE
+        } else {
+            layer.object_id(ObjectKind::Sampler, sampler.as_raw() as usize)
+        }
+    })
+    .collect()
 }
 
 pub fn pipeline_layout(
@@ -454,6 +550,7 @@ pub fn graphics_pipeline(
                 stage: stage.stage.as_raw(),
                 module: layer.object_id(ObjectKind::Shader, stage.module.as_raw() as usize),
                 entry_point: c_string(stage.p_name),
+                specialization: specialization(stage.p_specialization_info),
             })
             .collect()
     };
@@ -819,8 +916,34 @@ pub fn compute_pipeline(
             stage: info.stage.stage.as_raw(),
             module: layer.object_id(ObjectKind::Shader, info.stage.module.as_raw() as usize),
             entry_point: c_string(info.stage.p_name),
+            specialization: specialization(info.stage.p_specialization_info),
         },
     }
+}
+
+fn specialization(info: *const vk::SpecializationInfo<'_>) -> Specialization {
+    if info.is_null() {
+        return Specialization::default();
+    }
+    let info = unsafe { &*info };
+    let constants = if info.p_map_entries.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_map_entries, info.map_entry_count as usize) }
+            .iter()
+            .map(|entry| SpecializationConstant {
+                id: entry.constant_id,
+                offset: entry.offset,
+                size: entry.size as u32,
+            })
+            .collect()
+    };
+    let data = if info.p_data.is_null() || info.data_size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_data.cast::<u8>(), info.data_size) }.to_vec()
+    };
+    Specialization { constants, data }
 }
 
 pub fn swapchain(info: &vk::SwapchainCreateInfoKHR<'_>) -> Swapchain {

@@ -149,24 +149,6 @@ pub struct PendingObject {
     pub destroyed: bool,
 }
 
-pub struct ContentBudget {
-    pub remaining: u64,
-    pub skipped: Vec<String>,
-}
-
-impl ContentBudget {
-    pub fn take(&mut self, id: ObjectId, stage: &str, label: &str, bytes: u64) -> bool {
-        if bytes > self.remaining {
-            self.skipped.push(format!(
-                "{label} #{id} needs {bytes} bytes for the {stage} snapshot and the capture content budget is exhausted"
-            ));
-            return false;
-        }
-        self.remaining -= bytes;
-        true
-    }
-}
-
 pub struct Layer {
     pub request: Option<CaptureRequest>,
     pub objects: ChunkStream,
@@ -207,7 +189,6 @@ pub struct Layer {
     pub frame_used: BTreeSet<ObjectId>,
     pub allocator: ObjectAllocator,
     pub warnings: HashSet<String>,
-    pub content: ContentBudget,
 }
 
 impl Layer {
@@ -259,10 +240,6 @@ impl Layer {
             frame_used: BTreeSet::new(),
             allocator: ObjectAllocator::default(),
             warnings: HashSet::new(),
-            content: ContentBudget {
-                remaining: crate::readback::CONTENT_BUDGET,
-                skipped: Vec::new(),
-            },
         }
     }
 

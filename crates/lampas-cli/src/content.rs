@@ -12,6 +12,15 @@ pub struct Exported {
     pub format: &'static str,
 }
 
+pub fn target(capture: &Capture, capture_path: &Path, id: Option<u32>) -> Result<ObjectId, Error> {
+    match id {
+        Some(id) => Ok(ObjectId::from_raw(id)),
+        None => capture
+            .presented_image()
+            .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf())),
+    }
+}
+
 pub fn export(
     capture: &Capture,
     capture_path: &Path,

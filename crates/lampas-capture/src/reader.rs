@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use lampas_core::GraphicsApi;
@@ -8,7 +8,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
-use crate::stream::{CHUNK_HEADER_LEN, FLAG_COMPRESSED};
+use crate::stream::{CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT};
 use crate::validate::CaptureStats;
 use crate::writer::{HEADER_LEN, MAGIC};
 
@@ -17,10 +17,37 @@ pub struct Chunk {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ContentLocation {
+    pub resource: u32,
+    pub stage: u8,
+    pub offset: u64,
+}
+
+struct RawHeader {
+    id: ChunkId,
+    flags: u8,
+    part: u16,
+    last: bool,
+    stored_len: u32,
+    raw_len: u32,
+    checksum: u64,
+}
+
+struct Fragment {
+    id: ChunkId,
+    next: u16,
+    data: Vec<u8>,
+}
+
 pub struct CaptureReader {
     file: BufReader<File>,
     api: GraphicsApi,
     hasher: Xxh3,
+    position: u64,
+    verifying: bool,
+    pending: Option<Fragment>,
+    chunk_count: u64,
     chunks: u64,
     raw_bytes: u64,
     stored_bytes: u64,
@@ -51,6 +78,10 @@ impl CaptureReader {
             file: reader,
             api,
             hasher,
+            position: HEADER_LEN as u64,
+            verifying: true,
+            pending: None,
+            chunk_count: 0,
             chunks: 0,
             raw_bytes: 0,
             stored_bytes: 0,
@@ -81,104 +112,261 @@ impl CaptureReader {
         self.read_next(true)
     }
 
+    pub fn scan_content(&mut self) -> Result<Vec<ContentLocation>, Error> {
+        self.verifying = false;
+        let mut locations = Vec::new();
+        let mut resource = None;
+        let mut stage = 0u8;
+        loop {
+            let Some(header) = self.read_header()? else {
+                return Err(Error::MissingEnd);
+            };
+            if header.id == ids::END {
+                return Ok(locations);
+            }
+            self.account(&header);
+            if header.id == ids::CONTENT_HEADER {
+                let data = self.read_payload(&header)?;
+                let mut payload = PayloadReader::new(&data);
+                resource = Some(payload.u32()?);
+                stage = payload.u8()?;
+                payload.finish()?;
+                continue;
+            }
+            if header.id == ids::CONTENT && (header.flags & FLAG_FRAGMENT == 0 || header.part == 0)
+            {
+                if let Some(resource) = resource {
+                    locations.push(ContentLocation {
+                        resource,
+                        stage,
+                        offset: self.position - CHUNK_HEADER_LEN as u64,
+                    });
+                }
+                self.skip_payload(&header)?;
+                continue;
+            }
+            self.skip_payload(&header)?;
+        }
+    }
+
+    pub fn read_record_at(&mut self, offset: u64) -> Result<Chunk, Error> {
+        self.verifying = false;
+        self.seek_to(offset)?;
+        loop {
+            let header = self.read_header()?.ok_or(Error::MissingEnd)?;
+            if header.id == ids::END {
+                return Err(Error::MissingEnd);
+            }
+            self.account(&header);
+            let data = self.read_payload(&header)?;
+            let complete = header.flags & FLAG_FRAGMENT == 0 || header.last;
+            let assembled = self.assemble(&header, data)?;
+            if complete {
+                return Ok(assembled);
+            }
+        }
+    }
+
     fn read_next(&mut self, metadata: bool) -> Result<Option<Chunk>, Error> {
         loop {
             if self.finished {
                 return Ok(None);
             }
-            let mut raw_header = [0u8; CHUNK_HEADER_LEN];
-            read_exact(&mut self.file, &mut raw_header)?;
-            let id = ChunkId::from_raw(u32::from_le_bytes([
-                raw_header[0],
-                raw_header[1],
-                raw_header[2],
-                raw_header[3],
-            ]));
-            let flags = raw_header[4];
-            if raw_header[5..8] != [0, 0, 0] || flags & !FLAG_COMPRESSED != 0 {
-                return Err(Error::ChunkFlags { id });
+            let Some(header) = self.read_header()? else {
+                return Err(Error::MissingEnd);
+            };
+            if header.id == ids::END {
+                return self.finish(header.checksum);
             }
-            let stored_len =
-                u32::from_le_bytes([raw_header[8], raw_header[9], raw_header[10], raw_header[11]]);
-            let raw_len = u32::from_le_bytes([
-                raw_header[12],
-                raw_header[13],
-                raw_header[14],
-                raw_header[15],
-            ]);
-            let checksum = u64::from_le_bytes([
-                raw_header[16],
-                raw_header[17],
-                raw_header[18],
-                raw_header[19],
-                raw_header[20],
-                raw_header[21],
-                raw_header[22],
-                raw_header[23],
-            ]);
-            if id == ids::END {
-                if flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
-                    return Err(Error::PayloadOverflow { id });
-                }
-                return self.finish(checksum, raw_len);
-            }
-            if u64::from(stored_len) > MAX_CHUNK_BYTES || u64::from(raw_len) > MAX_CHUNK_BYTES {
-                return Err(Error::ChunkTooLarge {
-                    id,
-                    size: u64::from(stored_len.max(raw_len)),
-                });
-            }
-            self.hasher.update(&raw_header);
-            if metadata && id == ids::CONTENT {
-                self.skip_payload(stored_len)?;
-                self.chunks += 1;
-                self.raw_bytes += u64::from(raw_len);
-                self.stored_bytes += u64::from(stored_len);
-                if flags & FLAG_COMPRESSED != 0 {
-                    self.compressed_chunks += 1;
-                }
+            self.account(&header);
+            if metadata && header.id == ids::CONTENT {
+                self.skip_payload(&header)?;
                 continue;
             }
-            let mut stored = vec![0u8; stored_len as usize];
-            read_exact(&mut self.file, &mut stored)?;
-            self.hasher.update(&stored);
-            let data = if flags & FLAG_COMPRESSED != 0 {
-                self.compressed_chunks += 1;
-                zstd::bulk::decompress(&stored, raw_len as usize)?
-            } else {
-                stored
-            };
-            if data.len() != raw_len as usize {
-                return Err(Error::PayloadOverflow { id });
+            let data = self.read_payload(&header)?;
+            let complete = header.flags & FLAG_FRAGMENT == 0 || header.last;
+            let assembled = self.assemble(&header, data)?;
+            if complete {
+                return Ok(Some(assembled));
             }
-            if xxhash_rust::xxh3::xxh3_64(&data) != checksum {
-                return Err(Error::Checksum { id });
-            }
-            self.chunks += 1;
-            self.raw_bytes += u64::from(raw_len);
-            self.stored_bytes += u64::from(stored_len);
-            return Ok(Some(Chunk { id, data }));
         }
     }
 
-    fn skip_payload(&mut self, stored_len: u32) -> Result<(), Error> {
-        let mut remaining = u64::from(stored_len);
-        let mut scratch = [0u8; 64 * 1024];
-        while remaining > 0 {
-            let length = remaining.min(scratch.len() as u64) as usize;
-            read_exact(&mut self.file, &mut scratch[..length])?;
-            self.hasher.update(&scratch[..length]);
-            remaining -= length as u64;
+    fn assemble(&mut self, header: &RawHeader, data: Vec<u8>) -> Result<Chunk, Error> {
+        if header.flags & FLAG_FRAGMENT == 0 {
+            return Ok(Chunk {
+                id: header.id,
+                data,
+            });
+        }
+        match self.pending.as_mut() {
+            Some(pending) => {
+                if pending.id != header.id || pending.next != header.part {
+                    return Err(Error::ChunkFlags { id: header.id });
+                }
+                pending.data.extend_from_slice(&data);
+                pending.next = pending
+                    .next
+                    .checked_add(1)
+                    .ok_or(Error::ChunkFlags { id: header.id })?;
+            }
+            None => {
+                if header.part != 0 {
+                    return Err(Error::ChunkFlags { id: header.id });
+                }
+                self.pending = Some(Fragment {
+                    id: header.id,
+                    next: 1,
+                    data,
+                });
+            }
+        }
+        if !header.last {
+            return Ok(Chunk {
+                id: header.id,
+                data: Vec::new(),
+            });
+        }
+        let pending = self
+            .pending
+            .take()
+            .ok_or(Error::ChunkFlags { id: header.id })?;
+        Ok(Chunk {
+            id: pending.id,
+            data: pending.data,
+        })
+    }
+
+    fn read_header(&mut self) -> Result<Option<RawHeader>, Error> {
+        let mut raw_header = [0u8; CHUNK_HEADER_LEN];
+        match read_exact(&mut self.file, &mut raw_header) {
+            Ok(()) => {}
+            Err(Error::MissingEnd) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        self.position += CHUNK_HEADER_LEN as u64;
+        let id = ChunkId::from_raw(u32::from_le_bytes([
+            raw_header[0],
+            raw_header[1],
+            raw_header[2],
+            raw_header[3],
+        ]));
+        if self.verifying && id != ids::END {
+            self.hasher.update(&raw_header);
+        }
+        let flags = raw_header[4];
+        if flags & !(FLAG_COMPRESSED | FLAG_FRAGMENT) != 0 {
+            return Err(Error::ChunkFlags { id });
+        }
+        let part = u16::from_le_bytes([raw_header[5], raw_header[6]]);
+        let last = raw_header[7];
+        if flags & FLAG_FRAGMENT == 0 && (part != 0 || last != 0) {
+            return Err(Error::ChunkFlags { id });
+        }
+        if last > 1 {
+            return Err(Error::ChunkFlags { id });
+        }
+        let stored_len =
+            u32::from_le_bytes([raw_header[8], raw_header[9], raw_header[10], raw_header[11]]);
+        let raw_len = u32::from_le_bytes([
+            raw_header[12],
+            raw_header[13],
+            raw_header[14],
+            raw_header[15],
+        ]);
+        let checksum = u64::from_le_bytes([
+            raw_header[16],
+            raw_header[17],
+            raw_header[18],
+            raw_header[19],
+            raw_header[20],
+            raw_header[21],
+            raw_header[22],
+            raw_header[23],
+        ]);
+        if id == ids::END {
+            if flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
+                return Err(Error::PayloadOverflow { id });
+            }
+        } else if u64::from(stored_len) > MAX_CHUNK_BYTES || u64::from(raw_len) > MAX_CHUNK_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id,
+                size: u64::from(stored_len.max(raw_len)),
+            });
+        }
+        Ok(Some(RawHeader {
+            id,
+            flags,
+            part,
+            last: last == 1,
+            stored_len,
+            raw_len,
+            checksum,
+        }))
+    }
+
+    fn account(&mut self, header: &RawHeader) {
+        self.chunk_count += 1;
+        self.raw_bytes += u64::from(header.raw_len);
+        self.stored_bytes += u64::from(header.stored_len);
+        if header.flags & FLAG_COMPRESSED != 0 {
+            self.compressed_chunks += 1;
+        }
+        if header.id != ids::END {
+            self.chunks += 1;
+        }
+    }
+
+    fn read_payload(&mut self, header: &RawHeader) -> Result<Vec<u8>, Error> {
+        let mut stored = vec![0u8; header.stored_len as usize];
+        read_exact(&mut self.file, &mut stored)?;
+        self.position += u64::from(header.stored_len);
+        if self.verifying {
+            self.hasher.update(&stored);
+        }
+        let data = if header.flags & FLAG_COMPRESSED != 0 {
+            zstd::bulk::decompress(&stored, header.raw_len as usize)?
+        } else {
+            stored
+        };
+        if data.len() != header.raw_len as usize {
+            return Err(Error::PayloadOverflow { id: header.id });
+        }
+        if xxhash_rust::xxh3::xxh3_64(&data) != header.checksum {
+            return Err(Error::Checksum { id: header.id });
+        }
+        Ok(data)
+    }
+
+    fn skip_payload(&mut self, header: &RawHeader) -> Result<(), Error> {
+        let length = u64::from(header.stored_len);
+        self.position += length;
+        if self.verifying {
+            let mut remaining = length;
+            let mut scratch = [0u8; 64 * 1024];
+            while remaining > 0 {
+                let chunk = remaining.min(scratch.len() as u64) as usize;
+                read_exact(&mut self.file, &mut scratch[..chunk])?;
+                self.hasher.update(&scratch[..chunk]);
+                remaining -= chunk as u64;
+            }
+        } else {
+            self.file.seek(SeekFrom::Current(length as i64))?;
         }
         Ok(())
     }
 
-    fn finish(&mut self, checksum: u64, raw_len: u32) -> Result<Option<Chunk>, Error> {
+    fn seek_to(&mut self, offset: u64) -> Result<(), Error> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.position = offset;
+        self.pending = None;
+        Ok(())
+    }
+
+    fn finish(&mut self, checksum: u64) -> Result<Option<Chunk>, Error> {
         let mut payload = [0u8; END_PAYLOAD_LEN as usize];
-        if raw_len as usize != payload.len() {
-            return Err(Error::PayloadOverflow { id: ids::END });
-        }
         read_exact(&mut self.file, &mut payload)?;
+        self.position += END_PAYLOAD_LEN as u64;
         if xxhash_rust::xxh3::xxh3_64(&payload) != checksum {
             return Err(Error::Checksum { id: ids::END });
         }
@@ -193,13 +381,13 @@ impl CaptureReader {
             *byte = reader.u8()?;
         }
         reader.finish()?;
-        if declared != self.chunks {
+        if declared != self.chunk_count {
             return Err(Error::ChunkCount {
                 declared,
-                actual: self.chunks,
+                actual: self.chunk_count,
             });
         }
-        if self.hasher.digest128().to_le_bytes() != digest {
+        if self.verifying && self.hasher.digest128().to_le_bytes() != digest {
             return Err(Error::HashMismatch);
         }
         self.finished = true;

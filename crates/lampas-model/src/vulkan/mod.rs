@@ -19,11 +19,12 @@ pub use metadata::{
     QueueFamilyInfo, QueueInfo,
 };
 pub use object::{
-    AttachmentReference, Buffer, CommandBuffer, CommandPool, ComputePipeline, DescriptorBinding,
-    DescriptorBindingContent, DescriptorContent, DescriptorSet, DescriptorSetLayout, Framebuffer,
-    GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineLayout,
-    PipelineStage, PushConstantRange, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
-    Semaphore, Shader, Swapchain, VertexAttribute, VertexBinding,
+    AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool, ComputePipeline,
+    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorSet,
+    DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView, Memory, MemoryBinding,
+    Object, PipelineLayout, PipelineStage, PushConstantRange, RenderPass, RenderPassAttachment,
+    RenderPassSubpass, Sampler, Semaphore, Shader, Specialization, SpecializationConstant,
+    SubpassDependency, Swapchain, VertexAttribute, VertexBinding,
 };
 pub use state::{ColorBlendAttachment, DynamicKind, DynamicState, StencilOpState};
 pub use submit::{

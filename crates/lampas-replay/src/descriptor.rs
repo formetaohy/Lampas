@@ -1,17 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_model::vulkan::{
-    Command, DescriptorBindingContent, DescriptorContent, Object, Submission,
-};
+use lampas_model::vulkan::{Command, DescriptorBindingContent, DescriptorContent, Object};
 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
-
-type PushEntry = ((u32, usize), ObjectId);
 
 pub fn create_descriptors(
     scene: &mut Scene,
@@ -21,22 +17,20 @@ pub fn create_descriptors(
 ) -> Result<(), Error> {
     let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
     let mut max_sets = 0u32;
-    for entry in capture.objects.iter() {
-        if let Object::DescriptorSet(set) = &entry.object {
-            max_sets += 1;
-            let layout = descriptor_layout(capture, set.layout)?;
-            for binding in &layout.bindings {
-                *sizes.entry(binding.descriptor_type).or_default() += binding.count.max(1);
-            }
-        }
+    let mut snapshots = Vec::new();
+    for ((set, sequence), bindings) in &capture.descriptor_snapshots {
+        let layout_id = match capture.objects.get(*set).map(|entry| &entry.object) {
+            Some(Object::DescriptorSet(descriptor_set)) => descriptor_set.layout,
+            _ => return Err(Error::MissingObject(set.raw())),
+        };
+        max_sets += 1;
+        count_sizes(&mut sizes, capture, layout_id)?;
+        snapshots.push(((*set, *sequence), layout_id, bindings.as_slice()));
     }
     let push_entries = push_entries(capture)?;
     for (_, layout_id) in &push_entries {
         max_sets += 1;
-        let layout = descriptor_layout(capture, *layout_id)?;
-        for binding in &layout.bindings {
-            *sizes.entry(binding.descriptor_type).or_default() += binding.count.max(1);
-        }
+        count_sizes(&mut sizes, capture, *layout_id)?;
     }
     if max_sets == 0 {
         return Ok(());
@@ -56,83 +50,74 @@ pub fn create_descriptors(
         context.device.create_descriptor_pool(&pool_info, None)
     })?;
     scene.descriptor_pool = Some(pool);
-    for entry in capture.objects.iter() {
-        let Object::DescriptorSet(set) = &entry.object else {
-            continue;
-        };
-        let layout = scene
-            .set_layouts
-            .get(&set.layout)
-            .copied()
-            .ok_or(Error::MissingObject(set.layout.raw()))?;
-        let allocate = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
-            .set_layouts(std::slice::from_ref(&layout));
-        let allocated = check("vkAllocateDescriptorSets", unsafe {
-            context.device.allocate_descriptor_sets(&allocate)
-        })?;
-        scene.descriptor_sets.insert(entry.id, allocated[0]);
+    let mut allocated = Vec::with_capacity(snapshots.len());
+    for (key, layout_id, bindings) in &snapshots {
+        let handle = allocate_set(context, scene, pool, *layout_id)?;
+        if let Some(sequences) = scene.descriptor_sequences.get_mut(&key.0) {
+            sequences.push(key.1);
+        } else {
+            scene.descriptor_sequences.insert(key.0, vec![key.1]);
+        }
+        scene.descriptor_sets.insert(*key, handle);
+        allocated.push((handle, *layout_id, *bindings));
     }
     for ((recording, index), layout_id) in push_entries {
-        let layout = scene
-            .set_layouts
-            .get(&layout_id)
-            .copied()
-            .ok_or(Error::MissingObject(layout_id.raw()))?;
-        let allocate = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
-            .set_layouts(std::slice::from_ref(&layout));
-        let allocated = check("vkAllocateDescriptorSets", unsafe {
-            context.device.allocate_descriptor_sets(&allocate)
-        })?;
-        scene.push_sets.insert((recording, index), allocated[0]);
+        let handle = allocate_set(context, scene, pool, layout_id)?;
+        scene.push_sets.insert((recording, index), handle);
         scene.push_layouts.insert((recording, index), layout_id);
-        if let Some(command) = capture
+        if let Some(Command::PushDescriptorSet { bindings, .. }) = capture
             .commands(recording)
             .and_then(|commands| commands.get(index))
-            && let Command::PushDescriptorSet { bindings, .. } = command
         {
             write_set(
-                context,
-                scene,
-                capture,
-                allocated[0],
-                layout_id,
-                bindings,
-                warnings,
+                context, scene, capture, handle, layout_id, bindings, warnings,
             )?;
         }
     }
-    Ok(())
-}
-
-pub fn write_submission_sets(
-    context: &Context,
-    scene: &Scene,
-    capture: &Capture,
-    submission: &Submission,
-    warnings: &mut Vec<String>,
-) -> Result<(), Error> {
-    if submission.descriptor_sequence == 0 {
-        return Ok(());
+    for sequences in scene.descriptor_sequences.values_mut() {
+        sequences.sort_unstable();
     }
-    for entry in capture.objects.iter() {
-        let Object::DescriptorSet(set) = &entry.object else {
-            continue;
-        };
-        let Some(handle) = scene.descriptor_sets.get(&entry.id).copied() else {
-            continue;
-        };
-        let Some(bindings) = capture.descriptor_bindings(entry.id, submission.descriptor_sequence)
-        else {
-            continue;
-        };
+    for (handle, layout_id, bindings) in allocated {
         write_set(
-            context, scene, capture, handle, set.layout, bindings, warnings,
+            context, scene, capture, handle, layout_id, bindings, warnings,
         )?;
     }
     Ok(())
 }
+
+fn allocate_set(
+    context: &Context,
+    scene: &Scene,
+    pool: vk::DescriptorPool,
+    layout_id: ObjectId,
+) -> Result<vk::DescriptorSet, Error> {
+    let layout = scene
+        .set_layouts
+        .get(&layout_id)
+        .copied()
+        .ok_or(Error::MissingObject(layout_id.raw()))?;
+    let allocate = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(std::slice::from_ref(&layout));
+    let allocated = check("vkAllocateDescriptorSets", unsafe {
+        context.device.allocate_descriptor_sets(&allocate)
+    })?;
+    Ok(allocated[0])
+}
+
+fn count_sizes(
+    sizes: &mut BTreeMap<u32, u32>,
+    capture: &Capture,
+    layout_id: ObjectId,
+) -> Result<(), Error> {
+    let layout = descriptor_layout(capture, layout_id)?;
+    for binding in &layout.bindings {
+        *sizes.entry(binding.descriptor_type).or_default() += binding.count.max(1);
+    }
+    Ok(())
+}
+
+type PushEntry = ((u32, usize), ObjectId);
 
 fn push_entries(capture: &Capture) -> Result<Vec<PushEntry>, Error> {
     let mut entries = Vec::new();
@@ -197,6 +182,9 @@ fn write_set(
             ));
             continue;
         };
+        if !descriptor.immutable_samplers.is_empty() {
+            continue;
+        }
         let descriptor_type = pool_descriptor_type(descriptor.descriptor_type)
             .map_err(|_| Error::UnsupportedDescriptorType(descriptor.descriptor_type))?;
         match &binding.content {
@@ -257,11 +245,19 @@ fn write_set(
                     .image_info(std::slice::from_ref(&info));
                 unsafe { context.device.update_descriptor_sets(&[write], &[]) };
             }
-            DescriptorContent::TexelBuffer { .. } => {
-                warnings.push(format!(
-                    "descriptor binding {}.{} is a texel buffer, which replay cannot bind",
-                    binding.binding, binding.array_index
-                ));
+            DescriptorContent::TexelBuffer { view } => {
+                let buffer_view = *scene
+                    .texel_views
+                    .get(view)
+                    .ok_or(Error::MissingObject(view.raw()))?;
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding.binding)
+                    .dst_array_element(binding.array_index)
+                    .descriptor_type(descriptor_type)
+                    .descriptor_count(1)
+                    .texel_buffer_view(std::slice::from_ref(&buffer_view));
+                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
             }
         }
     }
@@ -283,37 +279,4 @@ fn pool_descriptor_type(raw: u32) -> Result<vk::DescriptorType, Error> {
         10 => vk::DescriptorType::INPUT_ATTACHMENT,
         value => return Err(Error::UnsupportedDescriptorType(value)),
     })
-}
-
-pub fn bound_descriptor_sets(capture: &Capture, recording: u32) -> BTreeSet<ObjectId> {
-    let mut sets = BTreeSet::new();
-    collect_bound_sets(capture, recording, &mut sets, &mut BTreeSet::new());
-    sets
-}
-
-fn collect_bound_sets(
-    capture: &Capture,
-    recording: u32,
-    sets: &mut BTreeSet<ObjectId>,
-    visited: &mut BTreeSet<u32>,
-) {
-    if !visited.insert(recording) {
-        return;
-    }
-    let Some(commands) = capture.commands(recording) else {
-        return;
-    };
-    for command in commands {
-        match command {
-            Command::BindDescriptorSets { sets: bound, .. } => {
-                sets.extend(bound.iter().copied().filter(|set| !set.is_none()));
-            }
-            Command::ExecuteCommands { command_buffers } => {
-                for child in command_buffers {
-                    collect_bound_sets(capture, child.recording, sets, visited);
-                }
-            }
-            _ => {}
-        }
-    }
 }

@@ -304,7 +304,7 @@ impl Layer {
         let mut render_passes = Vec::new();
         for command in commands {
             match command {
-                Command::PipelineBarrier { image_barriers, .. } => {
+                Command::Barrier { image_barriers, .. } => {
                     for barrier in image_barriers {
                         if let Some(image) = barrier.image {
                             self.set_image_layouts(image, &barrier.range, barrier.new_layout);
@@ -455,7 +455,7 @@ impl Layer {
                         }
                     }
                 }
-                Command::PipelineBarrier { image_barriers, .. } => {
+                Command::Barrier { image_barriers, .. } => {
                     for barrier in image_barriers {
                         if let Some(image) = barrier.image {
                             insert(layouts, image, barrier.new_layout);
@@ -645,7 +645,7 @@ impl Layer {
             Command::FillBuffer { buffer, .. } | Command::UpdateBuffer { buffer, .. } => {
                 used.insert(*buffer);
             }
-            Command::PipelineBarrier { image_barriers, .. } => {
+            Command::Barrier { image_barriers, .. } => {
                 used.extend(
                     image_barriers
                         .iter()
@@ -806,9 +806,6 @@ impl Layer {
                     let Some(handle) = self.handles.get(&id).copied() else {
                         continue;
                     };
-                    if !self.content.take(id, stage.name(), "buffer", size) {
-                        continue;
-                    }
                     grouped.entry(device).or_default().0.push(BufferRequest {
                         id,
                         buffer: vk::Buffer::from_raw(handle as u64),
@@ -841,14 +838,6 @@ impl Layer {
                         continue;
                     };
                     let aspects = image_aspects(format);
-                    let bytes: u64 = aspects
-                        .iter()
-                        .map(|aspect| {
-                            format
-                                .aspect_size_of_extent(extent, mip_levels, array_layers, *aspect)
-                                .expect("lampas image aspect size is defined")
-                        })
-                        .sum();
                     let expected_layout = expected.get(&id).copied();
                     let mut requests = Vec::new();
                     for aspect in aspects {
@@ -876,9 +865,6 @@ impl Layer {
                         continue;
                     }
 
-                    if !self.content.take(id, stage.name(), "image", bytes) {
-                        continue;
-                    }
                     for (aspect, ranges) in requests {
                         grouped.entry(device).or_default().1.push(ImageRequest {
                             id,
@@ -897,10 +883,6 @@ impl Layer {
                 Some(ResourceEntry::View { .. }) | Some(ResourceEntry::Other) | None => {}
             }
         }
-        self.content
-            .skipped
-            .drain(..)
-            .for_each(|message| warnings.push(message));
         let mut snapshots = Vec::new();
         for (device_handle, (buffers, images)) in grouped {
             if buffers.is_empty() && images.is_empty() {
@@ -1016,17 +998,21 @@ impl Layer {
                 layouts: captured.layouts,
                 content: captured.content,
             };
-            let summary = Record::ContentSummary {
-                resource,
-                stage,
-                bytes: snapshot.byte_len(),
-            };
-            let payload = summary
-                .encode()
-                .expect("lampas content summary encoding must succeed");
-            self.contents
-                .push(summary.chunk_id(), &payload)
-                .expect("lampas content summary append must succeed");
+            for record in [
+                Record::ContentHeader { resource, stage },
+                Record::ContentSummary {
+                    resource,
+                    stage,
+                    bytes: snapshot.byte_len(),
+                },
+            ] {
+                let payload = record
+                    .encode()
+                    .expect("lampas content header encoding must succeed");
+                self.contents
+                    .push(record.chunk_id(), &payload)
+                    .expect("lampas content header append must succeed");
+            }
             let record = Record::Content(snapshot);
             let payload = record
                 .encode()
