@@ -697,8 +697,11 @@ impl PixelFormat {
     }
 
     pub fn aspect_row_pitch(self, width: u32, aspect: ImageAspect) -> Option<u32> {
-        self.aspect_bytes(aspect)
-            .map(|bytes| width.saturating_mul(bytes))
+        let bytes = self.aspect_bytes(aspect)?;
+        if aspect == ImageAspect::Color && self.is_compressed() {
+            return Some(self.row_pitch(width));
+        }
+        Some(width.saturating_mul(bytes))
     }
 
     pub fn aspect_size_of_extent(
@@ -709,17 +712,23 @@ impl PixelFormat {
         aspect: ImageAspect,
     ) -> Option<u64> {
         let bytes = u64::from(self.aspect_bytes(aspect)?);
+        let compressed = aspect == ImageAspect::Color && self.is_compressed();
+        let block_width = u64::from(self.block().width);
+        let block_height = u64::from(self.block().height);
         let mut level_bytes: u64 = 0;
         for mip in 0..mip_levels {
             let width = mip_dimension(extent[0], mip);
             let height = mip_dimension(extent[1], mip);
             let depth = mip_dimension(extent[2], mip);
-            level_bytes = level_bytes.saturating_add(
+            let texels = if compressed {
                 width
-                    .saturating_mul(height)
+                    .div_ceil(block_width)
+                    .saturating_mul(height.div_ceil(block_height))
                     .saturating_mul(depth)
-                    .saturating_mul(bytes),
-            );
+            } else {
+                width.saturating_mul(height).saturating_mul(depth)
+            };
+            level_bytes = level_bytes.saturating_add(texels.saturating_mul(bytes));
         }
         Some(level_bytes.saturating_mul(u64::from(array_layers)))
     }

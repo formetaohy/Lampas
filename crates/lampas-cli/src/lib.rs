@@ -60,7 +60,7 @@ pub enum Error {
         id: u32,
         source: lampas_shader::Error,
     },
-    #[error("capture {path} has no draw or dispatch event {event}")]
+    #[error("capture {path} has no event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
     #[error("replayed image differs from the capture in {differing} of {total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
@@ -146,11 +146,13 @@ enum Command {
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
-    #[command(about = "Show the full state of one draw or dispatch event")]
+    #[command(about = "Show the full state of one frame event")]
     Draw {
         capture: PathBuf,
         #[arg(help = "Event id from the events listing")]
         event: u32,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "List captured resources")]
     Resources {
@@ -287,13 +289,25 @@ pub fn run() -> Result<(), Error> {
                 report::events(&data, &frame, draws, limit)
             }
         }
-        Command::Draw { capture, event } => {
+        Command::Draw {
+            capture,
+            event,
+            json,
+        } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data);
-            report::draw(&data, &frame, event).ok_or(Error::MissingEvent {
-                path: capture,
-                event,
-            })?
+            if json {
+                let encoded = json::event(&data, &frame, event).ok_or(Error::MissingEvent {
+                    path: capture,
+                    event,
+                })?;
+                json::encode(&encoded)?
+            } else {
+                report::event(&data, &frame, event).ok_or(Error::MissingEvent {
+                    path: capture,
+                    event,
+                })?
+            }
         }
         Command::Resources {
             capture,
@@ -354,7 +368,13 @@ pub fn run() -> Result<(), Error> {
             skip_compare,
             json,
         } => {
-            let data = Capture::load(&capture)?;
+            let mut data = Capture::load_metadata(&capture)?;
+            let image = data
+                .presented_image()
+                .ok_or(Error::NoPresentedImage(capture.clone()))?;
+            data.attach_content(&capture, |resource, stage| {
+                stage == ContentStage::Start || resource == image
+            })?;
             let report = lampas_replay::replay(
                 &data,
                 &lampas_replay::Options {

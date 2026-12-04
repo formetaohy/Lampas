@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use lampas_frame::{Capture, EventKind, Frame};
+use lampas_frame::{Capture, Event, EventKind, Frame};
 use lampas_model::vulkan::names;
 use lampas_model::vulkan::{Object, SemaphoreSignal};
 use serde::Serialize;
@@ -306,87 +306,99 @@ pub fn events(
             truncated = true;
             break;
         }
-        let state = event.state.as_ref().map(|state| DrawStateJson {
-            pipeline: state.pipeline.map(|pipeline| pipeline.raw()),
-            vertex_buffers: state
-                .vertex_buffers
-                .iter()
-                .map(|binding| VertexBufferJson {
-                    binding: binding.binding,
-                    buffer: binding.buffer.raw(),
-                    offset: binding.offset,
-                    size: binding.size,
-                    stride: binding.stride,
-                })
-                .collect(),
-            index_buffer: state.index_buffer.as_ref().map(|index| IndexBufferJson {
-                buffer: index.buffer.raw(),
-                offset: index.offset,
-                index_type: names::index_type(index.index_type)
-                    .unwrap_or("unknown")
-                    .to_owned(),
-            }),
-            viewports: state
-                .viewports
-                .iter()
-                .map(|viewport| {
-                    [
-                        viewport.x,
-                        viewport.y,
-                        viewport.width,
-                        viewport.height,
-                        viewport.min_depth,
-                        viewport.max_depth,
-                    ]
-                })
-                .collect(),
-            scissors: state
-                .scissors
-                .iter()
-                .map(|rect| {
-                    [
-                        rect.offset[0],
-                        rect.offset[1],
-                        rect.extent[0] as i32,
-                        rect.extent[1] as i32,
-                    ]
-                })
-                .collect(),
-            dynamic_states: state
-                .sorted_dynamic()
-                .into_iter()
-                .map(crate::report::dynamic_label)
-                .collect(),
-            push_constant_bytes: state.push_constants.len(),
-            descriptors: event
-                .descriptors(capture)
-                .into_iter()
-                .map(|binding| DescriptorJson {
-                    set: binding.slot,
-                    binding: binding.binding,
-                    array_index: binding.array_index,
-                    resource: binding.label,
-                })
-                .collect(),
-        });
-        entries.push(EventJson {
-            id: event.id.raw(),
-            parent: event.parent.map(|parent| frame.events[parent].id.raw()),
-            depth: event.depth,
-            kind: event.kind.name().to_owned(),
-            queue: event.queue,
-            submission: event.submission,
-            label: event.label.clone(),
-            pipeline: event.pipeline.map(|pipeline| pipeline.raw()),
-            targets: event.targets.iter().map(|target| target.raw()).collect(),
-            depth_target: event.depth_target.map(|target| target.raw()),
-            render_area: event.render_area,
-            state,
-        });
+        entries.push(event_json(capture, frame, event));
     }
     EventsJson {
         truncated,
         events: entries,
+    }
+}
+
+pub fn event(capture: &Capture, frame: &Frame, id: u32) -> Option<EventJson> {
+    frame
+        .events
+        .iter()
+        .find(|event| event.id.raw() == id)
+        .map(|event| event_json(capture, frame, event))
+}
+
+fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
+    let state = event.state.as_ref().map(|state| DrawStateJson {
+        pipeline: state.pipeline.map(|pipeline| pipeline.raw()),
+        vertex_buffers: state
+            .vertex_buffers
+            .iter()
+            .map(|binding| VertexBufferJson {
+                binding: binding.binding,
+                buffer: binding.buffer.raw(),
+                offset: binding.offset,
+                size: binding.size,
+                stride: binding.stride,
+            })
+            .collect(),
+        index_buffer: state.index_buffer.as_ref().map(|index| IndexBufferJson {
+            buffer: index.buffer.raw(),
+            offset: index.offset,
+            index_type: names::index_type(index.index_type)
+                .unwrap_or("unknown")
+                .to_owned(),
+        }),
+        viewports: state
+            .viewports
+            .iter()
+            .map(|viewport| {
+                [
+                    viewport.x,
+                    viewport.y,
+                    viewport.width,
+                    viewport.height,
+                    viewport.min_depth,
+                    viewport.max_depth,
+                ]
+            })
+            .collect(),
+        scissors: state
+            .scissors
+            .iter()
+            .map(|rect| {
+                [
+                    rect.offset[0],
+                    rect.offset[1],
+                    rect.extent[0] as i32,
+                    rect.extent[1] as i32,
+                ]
+            })
+            .collect(),
+        dynamic_states: state
+            .sorted_dynamic()
+            .into_iter()
+            .map(crate::report::dynamic_label)
+            .collect(),
+        push_constant_bytes: state.push_constants.len(),
+        descriptors: event
+            .descriptors(capture)
+            .into_iter()
+            .map(|binding| DescriptorJson {
+                set: binding.slot,
+                binding: binding.binding,
+                array_index: binding.array_index,
+                resource: binding.label,
+            })
+            .collect(),
+    });
+    EventJson {
+        id: event.id.raw(),
+        parent: event.parent.map(|parent| frame.events[parent].id.raw()),
+        depth: event.depth,
+        kind: event.kind.name().to_owned(),
+        queue: event.queue,
+        submission: event.submission,
+        label: event.label.clone(),
+        pipeline: event.pipeline.map(|pipeline| pipeline.raw()),
+        targets: event.targets.iter().map(|target| target.raw()).collect(),
+        depth_target: event.depth_target.map(|target| target.raw()),
+        render_area: event.render_area,
+        state,
     }
 }
 
@@ -695,18 +707,27 @@ pub struct SubmitJson {
     pub sequence: u64,
     pub queue: u32,
     pub queue_family: Option<u32>,
+    pub descriptor_sequence: u64,
     pub command_buffers: Vec<RecordingJson>,
     pub waits: Vec<SemaphoreJson>,
     pub signals: Vec<SemaphoreJson>,
 }
 
 #[derive(Serialize)]
-pub struct PresentJson {
-    pub sequence: u64,
+pub struct PresentSwapchainJson {
     pub swapchain: u32,
     pub image: u32,
     pub image_index: u32,
+}
+
+#[derive(Serialize)]
+pub struct PresentJson {
+    pub sequence: u64,
+    pub queue: u32,
     pub frame_index: u32,
+    pub present_id: u64,
+    pub swapchains: Vec<PresentSwapchainJson>,
+    pub waits: Vec<SemaphoreJson>,
 }
 
 #[derive(Serialize)]
@@ -736,6 +757,7 @@ pub fn submissions(capture: &Capture) -> SubmissionsJson {
                 .queues
                 .get(&submission.queue)
                 .map(|queue| queue.family),
+            descriptor_sequence: submission.descriptor_sequence,
             command_buffers: submission
                 .command_buffers
                 .iter()
@@ -752,10 +774,19 @@ pub fn submissions(capture: &Capture) -> SubmissionsJson {
         .presents()
         .map(|present| PresentJson {
             sequence: present.sequence,
-            swapchain: present.swapchain.raw(),
-            image: present.image.raw(),
-            image_index: present.image_index,
+            queue: present.queue,
             frame_index: present.frame_index,
+            present_id: present.present_id,
+            swapchains: present
+                .swapchains
+                .iter()
+                .map(|entry| PresentSwapchainJson {
+                    swapchain: entry.swapchain.raw(),
+                    image: entry.image.raw(),
+                    image_index: entry.image_index,
+                })
+                .collect(),
+            waits: semaphore_json(&present.waits),
         })
         .collect();
     SubmissionsJson {

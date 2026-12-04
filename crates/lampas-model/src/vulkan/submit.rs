@@ -144,35 +144,59 @@ impl Submission {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PresentSwapchain {
+    pub swapchain: ObjectId,
+    pub image: ObjectId,
+    pub image_index: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Present {
     pub sequence: u64,
     pub queue: u32,
-    pub swapchain: ObjectId,
-    pub image: ObjectId,
-    pub image_index: u32,
     pub frame_index: u32,
+    pub present_id: u64,
+    pub swapchains: Vec<PresentSwapchain>,
+    pub waits: Vec<SemaphoreSignal>,
 }
 
 impl Present {
+    pub fn presented(&self) -> Option<ObjectId> {
+        self.swapchains.iter().rev().map(|entry| entry.image).next()
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
         writer.u32(self.queue);
-        writer.u32(self.swapchain.raw());
-        writer.u32(self.image.raw());
-        writer.u32(self.image_index);
         writer.u32(self.frame_index);
-        Ok(())
+        writer.u64(self.present_id);
+        put_vec(writer, &self.swapchains, |writer, entry| {
+            writer.u32(entry.swapchain.raw());
+            writer.u32(entry.image.raw());
+            writer.u32(entry.image_index);
+            Ok(())
+        })?;
+        put_vec(writer, &self.waits, |writer, wait| {
+            wait.encode(writer);
+            Ok(())
+        })
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             sequence: reader.u64()?,
             queue: reader.u32()?,
-            swapchain: ObjectId::from_raw(reader.u32()?),
-            image: ObjectId::from_raw(reader.u32()?),
-            image_index: reader.u32()?,
             frame_index: reader.u32()?,
+            present_id: reader.u64()?,
+            swapchains: get_vec(reader, |reader| {
+                Ok(PresentSwapchain {
+                    swapchain: ObjectId::from_raw(reader.u32()?),
+                    image: ObjectId::from_raw(reader.u32()?),
+                    image_index: reader.u32()?,
+                })
+            })?,
+            waits: get_vec(reader, SemaphoreSignal::decode)?,
         })
     }
 }

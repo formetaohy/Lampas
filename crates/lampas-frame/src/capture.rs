@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use lampas_capture::CaptureReader;
 use lampas_core::{GraphicsApi, ObjectId};
@@ -172,7 +173,7 @@ pub struct Capture {
     pub recordings: BTreeMap<u32, RecordingInfo>,
     pub descriptor_snapshots: BTreeMap<(ObjectId, u64), Vec<DescriptorBindingContent>>,
     pub descriptor_sequences: BTreeMap<u64, u64>,
-    pub commands: BTreeMap<u32, Vec<Command>>,
+    pub commands: BTreeMap<u32, Arc<[Command]>>,
     pub contents: BTreeMap<ObjectId, ResourceContent>,
     pub content_sizes: BTreeMap<(ObjectId, ContentStage), u64>,
     pub content_resources: BTreeSet<ObjectId>,
@@ -196,21 +197,32 @@ impl Capture {
 
     pub fn load_content(path: &Path, resources: &BTreeSet<ObjectId>) -> Result<Self, Error> {
         let mut capture = Self::load_metadata(path)?;
+        capture.attach_content(path, |resource, _stage| resources.contains(&resource))?;
+        Ok(capture)
+    }
+
+    pub fn attach_content(
+        &mut self,
+        path: &Path,
+        filter: impl Fn(ObjectId, ContentStage) -> bool,
+    ) -> Result<(), Error> {
         let mut reader = CaptureReader::open(path)?;
         for location in reader.scan_content()? {
             let resource = ObjectId::from_raw(location.resource);
-            if !resources.contains(&resource) {
+            let Some(stage) = ContentStage::from_code(location.stage) else {
+                continue;
+            };
+            if !filter(resource, stage) {
                 continue;
             }
             let chunk = reader.read_record_at(location.offset)?;
-            capture.insert_content(Record::decode(chunk.id, &chunk.data).map_err(|source| {
-                Error::Record {
-                    chunk: chunk.id,
-                    source,
-                }
-            })?);
+            let record = Record::decode(chunk.id, &chunk.data).map_err(|source| Error::Record {
+                chunk: chunk.id,
+                source,
+            })?;
+            self.insert_content(record);
         }
-        Ok(capture)
+        Ok(())
     }
 
     fn insert_content(&mut self, record: Record) {
@@ -264,6 +276,7 @@ impl Capture {
             chunks: 0,
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut pending_commands: BTreeMap<u32, Vec<Command>> = BTreeMap::new();
         while let Some(chunk) = if metadata {
             reader.next_chunk_metadata()?
         } else {
@@ -343,10 +356,10 @@ impl Capture {
                             begin,
                         },
                     );
-                    capture.commands.entry(recording).or_default();
+                    pending_commands.entry(recording).or_default();
                 }
                 Record::Command { recording, command } => {
-                    capture.commands.entry(recording).or_default().push(command);
+                    pending_commands.entry(recording).or_default().push(command);
                 }
                 Record::Submit(submission) => {
                     capture
@@ -365,6 +378,10 @@ impl Capture {
         let stats = reader.stats();
         capture.stored_bytes = stats.stored_bytes;
         capture.chunks = stats.chunks;
+        capture.commands = pending_commands
+            .into_iter()
+            .map(|(recording, commands)| (recording, Arc::from(commands)))
+            .collect();
         let snapshots: Vec<(ObjectId, u64, Vec<DescriptorBindingContent>)> = capture
             .descriptor_snapshots
             .iter()
@@ -404,13 +421,17 @@ impl Capture {
     }
 
     pub fn presented_image(&self) -> Option<ObjectId> {
-        self.presents().last().map(|present| present.image)
+        self.presents()
+            .last()
+            .and_then(|present| present.presented())
     }
 
     pub fn commands(&self, recording: u32) -> Option<&[Command]> {
-        self.commands
-            .get(&recording)
-            .map(|commands| commands.as_slice())
+        self.commands.get(&recording).map(|commands| &commands[..])
+    }
+
+    pub fn commands_arc(&self, recording: u32) -> Option<Arc<[Command]>> {
+        self.commands.get(&recording).cloned()
     }
 
     pub fn recording_buffer(&self, recording: u32) -> Option<ObjectId> {
@@ -592,11 +613,18 @@ impl Capture {
                 buffer,
                 offset,
                 size,
-            } => format!(
-                "{} +{} ({size} B)",
-                self.object_label(*buffer),
-                offset + u64::from(dynamic)
-            ),
+            } => {
+                let range = if *size == u64::MAX || *size == 0 {
+                    "whole".to_owned()
+                } else {
+                    format!("{size} B")
+                };
+                format!(
+                    "{} +{} ({range})",
+                    self.object_label(*buffer),
+                    offset + u64::from(dynamic)
+                )
+            }
             DescriptorContent::Image { view, sampler, .. } => {
                 let sampler = sampler
                     .map(|sampler| format!(", {}", self.object_label(sampler)))

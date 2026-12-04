@@ -18,11 +18,19 @@ pub fn image_layout(raw: u32) -> vk::ImageLayout {
 pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
     pub set_color_write_enable: Option<FnCmdSetColorWriteEnable>,
+    pub bind_index_buffer2: Option<FnCmdBindIndexBuffer2>,
 }
 
 pub type FnCmdSetLogicOp = unsafe extern "system" fn(vk::CommandBuffer, vk::LogicOp);
 pub type FnCmdSetColorWriteEnable =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Bool32);
+pub type FnCmdBindIndexBuffer2 = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    vk::IndexType,
+);
 
 pub struct Context {
     entry: ash::Entry,
@@ -32,6 +40,7 @@ pub struct Context {
     pub queues: BTreeMap<u32, vk::Queue>,
     pub pools: BTreeMap<u32, vk::CommandPool>,
     pub optional: OptionalCommands,
+    pub pipeline_cache: vk::PipelineCache,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub name: String,
 }
@@ -99,6 +108,32 @@ impl Context {
                     .queue_priorities(priorities)
             })
             .collect();
+        if properties.api_version < vk::API_VERSION_1_3 {
+            unsafe { instance.destroy_instance(None) };
+            return Err(Error::MissingExtension("Vulkan 1.3"));
+        }
+        let device_extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
+            .map_err(|source| Error::Vulkan {
+                call: "vkEnumerateDeviceExtensionProperties",
+                source,
+            })?;
+        let extension_names: Vec<String> = device_extensions
+            .iter()
+            .map(|extension| {
+                unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let enabled_extension_names: Vec<std::ffi::CString> = ["VK_KHR_maintenance5"]
+            .into_iter()
+            .filter(|name| extension_names.iter().any(|candidate| candidate == name))
+            .map(c_string)
+            .collect();
+        let enabled_extension_pointers: Vec<*const std::ffi::c_char> = enabled_extension_names
+            .iter()
+            .map(|name| name.as_ptr())
+            .collect();
         let supported = unsafe { instance.get_physical_device_features(physical) };
         let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -111,19 +146,22 @@ impl Context {
         supported11.p_next = std::ptr::null_mut();
         supported12.p_next = std::ptr::null_mut();
         supported13.p_next = std::ptr::null_mut();
-        let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
-            .multiview(supported11.multiview != vk::FALSE);
-        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
-            .separate_depth_stencil_layouts(supported12.separate_depth_stencil_layouts != vk::FALSE)
-            .timeline_semaphore(supported12.timeline_semaphore != vk::FALSE)
-            .host_query_reset(supported12.host_query_reset != vk::FALSE);
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
-            .synchronization2(supported13.synchronization2 != vk::FALSE)
-            .dynamic_rendering(supported13.dynamic_rendering != vk::FALSE)
-            .maintenance4(supported13.maintenance4 != vk::FALSE);
+        if supported12.timeline_semaphore == vk::FALSE
+            || supported13.synchronization2 == vk::FALSE
+            || supported13.dynamic_rendering == vk::FALSE
+        {
+            unsafe { instance.destroy_instance(None) };
+            return Err(Error::MissingExtension(
+                "timeline semaphores, synchronization2 and dynamic rendering",
+            ));
+        }
+        let mut features11 = supported11;
+        let mut features12 = supported12;
+        let mut features13 = supported13;
         trace("features queried");
         let create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&create_infos)
+            .enabled_extension_names(&enabled_extension_pointers)
             .enabled_features(&supported)
             .push_next(&mut features11)
             .push_next(&mut features12)
@@ -138,6 +176,9 @@ impl Context {
                 }
             })?;
         trace("device created");
+        let pipeline_cache = check("vkCreatePipelineCache", unsafe {
+            device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+        })?;
         let mut queues = BTreeMap::new();
         for (family, count) in &families {
             for index in 0..*count {
@@ -173,6 +214,9 @@ impl Context {
                 c"vkCmdSetColorWriteEnableEXT",
             )
             .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+            bind_index_buffer2: command_pointer(&instance, handle, c"vkCmdBindIndexBuffer2")
+                .or_else(|| command_pointer(&instance, handle, c"vkCmdBindIndexBuffer2KHR"))
+                .map(|pointer| unsafe { std::mem::transmute(pointer) }),
         };
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         Ok(Self {
@@ -183,6 +227,7 @@ impl Context {
             queues,
             pools,
             optional,
+            pipeline_cache,
             memory_properties,
             name,
         })
@@ -280,6 +325,8 @@ impl Drop for Context {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.device
+                .destroy_pipeline_cache(self.pipeline_cache, None);
             for pool in std::mem::take(&mut self.pools).into_values() {
                 self.device.destroy_command_pool(pool, None);
             }

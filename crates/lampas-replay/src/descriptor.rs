@@ -27,8 +27,8 @@ pub fn create_descriptors(
         count_sizes(&mut sizes, capture, layout_id)?;
         snapshots.push(((*set, *sequence), layout_id, bindings.as_slice()));
     }
-    let push_entries = push_entries(capture)?;
-    for (_, layout_id) in &push_entries {
+    let push_entries = push_entries(capture, warnings)?;
+    for (_, layout_id, _) in &push_entries {
         max_sets += 1;
         count_sizes(&mut sizes, capture, *layout_id)?;
     }
@@ -59,27 +59,20 @@ pub fn create_descriptors(
             scene.descriptor_sequences.insert(key.0, vec![key.1]);
         }
         scene.descriptor_sets.insert(*key, handle);
-        allocated.push((handle, *layout_id, *bindings));
+        allocated.push((handle, *layout_id, bindings.to_vec()));
     }
-    for ((recording, index), layout_id) in push_entries {
+    for (key, layout_id, bindings) in push_entries {
         let handle = allocate_set(context, scene, pool, layout_id)?;
-        scene.push_sets.insert((recording, index), handle);
-        scene.push_layouts.insert((recording, index), layout_id);
-        if let Some(Command::PushDescriptorSet { bindings, .. }) = capture
-            .commands(recording)
-            .and_then(|commands| commands.get(index))
-        {
-            write_set(
-                context, scene, capture, handle, layout_id, bindings, warnings,
-            )?;
-        }
+        scene.push_sets.insert(key, handle);
+        scene.push_bindings.insert(key, bindings.clone());
+        allocated.push((handle, layout_id, bindings));
     }
     for sequences in scene.descriptor_sequences.values_mut() {
         sequences.sort_unstable();
     }
     for (handle, layout_id, bindings) in allocated {
         write_set(
-            context, scene, capture, handle, layout_id, bindings, warnings,
+            context, scene, capture, handle, layout_id, &bindings, warnings,
         )?;
     }
     Ok(())
@@ -117,33 +110,46 @@ fn count_sizes(
     Ok(())
 }
 
-type PushEntry = ((u32, usize), ObjectId);
+type PushEntry = ((u32, usize), ObjectId, Vec<DescriptorBindingContent>);
 
-fn push_entries(capture: &Capture) -> Result<Vec<PushEntry>, Error> {
+fn push_entries(capture: &Capture, warnings: &mut Vec<String>) -> Result<Vec<PushEntry>, Error> {
     let mut entries = Vec::new();
     for recording in capture.recordings.keys() {
         let Some(commands) = capture.commands(*recording) else {
             continue;
         };
+        let mut states: BTreeMap<u32, Vec<DescriptorBindingContent>> = BTreeMap::new();
         for (index, command) in commands.iter().enumerate() {
-            if let Command::PushDescriptorSet {
+            let Command::PushDescriptorSet {
                 layout,
                 set: set_index,
+                bindings,
                 ..
             } = command
-            {
-                let Some(Object::PipelineLayout(layout)) =
-                    capture.objects.get(*layout).map(|entry| &entry.object)
-                else {
-                    return Err(Error::MissingObject(layout.raw()));
-                };
-                let layout_id = layout
-                    .set_layouts
-                    .get(*set_index as usize)
-                    .copied()
-                    .ok_or(Error::MissingPushDescriptorSet(*set_index))?;
-                entries.push(((*recording, index), layout_id));
+            else {
+                continue;
+            };
+            let Some(Object::PipelineLayout(layout)) =
+                capture.objects.get(*layout).map(|entry| &entry.object)
+            else {
+                return Err(Error::MissingObject(layout.raw()));
+            };
+            let Some(layout_id) = layout.set_layouts.get(*set_index as usize).copied() else {
+                warnings.push(format!(
+                    "push descriptor set {set_index} has no pipeline layout entry and was skipped"
+                ));
+                continue;
+            };
+            let state = states.entry(*set_index).or_default();
+            for write in bindings {
+                match state.iter_mut().find(|existing| {
+                    existing.binding == write.binding && existing.array_index == write.array_index
+                }) {
+                    Some(existing) => existing.content = write.content.clone(),
+                    None => state.push(write.clone()),
+                }
             }
+            entries.push(((*recording, index), layout_id, state.clone()));
         }
     }
     Ok(entries)

@@ -257,6 +257,15 @@ impl InstanceNext {
         instance: vk::Instance,
     ) -> Self {
         unsafe {
+            macro_rules! load_alias {
+                ($first:literal $(, $rest:literal)*) => {{
+                    let pointer = instance_function_optional(get_instance_proc_addr, instance, $first);
+                    $(let pointer = pointer.or_else(|| {
+                        instance_function_optional(get_instance_proc_addr, instance, $rest)
+                    });)*
+                    pointer
+                }};
+            }
             Self {
                 get_physical_device_proc_addr,
                 destroy_instance: instance_function(
@@ -284,20 +293,17 @@ impl InstanceNext {
                     instance,
                     c"vkGetPhysicalDeviceQueueFamilyProperties",
                 ),
-                get_physical_device_properties2: instance_function_optional(
-                    get_instance_proc_addr,
-                    instance,
+                get_physical_device_properties2: load_alias!(
                     c"vkGetPhysicalDeviceProperties2",
+                    c"vkGetPhysicalDeviceProperties2KHR"
                 ),
-                get_physical_device_memory_properties2: instance_function_optional(
-                    get_instance_proc_addr,
-                    instance,
+                get_physical_device_memory_properties2: load_alias!(
                     c"vkGetPhysicalDeviceMemoryProperties2",
+                    c"vkGetPhysicalDeviceMemoryProperties2KHR"
                 ),
-                get_physical_device_queue_family_properties2: instance_function_optional(
-                    get_instance_proc_addr,
-                    instance,
+                get_physical_device_queue_family_properties2: load_alias!(
                     c"vkGetPhysicalDeviceQueueFamilyProperties2",
+                    c"vkGetPhysicalDeviceQueueFamilyProperties2KHR"
                 ),
                 get_instance_proc_addr,
             }
@@ -444,6 +450,46 @@ pub type FnUpdateDescriptorSets = for<'a> unsafe extern "system" fn(
     u32,
     *const vk::CopyDescriptorSet<'a>,
 );
+pub type FnFreeDescriptorSets = unsafe extern "system" fn(
+    vk::Device,
+    vk::DescriptorPool,
+    u32,
+    *const vk::DescriptorSet,
+) -> vk::Result;
+pub type FnResetDescriptorPool = unsafe extern "system" fn(
+    vk::Device,
+    vk::DescriptorPool,
+    vk::DescriptorPoolResetFlags,
+) -> vk::Result;
+pub type FnDestroyDescriptorPool = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::DescriptorPool,
+    *const vk::AllocationCallbacks<'a>,
+);
+pub type FnCreateDescriptorUpdateTemplate = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::DescriptorUpdateTemplateCreateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::DescriptorUpdateTemplate,
+) -> vk::Result;
+pub type FnDestroyDescriptorUpdateTemplate = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::DescriptorUpdateTemplate,
+    *const vk::AllocationCallbacks<'a>,
+);
+pub type FnUpdateDescriptorSetWithTemplate = unsafe extern "system" fn(
+    vk::Device,
+    vk::DescriptorSet,
+    vk::DescriptorUpdateTemplate,
+    *const c_void,
+);
+pub type FnCmdPushDescriptorSetWithTemplate = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::DescriptorUpdateTemplate,
+    vk::PipelineLayout,
+    u32,
+    *const c_void,
+);
 pub type FnCreateSwapchain = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::SwapchainCreateInfoKHR<'a>,
@@ -567,6 +613,13 @@ pub type FnCmdBindVertexBuffers2 = unsafe extern "system" fn(
 );
 pub type FnCmdBindIndexBuffer =
     unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, vk::IndexType);
+pub type FnCmdBindIndexBuffer2 = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    vk::IndexType,
+);
 pub type FnCmdPushConstants = unsafe extern "system" fn(
     vk::CommandBuffer,
     vk::PipelineLayout,
@@ -717,6 +770,7 @@ pub type FnQueueSubmit2 = for<'a> unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnQueuePresent =
     for<'a> unsafe extern "system" fn(vk::Queue, *const vk::PresentInfoKHR<'a>) -> vk::Result;
+pub type FnQueueWaitIdle = unsafe extern "system" fn(vk::Queue) -> vk::Result;
 pub type FnSetDebugUtilsObjectName = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::DebugUtilsObjectNameInfoEXT<'a>,
@@ -811,6 +865,23 @@ pub type FnCmdTraceRays = for<'a> unsafe extern "system" fn(
     u32,
     u32,
 );
+pub type FnCmdTraceRaysNv = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    u32,
+    u32,
+    u32,
+);
 pub type FnCreateCommandPool = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::CommandPoolCreateInfo<'a>,
@@ -850,6 +921,13 @@ pub struct DeviceNext {
     pub create_compute_pipelines: FnCreateComputePipelines,
     pub destroy_pipeline: FnDestroyPipeline,
     pub allocate_descriptor_sets: FnAllocateDescriptorSets,
+    pub free_descriptor_sets: FnFreeDescriptorSets,
+    pub reset_descriptor_pool: FnResetDescriptorPool,
+    pub destroy_descriptor_pool: FnDestroyDescriptorPool,
+    pub create_descriptor_update_template: Option<FnCreateDescriptorUpdateTemplate>,
+    pub destroy_descriptor_update_template: Option<FnDestroyDescriptorUpdateTemplate>,
+    pub update_descriptor_set_with_template: Option<FnUpdateDescriptorSetWithTemplate>,
+    pub cmd_push_descriptor_set_with_template: Option<FnCmdPushDescriptorSetWithTemplate>,
     pub update_descriptor_sets: FnUpdateDescriptorSets,
     pub create_swapchain: Option<FnCreateSwapchain>,
     pub destroy_swapchain: Option<FnDestroySwapchain>,
@@ -881,6 +959,7 @@ pub struct DeviceNext {
     pub cmd_bind_vertex_buffers: FnCmdBindVertexBuffers,
     pub cmd_bind_vertex_buffers2: Option<FnCmdBindVertexBuffers2>,
     pub cmd_bind_index_buffer: FnCmdBindIndexBuffer,
+    pub cmd_bind_index_buffer2: Option<FnCmdBindIndexBuffer2>,
     pub cmd_push_constants: FnCmdPushConstants,
     pub cmd_set_viewport: FnCmdSetViewport,
     pub cmd_set_scissor: FnCmdSetScissor,
@@ -915,6 +994,7 @@ pub struct DeviceNext {
     pub cmd_execute_commands: FnCmdExecuteCommands,
     pub queue_submit: FnQueueSubmit,
     pub queue_submit2: Option<FnQueueSubmit2>,
+    pub queue_wait_idle: Option<FnQueueWaitIdle>,
     pub queue_present: Option<FnQueuePresent>,
     pub set_debug_utils_object_name: Option<FnSetDebugUtilsObjectName>,
     pub debug_marker_set_object_name: Option<FnDebugMarkerSetObjectName>,
@@ -955,6 +1035,7 @@ pub struct DeviceNext {
     pub cmd_draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
     pub cmd_push_descriptor_set: Option<FnCmdPushDescriptorSet>,
     pub cmd_trace_rays: Option<FnCmdTraceRays>,
+    pub cmd_trace_rays_nv: Option<FnCmdTraceRaysNv>,
     pub create_command_pool: FnCreateCommandPool,
     pub destroy_command_pool: FnDestroyCommandPool,
     pub get_device_proc_addr: GetDeviceProcAddr,
@@ -973,6 +1054,13 @@ impl DeviceNext {
                     device_function_optional(get_device_proc_addr, device, $name)
                 };
             }
+            macro_rules! load_alias {
+                ($first:literal $(, $rest:literal)*) => {{
+                    let pointer = load_optional!($first);
+                    $(let pointer = pointer.or_else(|| load_optional!($rest));)*
+                    pointer
+                }};
+            }
             Self {
                 destroy_device: load!(c"vkDestroyDevice"),
                 create_buffer: load!(c"vkCreateBuffer"),
@@ -988,7 +1076,7 @@ impl DeviceNext {
                 create_shader_module: load!(c"vkCreateShaderModule"),
                 destroy_shader_module: load!(c"vkDestroyShaderModule"),
                 create_render_pass: load!(c"vkCreateRenderPass"),
-                create_render_pass2: load_optional!(c"vkCreateRenderPass2"),
+                create_render_pass2: load_alias!(c"vkCreateRenderPass2", c"vkCreateRenderPass2KHR"),
                 destroy_render_pass: load!(c"vkDestroyRenderPass"),
                 create_framebuffer: load!(c"vkCreateFramebuffer"),
                 destroy_framebuffer: load!(c"vkDestroyFramebuffer"),
@@ -1000,6 +1088,25 @@ impl DeviceNext {
                 create_compute_pipelines: load!(c"vkCreateComputePipelines"),
                 destroy_pipeline: load!(c"vkDestroyPipeline"),
                 allocate_descriptor_sets: load!(c"vkAllocateDescriptorSets"),
+                free_descriptor_sets: load!(c"vkFreeDescriptorSets"),
+                reset_descriptor_pool: load!(c"vkResetDescriptorPool"),
+                destroy_descriptor_pool: load!(c"vkDestroyDescriptorPool"),
+                create_descriptor_update_template: load_alias!(
+                    c"vkCreateDescriptorUpdateTemplate",
+                    c"vkCreateDescriptorUpdateTemplateKHR"
+                ),
+                destroy_descriptor_update_template: load_alias!(
+                    c"vkDestroyDescriptorUpdateTemplate",
+                    c"vkDestroyDescriptorUpdateTemplateKHR"
+                ),
+                update_descriptor_set_with_template: load_alias!(
+                    c"vkUpdateDescriptorSetWithTemplate",
+                    c"vkUpdateDescriptorSetWithTemplateKHR"
+                ),
+                cmd_push_descriptor_set_with_template: load_alias!(
+                    c"vkCmdPushDescriptorSetWithTemplateKHR",
+                    c"vkCmdPushDescriptorSetWithTemplate"
+                ),
                 update_descriptor_sets: load!(c"vkUpdateDescriptorSets"),
                 create_swapchain: load_optional!(c"vkCreateSwapchainKHR"),
                 destroy_swapchain: load_optional!(c"vkDestroySwapchainKHR"),
@@ -1010,8 +1117,8 @@ impl DeviceNext {
                 free_memory: load!(c"vkFreeMemory"),
                 bind_buffer_memory: load_optional!(c"vkBindBufferMemory"),
                 bind_image_memory: load_optional!(c"vkBindImageMemory"),
-                bind_buffer_memory2: load_optional!(c"vkBindBufferMemory2"),
-                bind_image_memory2: load_optional!(c"vkBindImageMemory2"),
+                bind_buffer_memory2: load_alias!(c"vkBindBufferMemory2", c"vkBindBufferMemory2KHR"),
+                bind_image_memory2: load_alias!(c"vkBindImageMemory2", c"vkBindImageMemory2KHR"),
                 map_memory: load!(c"vkMapMemory"),
                 unmap_memory: load!(c"vkUnmapMemory"),
                 create_semaphore: load!(c"vkCreateSemaphore"),
@@ -1024,24 +1131,43 @@ impl DeviceNext {
                 cmd_begin_render_pass: load!(c"vkCmdBeginRenderPass"),
                 cmd_next_subpass: load!(c"vkCmdNextSubpass"),
                 cmd_end_render_pass: load!(c"vkCmdEndRenderPass"),
-                cmd_begin_rendering: load_optional!(c"vkCmdBeginRendering"),
-                cmd_end_rendering: load_optional!(c"vkCmdEndRendering"),
+                cmd_begin_rendering: load_alias!(c"vkCmdBeginRendering", c"vkCmdBeginRenderingKHR"),
+                cmd_end_rendering: load_alias!(c"vkCmdEndRendering", c"vkCmdEndRenderingKHR"),
                 cmd_bind_pipeline: load!(c"vkCmdBindPipeline"),
                 cmd_bind_descriptor_sets: load!(c"vkCmdBindDescriptorSets"),
                 cmd_bind_vertex_buffers: load!(c"vkCmdBindVertexBuffers"),
-                cmd_bind_vertex_buffers2: load_optional!(c"vkCmdBindVertexBuffers2"),
+                cmd_bind_vertex_buffers2: load_alias!(
+                    c"vkCmdBindVertexBuffers2",
+                    c"vkCmdBindVertexBuffers2EXT"
+                ),
                 cmd_bind_index_buffer: load!(c"vkCmdBindIndexBuffer"),
+                cmd_bind_index_buffer2: load_alias!(
+                    c"vkCmdBindIndexBuffer2",
+                    c"vkCmdBindIndexBuffer2KHR"
+                ),
                 cmd_push_constants: load!(c"vkCmdPushConstants"),
                 cmd_set_viewport: load!(c"vkCmdSetViewport"),
                 cmd_set_scissor: load!(c"vkCmdSetScissor"),
-                cmd_set_viewport_with_count: load_optional!(c"vkCmdSetViewportWithCount"),
-                cmd_set_scissor_with_count: load_optional!(c"vkCmdSetScissorWithCount"),
+                cmd_set_viewport_with_count: load_alias!(
+                    c"vkCmdSetViewportWithCount",
+                    c"vkCmdSetViewportWithCountEXT"
+                ),
+                cmd_set_scissor_with_count: load_alias!(
+                    c"vkCmdSetScissorWithCount",
+                    c"vkCmdSetScissorWithCountEXT"
+                ),
                 cmd_draw: load!(c"vkCmdDraw"),
                 cmd_draw_indexed: load!(c"vkCmdDrawIndexed"),
                 cmd_draw_indirect: load!(c"vkCmdDrawIndirect"),
                 cmd_draw_indexed_indirect: load!(c"vkCmdDrawIndexedIndirect"),
-                cmd_draw_indirect_count: load_optional!(c"vkCmdDrawIndirectCount"),
-                cmd_draw_indexed_indirect_count: load_optional!(c"vkCmdDrawIndexedIndirectCount"),
+                cmd_draw_indirect_count: load_alias!(
+                    c"vkCmdDrawIndirectCount",
+                    c"vkCmdDrawIndirectCountKHR"
+                ),
+                cmd_draw_indexed_indirect_count: load_alias!(
+                    c"vkCmdDrawIndexedIndirectCount",
+                    c"vkCmdDrawIndexedIndirectCountKHR"
+                ),
                 cmd_dispatch: load!(c"vkCmdDispatch"),
                 cmd_dispatch_indirect: load!(c"vkCmdDispatchIndirect"),
                 cmd_copy_buffer: load!(c"vkCmdCopyBuffer"),
@@ -1055,7 +1181,10 @@ impl DeviceNext {
                 cmd_copy_buffer_to_image: load!(c"vkCmdCopyBufferToImage"),
                 cmd_copy_image_to_buffer: load!(c"vkCmdCopyImageToBuffer"),
                 cmd_pipeline_barrier: load!(c"vkCmdPipelineBarrier"),
-                cmd_pipeline_barrier2: load_optional!(c"vkCmdPipelineBarrier2"),
+                cmd_pipeline_barrier2: load_alias!(
+                    c"vkCmdPipelineBarrier2",
+                    c"vkCmdPipelineBarrier2KHR"
+                ),
                 cmd_begin_debug_utils_label: load_optional!(c"vkCmdBeginDebugUtilsLabelEXT"),
                 cmd_end_debug_utils_label: load_optional!(c"vkCmdEndDebugUtilsLabelEXT"),
                 cmd_insert_debug_utils_label: load_optional!(c"vkCmdInsertDebugUtilsLabelEXT"),
@@ -1064,51 +1193,106 @@ impl DeviceNext {
                 cmd_debug_marker_insert: load_optional!(c"vkCmdDebugMarkerInsertEXT"),
                 cmd_execute_commands: load!(c"vkCmdExecuteCommands"),
                 queue_submit: load!(c"vkQueueSubmit"),
-                queue_submit2: load_optional!(c"vkQueueSubmit2"),
+                queue_submit2: load_alias!(c"vkQueueSubmit2", c"vkQueueSubmit2KHR"),
+                queue_wait_idle: load_optional!(c"vkQueueWaitIdle"),
                 queue_present: load_optional!(c"vkQueuePresentKHR"),
                 set_debug_utils_object_name: load_optional!(c"vkSetDebugUtilsObjectNameEXT"),
                 debug_marker_set_object_name: load_optional!(c"vkDebugMarkerSetObjectNameEXT"),
-                cmd_begin_render_pass2: load_optional!(c"vkCmdBeginRenderPass2"),
-                cmd_next_subpass2: load_optional!(c"vkCmdNextSubpass2"),
-                cmd_end_render_pass2: load_optional!(c"vkCmdEndRenderPass2"),
-                cmd_copy_buffer2: load_optional!(c"vkCmdCopyBuffer2"),
-                cmd_copy_image2: load_optional!(c"vkCmdCopyImage2"),
-                cmd_copy_buffer_to_image2: load_optional!(c"vkCmdCopyBufferToImage2"),
-                cmd_copy_image_to_buffer2: load_optional!(c"vkCmdCopyImageToBuffer2"),
-                cmd_blit_image2: load_optional!(c"vkCmdBlitImage2"),
-                cmd_resolve_image2: load_optional!(c"vkCmdResolveImage2"),
+                cmd_begin_render_pass2: load_alias!(
+                    c"vkCmdBeginRenderPass2",
+                    c"vkCmdBeginRenderPass2KHR"
+                ),
+                cmd_next_subpass2: load_alias!(c"vkCmdNextSubpass2", c"vkCmdNextSubpass2KHR"),
+                cmd_end_render_pass2: load_alias!(
+                    c"vkCmdEndRenderPass2",
+                    c"vkCmdEndRenderPass2KHR"
+                ),
+                cmd_copy_buffer2: load_alias!(c"vkCmdCopyBuffer2", c"vkCmdCopyBuffer2KHR"),
+                cmd_copy_image2: load_alias!(c"vkCmdCopyImage2", c"vkCmdCopyImage2KHR"),
+                cmd_copy_buffer_to_image2: load_alias!(
+                    c"vkCmdCopyBufferToImage2",
+                    c"vkCmdCopyBufferToImage2KHR"
+                ),
+                cmd_copy_image_to_buffer2: load_alias!(
+                    c"vkCmdCopyImageToBuffer2",
+                    c"vkCmdCopyImageToBuffer2KHR"
+                ),
+                cmd_blit_image2: load_alias!(c"vkCmdBlitImage2", c"vkCmdBlitImage2KHR"),
+                cmd_resolve_image2: load_alias!(c"vkCmdResolveImage2", c"vkCmdResolveImage2KHR"),
                 cmd_clear_attachments: load_optional!(c"vkCmdClearAttachments"),
-                cmd_set_cull_mode: load_optional!(c"vkCmdSetCullMode"),
-                cmd_set_front_face: load_optional!(c"vkCmdSetFrontFace"),
-                cmd_set_primitive_topology: load_optional!(c"vkCmdSetPrimitiveTopology"),
-                cmd_set_primitive_restart_enable: load_optional!(c"vkCmdSetPrimitiveRestartEnable"),
-                cmd_set_depth_test_enable: load_optional!(c"vkCmdSetDepthTestEnable"),
-                cmd_set_depth_write_enable: load_optional!(c"vkCmdSetDepthWriteEnable"),
-                cmd_set_depth_compare_op: load_optional!(c"vkCmdSetDepthCompareOp"),
-                cmd_set_depth_bounds_test_enable: load_optional!(c"vkCmdSetDepthBoundsTestEnable"),
+                cmd_set_cull_mode: load_alias!(c"vkCmdSetCullMode", c"vkCmdSetCullModeEXT"),
+                cmd_set_front_face: load_alias!(c"vkCmdSetFrontFace", c"vkCmdSetFrontFaceEXT"),
+                cmd_set_primitive_topology: load_alias!(
+                    c"vkCmdSetPrimitiveTopology",
+                    c"vkCmdSetPrimitiveTopologyEXT"
+                ),
+                cmd_set_primitive_restart_enable: load_alias!(
+                    c"vkCmdSetPrimitiveRestartEnable",
+                    c"vkCmdSetPrimitiveRestartEnableEXT"
+                ),
+                cmd_set_depth_test_enable: load_alias!(
+                    c"vkCmdSetDepthTestEnable",
+                    c"vkCmdSetDepthTestEnableEXT"
+                ),
+                cmd_set_depth_write_enable: load_alias!(
+                    c"vkCmdSetDepthWriteEnable",
+                    c"vkCmdSetDepthWriteEnableEXT"
+                ),
+                cmd_set_depth_compare_op: load_alias!(
+                    c"vkCmdSetDepthCompareOp",
+                    c"vkCmdSetDepthCompareOpEXT"
+                ),
+                cmd_set_depth_bounds_test_enable: load_alias!(
+                    c"vkCmdSetDepthBoundsTestEnable",
+                    c"vkCmdSetDepthBoundsTestEnableEXT"
+                ),
                 cmd_set_depth_bounds: load_optional!(c"vkCmdSetDepthBounds"),
                 cmd_set_depth_bias: load_optional!(c"vkCmdSetDepthBias"),
-                cmd_set_depth_bias_enable: load_optional!(c"vkCmdSetDepthBiasEnable"),
-                cmd_set_stencil_test_enable: load_optional!(c"vkCmdSetStencilTestEnable"),
-                cmd_set_stencil_op: load_optional!(c"vkCmdSetStencilOp"),
-                cmd_set_stencil_compare_mask: load_optional!(c"vkCmdSetStencilCompareMask"),
-                cmd_set_stencil_write_mask: load_optional!(c"vkCmdSetStencilWriteMask"),
-                cmd_set_stencil_reference: load_optional!(c"vkCmdSetStencilReference"),
-                cmd_set_rasterizer_discard_enable: load_optional!(
-                    c"vkCmdSetRasterizerDiscardEnable"
+                cmd_set_depth_bias_enable: load_alias!(
+                    c"vkCmdSetDepthBiasEnable",
+                    c"vkCmdSetDepthBiasEnableEXT"
+                ),
+                cmd_set_stencil_test_enable: load_alias!(
+                    c"vkCmdSetStencilTestEnable",
+                    c"vkCmdSetStencilTestEnableEXT"
+                ),
+                cmd_set_stencil_op: load_alias!(c"vkCmdSetStencilOp", c"vkCmdSetStencilOpEXT"),
+                cmd_set_stencil_compare_mask: load_alias!(
+                    c"vkCmdSetStencilCompareMask",
+                    c"vkCmdSetStencilCompareMaskEXT"
+                ),
+                cmd_set_stencil_write_mask: load_alias!(
+                    c"vkCmdSetStencilWriteMask",
+                    c"vkCmdSetStencilWriteMaskEXT"
+                ),
+                cmd_set_stencil_reference: load_alias!(
+                    c"vkCmdSetStencilReference",
+                    c"vkCmdSetStencilReferenceEXT"
+                ),
+                cmd_set_rasterizer_discard_enable: load_alias!(
+                    c"vkCmdSetRasterizerDiscardEnable",
+                    c"vkCmdSetRasterizerDiscardEnableEXT"
                 ),
                 cmd_set_blend_constants: load_optional!(c"vkCmdSetBlendConstants"),
-                cmd_set_logic_op: load_optional!(c"vkCmdSetLogicOp"),
+                cmd_set_logic_op: load_alias!(c"vkCmdSetLogicOp", c"vkCmdSetLogicOpEXT"),
                 cmd_set_line_width: load_optional!(c"vkCmdSetLineWidth"),
                 cmd_set_color_write_enable: load_optional!(c"vkCmdSetColorWriteEnableEXT"),
-                cmd_dispatch_base: load_optional!(c"vkCmdDispatchBase"),
-                cmd_draw_mesh_tasks: load_optional!(c"vkCmdDrawMeshTasksEXT"),
-                cmd_draw_mesh_tasks_indirect: load_optional!(c"vkCmdDrawMeshTasksIndirectEXT"),
-                cmd_draw_mesh_tasks_indirect_count: {
-                    load_optional!(c"vkCmdDrawMeshTasksIndirectCountEXT")
-                },
-                cmd_push_descriptor_set: { load_optional!(c"vkCmdPushDescriptorSetKHR") },
+                cmd_dispatch_base: load_alias!(c"vkCmdDispatchBase", c"vkCmdDispatchBaseKHR"),
+                cmd_draw_mesh_tasks: load_alias!(c"vkCmdDrawMeshTasksEXT", c"vkCmdDrawMeshTasksNV"),
+                cmd_draw_mesh_tasks_indirect: load_alias!(
+                    c"vkCmdDrawMeshTasksIndirectEXT",
+                    c"vkCmdDrawMeshTasksIndirectNV"
+                ),
+                cmd_draw_mesh_tasks_indirect_count: load_alias!(
+                    c"vkCmdDrawMeshTasksIndirectCountEXT",
+                    c"vkCmdDrawMeshTasksIndirectCountNV"
+                ),
+                cmd_push_descriptor_set: load_alias!(
+                    c"vkCmdPushDescriptorSetKHR",
+                    c"vkCmdPushDescriptorSet"
+                ),
                 cmd_trace_rays: load_optional!(c"vkCmdTraceRaysKHR"),
+                cmd_trace_rays_nv: load_optional!(c"vkCmdTraceRaysNV"),
                 create_command_pool: load!(c"vkCreateCommandPool"),
                 destroy_command_pool: load!(c"vkDestroyCommandPool"),
                 get_device_proc_addr,

@@ -484,7 +484,17 @@ unsafe extern "system" fn create_device(
     let physical_device_index = layer.physical_device_index(physical_device);
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
-    let features = crate::translate::device_features(unsafe { &*create_info });
+    let extensions = crate::translate::device_extensions(unsafe { &*create_info });
+    let api_version = match layer.physical_device_data(physical_device) {
+        Some(data) => data.api_version,
+        None => {
+            let mut properties = vk::PhysicalDeviceProperties::default();
+            unsafe { (instance.get_physical_device_properties)(physical_device, &mut properties) };
+            properties.api_version
+        }
+    };
+    let features =
+        crate::translate::device_features(unsafe { &*create_info }, api_version, &extensions);
 
     drop(layer);
     unsafe { advance_device_link(next_pointer) };
@@ -507,7 +517,7 @@ unsafe extern "system" fn create_device(
     );
     layer.record_device_info(DeviceInfo {
         physical_device: physical_device_index,
-        enabled_extensions: crate::translate::device_extensions(unsafe { &*create_info }),
+        enabled_extensions: extensions,
         queue_families: families,
     });
     drop(layer);

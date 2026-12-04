@@ -39,6 +39,21 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateComputePipelines" => entry(crate::object::create_compute_pipelines as *const ()),
         b"vkDestroyPipeline" => entry(crate::object::destroy_pipeline as *const ()),
         b"vkAllocateDescriptorSets" => entry(crate::object::allocate_descriptor_sets as *const ()),
+        b"vkFreeDescriptorSets" => entry(crate::object::free_descriptor_sets as *const ()),
+        b"vkResetDescriptorPool" => entry(crate::object::reset_descriptor_pool as *const ()),
+        b"vkDestroyDescriptorPool" => entry(crate::object::destroy_descriptor_pool as *const ()),
+        b"vkCreateDescriptorUpdateTemplate" | b"vkCreateDescriptorUpdateTemplateKHR" => {
+            entry(crate::object::create_descriptor_update_template as *const ())
+        }
+        b"vkDestroyDescriptorUpdateTemplate" | b"vkDestroyDescriptorUpdateTemplateKHR" => {
+            entry(crate::object::destroy_descriptor_update_template as *const ())
+        }
+        b"vkUpdateDescriptorSetWithTemplate" | b"vkUpdateDescriptorSetWithTemplateKHR" => {
+            entry(crate::object::update_descriptor_set_with_template as *const ())
+        }
+        b"vkCmdPushDescriptorSetWithTemplateKHR" | b"vkCmdPushDescriptorSetWithTemplate" => {
+            entry(crate::command::push_descriptor_set_with_template as *const ())
+        }
         b"vkUpdateDescriptorSets" => entry(crate::object::update_descriptor_sets as *const ()),
         b"vkCreateSwapchainKHR" => entry(crate::object::create_swapchain as *const ()),
         b"vkDestroySwapchainKHR" => entry(crate::object::destroy_swapchain as *const ()),
@@ -89,6 +104,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::bind_vertex_buffers2 as *const ())
         }
         b"vkCmdBindIndexBuffer" => entry(crate::command::bind_index_buffer as *const ()),
+        b"vkCmdBindIndexBuffer2" | b"vkCmdBindIndexBuffer2KHR" => {
+            entry(crate::command::bind_index_buffer2 as *const ())
+        }
         b"vkCmdPushConstants" => entry(crate::command::push_constants as *const ()),
         b"vkCmdSetViewport" => entry(crate::command::set_viewport as *const ()),
         b"vkCmdSetScissor" => entry(crate::command::set_scissor as *const ()),
@@ -224,9 +242,8 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::draw_mesh_tasks_indirect_count as *const ())
         }
         b"vkCmdPushDescriptorSetKHR" => entry(crate::command::push_descriptor_set as *const ()),
-        b"vkCmdTraceRaysKHR" | b"vkCmdTraceRaysNV" => {
-            entry(crate::command::trace_rays as *const ())
-        }
+        b"vkCmdTraceRaysKHR" => entry(crate::command::trace_rays as *const ()),
+        b"vkCmdTraceRaysNV" => entry(crate::command::trace_rays_nv as *const ()),
         b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),
         b"vkDestroyCommandPool" => entry(crate::object::destroy_command_pool as *const ()),
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),

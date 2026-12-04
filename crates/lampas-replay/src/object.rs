@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
-    Content, ContentSnapshot, Object, SubresourceLayouts, SubresourceRange,
+    Content, ContentSnapshot, DescriptorBindingContent, Object, SubresourceLayouts,
+    SubresourceRange,
 };
 
 use crate::context::{Context, image_layout};
@@ -15,7 +16,9 @@ pub struct Scene {
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
     pub image_formats: HashMap<ObjectId, vk::Format>,
+    pub image_samples: HashMap<ObjectId, vk::SampleCountFlags>,
     pub views: HashMap<ObjectId, vk::ImageView>,
+    pub view_formats: HashMap<ObjectId, vk::Format>,
     pub view_images: HashMap<ObjectId, ObjectId>,
     pub view_ranges: HashMap<ObjectId, SubresourceRange>,
     pub samplers: HashMap<ObjectId, vk::Sampler>,
@@ -30,21 +33,36 @@ pub struct Scene {
     pub descriptor_sequences: HashMap<ObjectId, Vec<u64>>,
     pub descriptor_pool: Option<vk::DescriptorPool>,
     pub push_sets: HashMap<(u32, usize), vk::DescriptorSet>,
-    pub push_layouts: HashMap<(u32, usize), ObjectId>,
+    pub push_bindings: HashMap<(u32, usize), Vec<DescriptorBindingContent>>,
     pub semaphores: HashMap<ObjectId, vk::Semaphore>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
+    pub families: Vec<u32>,
+    pub concurrent_resources: HashSet<ObjectId>,
+    pub framebuffer_views: HashMap<ObjectId, Vec<ObjectId>>,
     memory: HashMap<ObjectId, vk::DeviceMemory>,
 }
 
 impl Scene {
     pub fn create(context: &Context, capture: &Capture) -> Result<Self, Error> {
+        let mut families: Vec<u32> = capture
+            .queues
+            .values()
+            .map(|info| info.family)
+            .collect::<std::collections::BTreeSet<u32>>()
+            .into_iter()
+            .collect();
+        if families.is_empty() {
+            families.push(0);
+        }
         let mut scene = Self {
             buffers: HashMap::new(),
             texel_views: HashMap::new(),
             images: HashMap::new(),
             image_formats: HashMap::new(),
+            image_samples: HashMap::new(),
             views: HashMap::new(),
+            view_formats: HashMap::new(),
             view_images: HashMap::new(),
             view_ranges: HashMap::new(),
             samplers: HashMap::new(),
@@ -59,10 +77,13 @@ impl Scene {
             descriptor_sequences: HashMap::new(),
             descriptor_pool: None,
             push_sets: HashMap::new(),
-            push_layouts: HashMap::new(),
+            push_bindings: HashMap::new(),
             semaphores: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
+            families,
+            concurrent_resources: HashSet::new(),
+            framebuffer_views: HashMap::new(),
             memory: HashMap::new(),
         };
         for entry in capture.objects.iter() {
@@ -103,7 +124,14 @@ impl Scene {
         }
         for entry in capture.objects.iter() {
             if let Object::Framebuffer(framebuffer) = &entry.object {
-                scene.create_framebuffer(context, entry.id, framebuffer)?;
+                let imageless =
+                    framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0;
+                let views = if imageless {
+                    Some(scanned_framebuffer_views(capture, entry.id)?)
+                } else {
+                    None
+                };
+                scene.create_framebuffer(context, capture, entry.id, framebuffer, views)?;
             }
         }
         for entry in capture.objects.iter() {
@@ -134,6 +162,7 @@ impl Scene {
         id: ObjectId,
         buffer: &lampas_model::vulkan::Buffer,
     ) -> Result<(), Error> {
+        let (sharing, families) = self.sharing(buffer.sharing_mode, &buffer.queue_families);
         let info = vk::BufferCreateInfo::default()
             .size(buffer.size)
             .usage(
@@ -141,18 +170,30 @@ impl Scene {
                     | vk::BufferUsageFlags::TRANSFER_SRC
                     | vk::BufferUsageFlags::TRANSFER_DST,
             )
-            .sharing_mode(
-                if buffer.sharing_mode == vk::SharingMode::CONCURRENT.as_raw() as u32 {
-                    vk::SharingMode::CONCURRENT
-                } else {
-                    vk::SharingMode::EXCLUSIVE
-                },
-            )
-            .queue_family_indices(&buffer.queue_families);
+            .sharing_mode(sharing)
+            .queue_family_indices(&families);
         let handle = check("vkCreateBuffer", unsafe {
             context.device.create_buffer(&info, None)
         })?;
+        if sharing == vk::SharingMode::CONCURRENT {
+            self.concurrent_resources.insert(id);
+        }
         self.allocate_and_bind_buffer(context, id, handle)
+    }
+
+    fn sharing(&self, raw_mode: u32, captured: &[u32]) -> (vk::SharingMode, Vec<u32>) {
+        if raw_mode == vk::SharingMode::CONCURRENT.as_raw() as u32 {
+            return (vk::SharingMode::CONCURRENT, captured.to_vec());
+        }
+        if self.families.len() > 1 {
+            (vk::SharingMode::CONCURRENT, self.families.clone())
+        } else {
+            (vk::SharingMode::EXCLUSIVE, Vec::new())
+        }
+    }
+
+    pub fn sharing_is_concurrent(&self, id: ObjectId) -> bool {
+        self.concurrent_resources.contains(&id)
     }
 
     fn allocate_and_bind_buffer(
@@ -211,6 +252,7 @@ impl Scene {
         id: ObjectId,
         image: &lampas_model::vulkan::Image,
     ) -> Result<(), Error> {
+        let (sharing, families) = self.sharing(image.sharing_mode, &image.queue_families);
         let create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::from_raw(image.image_type as i32))
             .format(vk::Format::from_raw(image.format as i32))
@@ -229,14 +271,8 @@ impl Scene {
                     | vk::ImageUsageFlags::TRANSFER_SRC
                     | vk::ImageUsageFlags::TRANSFER_DST,
             )
-            .sharing_mode(
-                if image.sharing_mode == vk::SharingMode::CONCURRENT.as_raw() as u32 {
-                    vk::SharingMode::CONCURRENT
-                } else {
-                    vk::SharingMode::EXCLUSIVE
-                },
-            )
-            .queue_family_indices(&image.queue_families)
+            .sharing_mode(sharing)
+            .queue_family_indices(&families)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
@@ -263,6 +299,11 @@ impl Scene {
         self.memory.insert(id, memory);
         self.image_formats
             .insert(id, vk::Format::from_raw(image.format as i32));
+        self.image_samples
+            .insert(id, vk::SampleCountFlags::from_raw(image.samples));
+        if sharing == vk::SharingMode::CONCURRENT {
+            self.concurrent_resources.insert(id);
+        }
         self.layouts.insert(
             id,
             SubresourceLayouts::new(image.mip_levels, image.array_layers),
@@ -308,6 +349,7 @@ impl Scene {
             context.device.create_image_view(&info, None)
         })?;
         self.views.insert(id, handle);
+        self.view_formats.insert(id, format);
         self.view_images.insert(id, view.image);
         self.view_ranges.insert(
             id,
@@ -398,37 +440,44 @@ impl Scene {
         id: ObjectId,
         render_pass: &lampas_model::vulkan::RenderPass,
     ) -> Result<(), Error> {
-        let attachments: Vec<vk::AttachmentDescription> = render_pass
+        let attachments: Vec<vk::AttachmentDescription2<'_>> = render_pass
             .attachments
             .iter()
             .map(|attachment| {
-                vk::AttachmentDescription::default()
+                vk::AttachmentDescription2::default()
+                    .flags(vk::AttachmentDescriptionFlags::from_raw(attachment.flags))
                     .format(vk::Format::from_raw(attachment.format as i32))
                     .samples(vk::SampleCountFlags::from_raw(attachment.samples))
                     .load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .stencil_load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
-                    .stencil_store_op(vk::AttachmentStoreOp::STORE)
+                    .store_op(vk::AttachmentStoreOp::from_raw(attachment.store_op as i32))
+                    .stencil_load_op(vk::AttachmentLoadOp::from_raw(
+                        attachment.stencil_load_op as i32,
+                    ))
+                    .stencil_store_op(vk::AttachmentStoreOp::from_raw(
+                        attachment.stencil_store_op as i32,
+                    ))
                     .initial_layout(image_layout(attachment.initial_layout))
                     .final_layout(image_layout(attachment.final_layout))
             })
             .collect();
         struct Build {
-            input: Vec<vk::AttachmentReference>,
-            colors: Vec<vk::AttachmentReference>,
-            depth: Option<vk::AttachmentReference>,
-            resolves: Vec<vk::AttachmentReference>,
+            view_mask: u32,
+            input: Vec<vk::AttachmentReference2<'static>>,
+            colors: Vec<vk::AttachmentReference2<'static>>,
+            depth: Option<vk::AttachmentReference2<'static>>,
+            resolves: Vec<vk::AttachmentReference2<'static>>,
             preserve: Vec<u32>,
         }
         let builds: Vec<Build> = render_pass
             .subpasses
             .iter()
             .map(|subpass| Build {
+                view_mask: subpass.view_mask,
                 input: subpass
                     .input
                     .iter()
                     .map(|reference| {
-                        vk::AttachmentReference::default()
+                        vk::AttachmentReference2::default()
                             .attachment(reference.attachment)
                             .layout(image_layout(reference.layout))
                     })
@@ -437,13 +486,13 @@ impl Scene {
                     .colors
                     .iter()
                     .map(|reference| {
-                        vk::AttachmentReference::default()
+                        vk::AttachmentReference2::default()
                             .attachment(reference.attachment)
                             .layout(image_layout(reference.layout))
                     })
                     .collect(),
                 depth: subpass.depth_stencil.map(|reference| {
-                    vk::AttachmentReference::default()
+                    vk::AttachmentReference2::default()
                         .attachment(reference.attachment)
                         .layout(image_layout(reference.layout))
                 }),
@@ -451,7 +500,7 @@ impl Scene {
                     .resolves
                     .iter()
                     .map(|reference| {
-                        vk::AttachmentReference::default()
+                        vk::AttachmentReference2::default()
                             .attachment(reference.attachment)
                             .layout(image_layout(reference.layout))
                     })
@@ -459,10 +508,11 @@ impl Scene {
                 preserve: subpass.preserve.clone(),
             })
             .collect();
-        let descriptions: Vec<vk::SubpassDescription> = builds
+        let descriptions: Vec<vk::SubpassDescription2<'_>> = builds
             .iter()
-            .map(|build| vk::SubpassDescription {
+            .map(|build| vk::SubpassDescription2 {
                 pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
+                view_mask: build.view_mask,
                 input_attachment_count: build.input.len() as u32,
                 p_input_attachments: build.input.as_ptr(),
                 color_attachment_count: build.colors.len() as u32,
@@ -481,11 +531,11 @@ impl Scene {
                 ..Default::default()
             })
             .collect();
-        let dependencies: Vec<vk::SubpassDependency> = render_pass
+        let dependencies: Vec<vk::SubpassDependency2<'_>> = render_pass
             .dependencies
             .iter()
             .map(|dependency| {
-                vk::SubpassDependency::default()
+                vk::SubpassDependency2::default()
                     .src_subpass(dependency.source_subpass)
                     .dst_subpass(dependency.destination_subpass)
                     .src_stage_mask(vk::PipelineStageFlags::from_raw(
@@ -499,14 +549,16 @@ impl Scene {
                         dependency.destination_access as u32,
                     ))
                     .dependency_flags(vk::DependencyFlags::from_raw(dependency.dependency_flags))
+                    .view_offset(dependency.view_offset)
             })
             .collect();
-        let info = vk::RenderPassCreateInfo::default()
+        let info = vk::RenderPassCreateInfo2::default()
+            .flags(vk::RenderPassCreateFlags::from_raw(render_pass.flags))
             .attachments(&attachments)
             .subpasses(&descriptions)
             .dependencies(&dependencies);
-        let handle = check("vkCreateRenderPass", unsafe {
-            context.device.create_render_pass(&info, None)
+        let handle = check("vkCreateRenderPass2", unsafe {
+            context.device.create_render_pass2(&info, None)
         })?;
         self.render_passes.insert(id, handle);
         Ok(())
@@ -515,29 +567,96 @@ impl Scene {
     fn create_framebuffer(
         &mut self,
         context: &Context,
+        capture: &Capture,
         id: ObjectId,
         framebuffer: &lampas_model::vulkan::Framebuffer,
+        scanned_views: Option<Vec<ObjectId>>,
     ) -> Result<(), Error> {
         let render_pass = *self
             .render_passes
             .get(&framebuffer.render_pass)
             .ok_or(Error::MissingObject(framebuffer.render_pass.raw()))?;
-        let attachments: Vec<vk::ImageView> = framebuffer
+        let imageless = framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0;
+        let render_pass_object = capture
+            .render_pass(framebuffer.render_pass)
+            .ok_or(Error::MissingObject(framebuffer.render_pass.raw()))?;
+        let view_formats: Vec<[vk::Format; 1]> = render_pass_object
             .attachments
             .iter()
-            .map(|view| {
-                self.views
-                    .get(view)
-                    .copied()
-                    .ok_or(Error::MissingObject(view.raw()))
+            .map(|attachment| [vk::Format::from_raw(attachment.format as i32)])
+            .collect();
+        let attachment_infos: Vec<vk::FramebufferAttachmentImageInfo<'_>> = render_pass_object
+            .attachments
+            .iter()
+            .zip(view_formats.iter())
+            .map(|(_, formats)| {
+                vk::FramebufferAttachmentImageInfo::default()
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .width(framebuffer.extent[0])
+                    .height(framebuffer.extent[1])
+                    .layer_count(framebuffer.layers.max(1))
+                    .view_formats(formats)
             })
-            .collect::<Result<_, _>>()?;
-        let info = vk::FramebufferCreateInfo::default()
+            .collect();
+        let mut attachments_create = vk::FramebufferAttachmentsCreateInfo::default()
+            .attachment_image_infos(&attachment_infos);
+        let mut info = vk::FramebufferCreateInfo::default()
+            .flags(vk::FramebufferCreateFlags::from_raw(framebuffer.flags))
             .render_pass(render_pass)
-            .attachments(&attachments)
             .width(framebuffer.extent[0])
             .height(framebuffer.extent[1])
             .layers(framebuffer.layers.max(1));
+        match (imageless, scanned_views) {
+            (true, Some(views)) => {
+                let handles: Vec<vk::ImageView> = views
+                    .iter()
+                    .map(|view| {
+                        self.views
+                            .get(view)
+                            .copied()
+                            .ok_or(Error::MissingObject(view.raw()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let info = info
+                    .flags(vk::FramebufferCreateFlags::empty())
+                    .attachments(&handles);
+                let handle = check("vkCreateFramebuffer", unsafe {
+                    context.device.create_framebuffer(&info, None)
+                })?;
+                self.framebuffer_views.insert(id, views);
+                self.framebuffers.insert(id, handle);
+                return Ok(());
+            }
+            (true, None) => {
+                info = info
+                    .attachment_count(render_pass_object.attachments.len() as u32)
+                    .push_next(&mut attachments_create);
+            }
+            (false, _) => {
+                let attachments: Vec<vk::ImageView> = framebuffer
+                    .attachments
+                    .iter()
+                    .map(|view| {
+                        self.views
+                            .get(view)
+                            .copied()
+                            .ok_or(Error::MissingObject(view.raw()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let info = info.attachments(&attachments);
+                let handle = check("vkCreateFramebuffer", unsafe {
+                    context.device.create_framebuffer(&info, None)
+                })?;
+                self.framebuffers.insert(id, handle);
+                return Ok(());
+            }
+        }
         let handle = check("vkCreateFramebuffer", unsafe {
             context.device.create_framebuffer(&info, None)
         })?;
@@ -692,7 +811,7 @@ impl Scene {
         self.descriptor_sets.clear();
         self.descriptor_sequences.clear();
         self.push_sets.clear();
-        self.push_layouts.clear();
+        self.push_bindings.clear();
     }
 }
 
@@ -741,4 +860,35 @@ fn barrier(
             &[barrier],
         );
     }
+}
+
+fn scanned_framebuffer_views(
+    capture: &Capture,
+    framebuffer: ObjectId,
+) -> Result<Vec<ObjectId>, Error> {
+    let mut found: Option<Vec<ObjectId>> = None;
+    for commands in capture.commands.values() {
+        for command in commands.iter() {
+            let leaf = match command {
+                lampas_model::vulkan::Command::BeginRenderPass {
+                    framebuffer: id,
+                    attachments,
+                    ..
+                } if *id == framebuffer && !attachments.is_empty() => attachments,
+                _ => continue,
+            };
+            match &found {
+                Some(existing) if existing != leaf => {
+                    return Err(Error::UnsupportedCommand(
+                        "imageless framebuffer with varying attachment views",
+                    ));
+                }
+                Some(_) => {}
+                None => found = Some(leaf.clone()),
+            }
+        }
+    }
+    found.ok_or(Error::UnsupportedCommand(
+        "imageless framebuffer without captured attachment views",
+    ))
 }

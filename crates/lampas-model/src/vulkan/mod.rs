@@ -28,5 +28,6 @@ pub use object::{
 };
 pub use state::{ColorBlendAttachment, DynamicKind, DynamicState, StencilOpState};
 pub use submit::{
-    Present, Recording, RecordingBegin, RecordingInheritance, SemaphoreSignal, Submission,
+    Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance, SemaphoreSignal,
+    Submission,
 };

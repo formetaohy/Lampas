@@ -569,9 +569,61 @@ pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
     Some(output)
 }
 
+pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
+    let event = frame
+        .events
+        .iter()
+        .find(|event| event.id.raw() == event_id)?;
+    if event.state.is_some() {
+        return draw(capture, frame, event_id);
+    }
+    let queue = capture
+        .queues
+        .get(&event.queue)
+        .map(|queue| format!("q{}", queue.id))
+        .unwrap_or_else(|| format!("q{}", event.queue));
+    let mut output = format!(
+        "event {}  {}  {queue}  submission {}\n",
+        event.id.raw(),
+        event.kind.name(),
+        event.submission
+    );
+    output.push_str(&format!("  label      {}\n", event.label));
+    if let Some(pipeline) = event.pipeline {
+        output.push_str(&format!(
+            "  pipeline   {}\n",
+            capture.object_label(pipeline)
+        ));
+    }
+    if !event.targets.is_empty() {
+        output.push_str(&format!(
+            "  targets    {}\n",
+            event
+                .targets
+                .iter()
+                .map(|target| capture.object_label(*target))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !event.attachments.is_empty() {
+        output.push_str("  attachments\n");
+        for attachment in &event.attachments {
+            output.push_str(&attachment_line(capture, attachment));
+            output.push('\n');
+        }
+    }
+    Some(output)
+}
+
 pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<usize>) -> String {
     let mut output = String::new();
     let mut shown = 0usize;
+    let total = frame
+        .events
+        .iter()
+        .filter(|event| !only_draws || matches!(event.kind, EventKind::Draw | EventKind::Dispatch))
+        .count();
     for event in &frame.events {
         if only_draws && !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
             continue;
@@ -581,7 +633,7 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
         {
             output.push_str(&format!(
                 "... {} more events\n",
-                frame.events.len().saturating_sub(shown)
+                total.saturating_sub(shown)
             ));
             break;
         }
@@ -1025,13 +1077,29 @@ pub fn submissions(capture: &Capture) -> String {
         ]);
     }
     for present in capture.presents() {
+        let images = present
+            .swapchains
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} image {}",
+                    capture.object_label(entry.swapchain),
+                    entry.image_index
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         table.row([
             present.sequence.to_string(),
             "present".to_owned(),
-            "-".to_owned(),
-            "-".to_owned(),
-            capture.object_label(present.image),
-            format!("image index {}", present.image_index),
+            present.queue.to_string(),
+            capture
+                .queues
+                .get(&present.queue)
+                .map(|queue| queue.family.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            images,
+            signals_summary(&present.waits),
             format!("frame {}", present.frame_index),
         ]);
     }

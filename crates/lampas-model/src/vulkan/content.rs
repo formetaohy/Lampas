@@ -56,23 +56,30 @@ impl ContentStage {
         }
     }
 
-    pub fn encode(self, writer: &mut Writer) {
-        writer.u8(match self {
+    pub const fn code(self) -> u8 {
+        match self {
             Self::Start => 0,
             Self::End => 1,
-        });
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Start),
+            1 => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    pub fn encode(self, writer: &mut Writer) {
+        writer.u8(self.code());
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        Ok(match reader.u8()? {
-            0 => Self::Start,
-            1 => Self::End,
-            value => {
-                return Err(Error::UnknownTag {
-                    kind: "content stage",
-                    value: u32::from(value),
-                });
-            }
+        let code = reader.u8()?;
+        Self::from_code(code).ok_or(Error::UnknownTag {
+            kind: "content stage",
+            value: u32::from(code),
         })
     }
 }

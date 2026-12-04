@@ -1,3 +1,3 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;

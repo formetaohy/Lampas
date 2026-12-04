@@ -63,6 +63,7 @@ pub struct IndexBindingState {
     pub buffer: ObjectId,
     pub offset: u64,
     pub index_type: u32,
+    pub size: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -238,11 +239,16 @@ impl Frame {
                 FrameOp::Present(present) => {
                     walker.queue = present.queue;
                     walker.submission = present.sequence;
-                    let label = format!(
-                        "Present {} image {}",
-                        capture.object_label(present.swapchain),
-                        present.image_index
-                    );
+                    let label = if present.swapchains.len() == 1 {
+                        let entry = present.swapchains[0];
+                        format!(
+                            "Present {} image {}",
+                            capture.object_label(entry.swapchain),
+                            entry.image_index
+                        )
+                    } else {
+                        format!("Present {} swapchains", present.swapchains.len())
+                    };
                     walker.push_leaf(EventKind::Present, label);
                 }
             }
@@ -290,6 +296,7 @@ struct Walker<'a> {
     attachments: Vec<EventAttachment>,
     current_render_pass: Option<ObjectId>,
     current_framebuffer: Option<ObjectId>,
+    current_attachments: Vec<ObjectId>,
     current_subpass: u32,
     pass_clear_values: Vec<[u8; 16]>,
     render_area: [u32; 4],
@@ -314,6 +321,7 @@ impl<'a> Walker<'a> {
             attachments: Vec::new(),
             current_render_pass: None,
             current_framebuffer: None,
+            current_attachments: Vec::new(),
             current_subpass: 0,
             pass_clear_values: Vec::new(),
             render_area: [0, 0, 0, 0],
@@ -328,6 +336,7 @@ impl<'a> Walker<'a> {
         self.state = DrawState::default();
         self.saved.clear();
         self.clear_pass();
+        self.stack.clear();
     }
 
     fn push_event(&mut self, kind: EventKind, label: String) -> usize {
@@ -408,6 +417,7 @@ impl<'a> Walker<'a> {
                 render_pass,
                 render_area,
                 clear_values,
+                attachments,
                 ..
             } => {
                 self.render_area = [
@@ -420,8 +430,14 @@ impl<'a> Walker<'a> {
                 self.current_subpass = 0;
                 self.pass_clear_values = clear_values.clone();
                 self.current_render_pass = Some(*render_pass);
-                self.attachments =
-                    self.render_pass_attachments(*framebuffer, *render_pass, clear_values, 0);
+                self.current_attachments = attachments.clone();
+                self.attachments = self.render_pass_attachments(
+                    *framebuffer,
+                    *render_pass,
+                    clear_values,
+                    0,
+                    attachments,
+                );
                 self.collect_pass_targets();
                 let label = format!("RenderPass ({})", self.target_labels());
                 self.open(EventKind::Pass, label);
@@ -432,11 +448,13 @@ impl<'a> Walker<'a> {
                     (self.current_framebuffer, self.current_render_pass)
                 {
                     let clear_values = self.pass_clear_values.clone();
+                    let attachments = self.current_attachments.clone();
                     self.attachments = self.render_pass_attachments(
                         framebuffer,
                         render_pass,
                         &clear_values,
                         self.current_subpass as usize,
+                        &attachments,
                     );
                     self.collect_pass_targets();
                 }
@@ -446,6 +464,8 @@ impl<'a> Walker<'a> {
                 self.clear_pass();
             }
             Command::BeginRendering {
+                flags: _,
+                layer_count: _,
                 area,
                 view_mask: _,
                 colors,
@@ -581,11 +601,13 @@ impl<'a> Walker<'a> {
                 buffer,
                 offset,
                 index_type,
+                size,
             } => {
                 self.state.index_buffer = Some(IndexBindingState {
                     buffer: *buffer,
                     offset: *offset,
                     index_type: *index_type,
+                    size: *size,
                 })
             }
             Command::PushConstants { offset, data, .. } => {
@@ -844,6 +866,7 @@ impl<'a> Walker<'a> {
         self.attachments.clear();
         self.current_render_pass = None;
         self.current_framebuffer = None;
+        self.current_attachments.clear();
         self.current_subpass = 0;
         self.pass_clear_values.clear();
         self.render_area = [0, 0, 0, 0];
@@ -855,10 +878,13 @@ impl<'a> Walker<'a> {
         render_pass: ObjectId,
         clear_values: &[[u8; 16]],
         subpass_index: usize,
+        attachments: &[ObjectId],
     ) -> Vec<EventAttachment> {
-        let Some(framebuffer) = self.capture.framebuffer(framebuffer) else {
-            return Vec::new();
-        };
+        let framebuffer_attachments = self
+            .capture
+            .framebuffer(framebuffer)
+            .map(|framebuffer| framebuffer.attachments.clone())
+            .unwrap_or_default();
         let Some(pass) = self.capture.render_pass(render_pass) else {
             return Vec::new();
         };
@@ -868,7 +894,11 @@ impl<'a> Walker<'a> {
             .get(subpass_index)
             .cloned()
             .unwrap_or_default();
-        let views = &framebuffer.attachments;
+        let views: &[ObjectId] = if attachments.is_empty() {
+            &framebuffer_attachments
+        } else {
+            attachments
+        };
         let mut indices: Vec<u32> = subpass
             .colors
             .iter()

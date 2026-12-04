@@ -70,7 +70,19 @@ impl Scene {
                 }
             })
             .collect();
-        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let binding_flags: Vec<vk::DescriptorBindingFlags> = layout
+            .bindings
+            .iter()
+            .map(|binding| vk::DescriptorBindingFlags::from_raw(binding.flags))
+            .collect();
+        let mut flag_info =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+        let mut info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(layout.flags))
+            .bindings(&bindings);
+        if binding_flags.iter().any(|flag| !flag.is_empty()) {
+            info = info.push_next(&mut flag_info);
+        }
         let handle = check("vkCreateDescriptorSetLayout", unsafe {
             context.device.create_descriptor_set_layout(&info, None)
         })?;
@@ -342,7 +354,7 @@ impl Scene {
         }
         let pipelines = unsafe {
             context.device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                context.pipeline_cache,
                 std::slice::from_ref(&info),
                 None,
             )
@@ -387,7 +399,7 @@ impl Scene {
         }
         let pipelines = unsafe {
             context.device.create_compute_pipelines(
-                vk::PipelineCache::null(),
+                context.pipeline_cache,
                 std::slice::from_ref(&info),
                 None,
             )

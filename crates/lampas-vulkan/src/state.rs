@@ -8,7 +8,7 @@ use lampas_image::PixelFormat;
 use lampas_model::Record;
 use lampas_model::vulkan::{
     CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, LayoutRange, MemoryBinding,
-    MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
+    MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo, Recording,
     SubresourceLayouts, SubresourceRange,
 };
 
@@ -52,6 +52,25 @@ pub struct CommandBufferData {
 pub struct DescriptorSetState {
     pub bindings: Vec<DescriptorBindingContent>,
     pub generation: u32,
+    pub pool: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateTemplateEntry {
+    pub binding: u32,
+    pub array_element: u32,
+    pub descriptor_type: u32,
+    pub offset: u64,
+    pub stride: u64,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateTemplateData {
+    pub set_layout: ObjectId,
+    pub pipeline_layout: ObjectId,
+    pub set: u32,
+    pub entries: Vec<UpdateTemplateEntry>,
 }
 
 pub struct PhysicalDeviceData {
@@ -125,6 +144,7 @@ pub enum ResourceEntry {
         mip_levels: u32,
         array_layers: u32,
         samples: u32,
+        linear: bool,
         layouts: SubresourceLayouts,
         swapchain: bool,
     },
@@ -159,6 +179,7 @@ pub struct Layer {
     pub frame_open: bool,
     pub frame_index: u32,
     pub present_count: u32,
+    pub presented_image: Option<ObjectId>,
     pub sequence: u64,
     pub recording_sequence: u32,
     pub queue_sequence: u32,
@@ -171,6 +192,8 @@ pub struct Layer {
     pub recordings: BTreeMap<u32, Arc<ChunkStream>>,
     pub recorded_commands: BTreeMap<u32, Vec<lampas_model::vulkan::Command>>,
     pub recording_children: BTreeMap<u32, BTreeSet<u32>>,
+    pub frame_recordings: BTreeSet<u32>,
+    pub last_frame_recordings: BTreeSet<u32>,
     pub physical_devices: HashMap<usize, PhysicalDeviceData>,
     pub physical_device_instances: HashMap<usize, vk::Instance>,
     pub swapchains: HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>,
@@ -179,6 +202,7 @@ pub struct Layer {
     pub resources: HashMap<ObjectId, ResourceEntry>,
     pub pending: BTreeMap<ObjectId, PendingObject>,
     pub descriptor_sets: BTreeMap<ObjectId, DescriptorSetState>,
+    pub update_templates: HashMap<usize, UpdateTemplateData>,
     pub descriptor_snapshot_sequences: HashMap<(ObjectId, u32), u64>,
     pub descriptor_sequence: u64,
     pub referenced_descriptor_sets: BTreeMap<u32, BTreeSet<ObjectId>>,
@@ -210,6 +234,7 @@ impl Layer {
             frame_open: false,
             frame_index: 1,
             present_count: 0,
+            presented_image: None,
             sequence: 0,
             recording_sequence: 0,
             queue_sequence: 0,
@@ -222,6 +247,8 @@ impl Layer {
             recordings: BTreeMap::new(),
             recorded_commands: BTreeMap::new(),
             recording_children: BTreeMap::new(),
+            frame_recordings: BTreeSet::new(),
+            last_frame_recordings: BTreeSet::new(),
             physical_devices: HashMap::new(),
             physical_device_instances: HashMap::new(),
             swapchains: HashMap::new(),
@@ -230,6 +257,7 @@ impl Layer {
             resources: HashMap::new(),
             pending: BTreeMap::new(),
             descriptor_sets: BTreeMap::new(),
+            update_templates: HashMap::new(),
             descriptor_snapshot_sequences: HashMap::new(),
             descriptor_sequence: 0,
             referenced_descriptor_sets: BTreeMap::new(),
@@ -608,8 +636,38 @@ impl Layer {
         }
     }
 
-    pub fn register_descriptor_set(&mut self, set: ObjectId) {
-        self.descriptor_sets.entry(set).or_default();
+    pub fn register_descriptor_set(&mut self, set: ObjectId, pool: usize) {
+        self.descriptor_sets.insert(
+            set,
+            DescriptorSetState {
+                bindings: Vec::new(),
+                generation: 0,
+                pool,
+            },
+        );
+    }
+
+    pub fn forget_descriptor_set(&mut self, set: ObjectId) {
+        self.descriptor_sets.remove(&set);
+        if let Some(handle) = self.handles.get(&set).copied() {
+            self.destroy_object(ObjectKind::DescriptorSet, handle);
+        }
+    }
+
+    pub fn forget_descriptor_sets(&mut self, sets: &[ObjectId]) {
+        for set in sets {
+            self.forget_descriptor_set(*set);
+        }
+    }
+
+    pub fn forget_descriptor_pool(&mut self, pool: usize) {
+        let sets: Vec<ObjectId> = self
+            .descriptor_sets
+            .iter()
+            .filter(|(_, state)| state.pool == pool)
+            .map(|(set, _)| *set)
+            .collect();
+        self.forget_descriptor_sets(&sets);
     }
 
     pub fn apply_descriptor_write(&mut self, set: ObjectId, bindings: &[DescriptorBindingContent]) {
@@ -673,6 +731,26 @@ impl Layer {
         self.descriptor_sequence
     }
 
+    pub fn referenced_sets(&self, recordings: &[Recording]) -> BTreeSet<ObjectId> {
+        let mut sets = BTreeSet::new();
+        for recording in recordings {
+            for reachable in self.reachable_recordings(recording.recording) {
+                if let Some(referenced) = self.referenced_descriptor_sets.get(&reachable) {
+                    sets.extend(referenced.iter().copied());
+                }
+            }
+        }
+        sets
+    }
+
+    pub fn snapshot_descriptors_for(&mut self, recordings: &[Recording]) -> u64 {
+        if !self.capturing() {
+            return self.descriptor_sequence;
+        }
+        let sets: BTreeSet<ObjectId> = self.referenced_sets(recordings);
+        self.snapshot_descriptor_sets(&sets)
+    }
+
     pub fn reachable_recordings(&self, root: u32) -> BTreeSet<u32> {
         let mut reachable = BTreeSet::new();
         let mut pending = vec![root];
@@ -725,6 +803,12 @@ pub fn layer() -> MutexGuard<'static, Layer> {
         .get_or_init(|| Mutex::new(Layer::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn missing_function(name: &str) {
+    layer().warning(format!(
+        "the next Vulkan implementation provides no {name}; the call was not recorded or forwarded"
+    ));
 }
 
 pub fn instance_next(instance: vk::Instance) -> Option<InstanceNext> {

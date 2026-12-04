@@ -775,10 +775,13 @@ impl ComputePipeline {
 
 #[derive(Clone, Debug)]
 pub struct RenderPassAttachment {
+    pub flags: u32,
     pub format: u32,
     pub samples: u32,
     pub load_op: u32,
     pub store_op: u32,
+    pub stencil_load_op: u32,
+    pub stencil_store_op: u32,
     pub initial_layout: u32,
     pub final_layout: u32,
 }
@@ -791,6 +794,7 @@ pub struct AttachmentReference {
 
 #[derive(Clone, Debug, Default)]
 pub struct RenderPassSubpass {
+    pub view_mask: u32,
     pub input: Vec<AttachmentReference>,
     pub colors: Vec<AttachmentReference>,
     pub depth_stencil: Option<AttachmentReference>,
@@ -812,23 +816,30 @@ pub struct SubpassDependency {
 
 #[derive(Clone, Debug)]
 pub struct RenderPass {
+    pub flags: u32,
     pub attachments: Vec<RenderPassAttachment>,
     pub subpasses: Vec<RenderPassSubpass>,
     pub dependencies: Vec<SubpassDependency>,
+    pub correlation_masks: Vec<u32>,
 }
 
 impl RenderPass {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
         put_vec(writer, &self.attachments, |writer, attachment| {
+            writer.u32(attachment.flags);
             writer.u32(attachment.format);
             writer.u32(attachment.samples);
             writer.u32(attachment.load_op);
             writer.u32(attachment.store_op);
+            writer.u32(attachment.stencil_load_op);
+            writer.u32(attachment.stencil_store_op);
             writer.u32(attachment.initial_layout);
             writer.u32(attachment.final_layout);
             Ok(())
         })?;
         put_vec(writer, &self.subpasses, |writer, subpass| {
+            writer.u32(subpass.view_mask);
             put_references(writer, &subpass.input)?;
             put_references(writer, &subpass.colors)?;
             put_optional_reference(writer, subpass.depth_stencil);
@@ -848,23 +859,32 @@ impl RenderPass {
             writer.u32(dependency.dependency_flags);
             writer.i32(dependency.view_offset);
             Ok(())
+        })?;
+        put_vec(writer, &self.correlation_masks, |writer, value| {
+            writer.u32(*value);
+            Ok(())
         })
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
+            flags: reader.u32()?,
             attachments: get_vec(reader, |reader| {
                 Ok(RenderPassAttachment {
+                    flags: reader.u32()?,
                     format: reader.u32()?,
                     samples: reader.u32()?,
                     load_op: reader.u32()?,
                     store_op: reader.u32()?,
+                    stencil_load_op: reader.u32()?,
+                    stencil_store_op: reader.u32()?,
                     initial_layout: reader.u32()?,
                     final_layout: reader.u32()?,
                 })
             })?,
             subpasses: get_vec(reader, |reader| {
                 Ok(RenderPassSubpass {
+                    view_mask: reader.u32()?,
                     input: get_references(reader)?,
                     colors: get_references(reader)?,
                     depth_stencil: get_optional_reference(reader)?,
@@ -884,6 +904,7 @@ impl RenderPass {
                     view_offset: reader.i32()?,
                 })
             })?,
+            correlation_masks: get_vec(reader, |reader| Ok(reader.u32()?))?,
         })
     }
 }
@@ -931,6 +952,7 @@ fn get_optional_reference(reader: &mut Reader<'_>) -> Result<Option<AttachmentRe
 
 #[derive(Clone, Debug)]
 pub struct Framebuffer {
+    pub flags: u32,
     pub render_pass: ObjectId,
     pub attachments: Vec<ObjectId>,
     pub extent: [u32; 2],
@@ -939,6 +961,7 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
         writer.u32(self.render_pass.raw());
         put_vec(writer, &self.attachments, |writer, id| {
             writer.u32(id.raw());
@@ -952,6 +975,7 @@ impl Framebuffer {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
+            flags: reader.u32()?,
             render_pass: ObjectId::from_raw(reader.u32()?),
             attachments: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
             extent: [reader.u32()?, reader.u32()?],
@@ -966,21 +990,25 @@ pub struct DescriptorBinding {
     pub descriptor_type: u32,
     pub count: u32,
     pub stages: u32,
+    pub flags: u32,
     pub immutable_samplers: Vec<ObjectId>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DescriptorSetLayout {
+    pub flags: u32,
     pub bindings: Vec<DescriptorBinding>,
 }
 
 impl DescriptorSetLayout {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
         put_vec(writer, &self.bindings, |writer, binding| {
             writer.u32(binding.binding);
             writer.u32(binding.descriptor_type);
             writer.u32(binding.count);
             writer.u32(binding.stages);
+            writer.u32(binding.flags);
             put_vec(writer, &binding.immutable_samplers, |writer, sampler| {
                 writer.u32(sampler.raw());
                 Ok(())
@@ -990,12 +1018,14 @@ impl DescriptorSetLayout {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
+            flags: reader.u32()?,
             bindings: get_vec(reader, |reader| {
                 Ok(DescriptorBinding {
                     binding: reader.u32()?,
                     descriptor_type: reader.u32()?,
                     count: reader.u32()?,
                     stages: reader.u32()?,
+                    flags: reader.u32()?,
                     immutable_samplers: get_vec(reader, |reader| {
                         Ok(ObjectId::from_raw(reader.u32()?))
                     })?,

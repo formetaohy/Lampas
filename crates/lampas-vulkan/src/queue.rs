@@ -1,6 +1,8 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
-use lampas_model::vulkan::{Present, Recording, SemaphoreSignal};
+use lampas_model::vulkan::{
+    Present, PresentSwapchain, Recording, SemaphoreSignal, SubresourceRange,
+};
 
 use crate::state;
 
@@ -98,6 +100,45 @@ fn wait_stage_masks(submit: &vk::SubmitInfo<'_>) -> Vec<u64> {
     .collect()
 }
 
+fn drain_device_queues(device: usize, trigger: vk::Queue) -> Vec<String> {
+    let queues: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> = {
+        let layer = state::layer();
+        layer
+            .queues
+            .iter()
+            .filter(|(_, data)| data.device == device)
+            .filter_map(|(handle, data)| {
+                let queue = vk::Queue::from_raw(*handle as u64);
+                (queue != trigger)
+                    .then(|| data.next.queue_wait_idle.map(|wait| (queue, wait)))
+                    .flatten()
+            })
+            .collect()
+    };
+    let mut warnings = Vec::new();
+    for (queue, wait) in queues {
+        let result = unsafe { wait(queue) };
+        if result != vk::Result::SUCCESS {
+            warnings.push(format!(
+                "content snapshot could not drain vk queue 0x{:x}: {result:?}",
+                queue.as_raw()
+            ));
+        }
+    }
+    warnings
+}
+
+fn drain_job_devices(job: &mut crate::readback::CaptureJob, trigger: vk::Queue) {
+    let devices: std::collections::BTreeSet<usize> = job
+        .snapshots
+        .iter()
+        .map(|snapshot| snapshot.device.as_raw() as usize)
+        .collect();
+    for device in devices {
+        job.warnings.extend(drain_device_queues(device, trigger));
+    }
+}
+
 pub unsafe extern "system" fn submit(
     queue: vk::Queue,
     submit_count: u32,
@@ -169,11 +210,16 @@ pub unsafe extern "system" fn submit(
         let mut layer = state::layer();
         layer.prepare_submit(queue, &recordings)
     };
-    if let Some(job) = job {
+    if let Some(mut job) = job {
+        drain_job_devices(&mut job, queue);
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
         layer.complete_start(job.stage, contents, warnings);
     }
+    let descriptor_sequence = {
+        let mut layer = state::layer();
+        layer.snapshot_descriptors_for(&recordings)
+    };
     let result = unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
@@ -183,7 +229,13 @@ pub unsafe extern "system" fn submit(
         return result;
     }
     for submit in pending {
-        layer.record_submit(queue, submit.recordings, submit.waits, submit.signals);
+        layer.record_submit(
+            queue,
+            submit.recordings,
+            submit.waits,
+            submit.signals,
+            descriptor_sequence,
+        );
     }
     layer.commit_submit(&recordings);
     result
@@ -263,11 +315,16 @@ pub unsafe extern "system" fn submit2(
         let mut layer = state::layer();
         layer.prepare_submit(queue, &recordings)
     };
-    if let Some(job) = job {
+    if let Some(mut job) = job {
+        drain_job_devices(&mut job, queue);
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
         layer.complete_start(job.stage, contents, warnings);
     }
+    let descriptor_sequence = {
+        let mut layer = state::layer();
+        layer.snapshot_descriptors_for(&recordings)
+    };
     let result = unsafe { next_submit(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
@@ -277,7 +334,13 @@ pub unsafe extern "system" fn submit2(
         return result;
     }
     for submit in pending {
-        layer.record_submit(queue, submit.recordings, submit.waits, submit.signals);
+        layer.record_submit(
+            queue,
+            submit.recordings,
+            submit.waits,
+            submit.signals,
+            descriptor_sequence,
+        );
     }
     layer.commit_submit(&recordings);
     result
@@ -299,6 +362,32 @@ fn semaphore_submits(
         .collect()
 }
 
+fn present_range() -> SubresourceRange {
+    SubresourceRange {
+        aspect: vk::ImageAspectFlags::COLOR.as_raw(),
+        base_mip_level: 0,
+        level_count: lampas_model::vulkan::layout::REMAINING_MIP_LEVELS,
+        base_array_layer: 0,
+        layer_count: lampas_model::vulkan::layout::REMAINING_ARRAY_LAYERS,
+    }
+}
+
+fn present_id(info: &vk::PresentInfoKHR<'_>) -> u64 {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<vk::PresentIdKHR<'_>>(
+            info.p_next,
+            vk::StructureType::PRESENT_ID_KHR.as_raw(),
+        )
+    }) else {
+        return 0;
+    };
+    let present = unsafe { &*pointer };
+    if present.p_present_ids.is_null() || present.swapchain_count == 0 {
+        return 0;
+    }
+    unsafe { *present.p_present_ids }
+}
+
 pub unsafe extern "system" fn present(
     queue: vk::Queue,
     present_info: *const vk::PresentInfoKHR<'_>,
@@ -318,48 +407,66 @@ pub unsafe extern "system" fn present(
         if !layer.capturing() || info.p_swapchains.is_null() || info.swapchain_count == 0 {
             None
         } else {
-            let swapchain = unsafe { *info.p_swapchains };
-            let image_index = if info.p_image_indices.is_null() {
-                0
+            let swapchain_handles = unsafe {
+                std::slice::from_raw_parts(info.p_swapchains, info.swapchain_count as usize)
+            };
+            let image_indices: Vec<u32> = if info.p_image_indices.is_null() {
+                vec![0; info.swapchain_count as usize]
             } else {
-                unsafe { *info.p_image_indices }
-            };
-            let swapchain_id = layer.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
-            let image = match layer.swapchain_image(swapchain, image_index) {
-                Some(image) => {
-                    layer.set_image_layouts(
-                        image,
-                        &lampas_model::vulkan::SubresourceRange {
-                            aspect: vk::ImageAspectFlags::COLOR.as_raw(),
-                            base_mip_level: 0,
-                            level_count: lampas_model::vulkan::layout::REMAINING_MIP_LEVELS,
-                            base_array_layer: 0,
-                            layer_count: lampas_model::vulkan::layout::REMAINING_ARRAY_LAYERS,
-                        },
-                        vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
-                    );
-                    image
+                unsafe {
+                    std::slice::from_raw_parts(info.p_image_indices, info.swapchain_count as usize)
                 }
-                None => {
-                    layer.warning("the presented swapchain image was never enumerated".to_owned());
-                    lampas_core::ObjectId::from_raw(0)
-                }
+                .to_vec()
             };
+            let mut swapchains = Vec::with_capacity(swapchain_handles.len());
+            for (swapchain, image_index) in swapchain_handles.iter().zip(image_indices) {
+                let swapchain_id =
+                    layer.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
+                let image = match layer.swapchain_image(*swapchain, image_index) {
+                    Some(image) => {
+                        layer.set_image_layouts(
+                            image,
+                            &present_range(),
+                            vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
+                        );
+                        image
+                    }
+                    None => {
+                        layer.warning(format!(
+                            "the presented image {image_index} of swapchain #{} was never enumerated",
+                            swapchain_id.raw()
+                        ));
+                        lampas_core::ObjectId::NONE
+                    }
+                };
+                swapchains.push(PresentSwapchain {
+                    swapchain: swapchain_id,
+                    image,
+                    image_index,
+                });
+            }
+            let waits = binary_signals(
+                &mut layer,
+                info.wait_semaphore_count,
+                info.p_wait_semaphores,
+                &[],
+                &[],
+            );
             let frame_index = layer.present_count + 1;
             layer.sequence += 1;
-            let sequence = layer.sequence;
             let present = Present {
-                sequence,
+                sequence: layer.sequence,
                 queue: layer.queue_info(queue).map(|info| info.id).unwrap_or(0),
-                swapchain: swapchain_id,
-                image,
-                image_index,
                 frame_index,
+                present_id: present_id(info),
+                swapchains,
+                waits,
             };
             layer.prepare_present(present, queue)
         }
     };
-    if let Some(job) = job {
+    if let Some(mut job) = job {
+        drain_job_devices(&mut job, queue);
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
         layer.complete(job.stage, contents, warnings);

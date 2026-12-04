@@ -6,8 +6,8 @@ use lampas_frame::Capture;
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::layout::{REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, aspect_flag};
 use lampas_model::vulkan::{
-    Attachment, BufferBarrier, Command, Content, DynamicState, ImageBarrier, MemoryBarrier, Object,
-    SemaphoreSignal, Submission, SubresourceRange,
+    Attachment, BufferBarrier, Command, Content, DescriptorBindingContent, DynamicState,
+    ImageBarrier, MemoryBarrier, Object, SemaphoreSignal, Submission, SubresourceRange,
 };
 
 use crate::context::{Context, image_layout, raw_clear};
@@ -67,18 +67,18 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         &mut warnings,
     )?;
     let mut replayer = Replayer {
-        capture,
         context,
         scene,
         warnings,
         bound_layouts: HashMap::new(),
+        secondaries: Vec::new(),
         command_buffer_count: 0,
         descriptor_sequence: 0,
     };
     trace("execute");
-    replayer.execute()?;
+    replayer.execute(capture)?;
     trace("readback");
-    let readback = replayer.readback(options.compare)?;
+    let readback = replayer.readback(capture, options.compare)?;
     trace("report");
     let report = Report {
         device: replayer.context.name.clone(),
@@ -89,40 +89,61 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         pixels: readback.pixels,
         comparison: readback.comparison,
         warnings: std::mem::take(&mut replayer.warnings),
-        submissions: replayer.capture.submissions().count(),
+        submissions: capture.submissions().count(),
         command_buffers: replayer.command_buffer_count,
     };
     replayer.scene.destroy(&replayer.context.device);
     Ok(report)
 }
 
-struct Replayer<'a> {
-    capture: &'a Capture,
+struct Replayer {
     context: Context,
     scene: Scene,
     warnings: Vec<String>,
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
+    secondaries: Vec<(u32, vk::CommandBuffer)>,
     command_buffer_count: usize,
     descriptor_sequence: u64,
 }
 
-struct RenderPass {
-    framebuffer: ObjectId,
-    render_pass: ObjectId,
+#[derive(Clone)]
+enum PassState {
+    Legacy {
+        render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        subpass: u32,
+        render_pass_id: ObjectId,
+        framebuffer_id: ObjectId,
+    },
+    Dynamic {
+        flags: vk::RenderingFlags,
+        view_mask: u32,
+        colors: Vec<vk::Format>,
+        depth: vk::Format,
+        stencil: vk::Format,
+        samples: vk::SampleCountFlags,
+    },
 }
 
-impl Replayer<'_> {
-    fn record_primary(&mut self, buffer: vk::CommandBuffer, recording: u32) -> Result<(), Error> {
-        let info = self
-            .capture
+impl Replayer {
+    fn record_primary(
+        &mut self,
+        capture: &Capture,
+        buffer: vk::CommandBuffer,
+        recording: u32,
+        family: u32,
+    ) -> Result<(), Error> {
+        let info = capture
             .recordings
             .get(&recording)
             .copied()
             .ok_or(Error::MissingObject(recording))?;
         if info.level != vk::CommandBufferLevel::PRIMARY.as_raw() as u32 {
-            return Err(Error::UnsupportedCommand("secondary submission"));
+            return Err(Error::UnsupportedCommand(
+                "primary submission of a secondary",
+            ));
         }
-        let begin = self.capture.recording_begin(recording).unwrap_or_default();
+        let begin = capture.recording_begin(recording).unwrap_or_default();
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::from_raw(begin.usage));
         check("vkBeginCommandBuffer", unsafe {
@@ -131,8 +152,15 @@ impl Replayer<'_> {
                 .begin_command_buffer(buffer, &begin_info)
         })?;
         let mut visited = BTreeSet::new();
-        let mut render_passes = Vec::new();
-        self.record_recording(buffer, recording, &mut visited, &mut render_passes)?;
+        let mut passes = Vec::new();
+        self.record_recording(
+            capture,
+            buffer,
+            recording,
+            &mut visited,
+            &mut passes,
+            family,
+        )?;
         check("vkEndCommandBuffer", unsafe {
             self.context.device.end_command_buffer(buffer)
         })
@@ -140,10 +168,12 @@ impl Replayer<'_> {
 
     fn record_recording(
         &mut self,
+        capture: &Capture,
         buffer: vk::CommandBuffer,
         recording: u32,
         visited: &mut BTreeSet<u32>,
-        render_passes: &mut Vec<RenderPass>,
+        passes: &mut Vec<PassState>,
+        family: u32,
     ) -> Result<(), Error> {
         if !visited.insert(recording) {
             self.warnings.push(format!(
@@ -151,26 +181,109 @@ impl Replayer<'_> {
             ));
             return Ok(());
         }
-        let commands = self
-            .capture
-            .commands(recording)
-            .map(<[_]>::to_vec)
-            .unwrap_or_default();
+        let commands = capture.commands_arc(recording).unwrap_or_default();
         for (index, command) in commands.iter().enumerate() {
-            self.record_command(buffer, recording, index, command, visited, render_passes)?;
+            self.record_command(
+                capture, buffer, recording, index, command, visited, passes, family,
+            )?;
         }
         visited.remove(&recording);
         Ok(())
     }
 
+    fn record_secondary(
+        &mut self,
+        capture: &Capture,
+        recording: u32,
+        visited: &mut BTreeSet<u32>,
+        passes: &[PassState],
+        family: u32,
+    ) -> Result<vk::CommandBuffer, Error> {
+        let pool = self.context.pool(family)?;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::SECONDARY)
+            .command_buffer_count(1);
+        let buffers = check("vkAllocateCommandBuffers", unsafe {
+            self.context.device.allocate_command_buffers(&allocate)
+        })?;
+        let buffer = buffers[0];
+        self.secondaries.push((family, buffer));
+        self.command_buffer_count += 1;
+        let mut colors = Vec::new();
+        let mut rendering = vk::CommandBufferInheritanceRenderingInfo::default();
+        let mut inheritance = vk::CommandBufferInheritanceInfo::default();
+        let mut flags = vk::CommandBufferUsageFlags::empty();
+        match passes.last().cloned() {
+            Some(PassState::Legacy {
+                render_pass,
+                framebuffer,
+                subpass,
+                ..
+            }) => {
+                inheritance = inheritance
+                    .render_pass(render_pass)
+                    .subpass(subpass)
+                    .framebuffer(framebuffer);
+                flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+            }
+            Some(PassState::Dynamic {
+                flags: rendering_flags,
+                view_mask,
+                colors: formats,
+                depth,
+                stencil,
+                samples,
+            }) => {
+                colors.extend(formats);
+                rendering = rendering
+                    .flags(
+                        rendering_flags
+                            & !(vk::RenderingFlags::SUSPENDING
+                                | vk::RenderingFlags::RESUMING
+                                | vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS),
+                    )
+                    .view_mask(view_mask)
+                    .color_attachment_formats(&colors)
+                    .depth_attachment_format(depth)
+                    .stencil_attachment_format(stencil)
+                    .rasterization_samples(samples);
+                inheritance = inheritance.push_next(&mut rendering);
+                flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+            }
+            None => {}
+        }
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(flags)
+            .inheritance_info(&inheritance);
+        check("vkBeginCommandBuffer", unsafe {
+            self.context.device.begin_command_buffer(buffer, &begin)
+        })?;
+        let mut child_passes = passes.to_vec();
+        self.record_recording(
+            capture,
+            buffer,
+            recording,
+            visited,
+            &mut child_passes,
+            family,
+        )?;
+        check("vkEndCommandBuffer", unsafe {
+            self.context.device.end_command_buffer(buffer)
+        })?;
+        Ok(buffer)
+    }
+
     fn record_command(
         &mut self,
+        capture: &Capture,
         buffer: vk::CommandBuffer,
         recording: u32,
         index: usize,
         command: &Command,
         visited: &mut BTreeSet<u32>,
-        render_passes: &mut Vec<RenderPass>,
+        passes: &mut Vec<PassState>,
+        family: u32,
     ) -> Result<(), Error> {
         match command {
             Command::BeginRenderPass {
@@ -179,21 +292,27 @@ impl Replayer<'_> {
                 render_area,
                 subpass_contents,
                 clear_values,
+                attachments: _,
             } => {
+                if !passes.is_empty() {
+                    return Err(Error::UnsupportedCommand("nested render pass"));
+                }
                 let framebuffer_handle = *self
                     .scene
                     .framebuffers
                     .get(framebuffer)
                     .ok_or(Error::MissingObject(framebuffer.raw()))?;
-                let framebuffer_object = self
-                    .capture
-                    .framebuffer(*framebuffer)
-                    .ok_or(Error::MissingObject(framebuffer.raw()))?;
-                let render_pass_object = self
-                    .capture
+                let render_pass_object = capture
                     .render_pass(*render_pass)
                     .ok_or(Error::MissingObject(render_pass.raw()))?;
-                for (index, view) in framebuffer_object.attachments.iter().enumerate() {
+                let framebuffer_object = capture.framebuffer(*framebuffer);
+                let views: Vec<ObjectId> = match self.scene.framebuffer_views.get(framebuffer) {
+                    Some(views) => views.clone(),
+                    None => framebuffer_object
+                        .map(|framebuffer| framebuffer.attachments.clone())
+                        .unwrap_or_default(),
+                };
+                for (index, view) in views.iter().enumerate() {
                     if let Some(attachment) = render_pass_object.attachments.get(index)
                         && let Some((image, range)) = self.view_layout(*view)
                     {
@@ -205,25 +324,15 @@ impl Replayer<'_> {
                         )?;
                     }
                 }
-                let area = vk::Rect2D {
-                    offset: vk::Offset2D {
-                        x: render_area.offset[0],
-                        y: render_area.offset[1],
-                    },
-                    extent: vk::Extent2D {
-                        width: render_area.extent[0],
-                        height: render_area.extent[1],
-                    },
-                };
+                let area = rect(render_area);
                 let clears: Vec<vk::ClearValue> = clear_values.iter().map(raw_clear).collect();
+                let render_pass_handle = *self
+                    .scene
+                    .render_passes
+                    .get(render_pass)
+                    .ok_or(Error::MissingObject(render_pass.raw()))?;
                 let info = vk::RenderPassBeginInfo::default()
-                    .render_pass(
-                        *self
-                            .scene
-                            .render_passes
-                            .get(render_pass)
-                            .ok_or(Error::MissingObject(render_pass.raw()))?,
-                    )
+                    .render_pass(render_pass_handle)
                     .framebuffer(framebuffer_handle)
                     .render_area(area)
                     .clear_values(&clears);
@@ -234,24 +343,39 @@ impl Replayer<'_> {
                         vk::SubpassContents::from_raw(*subpass_contents as i32),
                     )
                 };
-                render_passes.push(RenderPass {
-                    framebuffer: *framebuffer,
-                    render_pass: *render_pass,
+                passes.push(PassState::Legacy {
+                    render_pass: render_pass_handle,
+                    framebuffer: framebuffer_handle,
+                    subpass: 0,
+                    render_pass_id: *render_pass,
+                    framebuffer_id: *framebuffer,
                 });
             }
-            Command::NextSubpass { subpass_contents } => unsafe {
-                self.context.device.cmd_next_subpass(
-                    buffer,
-                    vk::SubpassContents::from_raw(*subpass_contents as i32),
-                )
-            },
+            Command::NextSubpass { subpass_contents } => {
+                unsafe {
+                    self.context.device.cmd_next_subpass(
+                        buffer,
+                        vk::SubpassContents::from_raw(*subpass_contents as i32),
+                    )
+                };
+                if let Some(PassState::Legacy { subpass, .. }) = passes.last_mut() {
+                    *subpass = subpass.saturating_add(1);
+                }
+            }
             Command::EndRenderPass => {
                 unsafe { self.context.device.cmd_end_render_pass(buffer) };
-                if let Some(pass) = render_passes.pop() {
-                    self.finish_render_pass_layouts(pass);
+                if let Some(PassState::Legacy {
+                    render_pass_id,
+                    framebuffer_id,
+                    ..
+                }) = passes.pop()
+                {
+                    self.finish_render_pass_layouts(capture, render_pass_id, framebuffer_id);
                 }
             }
             Command::BeginRendering {
+                flags,
+                layer_count,
                 area,
                 view_mask,
                 colors,
@@ -274,17 +398,9 @@ impl Replayer<'_> {
                     .map(|attachment| self.rendering_attachment(attachment))
                     .transpose()?;
                 let mut info = vk::RenderingInfo::default()
-                    .render_area(vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: area.offset[0],
-                            y: area.offset[1],
-                        },
-                        extent: vk::Extent2D {
-                            width: area.extent[0],
-                            height: area.extent[1],
-                        },
-                    })
-                    .layer_count(1)
+                    .flags(vk::RenderingFlags::from_raw(*flags))
+                    .render_area(rect(area))
+                    .layer_count(*layer_count)
                     .view_mask(*view_mask)
                     .color_attachments(&colors);
                 if let Some(depth) = depth.as_ref() {
@@ -294,8 +410,12 @@ impl Replayer<'_> {
                     info = info.stencil_attachment(stencil);
                 }
                 unsafe { self.context.device.cmd_begin_rendering(buffer, &info) };
+                passes.push(self.dynamic_pass_state(*flags, *view_mask, command));
             }
-            Command::EndRendering => unsafe { self.context.device.cmd_end_rendering(buffer) },
+            Command::EndRendering => {
+                unsafe { self.context.device.cmd_end_rendering(buffer) };
+                if let Some(PassState::Dynamic { .. }) = passes.pop() {}
+            }
             Command::BindPipeline {
                 bind_point,
                 pipeline,
@@ -315,7 +435,7 @@ impl Replayer<'_> {
                 } else {
                     return Err(Error::UnsupportedCommand("pipeline bind point"));
                 };
-                let layout = self.pipeline_layout_of(*pipeline)?;
+                let layout = self.pipeline_layout_of(capture, *pipeline)?;
                 self.bound_layouts.insert(buffer, layout);
                 unsafe {
                     self.context.device.cmd_bind_pipeline(
@@ -341,7 +461,7 @@ impl Replayer<'_> {
                     .iter()
                     .map(|set| self.scene.descriptor_set(*set, self.descriptor_sequence))
                     .collect::<Result<_, _>>()?;
-                self.ensure_descriptor_layouts(buffer, sets, dynamic_offsets)?;
+                self.ensure_descriptor_layouts(capture, buffer, sets)?;
                 unsafe {
                     self.context.device.cmd_bind_descriptor_sets(
                         buffer,
@@ -359,11 +479,19 @@ impl Replayer<'_> {
                 set,
                 bindings: _,
             } => {
+                let key = (recording, index);
                 let set_handle = *self
                     .scene
                     .push_sets
-                    .get(&(recording, index))
+                    .get(&key)
                     .ok_or(Error::MissingPushDescriptorSet(*set))?;
+                let bindings = self
+                    .scene
+                    .push_bindings
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default();
+                self.ensure_binding_layouts(buffer, &bindings)?;
                 let layout = *self
                     .scene
                     .pipeline_layouts
@@ -407,15 +535,27 @@ impl Replayer<'_> {
                 buffer: index,
                 offset,
                 index_type,
+                size,
             } => {
                 let handle = self.scene.buffer(*index)?;
-                unsafe {
-                    self.context.device.cmd_bind_index_buffer(
-                        buffer,
-                        handle,
-                        *offset,
-                        vk::IndexType::from_raw(*index_type as i32),
-                    )
+                match (size, self.context.optional.bind_index_buffer2) {
+                    (Some(size), Some(bind)) => unsafe {
+                        bind(
+                            buffer,
+                            handle,
+                            *offset,
+                            *size,
+                            vk::IndexType::from_raw(*index_type as i32),
+                        )
+                    },
+                    _ => unsafe {
+                        self.context.device.cmd_bind_index_buffer(
+                            buffer,
+                            handle,
+                            *offset,
+                            vk::IndexType::from_raw(*index_type as i32),
+                        )
+                    },
                 };
             }
             Command::PushConstants {
@@ -437,17 +577,7 @@ impl Replayer<'_> {
                 };
             }
             Command::SetViewport { first, viewports } => {
-                let values: Vec<vk::Viewport> = viewports
-                    .iter()
-                    .map(|viewport| vk::Viewport {
-                        x: viewport.x,
-                        y: viewport.y,
-                        width: viewport.width,
-                        height: viewport.height,
-                        min_depth: viewport.min_depth,
-                        max_depth: viewport.max_depth,
-                    })
-                    .collect();
+                let values: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
                 unsafe {
                     self.context
                         .device
@@ -455,19 +585,7 @@ impl Replayer<'_> {
                 };
             }
             Command::SetScissor { first, scissors } => {
-                let values: Vec<vk::Rect2D> = scissors
-                    .iter()
-                    .map(|scissor| vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: scissor.offset[0],
-                            y: scissor.offset[1],
-                        },
-                        extent: vk::Extent2D {
-                            width: scissor.extent[0],
-                            height: scissor.extent[1],
-                        },
-                    })
-                    .collect();
+                let values: Vec<vk::Rect2D> = scissors.iter().map(scissor).collect();
                 unsafe { self.context.device.cmd_set_scissor(buffer, *first, &values) };
             }
             Command::Draw {
@@ -621,34 +739,8 @@ impl Replayer<'_> {
                         image_layout(*layout),
                     )?;
                 }
-                let regions: Vec<vk::BufferImageCopy> = regions
-                    .iter()
-                    .map(|region| {
-                        vk::BufferImageCopy::default()
-                            .buffer_offset(region.buffer_offset)
-                            .buffer_row_length(region.buffer_row_length)
-                            .buffer_image_height(region.buffer_image_height)
-                            .image_subresource(
-                                vk::ImageSubresourceLayers::default()
-                                    .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                        region.image_subresource.aspect,
-                                    ))
-                                    .mip_level(region.image_subresource.mip_level)
-                                    .base_array_layer(region.image_subresource.base_array_layer)
-                                    .layer_count(region.image_subresource.layer_count),
-                            )
-                            .image_offset(vk::Offset3D {
-                                x: region.image_offset[0],
-                                y: region.image_offset[1],
-                                z: region.image_offset[2],
-                            })
-                            .image_extent(vk::Extent3D {
-                                width: region.image_extent[0],
-                                height: region.image_extent[1],
-                                depth: region.image_extent[2],
-                            })
-                    })
-                    .collect();
+                let regions: Vec<vk::BufferImageCopy> =
+                    regions.iter().map(buffer_image_copy).collect();
                 if *to_image {
                     unsafe {
                         self.context.device.cmd_copy_buffer_to_image(
@@ -696,40 +788,7 @@ impl Replayer<'_> {
                         image_layout(*destination_layout),
                     )?;
                 }
-                let regions: Vec<vk::ImageCopy> = regions
-                    .iter()
-                    .map(|region| vk::ImageCopy {
-                        src_subresource: vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                region.source_subresource.aspect,
-                            ))
-                            .mip_level(region.source_subresource.mip_level)
-                            .base_array_layer(region.source_subresource.base_array_layer)
-                            .layer_count(region.source_subresource.layer_count),
-                        src_offset: vk::Offset3D {
-                            x: region.source_offset[0],
-                            y: region.source_offset[1],
-                            z: region.source_offset[2],
-                        },
-                        dst_subresource: vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                region.destination_subresource.aspect,
-                            ))
-                            .mip_level(region.destination_subresource.mip_level)
-                            .base_array_layer(region.destination_subresource.base_array_layer)
-                            .layer_count(region.destination_subresource.layer_count),
-                        dst_offset: vk::Offset3D {
-                            x: region.destination_offset[0],
-                            y: region.destination_offset[1],
-                            z: region.destination_offset[2],
-                        },
-                        extent: vk::Extent3D {
-                            width: region.extent[0],
-                            height: region.extent[1],
-                            depth: region.extent[2],
-                        },
-                    })
-                    .collect();
+                let regions: Vec<vk::ImageCopy> = regions.iter().map(image_copy).collect();
                 unsafe {
                     self.context.device.cmd_copy_image(
                         buffer,
@@ -767,49 +826,7 @@ impl Replayer<'_> {
                         image_layout(*destination_layout),
                     )?;
                 }
-                let regions: Vec<vk::ImageBlit> = regions
-                    .iter()
-                    .map(|region| vk::ImageBlit {
-                        src_subresource: vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                region.source_subresource.aspect,
-                            ))
-                            .mip_level(region.source_subresource.mip_level)
-                            .base_array_layer(region.source_subresource.base_array_layer)
-                            .layer_count(region.source_subresource.layer_count),
-                        src_offsets: [
-                            vk::Offset3D {
-                                x: region.source_offsets[0][0],
-                                y: region.source_offsets[0][1],
-                                z: region.source_offsets[0][2],
-                            },
-                            vk::Offset3D {
-                                x: region.source_offsets[1][0],
-                                y: region.source_offsets[1][1],
-                                z: region.source_offsets[1][2],
-                            },
-                        ],
-                        dst_subresource: vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                region.destination_subresource.aspect,
-                            ))
-                            .mip_level(region.destination_subresource.mip_level)
-                            .base_array_layer(region.destination_subresource.base_array_layer)
-                            .layer_count(region.destination_subresource.layer_count),
-                        dst_offsets: [
-                            vk::Offset3D {
-                                x: region.destination_offsets[0][0],
-                                y: region.destination_offsets[0][1],
-                                z: region.destination_offsets[0][2],
-                            },
-                            vk::Offset3D {
-                                x: region.destination_offsets[1][0],
-                                y: region.destination_offsets[1][1],
-                                z: region.destination_offsets[1][2],
-                            },
-                        ],
-                    })
-                    .collect();
+                let regions: Vec<vk::ImageBlit> = regions.iter().map(image_blit).collect();
                 unsafe {
                     self.context.device.cmd_blit_image(
                         buffer,
@@ -847,40 +864,7 @@ impl Replayer<'_> {
                         image_layout(*destination_layout),
                     )?;
                 }
-                let regions: Vec<vk::ImageResolve> = regions
-                    .iter()
-                    .map(|region| vk::ImageResolve {
-                        src_subresource: vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                region.source_subresource.aspect,
-                            ))
-                            .mip_level(region.source_subresource.mip_level)
-                            .base_array_layer(region.source_subresource.base_array_layer)
-                            .layer_count(region.source_subresource.layer_count),
-                        src_offset: vk::Offset3D {
-                            x: region.source_offset[0],
-                            y: region.source_offset[1],
-                            z: region.source_offset[2],
-                        },
-                        dst_subresource: vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                region.destination_subresource.aspect,
-                            ))
-                            .mip_level(region.destination_subresource.mip_level)
-                            .base_array_layer(region.destination_subresource.base_array_layer)
-                            .layer_count(region.destination_subresource.layer_count),
-                        dst_offset: vk::Offset3D {
-                            x: region.destination_offset[0],
-                            y: region.destination_offset[1],
-                            z: region.destination_offset[2],
-                        },
-                        extent: vk::Extent3D {
-                            width: region.extent[0],
-                            height: region.extent[1],
-                            depth: region.extent[2],
-                        },
-                    })
-                    .collect();
+                let regions: Vec<vk::ImageResolve> = regions.iter().map(image_resolve).collect();
                 unsafe {
                     self.context.device.cmd_resolve_image(
                         buffer,
@@ -983,8 +967,27 @@ impl Replayer<'_> {
             }
             Command::MarkerBegin { .. } | Command::MarkerEnd | Command::InsertLabel { .. } => {}
             Command::ExecuteCommands { command_buffers } => {
+                let mut children = Vec::with_capacity(command_buffers.len());
                 for child in command_buffers {
-                    self.record_recording(buffer, child.recording, visited, render_passes)?;
+                    if !capture.recordings.contains_key(&child.recording) {
+                        self.warnings.push(format!(
+                            "recording {} executes sub-recording {} which the capture does not contain",
+                            recording, child.recording
+                        ));
+                        continue;
+                    }
+                    children.push(self.record_secondary(
+                        capture,
+                        child.recording,
+                        visited,
+                        passes,
+                        family,
+                    )?);
+                }
+                if !children.is_empty() {
+                    unsafe {
+                        self.context.device.cmd_execute_commands(buffer, &children);
+                    }
                 }
             }
             Command::SetDynamic(state) => {
@@ -1003,16 +1006,7 @@ impl Replayer<'_> {
                 let rects: Vec<vk::ClearRect> = rects
                     .iter()
                     .map(|rect| vk::ClearRect {
-                        rect: vk::Rect2D {
-                            offset: vk::Offset2D {
-                                x: rect.rect.offset[0],
-                                y: rect.rect.offset[1],
-                            },
-                            extent: vk::Extent2D {
-                                width: rect.rect.extent[0],
-                                height: rect.rect.extent[1],
-                            },
-                        },
+                        rect: self::rect(&rect.rect),
                         base_array_layer: rect.base_array_layer,
                         layer_count: rect.layer_count,
                     })
@@ -1051,6 +1045,55 @@ impl Replayer<'_> {
             }
         }
         Ok(())
+    }
+
+    fn dynamic_pass_state(&self, flags: u32, view_mask: u32, command: &Command) -> PassState {
+        let Command::BeginRendering {
+            colors,
+            depth,
+            stencil,
+            ..
+        } = command
+        else {
+            unreachable!("dynamic pass state requires a begin rendering command");
+        };
+        let mut formats = Vec::with_capacity(colors.len());
+        let mut samples = vk::SampleCountFlags::TYPE_1;
+        for attachment in colors {
+            formats.push(
+                self.scene
+                    .view_formats
+                    .get(&attachment.view)
+                    .copied()
+                    .unwrap_or(vk::Format::UNDEFINED),
+            );
+            samples = samples.max(self.attachment_samples(attachment));
+        }
+        let depth_format = depth
+            .as_ref()
+            .and_then(|attachment| self.scene.view_formats.get(&attachment.view).copied())
+            .unwrap_or(vk::Format::UNDEFINED);
+        let stencil_format = stencil
+            .as_ref()
+            .and_then(|attachment| self.scene.view_formats.get(&attachment.view).copied())
+            .unwrap_or(vk::Format::UNDEFINED);
+        PassState::Dynamic {
+            flags: vk::RenderingFlags::from_raw(flags),
+            view_mask,
+            colors: formats,
+            depth: depth_format,
+            stencil: stencil_format,
+            samples,
+        }
+    }
+
+    fn attachment_samples(&self, attachment: &Attachment) -> vk::SampleCountFlags {
+        self.scene
+            .view_images
+            .get(&attachment.view)
+            .and_then(|image| self.scene.image_samples.get(image))
+            .copied()
+            .unwrap_or(vk::SampleCountFlags::TYPE_1)
     }
 
     fn record_dynamic(&self, buffer: vk::CommandBuffer, state: DynamicState) -> Result<(), Error> {
@@ -1160,16 +1203,13 @@ impl Replayer<'_> {
 
     fn ensure_descriptor_layouts(
         &mut self,
+        capture: &Capture,
         buffer: vk::CommandBuffer,
         sets: &[ObjectId],
-        _dynamic_offsets: &[u32],
     ) -> Result<(), Error> {
         let mut layouts = Vec::new();
         for set in sets {
-            let Some(bindings) = self
-                .capture
-                .descriptor_bindings(*set, self.descriptor_sequence)
-            else {
+            let Some(bindings) = capture.descriptor_bindings(*set, self.descriptor_sequence) else {
                 continue;
             };
             for binding in bindings {
@@ -1179,6 +1219,26 @@ impl Replayer<'_> {
                 {
                     layouts.push((image, range, *layout));
                 }
+            }
+        }
+        for (image, range, layout) in layouts {
+            self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
+        }
+        Ok(())
+    }
+
+    fn ensure_binding_layouts(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        bindings: &[DescriptorBindingContent],
+    ) -> Result<(), Error> {
+        let mut layouts = Vec::new();
+        for binding in bindings {
+            if let lampas_model::vulkan::DescriptorContent::Image { view, layout, .. } =
+                &binding.content
+                && let Some((image, range)) = self.view_layout(*view)
+            {
+                layouts.push((image, range, *layout));
             }
         }
         for (image, range, layout) in layouts {
@@ -1202,7 +1262,11 @@ impl Replayer<'_> {
                 buffer,
                 image,
                 &range,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                if attachment.resolve_layout == 0 {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                } else {
+                    image_layout(attachment.resolve_layout)
+                },
             )?;
         }
         Ok(())
@@ -1229,7 +1293,11 @@ impl Replayer<'_> {
             .image_view(view)
             .image_layout(image_layout(attachment.layout))
             .resolve_image_view(resolve)
-            .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .resolve_image_layout(if attachment.resolve_layout == 0 {
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            } else {
+                image_layout(attachment.resolve_layout)
+            })
             .resolve_mode(vk::ResolveModeFlags::from_raw(attachment.resolve_mode))
             .load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
             .store_op(vk::AttachmentStoreOp::from_raw(attachment.store_op as i32))
@@ -1237,20 +1305,7 @@ impl Replayer<'_> {
     }
 
     fn view_layout(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
-        let entry = self.capture.objects.get(view)?;
-        let lampas_model::vulkan::Object::ImageView(image_view) = &entry.object else {
-            return None;
-        };
-        Some((
-            image_view.image,
-            SubresourceRange {
-                aspect: image_view.aspects,
-                base_mip_level: image_view.base_mip_level,
-                level_count: image_view.level_count.max(1),
-                base_array_layer: image_view.base_array_layer,
-                layer_count: image_view.layer_count.max(1),
-            },
-        ))
+        self.scene.view_range(view)
     }
 
     fn subresource_layout_range(
@@ -1276,15 +1331,20 @@ impl Replayer<'_> {
             .ensure_layout(&self.context.device, buffer, image, range, layout)
     }
 
-    fn finish_render_pass_layouts(&mut self, pass: RenderPass) {
-        let Some(framebuffer) = self.capture.framebuffer(pass.framebuffer) else {
+    fn finish_render_pass_layouts(
+        &mut self,
+        capture: &Capture,
+        render_pass: ObjectId,
+        framebuffer: ObjectId,
+    ) {
+        let Some(framebuffer_object) = capture.framebuffer(framebuffer) else {
             return;
         };
-        let Some(render_pass) = self.capture.render_pass(pass.render_pass) else {
+        let Some(render_pass_object) = capture.render_pass(render_pass) else {
             return;
         };
-        for (index, view) in framebuffer.attachments.iter().enumerate() {
-            let Some(attachment) = render_pass.attachments.get(index) else {
+        for (index, view) in framebuffer_object.attachments.iter().enumerate() {
+            let Some(attachment) = render_pass_object.attachments.get(index) else {
                 continue;
             };
             let Some((image, range)) = self.scene.view_range(*view) else {
@@ -1319,14 +1379,23 @@ impl Replayer<'_> {
                 continue;
             };
             let handle = self.scene.buffer(id)?;
+            let concurrent = self.scene.sharing_is_concurrent(id);
             buffers.push(
                 vk::BufferMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.source_stage))
                     .src_access_mask(vk::AccessFlags2::from_raw(barrier.source_access))
                     .dst_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.destination_stage))
                     .dst_access_mask(vk::AccessFlags2::from_raw(barrier.destination_access))
-                    .src_queue_family_index(barrier.source_queue_family)
-                    .dst_queue_family_index(barrier.destination_queue_family)
+                    .src_queue_family_index(if concurrent {
+                        vk::QUEUE_FAMILY_IGNORED
+                    } else {
+                        barrier.source_queue_family
+                    })
+                    .dst_queue_family_index(if concurrent {
+                        vk::QUEUE_FAMILY_IGNORED
+                    } else {
+                        barrier.destination_queue_family
+                    })
                     .buffer(handle)
                     .offset(barrier.offset)
                     .size(if barrier.size == 0 {
@@ -1342,6 +1411,7 @@ impl Replayer<'_> {
             let Some(image) = barrier.image else {
                 continue;
             };
+            let concurrent = self.scene.sharing_is_concurrent(image);
             let runs = self
                 .scene
                 .layouts
@@ -1358,7 +1428,12 @@ impl Replayer<'_> {
                 .unwrap_or_default();
             let recorded_old = image_layout(barrier.old_layout);
             if runs.is_empty() {
-                images.push(self.image_barrier(barrier, &barrier.range, recorded_old)?);
+                images.push(self.image_barrier(
+                    barrier,
+                    &barrier.range,
+                    recorded_old,
+                    concurrent,
+                )?);
             } else {
                 for run in runs {
                     let old = if run.layout == 0 {
@@ -1366,7 +1441,7 @@ impl Replayer<'_> {
                     } else {
                         image_layout(run.layout)
                     };
-                    images.push(self.image_barrier(barrier, &run.range, old)?);
+                    images.push(self.image_barrier(barrier, &run.range, old, concurrent)?);
                 }
             }
             updates.push((
@@ -1392,6 +1467,7 @@ impl Replayer<'_> {
         barrier: &ImageBarrier,
         range: &SubresourceRange,
         old_layout: vk::ImageLayout,
+        concurrent: bool,
     ) -> Result<vk::ImageMemoryBarrier2<'static>, Error> {
         let image = barrier.image.ok_or(Error::MissingObject(0))?;
         let handle = self.scene.image(image)?;
@@ -1402,15 +1478,26 @@ impl Replayer<'_> {
             .dst_access_mask(vk::AccessFlags2::from_raw(barrier.destination_access))
             .old_layout(old_layout)
             .new_layout(image_layout(barrier.new_layout))
-            .src_queue_family_index(barrier.source_queue_family)
-            .dst_queue_family_index(barrier.destination_queue_family)
+            .src_queue_family_index(if concurrent {
+                vk::QUEUE_FAMILY_IGNORED
+            } else {
+                barrier.source_queue_family
+            })
+            .dst_queue_family_index(if concurrent {
+                vk::QUEUE_FAMILY_IGNORED
+            } else {
+                barrier.destination_queue_family
+            })
             .image(handle)
             .subresource_range(subresource_range(range)))
     }
 
-    fn pipeline_layout_of(&self, pipeline: ObjectId) -> Result<vk::PipelineLayout, Error> {
-        let entry = self
-            .capture
+    fn pipeline_layout_of(
+        &self,
+        capture: &Capture,
+        pipeline: ObjectId,
+    ) -> Result<vk::PipelineLayout, Error> {
+        let entry = capture
             .objects
             .get(pipeline)
             .ok_or(Error::MissingObject(pipeline.raw()))?;
@@ -1431,28 +1518,30 @@ impl Replayer<'_> {
             .ok_or(Error::MissingObject(layout.raw()))
     }
 
-    fn execute(&mut self) -> Result<(), Error> {
-        let submissions: Vec<&Submission> = self.capture.submissions().collect();
-        let plans = submit_plan(self.capture, &submissions);
+    fn execute(&mut self, capture: &Capture) -> Result<(), Error> {
+        let submissions: Vec<&Submission> = capture.submissions().collect();
+        let plans = submit_plan(capture, &submissions);
         let mut recorded = Vec::with_capacity(submissions.len());
         for (submission, plan) in submissions.iter().zip(plans) {
             let count = submission.command_buffers.len() as u32;
-            if count == 0 {
-                continue;
-            }
-            let family = self.family_of(submission.queue)?;
+            let family = self.family_of(capture, submission.queue)?;
             let pool = self.context.pool(family)?;
-            let allocate = vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(count);
-            let buffers = check("vkAllocateCommandBuffers", unsafe {
-                self.context.device.allocate_command_buffers(&allocate)
-            })?;
-            self.command_buffer_count += buffers.len();
+            let buffers = if count == 0 {
+                Vec::new()
+            } else {
+                let allocate = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(count);
+                let buffers = check("vkAllocateCommandBuffers", unsafe {
+                    self.context.device.allocate_command_buffers(&allocate)
+                })?;
+                self.command_buffer_count += buffers.len();
+                buffers
+            };
             self.descriptor_sequence = submission.descriptor_sequence;
             for (buffer, recording) in buffers.iter().zip(submission.command_buffers.iter()) {
-                self.record_primary(*buffer, recording.recording)?;
+                self.record_primary(capture, *buffer, recording.recording, family)?;
             }
             recorded.push((
                 Recorded {
@@ -1471,18 +1560,26 @@ impl Replayer<'_> {
             self.context.device.device_wait_idle()
         })?;
         for (item, _) in recorded {
+            if !item.buffers.is_empty() {
+                unsafe {
+                    self.context
+                        .device
+                        .free_command_buffers(item.pool, &item.buffers);
+                }
+            }
+        }
+        for (family, buffer) in std::mem::take(&mut self.secondaries) {
+            let pool = self.context.pool(family)?;
             unsafe {
-                self.context
-                    .device
-                    .free_command_buffers(item.pool, &item.buffers);
+                self.context.device.free_command_buffers(pool, &[buffer]);
             }
         }
         trace("submissions complete");
         Ok(())
     }
 
-    fn family_of(&self, queue: u32) -> Result<u32, Error> {
-        self.capture
+    fn family_of(&self, capture: &Capture, queue: u32) -> Result<u32, Error> {
+        capture
             .queues
             .get(&queue)
             .map(|info| info.family)
@@ -1535,13 +1632,9 @@ impl Replayer<'_> {
             .stage_mask(vk::PipelineStageFlags2::from_raw(signal.stage_mask)))
     }
 
-    fn readback(&mut self, compare: bool) -> Result<Readback, Error> {
-        let image = self
-            .capture
-            .presented_image()
-            .ok_or(Error::NoPresentedImage)?;
-        let snapshot = self
-            .capture
+    fn readback(&mut self, capture: &Capture, compare: bool) -> Result<Readback, Error> {
+        let image = capture.presented_image().ok_or(Error::NoPresentedImage)?;
+        let snapshot = capture
             .content_at(image, lampas_model::vulkan::ContentStage::End)
             .ok_or(Error::MissingContent(image))?;
         let Content::Image {
@@ -1585,7 +1678,7 @@ impl Replayer<'_> {
                 }
             }
         }
-        let (queue, family) = self.context.upload_queue(self.capture)?;
+        let (queue, family) = self.context.upload_queue(capture)?;
         unsafe {
             self.context.one_shot(queue, family, |command_buffer| {
                 for (range, current) in &transitions {
@@ -1796,6 +1889,137 @@ fn create_readback_buffer(context: &Context, size: u64) -> Result<ReadbackBuffer
         context.device.bind_buffer_memory(buffer, memory, 0)
     })?;
     Ok(ReadbackBuffer { buffer, memory })
+}
+
+fn rect(area: &lampas_model::vulkan::Rect) -> vk::Rect2D {
+    vk::Rect2D {
+        offset: vk::Offset2D {
+            x: area.offset[0],
+            y: area.offset[1],
+        },
+        extent: vk::Extent2D {
+            width: area.extent[0],
+            height: area.extent[1],
+        },
+    }
+}
+
+fn viewport(viewport: &lampas_model::vulkan::Viewport) -> vk::Viewport {
+    vk::Viewport {
+        x: viewport.x,
+        y: viewport.y,
+        width: viewport.width,
+        height: viewport.height,
+        min_depth: viewport.min_depth,
+        max_depth: viewport.max_depth,
+    }
+}
+
+fn scissor(rect: &lampas_model::vulkan::Rect) -> vk::Rect2D {
+    self::rect(rect)
+}
+
+fn buffer_image_copy(region: &lampas_model::vulkan::BufferImageCopy) -> vk::BufferImageCopy {
+    vk::BufferImageCopy::default()
+        .buffer_offset(region.buffer_offset)
+        .buffer_row_length(region.buffer_row_length)
+        .buffer_image_height(region.buffer_image_height)
+        .image_subresource(subresource_layers(&region.image_subresource))
+        .image_offset(vk::Offset3D {
+            x: region.image_offset[0],
+            y: region.image_offset[1],
+            z: region.image_offset[2],
+        })
+        .image_extent(vk::Extent3D {
+            width: region.image_extent[0],
+            height: region.image_extent[1],
+            depth: region.image_extent[2],
+        })
+}
+
+fn subresource_layers(
+    layers: &lampas_model::vulkan::SubresourceLayers,
+) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::from_raw(layers.aspect))
+        .mip_level(layers.mip_level)
+        .base_array_layer(layers.base_array_layer)
+        .layer_count(layers.layer_count)
+}
+
+fn image_copy(region: &lampas_model::vulkan::ImageCopy) -> vk::ImageCopy {
+    vk::ImageCopy {
+        src_subresource: subresource_layers(&region.source_subresource),
+        src_offset: vk::Offset3D {
+            x: region.source_offset[0],
+            y: region.source_offset[1],
+            z: region.source_offset[2],
+        },
+        dst_subresource: subresource_layers(&region.destination_subresource),
+        dst_offset: vk::Offset3D {
+            x: region.destination_offset[0],
+            y: region.destination_offset[1],
+            z: region.destination_offset[2],
+        },
+        extent: vk::Extent3D {
+            width: region.extent[0],
+            height: region.extent[1],
+            depth: region.extent[2],
+        },
+    }
+}
+
+fn image_blit(region: &lampas_model::vulkan::ImageBlit) -> vk::ImageBlit {
+    vk::ImageBlit {
+        src_subresource: subresource_layers(&region.source_subresource),
+        src_offsets: [
+            vk::Offset3D {
+                x: region.source_offsets[0][0],
+                y: region.source_offsets[0][1],
+                z: region.source_offsets[0][2],
+            },
+            vk::Offset3D {
+                x: region.source_offsets[1][0],
+                y: region.source_offsets[1][1],
+                z: region.source_offsets[1][2],
+            },
+        ],
+        dst_subresource: subresource_layers(&region.destination_subresource),
+        dst_offsets: [
+            vk::Offset3D {
+                x: region.destination_offsets[0][0],
+                y: region.destination_offsets[0][1],
+                z: region.destination_offsets[0][2],
+            },
+            vk::Offset3D {
+                x: region.destination_offsets[1][0],
+                y: region.destination_offsets[1][1],
+                z: region.destination_offsets[1][2],
+            },
+        ],
+    }
+}
+
+fn image_resolve(region: &lampas_model::vulkan::ImageResolve) -> vk::ImageResolve {
+    vk::ImageResolve {
+        src_subresource: subresource_layers(&region.source_subresource),
+        src_offset: vk::Offset3D {
+            x: region.source_offset[0],
+            y: region.source_offset[1],
+            z: region.source_offset[2],
+        },
+        dst_subresource: subresource_layers(&region.destination_subresource),
+        dst_offset: vk::Offset3D {
+            x: region.destination_offset[0],
+            y: region.destination_offset[1],
+            z: region.destination_offset[2],
+        },
+        extent: vk::Extent3D {
+            width: region.extent[0],
+            height: region.extent[1],
+            depth: region.extent[2],
+        },
+    }
 }
 
 fn subresource_range(range: &lampas_model::vulkan::SubresourceRange) -> vk::ImageSubresourceRange {

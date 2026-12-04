@@ -95,6 +95,16 @@ impl SubresourceLayouts {
         }
     }
 
+    pub fn filled(mip_levels: u32, array_layers: u32, layout: u32) -> Self {
+        let mip_levels = mip_levels.max(1);
+        let array_layers = array_layers.max(1);
+        Self {
+            mip_levels,
+            array_layers,
+            slots: vec![layout; 3 * mip_levels as usize * array_layers as usize],
+        }
+    }
+
     fn layout(&self, aspect: u32, mip_level: u32, array_layer: u32) -> u32 {
         let Some(aspect) = aspect_index(aspect) else {
             return UNDEFINED_LAYOUT;

@@ -119,9 +119,11 @@ pub unsafe extern "system" fn create_image(
         mip_levels: patches.mip_levels,
         array_layers: patches.array_layers,
         samples: patches.samples.as_raw(),
-        layouts: lampas_model::vulkan::SubresourceLayouts::new(
+        linear: patches.tiling == vk::ImageTiling::LINEAR,
+        layouts: lampas_model::vulkan::SubresourceLayouts::filled(
             patches.mip_levels,
             patches.array_layers,
+            patches.initial_layout.as_raw() as u32,
         ),
         swapchain: false,
     };
@@ -400,6 +402,52 @@ pub unsafe extern "system" fn destroy_render_pass(
     layer.destroy_object(ObjectKind::RenderPass, handle);
 }
 
+struct PatchedFramebuffer {
+    attachments: Box<vk::FramebufferAttachmentsCreateInfo<'static>>,
+    images: Vec<vk::FramebufferAttachmentImageInfo<'static>>,
+    info: vk::FramebufferCreateInfo<'static>,
+}
+
+fn patch_imageless_framebuffer(info: &vk::FramebufferCreateInfo<'_>) -> Option<PatchedFramebuffer> {
+    if !info.flags.contains(vk::FramebufferCreateFlags::IMAGELESS) {
+        return None;
+    }
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::FramebufferAttachmentsCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO.as_raw(),
+        )
+    }?;
+    let attachments = unsafe { &*pointer };
+    if attachments.p_attachment_image_infos.is_null()
+        || info.p_next != pointer.cast::<std::ffi::c_void>()
+    {
+        return None;
+    }
+    let mut images: Vec<vk::FramebufferAttachmentImageInfo<'static>> = unsafe {
+        std::slice::from_raw_parts(
+            attachments.p_attachment_image_infos,
+            attachments.attachment_image_info_count as usize,
+        )
+    }
+    .to_vec();
+    for image in &mut images {
+        image.usage |= IMAGE_TRANSFER_USAGE;
+    }
+    let mut patched = Box::new(vk::FramebufferAttachmentsCreateInfo::default());
+    patched.s_type = vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO;
+    patched.p_next = attachments.p_next;
+    patched.attachment_image_info_count = images.len() as u32;
+    patched.p_attachment_image_infos = images.as_ptr();
+    let mut copy: vk::FramebufferCreateInfo<'static> = unsafe { std::mem::transmute(*info) };
+    copy.p_next = std::ptr::from_ref(patched.as_ref()).cast::<std::ffi::c_void>();
+    Some(PatchedFramebuffer {
+        attachments: patched,
+        images,
+        info: copy,
+    })
+}
+
 pub unsafe extern "system" fn create_framebuffer(
     device: vk::Device,
     create_info: *const vk::FramebufferCreateInfo<'_>,
@@ -409,10 +457,24 @@ pub unsafe extern "system" fn create_framebuffer(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { (next.create_framebuffer)(device, create_info, allocator, framebuffer) };
+    let capturing = state::layer().capturing();
+    let patched = if capturing && !create_info.is_null() {
+        patch_imageless_framebuffer(unsafe { &*create_info })
+    } else {
+        None
+    };
+    let info_pointer = match &patched {
+        Some(patched) => {
+            let _ = (&patched.attachments, &patched.images);
+            std::ptr::from_ref(&patched.info)
+        }
+        None => create_info,
+    };
+    let result = unsafe { (next.create_framebuffer)(device, info_pointer, allocator, framebuffer) };
     if result != vk::Result::SUCCESS || framebuffer.is_null() || create_info.is_null() {
         return result;
     }
+    drop(patched);
     let mut layer = state::layer();
     if !layer.capturing() {
         return result;
@@ -564,7 +626,7 @@ pub unsafe extern "system" fn create_graphics_pipelines(
             pipelines,
         )
     };
-    if result != vk::Result::SUCCESS || pipelines.is_null() || create_infos.is_null() {
+    if pipelines.is_null() || create_infos.is_null() {
         return result;
     }
     let mut layer = state::layer();
@@ -574,6 +636,9 @@ pub unsafe extern "system" fn create_graphics_pipelines(
     let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
     let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };
     for (info, pipeline) in infos.iter().zip(created.iter()) {
+        if pipeline.is_null() {
+            continue;
+        }
         let object =
             Object::GraphicsPipeline(Box::new(translate::graphics_pipeline(&mut layer, info)));
         layer.register_object(
@@ -607,7 +672,7 @@ pub unsafe extern "system" fn create_compute_pipelines(
             pipelines,
         )
     };
-    if result != vk::Result::SUCCESS || pipelines.is_null() || create_infos.is_null() {
+    if pipelines.is_null() || create_infos.is_null() {
         return result;
     }
     let mut layer = state::layer();
@@ -617,6 +682,9 @@ pub unsafe extern "system" fn create_compute_pipelines(
     let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
     let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };
     for (info, pipeline) in infos.iter().zip(created.iter()) {
+        if pipeline.is_null() {
+            continue;
+        }
         let object = Object::ComputePipeline(translate::compute_pipeline(&mut layer, info));
         layer.register_object(
             ObjectKind::ComputePipeline,
@@ -668,6 +736,7 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
     };
     let created =
         unsafe { std::slice::from_raw_parts(descriptor_sets, info.descriptor_set_count as usize) };
+    let pool = handle_of(info.descriptor_pool);
     for (layout, set) in layouts.iter().zip(created.iter()) {
         let layout = layer.object_id(ObjectKind::DescriptorSetLayout, handle_of(*layout));
         let id = layer.register_object(
@@ -676,9 +745,280 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
             Object::DescriptorSet(DescriptorSet { layout }),
             ResourceEntry::Other,
         );
-        layer.register_descriptor_set(id);
+        layer.register_descriptor_set(id, pool);
     }
     result
+}
+
+pub unsafe extern "system" fn free_descriptor_sets(
+    device: vk::Device,
+    pool: vk::DescriptorPool,
+    count: u32,
+    descriptor_sets: *const vk::DescriptorSet,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.free_descriptor_sets)(device, pool, count, descriptor_sets) };
+    if result != vk::Result::SUCCESS || descriptor_sets.is_null() || count == 0 {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let sets = unsafe { std::slice::from_raw_parts(descriptor_sets, count as usize) };
+    let ids: Vec<lampas_core::ObjectId> = sets
+        .iter()
+        .map(|set| layer.object_id(ObjectKind::DescriptorSet, handle_of(*set)))
+        .collect();
+    layer.forget_descriptor_sets(&ids);
+    result
+}
+
+pub unsafe extern "system" fn reset_descriptor_pool(
+    device: vk::Device,
+    pool: vk::DescriptorPool,
+    flags: vk::DescriptorPoolResetFlags,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.reset_descriptor_pool)(device, pool, flags) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.forget_descriptor_pool(handle_of(pool));
+    }
+    result
+}
+
+pub unsafe extern "system" fn destroy_descriptor_pool(
+    device: vk::Device,
+    pool: vk::DescriptorPool,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.destroy_descriptor_pool)(device, pool, allocator) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.forget_descriptor_pool(handle_of(pool));
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawImageInfo {
+    sampler: u64,
+    image_view: u64,
+    image_layout: u32,
+    _padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawBufferInfo {
+    buffer: u64,
+    offset: u64,
+    range: u64,
+}
+
+pub(crate) fn template_bindings(
+    layer: &mut Layer,
+    template: &state::UpdateTemplateData,
+    data: *const std::ffi::c_void,
+) -> Vec<DescriptorBindingContent> {
+    if data.is_null() {
+        layer.warning("a descriptor update template was applied with null data".to_owned());
+        return Vec::new();
+    }
+    let base = data.cast::<u8>();
+    let mut bindings = Vec::new();
+    for entry in &template.entries {
+        let element_size = match entry.descriptor_type {
+            4 | 5 => 8,
+            _ => 24,
+        };
+        let stride = if entry.stride == 0 {
+            element_size
+        } else {
+            entry.stride
+        };
+        for index in 0..entry.count {
+            let pointer = unsafe { base.add((entry.offset + stride * u64::from(index)) as usize) };
+            let array_index = entry.array_element + index;
+            match entry.descriptor_type {
+                0..=3 | 10 => {
+                    let info = unsafe { std::ptr::read_unaligned(pointer.cast::<RawImageInfo>()) };
+                    let view = if info.image_view == 0 {
+                        lampas_core::ObjectId::NONE
+                    } else {
+                        layer.object_id(ObjectKind::ImageView, info.image_view as usize)
+                    };
+                    let sampler = if info.sampler == 0 {
+                        None
+                    } else {
+                        Some(layer.object_id(ObjectKind::Sampler, info.sampler as usize))
+                    };
+                    bindings.push(DescriptorBindingContent {
+                        binding: entry.binding,
+                        array_index,
+                        content: DescriptorContent::Image {
+                            view,
+                            sampler,
+                            layout: info.image_layout,
+                        },
+                    });
+                }
+                6..=9 => {
+                    let info = unsafe { std::ptr::read_unaligned(pointer.cast::<RawBufferInfo>()) };
+                    let buffer = layer.object_id(ObjectKind::Buffer, info.buffer as usize);
+                    bindings.push(DescriptorBindingContent {
+                        binding: entry.binding,
+                        array_index,
+                        content: DescriptorContent::Buffer {
+                            buffer,
+                            offset: info.offset,
+                            size: info.range,
+                        },
+                    });
+                }
+                4 | 5 => {
+                    let view = unsafe { std::ptr::read_unaligned(pointer.cast::<u64>()) };
+                    bindings.push(DescriptorBindingContent {
+                        binding: entry.binding,
+                        array_index,
+                        content: DescriptorContent::TexelBuffer {
+                            view: layer.object_id(ObjectKind::BufferView, view as usize),
+                        },
+                    });
+                }
+                descriptor_type => layer.warning(format!(
+                    "descriptor update template descriptor type {descriptor_type} is not captured"
+                )),
+            }
+        }
+    }
+    bindings
+}
+
+pub unsafe extern "system" fn create_descriptor_update_template(
+    device: vk::Device,
+    create_info: *const vk::DescriptorUpdateTemplateCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    template: *mut vk::DescriptorUpdateTemplate,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = next.create_descriptor_update_template else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, template) };
+    if result != vk::Result::SUCCESS || create_info.is_null() || template.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    let entries = if info.p_descriptor_update_entries.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_descriptor_update_entries,
+                info.descriptor_update_entry_count as usize,
+            )
+        }
+        .iter()
+        .map(|entry| state::UpdateTemplateEntry {
+            binding: entry.dst_binding,
+            array_element: entry.dst_array_element,
+            descriptor_type: entry.descriptor_type.as_raw() as u32,
+            offset: entry.offset as u64,
+            stride: entry.stride as u64,
+            count: entry.descriptor_count,
+        })
+        .collect()
+    };
+    let set_layout = if info.descriptor_set_layout.as_raw() == 0 {
+        lampas_core::ObjectId::NONE
+    } else {
+        layer.object_id(
+            ObjectKind::DescriptorSetLayout,
+            handle_of(info.descriptor_set_layout),
+        )
+    };
+    let pipeline_layout = if info.pipeline_layout.as_raw() == 0 {
+        lampas_core::ObjectId::NONE
+    } else {
+        layer.object_id(ObjectKind::PipelineLayout, handle_of(info.pipeline_layout))
+    };
+    layer.update_templates.insert(
+        handle_of(unsafe { *template }),
+        state::UpdateTemplateData {
+            set_layout,
+            pipeline_layout,
+            set: info.set,
+            entries,
+        },
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_descriptor_update_template(
+    device: vk::Device,
+    template: vk::DescriptorUpdateTemplate,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = next.destroy_descriptor_update_template else {
+        return;
+    };
+    unsafe { destroy(device, template, allocator) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.update_templates.remove(&handle_of(template));
+    }
+}
+
+pub unsafe extern "system" fn update_descriptor_set_with_template(
+    device: vk::Device,
+    set: vk::DescriptorSet,
+    template: vk::DescriptorUpdateTemplate,
+    data: *const std::ffi::c_void,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(update) = next.update_descriptor_set_with_template else {
+        return;
+    };
+    unsafe { update(device, set, template, data) };
+    let mut layer = state::layer();
+    if !layer.capturing() || set.is_null() {
+        return;
+    }
+    let Some(template_data) = layer.update_templates.get(&handle_of(template)).cloned() else {
+        layer.warning(format!(
+            "descriptor update template 0x{:x} was never captured",
+            template.as_raw()
+        ));
+        return;
+    };
+    let set = layer.object_id(ObjectKind::DescriptorSet, handle_of(set));
+    let bindings = template_bindings(&mut layer, &template_data, data);
+    if !bindings.is_empty() {
+        layer.apply_descriptor_write(set, &bindings);
+    }
 }
 
 pub unsafe extern "system" fn update_descriptor_sets(
@@ -1127,6 +1467,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             mip_levels: 1,
             array_layers: 1,
             samples: 1,
+            linear: false,
             layouts: lampas_model::vulkan::SubresourceLayouts::new(1, 1),
             swapchain: true,
         };

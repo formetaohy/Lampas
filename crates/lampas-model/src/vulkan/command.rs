@@ -139,6 +139,7 @@ pub struct Attachment {
     pub view: ObjectId,
     pub resolve_view: Option<ObjectId>,
     pub resolve_mode: u32,
+    pub resolve_layout: u32,
     pub layout: u32,
     pub load_op: u32,
     pub store_op: u32,
@@ -153,12 +154,15 @@ pub enum Command {
         render_area: Rect,
         subpass_contents: u32,
         clear_values: Vec<[u8; 16]>,
+        attachments: Vec<ObjectId>,
     },
     NextSubpass {
         subpass_contents: u32,
     },
     EndRenderPass,
     BeginRendering {
+        flags: u32,
+        layer_count: u32,
         area: Rect,
         view_mask: u32,
         colors: Vec<Attachment>,
@@ -188,6 +192,7 @@ pub enum Command {
         buffer: ObjectId,
         offset: u64,
         index_type: u32,
+        size: Option<u64>,
     },
     PushConstants {
         stages: u32,
@@ -460,6 +465,7 @@ fn put_attachment(writer: &mut Writer, attachment: &Attachment) {
     put_object(writer, attachment.view);
     put_optional_object(writer, attachment.resolve_view);
     writer.u32(attachment.resolve_mode);
+    writer.u32(attachment.resolve_layout);
     writer.u32(attachment.layout);
     writer.u32(attachment.load_op);
     writer.u32(attachment.store_op);
@@ -471,6 +477,7 @@ fn get_attachment(reader: &mut Reader<'_>) -> Result<Attachment> {
         view: get_object(reader)?,
         resolve_view: get_optional_object(reader)?,
         resolve_mode: reader.u32()?,
+        resolve_layout: reader.u32()?,
         layout: reader.u32()?,
         load_op: reader.u32()?,
         store_op: reader.u32()?,
@@ -691,6 +698,7 @@ impl Command {
                 render_area,
                 subpass_contents,
                 clear_values,
+                attachments,
             } => {
                 writer.u8(0);
                 put_object(writer, *framebuffer);
@@ -701,9 +709,15 @@ impl Command {
                     put_clear(writer, value);
                     Ok(())
                 })?;
+                put_vec(writer, attachments, |writer, view| {
+                    put_object(writer, *view);
+                    Ok(())
+                })?;
             }
             Self::EndRenderPass => writer.u8(1),
             Self::BeginRendering {
+                flags,
+                layer_count,
                 area,
                 view_mask,
                 colors,
@@ -711,6 +725,8 @@ impl Command {
                 stencil,
             } => {
                 writer.u8(2);
+                writer.u32(*flags);
+                writer.u32(*layer_count);
                 put_rect(writer, area);
                 writer.u32(*view_mask);
                 put_vec(writer, colors, |writer, attachment| {
@@ -767,11 +783,13 @@ impl Command {
                 buffer,
                 offset,
                 index_type,
+                size,
             } => {
                 writer.u8(7);
                 put_object(writer, *buffer);
                 writer.u64(*offset);
                 writer.u32(*index_type);
+                put_option_u64(writer, *size);
             }
             Self::PushConstants {
                 stages,
@@ -1153,9 +1171,12 @@ impl Command {
                 render_area: get_rect(reader)?,
                 subpass_contents: reader.u32()?,
                 clear_values: get_vec(reader, get_clear)?,
+                attachments: get_vec(reader, get_object)?,
             },
             1 => Self::EndRenderPass,
             2 => Self::BeginRendering {
+                flags: reader.u32()?,
+                layer_count: reader.u32()?,
                 area: get_rect(reader)?,
                 view_mask: reader.u32()?,
                 colors: get_vec(reader, get_attachment)?,
@@ -1185,6 +1206,7 @@ impl Command {
                 buffer: get_object(reader)?,
                 offset: reader.u64()?,
                 index_type: reader.u32()?,
+                size: get_option_u64(reader)?,
             },
             8 => Self::PushConstants {
                 stages: reader.u32()?,

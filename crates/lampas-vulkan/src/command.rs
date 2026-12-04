@@ -142,6 +142,7 @@ fn attachment(layer: &mut Layer, color: &vk::RenderingAttachmentInfo<'_>) -> Att
         view: layer.object_id(ObjectKind::ImageView, handle_of(color.image_view)),
         resolve_view,
         resolve_mode: color.resolve_mode.as_raw(),
+        resolve_layout: color.resolve_image_layout.as_raw() as u32,
         layout: color.image_layout.as_raw() as u32,
         load_op: color.load_op.as_raw() as u32,
         store_op: color.store_op.as_raw() as u32,
@@ -282,6 +283,26 @@ fn record_begin_render_pass(
             .map(|index| raw_clear(unsafe { &*begin_info.p_clear_values.add(index) }))
             .collect()
     };
+    let attachments = unsafe {
+        crate::ffi::chain_find::<vk::RenderPassAttachmentBeginInfo<'_>>(
+            begin_info.p_next,
+            vk::StructureType::RENDER_PASS_ATTACHMENT_BEGIN_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let info = unsafe { &*pointer };
+        if info.p_attachments.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(info.p_attachments, info.attachment_count as usize)
+            }
+            .iter()
+            .map(|view| layer.object_id(ObjectKind::ImageView, handle_of(*view)))
+            .collect()
+        }
+    })
+    .unwrap_or_default();
     layer.record_command(
         command_buffer,
         Command::BeginRenderPass {
@@ -290,6 +311,7 @@ fn record_begin_render_pass(
             render_area,
             subpass_contents: contents.as_raw() as u32,
             clear_values,
+            attachments,
         },
     );
 }
@@ -440,6 +462,7 @@ pub unsafe extern "system" fn begin_rendering(
         return;
     };
     let Some(next_begin) = next.cmd_begin_rendering else {
+        state::missing_function("vkCmdBeginRendering");
         return;
     };
     drop(layer);
@@ -487,6 +510,8 @@ pub unsafe extern "system" fn begin_rendering(
     layer.record_command(
         command_buffer,
         Command::BeginRendering {
+            flags: info.flags.as_raw(),
+            layer_count: info.layer_count,
             area,
             view_mask: info.view_mask,
             colors,
@@ -502,6 +527,7 @@ pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
         return;
     };
     let Some(next_end) = next.cmd_end_rendering else {
+        state::missing_function("vkCmdEndRendering");
         return;
     };
     drop(layer);
@@ -634,6 +660,45 @@ pub unsafe extern "system" fn push_descriptor_set(
     );
 }
 
+pub unsafe extern "system" fn push_descriptor_set_with_template(
+    command_buffer: vk::CommandBuffer,
+    template: vk::DescriptorUpdateTemplate,
+    layout: vk::PipelineLayout,
+    set: u32,
+    data: *const std::ffi::c_void,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(push) = next.cmd_push_descriptor_set_with_template else {
+        state::missing_function("vkCmdPushDescriptorSetWithTemplateKHR");
+        return;
+    };
+    unsafe { push(command_buffer, template, layout, set, data) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let Some(template_data) = layer.update_templates.get(&handle_of(template)).cloned() else {
+        layer.warning(format!(
+            "push descriptor template 0x{:x} was never captured",
+            template.as_raw()
+        ));
+        return;
+    };
+    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
+    let bindings = crate::object::template_bindings(&mut layer, &template_data, data);
+    layer.record_command(
+        command_buffer,
+        Command::PushDescriptorSet {
+            bind_point: vk::PipelineBindPoint::GRAPHICS.as_raw() as u32,
+            layout,
+            set,
+            bindings,
+        },
+    );
+}
+
 pub unsafe extern "system" fn bind_vertex_buffers(
     command_buffer: vk::CommandBuffer,
     first_binding: u32,
@@ -740,16 +805,13 @@ pub unsafe extern "system" fn bind_vertex_buffers2(
     }
 }
 
-pub unsafe extern "system" fn bind_index_buffer(
+fn record_bind_index_buffer(
     command_buffer: vk::CommandBuffer,
     buffer: vk::Buffer,
-    offset: vk::DeviceSize,
+    offset: u64,
+    size: Option<u64>,
     index_type: vk::IndexType,
 ) {
-    let Some(next) = state::command_buffer_next(command_buffer) else {
-        return;
-    };
-    unsafe { (next.cmd_bind_index_buffer)(command_buffer, buffer, offset, index_type) };
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
@@ -761,8 +823,40 @@ pub unsafe extern "system" fn bind_index_buffer(
             buffer,
             offset,
             index_type: index_type.as_raw() as u32,
+            size,
         },
     );
+}
+
+pub unsafe extern "system" fn bind_index_buffer(
+    command_buffer: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    index_type: vk::IndexType,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    unsafe { (next.cmd_bind_index_buffer)(command_buffer, buffer, offset, index_type) };
+    record_bind_index_buffer(command_buffer, buffer, offset, None, index_type);
+}
+
+pub unsafe extern "system" fn bind_index_buffer2(
+    command_buffer: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    size: vk::DeviceSize,
+    index_type: vk::IndexType,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(bind) = next.cmd_bind_index_buffer2 else {
+        state::missing_function("vkCmdBindIndexBuffer2");
+        return;
+    };
+    unsafe { bind(command_buffer, buffer, offset, size, index_type) };
+    record_bind_index_buffer(command_buffer, buffer, offset, Some(size), index_type);
 }
 
 pub unsafe extern "system" fn push_constants(
@@ -2778,6 +2872,7 @@ pub unsafe extern "system" fn trace_rays(
         return;
     };
     let Some(trace) = next.cmd_trace_rays else {
+        state::missing_function("vkCmdTraceRaysKHR");
         return;
     };
     unsafe {
@@ -2803,6 +2898,58 @@ pub unsafe extern "system" fn trace_rays(
             height,
             depth,
         },
+    );
+}
+
+pub unsafe extern "system" fn trace_rays_nv(
+    command_buffer: vk::CommandBuffer,
+    raygen: vk::Buffer,
+    raygen_offset: vk::DeviceSize,
+    miss: vk::Buffer,
+    miss_offset: vk::DeviceSize,
+    miss_stride: vk::DeviceSize,
+    hit: vk::Buffer,
+    hit_offset: vk::DeviceSize,
+    hit_stride: vk::DeviceSize,
+    callable: vk::Buffer,
+    callable_offset: vk::DeviceSize,
+    callable_stride: vk::DeviceSize,
+    width: u32,
+    height: u32,
+    depth: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(trace) = next.cmd_trace_rays_nv else {
+        state::missing_function("vkCmdTraceRaysNV");
+        return;
+    };
+    unsafe {
+        trace(
+            command_buffer,
+            raygen,
+            raygen_offset,
+            miss,
+            miss_offset,
+            miss_stride,
+            hit,
+            hit_offset,
+            hit_stride,
+            callable,
+            callable_offset,
+            callable_stride,
+            width,
+            height,
+            depth,
+        )
+    };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.warning(
+        "vkCmdTraceRaysNV was forwarded but NVIDIA ray tracing dispatch is not captured".to_owned(),
     );
 }
 

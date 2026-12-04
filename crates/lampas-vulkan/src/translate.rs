@@ -52,7 +52,11 @@ pub fn device_extensions(info: &vk::DeviceCreateInfo<'_>) -> Vec<String> {
     )
 }
 
-pub fn device_features(info: &vk::DeviceCreateInfo<'_>) -> crate::state::DeviceFeatures {
+pub fn device_features(
+    info: &vk::DeviceCreateInfo<'_>,
+    api_version: u32,
+    extensions: &[String],
+) -> crate::state::DeviceFeatures {
     let mut features = crate::state::DeviceFeatures::default();
     if let Some(features12) = unsafe {
         crate::ffi::chain_find::<vk::PhysicalDeviceVulkan12Features>(
@@ -82,7 +86,11 @@ pub fn device_features(info: &vk::DeviceCreateInfo<'_>) -> crate::state::DeviceF
         let rendering = unsafe { &*rendering };
         features.dynamic_rendering |= rendering.dynamic_rendering == vk::TRUE;
     }
-    features.depth_stencil_resolve = features.dynamic_rendering;
+    features.depth_stencil_resolve = features.dynamic_rendering
+        && (api_version >= vk::API_VERSION_1_2
+            || extensions
+                .iter()
+                .any(|extension| extension == "VK_KHR_depth_stencil_resolve"));
     features
 }
 pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
@@ -246,12 +254,32 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
             .map(render_pass_attachment)
             .collect()
     };
+    let multiview = unsafe {
+        crate::ffi::chain_find::<vk::RenderPassMultiviewCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::RENDER_PASS_MULTIVIEW_CREATE_INFO.as_raw(),
+        )
+        .map(|pointer| &*pointer)
+    };
+    let view_masks = multiview
+        .map(|multiview| u32_list(multiview.p_view_masks, multiview.subpass_count))
+        .unwrap_or_default();
+    let correlation_masks = multiview
+        .map(|multiview| {
+            u32_list(
+                multiview.p_correlation_masks,
+                multiview.correlation_mask_count,
+            )
+        })
+        .unwrap_or_default();
     let subpasses = if info.p_subpasses.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(info.p_subpasses, info.subpass_count as usize) }
             .iter()
-            .map(|subpass| RenderPassSubpass {
+            .enumerate()
+            .map(|(index, subpass)| RenderPassSubpass {
+                view_mask: view_masks.get(index).copied().unwrap_or(0),
                 input: attachment_references(
                     subpass.p_input_attachments,
                     subpass.input_attachment_count,
@@ -277,7 +305,8 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
     } else {
         unsafe { std::slice::from_raw_parts(info.p_dependencies, info.dependency_count as usize) }
             .iter()
-            .map(|dependency| SubpassDependency {
+            .enumerate()
+            .map(|(index, dependency)| SubpassDependency {
                 source_subpass: dependency.src_subpass,
                 destination_subpass: dependency.dst_subpass,
                 source_stage: u64::from(dependency.src_stage_mask.as_raw()),
@@ -285,14 +314,23 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
                 source_access: u64::from(dependency.src_access_mask.as_raw()),
                 destination_access: u64::from(dependency.dst_access_mask.as_raw()),
                 dependency_flags: dependency.dependency_flags.as_raw(),
-                view_offset: 0,
+                view_offset: multiview
+                    .map(|multiview| {
+                        i32_list(multiview.p_view_offsets, multiview.dependency_count)
+                            .get(index)
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0),
             })
             .collect()
     };
     RenderPass {
+        flags: info.flags.as_raw(),
         attachments,
         subpasses,
         dependencies,
+        correlation_masks,
     }
 }
 
@@ -303,10 +341,13 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
         unsafe { std::slice::from_raw_parts(info.p_attachments, info.attachment_count as usize) }
             .iter()
             .map(|attachment| RenderPassAttachment {
+                flags: attachment.flags.as_raw(),
                 format: attachment.format.as_raw() as u32,
                 samples: attachment.samples.as_raw(),
                 load_op: attachment.load_op.as_raw() as u32,
                 store_op: attachment.store_op.as_raw() as u32,
+                stencil_load_op: attachment.stencil_load_op.as_raw() as u32,
+                stencil_store_op: attachment.stencil_store_op.as_raw() as u32,
                 initial_layout: attachment.initial_layout.as_raw() as u32,
                 final_layout: attachment.final_layout.as_raw() as u32,
             })
@@ -318,6 +359,7 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
         unsafe { std::slice::from_raw_parts(info.p_subpasses, info.subpass_count as usize) }
             .iter()
             .map(|subpass| RenderPassSubpass {
+                view_mask: subpass.view_mask,
                 input: attachment_references2(
                     subpass.p_input_attachments,
                     subpass.input_attachment_count,
@@ -356,18 +398,23 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
             .collect()
     };
     RenderPass {
+        flags: info.flags.as_raw(),
         attachments,
         subpasses,
         dependencies,
+        correlation_masks: Vec::new(),
     }
 }
 
 fn render_pass_attachment(attachment: &vk::AttachmentDescription) -> RenderPassAttachment {
     RenderPassAttachment {
+        flags: attachment.flags.as_raw(),
         format: attachment.format.as_raw() as u32,
         samples: attachment.samples.as_raw(),
         load_op: attachment.load_op.as_raw() as u32,
         store_op: attachment.store_op.as_raw() as u32,
+        stencil_load_op: attachment.stencil_load_op.as_raw() as u32,
+        stencil_store_op: attachment.stencil_store_op.as_raw() as u32,
         initial_layout: attachment.initial_layout.as_raw() as u32,
         final_layout: attachment.final_layout.as_raw() as u32,
     }
@@ -438,6 +485,13 @@ fn u32_list(values: *const u32, count: u32) -> Vec<u32> {
     unsafe { std::slice::from_raw_parts(values, count as usize) }.to_vec()
 }
 
+fn i32_list(values: *const i32, count: u32) -> Vec<i32> {
+    if values.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(values, count as usize) }.to_vec()
+}
+
 pub fn framebuffer(layer: &mut Layer, info: &vk::FramebufferCreateInfo<'_>) -> Framebuffer {
     let attachments = if info.p_attachments.is_null() {
         Vec::new()
@@ -448,6 +502,7 @@ pub fn framebuffer(layer: &mut Layer, info: &vk::FramebufferCreateInfo<'_>) -> F
             .collect()
     };
     Framebuffer {
+        flags: info.flags.as_raw(),
         render_pass: layer.object_id(ObjectKind::RenderPass, info.render_pass.as_raw() as usize),
         attachments,
         extent: [info.width, info.height],
@@ -459,21 +514,46 @@ pub fn descriptor_set_layout(
     layer: &mut Layer,
     info: &vk::DescriptorSetLayoutCreateInfo<'_>,
 ) -> DescriptorSetLayout {
+    let binding_flags: Vec<u32> = unsafe {
+        crate::ffi::chain_find::<vk::DescriptorSetLayoutBindingFlagsCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let flags = unsafe { &*pointer };
+        if flags.p_binding_flags.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(flags.p_binding_flags, flags.binding_count as usize)
+            }
+            .iter()
+            .map(|flag| flag.as_raw())
+            .collect()
+        }
+    })
+    .unwrap_or_default();
     let bindings = if info.p_bindings.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(info.p_bindings, info.binding_count as usize) }
             .iter()
-            .map(|binding| DescriptorBinding {
+            .enumerate()
+            .map(|(index, binding)| DescriptorBinding {
                 binding: binding.binding,
                 descriptor_type: binding.descriptor_type.as_raw() as u32,
                 count: binding.descriptor_count,
                 stages: binding.stage_flags.as_raw(),
+                flags: binding_flags.get(index).copied().unwrap_or(0),
                 immutable_samplers: immutable_samplers(layer, binding),
             })
             .collect()
     };
-    DescriptorSetLayout { bindings }
+    DescriptorSetLayout {
+        flags: info.flags.as_raw(),
+        bindings,
+    }
 }
 
 fn immutable_samplers(
