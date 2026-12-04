@@ -7,6 +7,7 @@ pub const FLAG_FRAGMENT: u8 = 2;
 pub const MAX_FRAGMENT_BYTES: usize = 256 * 1024 * 1024;
 const COMPRESS_THRESHOLD: usize = 512;
 const COMPRESS_LEVEL: i32 = 3;
+const PARALLEL_THRESHOLD_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mark {
@@ -77,6 +78,48 @@ impl ChunkStream {
         Ok(())
     }
 
+    pub fn push_batch(&mut self, batch: Vec<Vec<(ChunkId, Vec<u8>)>>) -> Result<(), Error> {
+        let units = batch.into_iter().flatten().collect::<Vec<_>>();
+        let total: usize = units.iter().map(|(_, payload)| payload.len()).sum();
+        let workers = worker_count(units.len(), total);
+        if workers <= 1 {
+            for (id, payload) in units {
+                self.push(id, &payload)?;
+            }
+            return Ok(());
+        }
+        let units = std::sync::Arc::new(units);
+        let span = units.len().div_ceil(workers);
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let units = std::sync::Arc::clone(&units);
+            let start = worker * span;
+            let end = (start + span).min(units.len());
+            if start >= end {
+                continue;
+            }
+            handles.push(std::thread::spawn(move || -> Result<ChunkStream, Error> {
+                let mut local = ChunkStream::new();
+                for index in start..end {
+                    let (id, payload) = &units[index];
+                    local.push(*id, payload)?;
+                }
+                Ok(local)
+            }));
+        }
+        for handle in handles {
+            let part = handle.join().map_err(|_| {
+                Error::Io(std::io::Error::other("chunk compression worker panicked"))
+            })??;
+            self.buffer.extend_from_slice(&part.buffer);
+            self.chunks = self
+                .chunks
+                .checked_add(part.chunks)
+                .ok_or(Error::TooManyChunks(self.chunks))?;
+        }
+        Ok(())
+    }
+
     fn push_part(
         &mut self,
         id: ChunkId,
@@ -140,4 +183,15 @@ impl ChunkStream {
 struct Fragment {
     part: u16,
     last: bool,
+}
+
+fn worker_count(units: usize, total_bytes: usize) -> usize {
+    if total_bytes < PARALLEL_THRESHOLD_BYTES {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(units)
+        .max(1)
 }

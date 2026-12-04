@@ -262,6 +262,7 @@ fn record_properties(
     let driver_version = properties.driver_version;
     let device_type = properties.device_type.as_raw() as u32;
     let api_version = properties.api_version;
+    let limits = properties.limits;
     let mut layer = state::layer();
     layer.update_physical_device(physical_device, |data| {
         let changed = data.name != name
@@ -269,13 +270,15 @@ fn record_properties(
             || data.device_id != device_id
             || data.driver_version != driver_version
             || data.device_type != device_type
-            || data.api_version != api_version;
+            || data.api_version != api_version
+            || data.query_period != limits.timestamp_period;
         data.name = name;
         data.vendor_id = vendor_id;
         data.device_id = device_id;
         data.driver_version = driver_version;
         data.device_type = device_type;
         data.api_version = api_version;
+        data.query_period = limits.timestamp_period;
         changed
     });
 }
@@ -300,11 +303,18 @@ fn record_queue_families(
     physical_device: vk::PhysicalDevice,
     families: &[vk::QueueFamilyProperties],
 ) {
-    let families = crate::translate::queue_family_properties(families);
+    let translated = crate::translate::queue_family_properties(families);
+    let valid_bits = families
+        .iter()
+        .map(|family| family.timestamp_valid_bits)
+        .max()
+        .unwrap_or(0);
     let mut layer = state::layer();
     layer.update_physical_device(physical_device, |data| {
-        let changed = data.queue_families.len() != families.len();
-        data.queue_families = families;
+        let changed =
+            data.queue_families.len() != translated.len() || data.query_valid_bits != valid_bits;
+        data.queue_families = translated;
+        data.query_valid_bits = valid_bits;
         changed
     });
 }
@@ -345,6 +355,28 @@ unsafe extern "system" fn get_physical_device_properties2(
     }
     let info = unsafe { &*properties.cast::<vk::PhysicalDeviceProperties2<'static>>() };
     record_properties(physical_device, &info.properties);
+    record_resolve_modes(physical_device, info.p_next);
+}
+
+fn record_resolve_modes(physical_device: vk::PhysicalDevice, chain: *mut c_void) {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceDepthStencilResolveProperties>(
+            chain.cast(),
+            vk::StructureType::PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES.as_raw(),
+        )
+    }) else {
+        return;
+    };
+    let properties = unsafe { &*pointer };
+    let depth = properties.supported_depth_resolve_modes.as_raw();
+    let stencil = properties.supported_stencil_resolve_modes.as_raw();
+    let mut layer = state::layer();
+    layer.update_physical_device(physical_device, |data| {
+        let changed = data.depth_resolve_modes != depth || data.stencil_resolve_modes != stencil;
+        data.depth_resolve_modes = depth;
+        data.stencil_resolve_modes = stencil;
+        changed
+    });
 }
 
 unsafe extern "system" fn get_physical_device_memory_properties(
@@ -493,8 +525,12 @@ unsafe extern "system" fn create_device(
             properties.api_version
         }
     };
-    let features =
+    let mut features =
         crate::translate::device_features(unsafe { &*create_info }, api_version, &extensions);
+    if let Some(data) = layer.physical_device_data(physical_device) {
+        features.depth_resolve_modes = data.depth_resolve_modes;
+        features.stencil_resolve_modes = data.stencil_resolve_modes;
+    }
 
     drop(layer);
     unsafe { advance_device_link(next_pointer) };

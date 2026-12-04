@@ -58,6 +58,8 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateSwapchainKHR" => entry(crate::object::create_swapchain as *const ()),
         b"vkDestroySwapchainKHR" => entry(crate::object::destroy_swapchain as *const ()),
         b"vkGetSwapchainImagesKHR" => entry(crate::object::get_swapchain_images as *const ()),
+        b"vkAcquireNextImageKHR" => entry(crate::object::acquire_next_image as *const ()),
+        b"vkAcquireNextImage2KHR" => entry(crate::object::acquire_next_image2 as *const ()),
         b"vkGetDeviceQueue" => entry(crate::object::get_device_queue as *const ()),
         b"vkGetDeviceQueue2" => entry(crate::object::get_device_queue2 as *const ()),
         b"vkAllocateMemory" => entry(crate::object::allocate_memory as *const ()),
@@ -246,6 +248,52 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdTraceRaysNV" => entry(crate::command::trace_rays_nv as *const ()),
         b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),
         b"vkDestroyCommandPool" => entry(crate::object::destroy_command_pool as *const ()),
+        b"vkCreateQueryPool" => entry(crate::object::create_query_pool as *const ()),
+        b"vkDestroyQueryPool" => entry(crate::object::destroy_query_pool as *const ()),
+        b"vkGetQueryPoolResults" => entry(crate::object::get_query_pool_results as *const ()),
+        b"vkCmdResetQueryPool" => entry(crate::command::reset_query_pool as *const ()),
+        b"vkCmdBeginQuery" => entry(crate::command::begin_query as *const ()),
+        b"vkCmdEndQuery" => entry(crate::command::end_query as *const ()),
+        b"vkCmdWriteTimestamp" => entry(crate::command::write_timestamp as *const ()),
+        b"vkCmdWriteTimestamp2" | b"vkCmdWriteTimestamp2KHR" => {
+            entry(crate::command::write_timestamp2 as *const ())
+        }
+        b"vkCmdCopyQueryPoolResults" => entry(crate::command::copy_query_pool_results as *const ()),
+        b"vkCmdSetEvent" => entry(crate::command::set_event as *const ()),
+        b"vkCmdSetEvent2" | b"vkCmdSetEvent2KHR" => entry(crate::command::set_event2 as *const ()),
+        b"vkCmdResetEvent" => entry(crate::command::reset_event as *const ()),
+        b"vkCmdResetEvent2" | b"vkCmdResetEvent2KHR" => {
+            entry(crate::command::reset_event2 as *const ())
+        }
+        b"vkCmdWaitEvents" => entry(crate::command::wait_events as *const ()),
+        b"vkCmdWaitEvents2" | b"vkCmdWaitEvents2KHR" => {
+            entry(crate::command::wait_events2 as *const ())
+        }
+        b"vkResetCommandPool" => entry(crate::command::reset_command_pool as *const ()),
+        b"vkCreateEvent" => entry(crate::object::create_event as *const ()),
+        b"vkDestroyEvent" => entry(crate::object::destroy_event as *const ()),
+        b"vkCmdSetDepthBias2EXT" => entry(crate::command::set_depth_bias2 as *const ()),
+        b"vkCmdSetAlphaToCoverageEnableEXT" => {
+            entry(crate::command::set_alpha_to_coverage_enable as *const ())
+        }
+        b"vkCmdSetColorBlendEnableEXT" => {
+            entry(crate::command::set_color_blend_enable as *const ())
+        }
+        b"vkCmdSetColorBlendEquationEXT" => {
+            entry(crate::command::set_color_blend_equation as *const ())
+        }
+        b"vkCmdSetLogicOpEnableEXT" => entry(crate::command::set_logic_op_enable as *const ()),
+        b"vkCmdSetPatchControlPointsEXT" => {
+            entry(crate::command::set_patch_control_points as *const ())
+        }
+        b"vkCmdSetTessellationDomainOriginEXT" => {
+            entry(crate::command::set_tessellation_domain_origin as *const ())
+        }
+        b"vkCmdSetDepthClipEnableEXT" => entry(crate::command::set_depth_clip_enable as *const ()),
+        b"vkCmdSetDepthClipNegativeOneToOneEXT" => {
+            entry(crate::command::set_depth_clip_negative_one_to_one as *const ())
+        }
+        b"vkCmdSetLineStippleEXT" => entry(crate::command::set_line_stipple as *const ()),
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),

@@ -98,6 +98,18 @@ pub enum DynamicKind {
     LineWidth,
     ColorWriteEnable,
     DepthBounds,
+    DepthBias2,
+    AlphaToCoverageEnable,
+    ColorBlendEnable,
+    ColorBlendEquation,
+    LogicOpEnable,
+    PatchControlPoints,
+    TessellationDomainOrigin,
+    DepthClipEnable,
+    DepthClipNegativeOneToOne,
+    LineStipple,
+    SampleLocations,
+    RenderingAttachmentLocations,
 }
 
 impl DynamicKind {
@@ -124,6 +136,18 @@ impl DynamicKind {
             Self::LineWidth => 18,
             Self::ColorWriteEnable => 19,
             Self::DepthBounds => 20,
+            Self::DepthBias2 => 21,
+            Self::AlphaToCoverageEnable => 22,
+            Self::ColorBlendEnable => 23,
+            Self::ColorBlendEquation => 24,
+            Self::LogicOpEnable => 25,
+            Self::PatchControlPoints => 26,
+            Self::TessellationDomainOrigin => 27,
+            Self::DepthClipEnable => 28,
+            Self::DepthClipNegativeOneToOne => 29,
+            Self::LineStipple => 30,
+            Self::SampleLocations => 31,
+            Self::RenderingAttachmentLocations => 32,
         }
     }
 
@@ -150,11 +174,23 @@ impl DynamicKind {
             Self::LineWidth => "line width",
             Self::ColorWriteEnable => "color write enable",
             Self::DepthBounds => "depth bounds",
+            Self::DepthBias2 => "depth bias 2",
+            Self::AlphaToCoverageEnable => "alpha to coverage",
+            Self::ColorBlendEnable => "color blend enable",
+            Self::ColorBlendEquation => "color blend equation",
+            Self::LogicOpEnable => "logic op enable",
+            Self::PatchControlPoints => "patch control points",
+            Self::TessellationDomainOrigin => "tessellation domain origin",
+            Self::DepthClipEnable => "depth clip enable",
+            Self::DepthClipNegativeOneToOne => "depth clip negative one to one",
+            Self::LineStipple => "line stipple",
+            Self::SampleLocations => "sample locations",
+            Self::RenderingAttachmentLocations => "rendering attachment locations",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DynamicState {
     CullMode(u32),
     FrontFace(u32),
@@ -202,10 +238,54 @@ pub enum DynamicState {
         min: f32,
         max: f32,
     },
+    DepthBias2 {
+        constant: f32,
+        clamp: f32,
+        slope: f32,
+        clamp_enable: bool,
+    },
+    AlphaToCoverageEnable(bool),
+    ColorBlendEnable {
+        first: u32,
+        masks: Vec<u32>,
+    },
+    ColorBlendEquation {
+        first: u32,
+        equations: Vec<ColorBlendEquation>,
+    },
+    LogicOpEnable(bool),
+    PatchControlPoints(u32),
+    TessellationDomainOrigin(u32),
+    DepthClipEnable(bool),
+    DepthClipNegativeOneToOne(bool),
+    LineStipple {
+        factor: u16,
+        pattern: u16,
+    },
+    SampleLocations {
+        locations: Vec<SampleLocation>,
+    },
+    RenderingAttachmentLocations([i32; 2]),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorBlendEquation {
+    pub source_color: u32,
+    pub destination_color: u32,
+    pub color_op: u32,
+    pub source_alpha: u32,
+    pub destination_alpha: u32,
+    pub alpha_op: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SampleLocation {
+    pub x: f32,
+    pub y: f32,
 }
 
 impl DynamicState {
-    pub const fn kind(self) -> DynamicKind {
+    pub const fn kind(&self) -> DynamicKind {
         match self {
             Self::CullMode(_) => DynamicKind::CullMode,
             Self::FrontFace(_) => DynamicKind::FrontFace,
@@ -228,6 +308,18 @@ impl DynamicState {
             Self::LineWidth(_) => DynamicKind::LineWidth,
             Self::ColorWriteEnable { .. } => DynamicKind::ColorWriteEnable,
             Self::DepthBounds { .. } => DynamicKind::DepthBounds,
+            Self::DepthBias2 { .. } => DynamicKind::DepthBias2,
+            Self::AlphaToCoverageEnable(_) => DynamicKind::AlphaToCoverageEnable,
+            Self::ColorBlendEnable { .. } => DynamicKind::ColorBlendEnable,
+            Self::ColorBlendEquation { .. } => DynamicKind::ColorBlendEquation,
+            Self::LogicOpEnable(_) => DynamicKind::LogicOpEnable,
+            Self::PatchControlPoints(_) => DynamicKind::PatchControlPoints,
+            Self::TessellationDomainOrigin(_) => DynamicKind::TessellationDomainOrigin,
+            Self::DepthClipEnable(_) => DynamicKind::DepthClipEnable,
+            Self::DepthClipNegativeOneToOne(_) => DynamicKind::DepthClipNegativeOneToOne,
+            Self::LineStipple { .. } => DynamicKind::LineStipple,
+            Self::SampleLocations { .. } => DynamicKind::SampleLocations,
+            Self::RenderingAttachmentLocations(_) => DynamicKind::RenderingAttachmentLocations,
         }
     }
 
@@ -313,6 +405,74 @@ impl DynamicState {
                 writer.u8(state_tag(self.kind()));
                 writer.f32(*value);
             }
+            Self::DepthBias2 {
+                constant,
+                clamp,
+                slope,
+                clamp_enable,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.f32(*constant);
+                writer.f32(*clamp);
+                writer.f32(*slope);
+                writer.bool(*clamp_enable);
+            }
+            Self::AlphaToCoverageEnable(value)
+            | Self::LogicOpEnable(value)
+            | Self::DepthClipEnable(value)
+            | Self::DepthClipNegativeOneToOne(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.bool(*value);
+            }
+            Self::PatchControlPoints(value) | Self::TessellationDomainOrigin(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*value);
+            }
+            Self::ColorBlendEnable { first, masks } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer
+                    .count(masks.len())
+                    .expect("lampas blend masks encode");
+                for mask in masks {
+                    writer.u32(*mask);
+                }
+            }
+            Self::ColorBlendEquation { first, equations } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer
+                    .count(equations.len())
+                    .expect("lampas blend equations encode");
+                for equation in equations {
+                    writer.u32(equation.source_color);
+                    writer.u32(equation.destination_color);
+                    writer.u32(equation.color_op);
+                    writer.u32(equation.source_alpha);
+                    writer.u32(equation.destination_alpha);
+                    writer.u32(equation.alpha_op);
+                }
+            }
+            Self::LineStipple { factor, pattern } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u16(*factor);
+                writer.u16(*pattern);
+            }
+            Self::SampleLocations { locations } => {
+                writer.u8(state_tag(self.kind()));
+                writer
+                    .count(locations.len())
+                    .expect("lampas sample locations encode");
+                for location in locations {
+                    writer.f32(location.x);
+                    writer.f32(location.y);
+                }
+            }
+            Self::RenderingAttachmentLocations(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.i32(value[0]);
+                writer.i32(value[1]);
+            }
         }
     }
 
@@ -366,6 +526,59 @@ impl DynamicState {
                 min: reader.f32()?,
                 max: reader.f32()?,
             },
+            21 => Self::DepthBias2 {
+                constant: reader.f32()?,
+                clamp: reader.f32()?,
+                slope: reader.f32()?,
+                clamp_enable: reader.bool()?,
+            },
+            22 => Self::AlphaToCoverageEnable(reader.bool()?),
+            23 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut masks = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    masks.push(reader.u32()?);
+                }
+                Self::ColorBlendEnable { first, masks }
+            }
+            24 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut equations = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    equations.push(ColorBlendEquation {
+                        source_color: reader.u32()?,
+                        destination_color: reader.u32()?,
+                        color_op: reader.u32()?,
+                        source_alpha: reader.u32()?,
+                        destination_alpha: reader.u32()?,
+                        alpha_op: reader.u32()?,
+                    });
+                }
+                Self::ColorBlendEquation { first, equations }
+            }
+            25 => Self::LogicOpEnable(reader.bool()?),
+            26 => Self::PatchControlPoints(reader.u32()?),
+            27 => Self::TessellationDomainOrigin(reader.u32()?),
+            28 => Self::DepthClipEnable(reader.bool()?),
+            29 => Self::DepthClipNegativeOneToOne(reader.bool()?),
+            30 => Self::LineStipple {
+                factor: reader.u16()?,
+                pattern: reader.u16()?,
+            },
+            31 => {
+                let count = reader.count()?;
+                let mut locations = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    locations.push(SampleLocation {
+                        x: reader.f32()?,
+                        y: reader.f32()?,
+                    });
+                }
+                Self::SampleLocations { locations }
+            }
+            32 => Self::RenderingAttachmentLocations([reader.i32()?, reader.i32()?]),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",

@@ -15,16 +15,23 @@ pub fn create_pipelines(
     scene: &mut Scene,
     context: &Context,
     capture: &Capture,
+    warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     for entry in capture.objects.iter() {
-        match &entry.object {
+        let result = match &entry.object {
             Object::GraphicsPipeline(pipeline) => {
-                scene.create_graphics_pipeline(context, entry.id, pipeline)?;
+                scene.create_graphics_pipeline(context, entry.id, pipeline)
             }
             Object::ComputePipeline(pipeline) => {
-                scene.create_compute_pipeline(context, entry.id, pipeline)?;
+                scene.create_compute_pipeline(context, entry.id, pipeline)
             }
-            _ => {}
+            _ => continue,
+        };
+        if let Err(error) = result {
+            warnings.push(format!(
+                "pipeline #{} could not be created for replay: {error}",
+                entry.id.raw()
+            ));
         }
     }
     Ok(())
@@ -78,7 +85,9 @@ impl Scene {
         let mut flag_info =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let mut info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(layout.flags))
+            .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(
+                layout.flags & !vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw(),
+            ))
             .bindings(&bindings);
         if binding_flags.iter().any(|flag| !flag.is_empty()) {
             info = info.push_next(&mut flag_info);

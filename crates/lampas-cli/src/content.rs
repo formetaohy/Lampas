@@ -43,6 +43,62 @@ pub fn export(
     write_content(&content.content, mip, layer, aspect, out)
 }
 
+pub struct ExportedSet {
+    pub files: Vec<std::path::PathBuf>,
+    pub bytes: u64,
+}
+
+pub fn export_all(
+    capture: &Capture,
+    capture_path: &Path,
+    id: Option<u32>,
+    stage: ContentStage,
+    aspect: Option<ImageAspect>,
+    directory: &Path,
+) -> Result<ExportedSet, Error> {
+    let id = target(capture, capture_path, id)?;
+    let content = capture
+        .content_at(id, stage)
+        .ok_or(Error::MissingContent(id.raw(), stage))?;
+    std::fs::create_dir_all(directory)?;
+    let Content::Image { extent, layers, .. } = &content.content else {
+        let path = directory.join(format!("{}-buffer.raw", id.raw()));
+        let exported = write_content(&content.content, 0, 0, aspect, &path)?;
+        return Ok(ExportedSet {
+            files: vec![path],
+            bytes: exported.bytes,
+        });
+    };
+    let mut files = Vec::with_capacity(layers.len());
+    let mut bytes = 0;
+    for layer in layers {
+        if let Some(chosen) = aspect
+            && chosen != layer.aspect
+        {
+            continue;
+        }
+        let width = (extent[0] >> layer.mip_level).max(1);
+        let height = (extent[1] >> layer.mip_level).max(1);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let path = directory.join(format!(
+            "{}-mip{}-layer{}-{}.raw",
+            id.raw(),
+            layer.mip_level,
+            layer.array_layer,
+            layer.aspect.name()
+        ));
+        std::fs::write(&path, &layer.data)?;
+        bytes += layer.data.len() as u64;
+        files.push(path);
+    }
+    if files.is_empty() {
+        return Err(Error::MissingContent(id.raw(), stage));
+    }
+    Ok(ExportedSet { files, bytes })
+}
+
 pub fn export_presented(
     capture: &Capture,
     capture_path: &Path,

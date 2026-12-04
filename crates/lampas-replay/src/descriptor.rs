@@ -17,6 +17,7 @@ pub fn create_descriptors(
 ) -> Result<(), Error> {
     let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
     let mut max_sets = 0u32;
+    let mut mutable = false;
     let mut snapshots = Vec::new();
     for ((set, sequence), bindings) in &capture.descriptor_snapshots {
         let layout_id = match capture.objects.get(*set).map(|entry| &entry.object) {
@@ -24,13 +25,13 @@ pub fn create_descriptors(
             _ => return Err(Error::MissingObject(set.raw())),
         };
         max_sets += 1;
-        count_sizes(&mut sizes, capture, layout_id)?;
+        mutable |= count_sizes(&mut sizes, capture, layout_id, warnings)?;
         snapshots.push(((*set, *sequence), layout_id, bindings.as_slice()));
     }
     let push_entries = push_entries(capture, warnings)?;
     for (_, layout_id, _) in &push_entries {
         max_sets += 1;
-        count_sizes(&mut sizes, capture, *layout_id)?;
+        mutable |= count_sizes(&mut sizes, capture, *layout_id, warnings)?;
     }
     if max_sets == 0 {
         return Ok(());
@@ -39,13 +40,16 @@ pub fn create_descriptors(
         .into_iter()
         .map(|(raw, count)| {
             Ok(vk::DescriptorPoolSize::default()
-                .ty(pool_descriptor_type(raw)?)
+                .ty(vk::DescriptorType::from_raw(raw as i32))
                 .descriptor_count(count))
         })
         .collect::<Result<_, Error>>()?;
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
+    let mut pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(max_sets)
         .pool_sizes(&pool_sizes);
+    if mutable {
+        pool_info = pool_info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+    }
     let pool = check("vkCreateDescriptorPool", unsafe {
         context.device.create_descriptor_pool(&pool_info, None)
     })?;
@@ -102,12 +106,26 @@ fn count_sizes(
     sizes: &mut BTreeMap<u32, u32>,
     capture: &Capture,
     layout_id: ObjectId,
-) -> Result<(), Error> {
+    warnings: &mut Vec<String>,
+) -> Result<bool, Error> {
     let layout = descriptor_layout(capture, layout_id)?;
+    let mut mutable = false;
     for binding in &layout.bindings {
+        if binding.flags & vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_raw() != 0 {
+            mutable = true;
+        }
+        if binding.descriptor_type > vk::DescriptorType::INPUT_ATTACHMENT.as_raw() as u32 {
+            warnings.push(format!(
+                "descriptor set layout #{} binding {} uses descriptor type {} which replay does not create",
+                layout_id.raw(),
+                binding.binding,
+                binding.descriptor_type
+            ));
+            continue;
+        }
         *sizes.entry(binding.descriptor_type).or_default() += binding.count.max(1);
     }
-    Ok(())
+    Ok(mutable)
 }
 
 type PushEntry = ((u32, usize), ObjectId, Vec<DescriptorBindingContent>);
@@ -175,6 +193,7 @@ fn write_set(
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let layout = descriptor_layout(capture, layout_id)?;
+    let mut produced: Vec<(u32, u32)> = Vec::new();
     for binding in bindings {
         let Some(descriptor) = layout
             .bindings
@@ -188,11 +207,13 @@ fn write_set(
             ));
             continue;
         };
-        if !descriptor.immutable_samplers.is_empty() {
+        if !descriptor.immutable_samplers.is_empty()
+            && !matches!(&binding.content, DescriptorContent::Image { .. })
+        {
             continue;
         }
-        let descriptor_type = pool_descriptor_type(descriptor.descriptor_type)
-            .map_err(|_| Error::UnsupportedDescriptorType(descriptor.descriptor_type))?;
+        let descriptor_type = vk::DescriptorType::from_raw(descriptor.descriptor_type as i32);
+        produced.push((binding.binding, binding.array_index));
         match &binding.content {
             DescriptorContent::Unused => {}
             DescriptorContent::Buffer {
@@ -267,22 +288,68 @@ fn write_set(
             }
         }
     }
+    fill_unwritten(context, scene, layout, set, &produced)?;
     Ok(())
 }
 
-fn pool_descriptor_type(raw: u32) -> Result<vk::DescriptorType, Error> {
-    Ok(match raw {
-        0 => vk::DescriptorType::SAMPLER,
-        1 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        2 => vk::DescriptorType::SAMPLED_IMAGE,
-        3 => vk::DescriptorType::STORAGE_IMAGE,
-        4 => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-        5 => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-        6 => vk::DescriptorType::UNIFORM_BUFFER,
-        7 => vk::DescriptorType::STORAGE_BUFFER,
-        8 => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-        9 => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
-        10 => vk::DescriptorType::INPUT_ATTACHMENT,
-        value => return Err(Error::UnsupportedDescriptorType(value)),
-    })
+fn fill_unwritten(
+    context: &Context,
+    scene: &Scene,
+    layout: &lampas_model::vulkan::DescriptorSetLayout,
+    set: vk::DescriptorSet,
+    produced: &[(u32, u32)],
+) -> Result<(), Error> {
+    for descriptor in &layout.bindings {
+        if !descriptor.immutable_samplers.is_empty() {
+            continue;
+        }
+        if descriptor.descriptor_type > vk::DescriptorType::INPUT_ATTACHMENT.as_raw() as u32 {
+            continue;
+        }
+        let descriptor_type = vk::DescriptorType::from_raw(descriptor.descriptor_type as i32);
+        let missing: Vec<u32> = (0..descriptor.count.max(1))
+            .filter(|index| !produced.contains(&(descriptor.binding, *index)))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let info = vk::DescriptorBufferInfo::default()
+            .buffer(vk::Buffer::null())
+            .offset(0)
+            .range(0);
+        let image = vk::DescriptorImageInfo::default()
+            .image_view(vk::ImageView::null())
+            .sampler(vk::Sampler::null())
+            .image_layout(image_layout(0));
+        let view = scene
+            .texel_views
+            .values()
+            .next()
+            .copied()
+            .unwrap_or(vk::BufferView::null());
+        for element in missing {
+            let mut write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(descriptor.binding)
+                .dst_array_element(element)
+                .descriptor_type(descriptor_type)
+                .descriptor_count(1);
+            write = match descriptor_type {
+                vk::DescriptorType::SAMPLER
+                | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                | vk::DescriptorType::SAMPLED_IMAGE
+                | vk::DescriptorType::STORAGE_IMAGE
+                | vk::DescriptorType::INPUT_ATTACHMENT => {
+                    write.image_info(std::slice::from_ref(&image))
+                }
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                    write.texel_buffer_view(std::slice::from_ref(&view))
+                }
+                _ => write.buffer_info(std::slice::from_ref(&info)),
+            };
+            unsafe { context.device.update_descriptor_sets(&[write], &[]) };
+        }
+    }
+    Ok(())
 }

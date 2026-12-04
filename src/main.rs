@@ -1,6 +1,6 @@
 fn main() {
     if let Err(error) = lampas_cli::run() {
         eprintln!("lampas: {error}");
-        std::process::exit(1);
+        std::process::exit(error.exit_code());
     }
 }

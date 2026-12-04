@@ -78,6 +78,10 @@ impl Writer {
         self.buffer.extend_from_slice(&value.to_le_bytes());
     }
 
+    pub fn f64(&mut self, value: f64) {
+        self.buffer.extend_from_slice(&value.to_le_bytes());
+    }
+
     pub fn bytes(&mut self, value: &[u8]) {
         self.buffer.extend_from_slice(value);
     }
@@ -175,6 +179,10 @@ impl<'a> Reader<'a> {
 
     pub fn f32(&mut self) -> Result<f32> {
         Ok(f32::from_bits(self.u32()?))
+    }
+
+    pub fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(self.u64()?))
     }
 
     pub fn bytes(&mut self) -> Result<Vec<u8>> {

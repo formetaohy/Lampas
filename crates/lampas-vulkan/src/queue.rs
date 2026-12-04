@@ -363,13 +363,7 @@ fn semaphore_submits(
 }
 
 fn present_range() -> SubresourceRange {
-    SubresourceRange {
-        aspect: vk::ImageAspectFlags::COLOR.as_raw(),
-        base_mip_level: 0,
-        level_count: lampas_model::vulkan::layout::REMAINING_MIP_LEVELS,
-        base_array_layer: 0,
-        layer_count: lampas_model::vulkan::layout::REMAINING_ARRAY_LAYERS,
-    }
+    crate::state::present_range()
 }
 
 fn present_id(info: &vk::PresentInfoKHR<'_>) -> u64 {

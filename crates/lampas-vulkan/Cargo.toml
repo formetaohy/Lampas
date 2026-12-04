@@ -17,6 +17,7 @@ lampas-core = { workspace = true }
 lampas-image = { workspace = true }
 lampas-model = { workspace = true }
 thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
 
 [lints]
 workspace = true

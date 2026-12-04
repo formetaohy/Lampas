@@ -2,7 +2,7 @@ use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_model::vulkan::{
     CommandPool, DescriptorBindingContent, DescriptorContent, DescriptorSet, Memory, Object,
-    Semaphore,
+    QueryKind, Semaphore,
 };
 
 use crate::state::{self, Layer, ResourceEntry};
@@ -28,6 +28,25 @@ fn with_usage<'a>(info: &vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
 fn with_image_usage<'a>(info: &vk::ImageCreateInfo<'a>) -> vk::ImageCreateInfo<'a> {
     let mut patched = *info;
     patched.usage |= IMAGE_TRANSFER_USAGE;
+    patched
+}
+
+fn transient_attachment(usage: vk::ImageUsageFlags) -> bool {
+    usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+}
+
+fn safe_image_usage<'a>(
+    layer: &Layer,
+    device: vk::Device,
+    info: &vk::ImageCreateInfo<'a>,
+) -> vk::ImageCreateInfo<'a> {
+    let mut patched = with_image_usage(info);
+    if transient_attachment(patched.usage) {
+        patched.usage &= !vk::ImageUsageFlags::TRANSFER_DST;
+    }
+    if !layer.format_supports_transfer(device, patched.format) {
+        patched.usage &= !IMAGE_TRANSFER_USAGE;
+    }
     patched
 }
 
@@ -92,9 +111,14 @@ pub unsafe extern "system" fn create_image(
     if create_info.is_null() || image.is_null() {
         return unsafe { (next.create_image)(device, create_info, allocator, image) };
     }
-    let patches = with_image_usage(unsafe { &*create_info });
-    let mut info = create_info;
     let capturing = { state::layer().capturing() };
+    let patches = if capturing {
+        let layer = state::layer();
+        safe_image_usage(&layer, device, unsafe { &*create_info })
+    } else {
+        unsafe { *create_info }
+    };
+    let mut info = create_info;
     if capturing {
         info = &patches;
     }
@@ -107,6 +131,8 @@ pub unsafe extern "system" fn create_image(
     }
     let mut layer = state::layer();
     let created = unsafe { *image };
+    let readable = patches.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let original = unsafe { *create_info };
     let entry = ResourceEntry::Image {
         device: device.as_raw() as usize,
         format: patches.format.as_raw() as u32,
@@ -126,11 +152,12 @@ pub unsafe extern "system" fn create_image(
             patches.initial_layout.as_raw() as u32,
         ),
         swapchain: false,
+        readable,
     };
     layer.register_object(
         ObjectKind::Image,
         handle_of(created),
-        Object::Image(translate::image(&patches)),
+        Object::Image(translate::image(&original)),
         entry,
     );
     result
@@ -707,8 +734,10 @@ pub unsafe extern "system" fn destroy_pipeline(
     unsafe { (next.destroy_pipeline)(device, pipeline, allocator) };
     let mut layer = state::layer();
     let handle = handle_of(pipeline);
-    layer.destroy_object(ObjectKind::GraphicsPipeline, handle);
-    layer.destroy_object(ObjectKind::ComputePipeline, handle);
+    let kind = layer
+        .pipeline_kind(handle)
+        .unwrap_or(ObjectKind::GraphicsPipeline);
+    layer.destroy_object(kind, handle);
 }
 
 pub unsafe extern "system" fn allocate_descriptor_sets(
@@ -1470,10 +1499,84 @@ pub unsafe extern "system" fn get_swapchain_images(
             linear: false,
             layouts: lampas_model::vulkan::SubresourceLayouts::new(1, 1),
             swapchain: true,
+            readable: template.usage & vk::ImageUsageFlags::TRANSFER_SRC.as_raw() != 0,
         };
         let id = layer.register_object(ObjectKind::Image, handle, object, entry);
         layer.register_swapchain_image(swapchain, id);
     }
+    result
+}
+
+pub unsafe extern "system" fn acquire_next_image(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    timeout: u64,
+    semaphore: vk::Semaphore,
+    fence: vk::Fence,
+    image_index: *mut u32,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(next_acquire) = next.acquire_next_image else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { next_acquire(device, swapchain, timeout, semaphore, fence, image_index) };
+    if result != vk::Result::SUCCESS && result != vk::Result::SUBOPTIMAL_KHR {
+        return result;
+    }
+    if image_index.is_null() {
+        return result;
+    }
+    let index = unsafe { *image_index };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let semaphore = if semaphore.as_raw() == 0 {
+        None
+    } else {
+        Some(layer.object_id(ObjectKind::Semaphore, handle_of(semaphore)))
+    };
+    layer.record_acquire(swapchain, index, semaphore, false);
+    result
+}
+
+pub unsafe extern "system" fn acquire_next_image2(
+    device: vk::Device,
+    acquire_info: *const vk::AcquireNextImageInfoKHR<'_>,
+    image_index: *mut u32,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(next_acquire) = next.acquire_next_image2 else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { next_acquire(device, acquire_info, image_index) };
+    if result != vk::Result::SUCCESS && result != vk::Result::SUBOPTIMAL_KHR {
+        return result;
+    }
+    if image_index.is_null() || acquire_info.is_null() {
+        return result;
+    }
+    let info = unsafe { &*acquire_info };
+    let index = unsafe { *image_index };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let semaphore = if info.semaphore.as_raw() == 0 {
+        None
+    } else {
+        Some(layer.object_id(ObjectKind::Semaphore, handle_of(info.semaphore)))
+    };
+    layer.record_acquire(
+        info.swapchain,
+        index,
+        semaphore,
+        info.device_mask != 0 && info.device_mask != 1,
+    );
     result
 }
 
@@ -1737,4 +1840,135 @@ pub unsafe extern "system" fn destroy_command_pool(
     unsafe { (next.destroy_command_pool)(device, command_pool, allocator) };
     let mut layer = state::layer();
     layer.destroy_command_pool(handle_of(command_pool));
+}
+
+pub unsafe extern "system" fn create_query_pool(
+    device: vk::Device,
+    create_info: *const vk::QueryPoolCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    query_pool: *mut vk::QueryPool,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.create_query_pool)(device, create_info, allocator, query_pool) };
+    if result != vk::Result::SUCCESS || query_pool.is_null() || create_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    let kind = match info.query_type {
+        vk::QueryType::OCCLUSION => QueryKind::Occlusion,
+        vk::QueryType::PIPELINE_STATISTICS => QueryKind::PipelineStatistics,
+        _ => QueryKind::Timestamp,
+    };
+    layer.register_object(
+        ObjectKind::QueryPool,
+        handle_of(unsafe { *query_pool }),
+        Object::QueryPool(lampas_model::vulkan::QueryPool {
+            kind,
+            count: info.query_count,
+            statistics: info.pipeline_statistics.as_raw(),
+        }),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_query_pool(
+    device: vk::Device,
+    query_pool: vk::QueryPool,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.destroy_query_pool)(device, query_pool, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_object(ObjectKind::QueryPool, handle_of(query_pool));
+}
+
+pub unsafe extern "system" fn get_query_pool_results(
+    device: vk::Device,
+    query_pool: vk::QueryPool,
+    first: u32,
+    count: u32,
+    data_size: usize,
+    data: *mut std::ffi::c_void,
+    stride: vk::DeviceSize,
+    flags: vk::QueryResultFlags,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe {
+        (next.get_query_pool_results)(
+            device, query_pool, first, count, data_size, data, stride, flags,
+        )
+    };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() || data.is_null() || stride == 0 {
+        return result;
+    }
+    let id = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
+    layer.record_query_results(
+        id,
+        device.as_raw() as usize,
+        first,
+        count,
+        data,
+        stride,
+        flags,
+    );
+    result
+}
+
+pub unsafe extern "system" fn create_event(
+    device: vk::Device,
+    create_info: *const vk::EventCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    event: *mut vk::Event,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.create_event)(device, create_info, allocator, event) };
+    if result != vk::Result::SUCCESS || event.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let flags = if create_info.is_null() {
+        0
+    } else {
+        unsafe { (*create_info).flags.as_raw() }
+    };
+    layer.register_object(
+        ObjectKind::Event,
+        handle_of(unsafe { *event }),
+        Object::Event(lampas_model::vulkan::EventObject { flags }),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_event(
+    device: vk::Device,
+    event: vk::Event,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.destroy_event)(device, event, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_object(ObjectKind::Event, handle_of(event));
 }

@@ -4,6 +4,7 @@ pub mod layout;
 pub mod metadata;
 pub mod names;
 pub mod object;
+pub mod query;
 pub mod state;
 pub mod submit;
 
@@ -26,8 +27,12 @@ pub use object::{
     RenderPassSubpass, Sampler, Semaphore, Shader, Specialization, SpecializationConstant,
     SubpassDependency, Swapchain, VertexAttribute, VertexBinding,
 };
-pub use state::{ColorBlendAttachment, DynamicKind, DynamicState, StencilOpState};
+pub use query::{EventObject, QueryKind, QueryPool, QueryRange, QueryTimestamp};
+pub use state::{
+    ColorBlendAttachment, ColorBlendEquation, DynamicKind, DynamicState, SampleLocation,
+    StencilOpState,
+};
 pub use submit::{
-    Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance, SemaphoreSignal,
-    Submission,
+    Acquire, Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance,
+    SemaphoreSignal, Submission,
 };

@@ -5,6 +5,7 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_bytes, get_option_u32, get_vec, put_bytes, put_option_u32, put_vec};
 use crate::error::{Error, Result};
 use crate::vulkan::command::{Rect, Viewport};
+use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -14,12 +15,12 @@ pub struct MemoryBinding {
 }
 
 impl MemoryBinding {
-    fn encode(&self, writer: &mut Writer) {
+    pub fn encode(&self, writer: &mut Writer) {
         put_option_u32(writer, self.memory.map(|id| id.raw()));
         writer.u64(self.offset);
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             memory: get_option_u32(reader)?.map(ObjectId::from_raw),
             offset: reader.u64()?,
@@ -47,9 +48,27 @@ pub enum Object {
     Swapchain(Swapchain),
     CommandBuffer(CommandBuffer),
     CommandPool(CommandPool),
+    QueryPool(crate::vulkan::query::QueryPool),
+    Event(EventObject),
 }
 
 impl Object {
+    pub fn set_memory(&mut self, binding: MemoryBinding) {
+        match self {
+            Self::Buffer(buffer) => buffer.memory = binding,
+            Self::Image(image) => image.memory = binding,
+            _ => {}
+        }
+    }
+
+    pub fn memory(&self) -> Option<MemoryBinding> {
+        match self {
+            Self::Buffer(buffer) => Some(buffer.memory),
+            Self::Image(image) => Some(image.memory),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> ObjectKind {
         match self {
             Self::Buffer(_) => ObjectKind::Buffer,
@@ -70,6 +89,8 @@ impl Object {
             Self::Swapchain(_) => ObjectKind::Swapchain,
             Self::CommandBuffer(_) => ObjectKind::CommandBuffer,
             Self::CommandPool(_) => ObjectKind::CommandPool,
+            Self::QueryPool(_) => ObjectKind::QueryPool,
+            Self::Event(_) => ObjectKind::Event,
         }
     }
 
@@ -147,6 +168,16 @@ impl Object {
                 writer.u8(17);
                 value.encode(writer)
             }
+            Self::QueryPool(value) => {
+                writer.u8(18);
+                value.encode(writer);
+                Ok(())
+            }
+            Self::Event(value) => {
+                writer.u8(19);
+                value.encode(writer);
+                Ok(())
+            }
         }
     }
 
@@ -170,6 +201,8 @@ impl Object {
             15 => Self::CommandBuffer(CommandBuffer::decode(reader)?),
             16 => Self::CommandPool(CommandPool::decode(reader)?),
             17 => Self::BufferView(BufferView::decode(reader)?),
+            18 => Self::QueryPool(crate::vulkan::query::QueryPool::decode(reader)?),
+            19 => Self::Event(EventObject::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",

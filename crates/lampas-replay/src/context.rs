@@ -19,6 +19,16 @@ pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
     pub set_color_write_enable: Option<FnCmdSetColorWriteEnable>,
     pub bind_index_buffer2: Option<FnCmdBindIndexBuffer2>,
+    pub set_depth_bias2: Option<FnCmdSetDepthBias2>,
+    pub set_alpha_to_coverage_enable: Option<FnCmdSetBool>,
+    pub set_color_blend_enable: Option<FnCmdSetColorBlendEnable>,
+    pub set_color_blend_equation: Option<FnCmdSetColorBlendEquation>,
+    pub set_logic_op_enable: Option<FnCmdSetBool>,
+    pub set_patch_control_points: Option<FnCmdSetUint>,
+    pub set_tessellation_domain_origin: Option<FnCmdSetTessellationDomainOrigin>,
+    pub set_depth_clip_enable: Option<FnCmdSetBool>,
+    pub set_depth_clip_negative_one_to_one: Option<FnCmdSetBool>,
+    pub set_line_stipple: Option<FnCmdSetLineStipple>,
 }
 
 pub type FnCmdSetLogicOp = unsafe extern "system" fn(vk::CommandBuffer, vk::LogicOp);
@@ -31,6 +41,17 @@ pub type FnCmdBindIndexBuffer2 = unsafe extern "system" fn(
     vk::DeviceSize,
     vk::IndexType,
 );
+pub type FnCmdSetDepthBias2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DepthBiasInfoEXT<'a>);
+pub type FnCmdSetBool = unsafe extern "system" fn(vk::CommandBuffer, vk::Bool32);
+pub type FnCmdSetUint = unsafe extern "system" fn(vk::CommandBuffer, u32);
+pub type FnCmdSetColorBlendEnable =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Bool32);
+pub type FnCmdSetColorBlendEquation =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::ColorBlendEquationEXT);
+pub type FnCmdSetTessellationDomainOrigin =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::TessellationDomainOrigin);
+pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16, u32);
 
 pub struct Context {
     entry: ash::Entry,
@@ -46,7 +67,7 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn create(capture: &Capture) -> Result<Self, Error> {
+    pub fn create(capture: &Capture, validate: bool) -> Result<Self, Error> {
         let entry =
             unsafe { ash::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
         trace("entry loaded");
@@ -61,7 +82,33 @@ impl Context {
         }) {
             return Err(Error::MissingExtension("VK_KHR_surface"));
         }
-        let instance_extension_names: [*const std::ffi::c_char; 1] = [c"VK_KHR_surface".as_ptr()];
+        let mut instance_extension_names: Vec<&std::ffi::CStr> = vec![c"VK_KHR_surface"];
+        if validate
+            && instance_extensions.iter().any(|extension| {
+                unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_bytes()
+                    == b"VK_EXT_debug_utils"
+            })
+        {
+            instance_extension_names.push(c"VK_EXT_debug_utils");
+        }
+        let instance_extension_pointers: Vec<*const std::ffi::c_char> = instance_extension_names
+            .iter()
+            .map(|name| name.as_ptr())
+            .collect();
+        let layer_names: Vec<*const std::ffi::c_char> = if validate
+            && unsafe { entry.enumerate_instance_layer_properties() }
+                .map(|layers| {
+                    layers.iter().any(|layer| {
+                        unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) }.to_bytes()
+                            == b"VK_LAYER_KHRONOS_validation"
+                    })
+                })
+                .unwrap_or(false)
+        {
+            vec![c"VK_LAYER_KHRONOS_validation".as_ptr()]
+        } else {
+            Vec::new()
+        };
         let application = vk::ApplicationInfo::default()
             .application_name(c"lampas replay")
             .application_version(1)
@@ -70,7 +117,8 @@ impl Context {
             .api_version(vk::API_VERSION_1_3);
         let instance_info = vk::InstanceCreateInfo::default()
             .application_info(&application)
-            .enabled_extension_names(&instance_extension_names);
+            .enabled_extension_names(&instance_extension_pointers)
+            .enabled_layer_names(&layer_names);
         let instance =
             unsafe { entry.create_instance(&instance_info, None) }.map_err(|source| {
                 Error::Vulkan {
@@ -125,11 +173,17 @@ impl Context {
                     .into_owned()
             })
             .collect();
-        let enabled_extension_names: Vec<std::ffi::CString> = ["VK_KHR_maintenance5"]
-            .into_iter()
-            .filter(|name| extension_names.iter().any(|candidate| candidate == name))
-            .map(c_string)
-            .collect();
+        let enabled_extension_names: Vec<std::ffi::CString> = [
+            "VK_KHR_maintenance5",
+            "VK_EXT_extended_dynamic_state",
+            "VK_EXT_extended_dynamic_state2",
+            "VK_EXT_color_write_enable",
+            "VK_EXT_line_rasterization",
+        ]
+        .into_iter()
+        .filter(|name| extension_names.iter().any(|candidate| candidate == name))
+        .map(c_string)
+        .collect();
         let enabled_extension_pointers: Vec<*const std::ffi::c_char> = enabled_extension_names
             .iter()
             .map(|name| name.as_ptr())
@@ -205,7 +259,7 @@ impl Context {
         }
         trace("command pools created");
         let handle = device.handle();
-        let optional = OptionalCommands {
+        let mut optional = OptionalCommands {
             set_logic_op: command_pointer(&instance, handle, c"vkCmdSetLogicOpEXT")
                 .map(|pointer| unsafe { std::mem::transmute(pointer) }),
             set_color_write_enable: command_pointer(
@@ -217,7 +271,42 @@ impl Context {
             bind_index_buffer2: command_pointer(&instance, handle, c"vkCmdBindIndexBuffer2")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdBindIndexBuffer2KHR"))
                 .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+            set_depth_bias2: None,
+            set_alpha_to_coverage_enable: None,
+            set_color_blend_enable: None,
+            set_color_blend_equation: None,
+            set_logic_op_enable: None,
+            set_patch_control_points: None,
+            set_tessellation_domain_origin: None,
+            set_depth_clip_enable: None,
+            set_depth_clip_negative_one_to_one: None,
+            set_line_stipple: None,
         };
+        macro_rules! extended {
+            ($field:ident, $name:literal) => {
+                optional.$field = command_pointer(&instance, handle, $name)
+                    .map(|pointer| unsafe { std::mem::transmute(pointer) });
+            };
+        }
+        extended!(set_depth_bias2, c"vkCmdSetDepthBias2EXT");
+        extended!(
+            set_alpha_to_coverage_enable,
+            c"vkCmdSetAlphaToCoverageEnableEXT"
+        );
+        extended!(set_color_blend_enable, c"vkCmdSetColorBlendEnableEXT");
+        extended!(set_color_blend_equation, c"vkCmdSetColorBlendEquationEXT");
+        extended!(set_logic_op_enable, c"vkCmdSetLogicOpEnableEXT");
+        extended!(set_patch_control_points, c"vkCmdSetPatchControlPointsEXT");
+        extended!(
+            set_tessellation_domain_origin,
+            c"vkCmdSetTessellationDomainOriginEXT"
+        );
+        extended!(set_depth_clip_enable, c"vkCmdSetDepthClipEnableEXT");
+        extended!(
+            set_depth_clip_negative_one_to_one,
+            c"vkCmdSetDepthClipNegativeOneToOneEXT"
+        );
+        extended!(set_line_stipple, c"vkCmdSetLineStippleEXT");
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         Ok(Self {
             entry,
@@ -259,12 +348,12 @@ impl Context {
             .ok_or(Error::MissingQueueFamily(family))
     }
 
-    pub fn one_shot(
+    pub fn one_shot<E>(
         &self,
         queue: vk::Queue,
         family: u32,
-        record: impl FnOnce(vk::CommandBuffer),
-    ) -> Result<(), Error> {
+        record: impl FnOnce(vk::CommandBuffer) -> Result<(), E>,
+    ) -> Result<Result<(), E>, Error> {
         let pool = self.pool(family)?;
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
@@ -278,7 +367,13 @@ impl Context {
         check("vkBeginCommandBuffer", unsafe {
             self.device.begin_command_buffer(buffers[0], &begin)
         })?;
-        record(buffers[0]);
+        let recorded = record(buffers[0]);
+        if let Err(error) = recorded {
+            unsafe {
+                self.device.free_command_buffers(pool, &buffers);
+            }
+            return Ok(Err(error));
+        }
         check("vkEndCommandBuffer", unsafe {
             self.device.end_command_buffer(buffers[0])
         })?;
@@ -297,7 +392,7 @@ impl Context {
             self.device.destroy_fence(fence, None);
             self.device.free_command_buffers(pool, &buffers);
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     pub fn find_memory_type(
@@ -318,6 +413,23 @@ impl Context {
             .find(|(_, flags)| flags.contains(preferred))
             .or_else(|| candidates.into_iter().next())
             .map(|(index, _)| index)
+    }
+
+    pub fn attachment_usage(&self, format: vk::Format) -> vk::ImageUsageFlags {
+        if matches!(
+            format,
+            vk::Format::D16_UNORM
+                | vk::Format::X8_D24_UNORM_PACK32
+                | vk::Format::D32_SFLOAT
+                | vk::Format::S8_UINT
+                | vk::Format::D16_UNORM_S8_UINT
+                | vk::Format::D24_UNORM_S8_UINT
+                | vk::Format::D32_SFLOAT_S8_UINT
+        ) {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        }
     }
 }
 
@@ -421,14 +533,23 @@ pub fn c_string(value: &str) -> std::ffi::CString {
         .unwrap_or_else(|_| std::ffi::CString::new("lampas").expect("lampas"))
 }
 
-pub fn raw_clear(bytes: &[u8; 16]) -> vk::ClearValue {
+pub fn raw_clear(value: lampas_image::ClearValue) -> vk::ClearValue {
     let mut clear = vk::ClearValue::default();
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            std::ptr::from_mut(&mut clear).cast::<u8>(),
-            16,
-        );
+    match value {
+        lampas_image::ClearValue::Float(components) => {
+            clear.color = vk::ClearColorValue {
+                float32: components,
+            };
+        }
+        lampas_image::ClearValue::Uint(components) => {
+            clear.color = vk::ClearColorValue { uint32: components };
+        }
+        lampas_image::ClearValue::Sint(components) => {
+            clear.color = vk::ClearColorValue { int32: components };
+        }
+        lampas_image::ClearValue::DepthStencil { depth, stencil } => {
+            clear.depth_stencil = vk::ClearDepthStencilValue { depth, stencil };
+        }
     }
     clear
 }

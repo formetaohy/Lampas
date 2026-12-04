@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use ash::vk::{self, Handle};
 use lampas_capture::{CaptureWriter, ChunkStream, Mark};
 use lampas_core::{GraphicsApi, ObjectAllocator, ObjectId, ObjectKind};
-use lampas_image::PixelFormat;
+use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, LayoutRange, MemoryBinding,
-    MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo, Recording,
-    SubresourceLayouts, SubresourceRange,
+    Acquire, CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, LayoutRange,
+    MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueryTimestamp,
+    QueueFamilyInfo, QueueInfo, Recording, SubresourceLayouts, SubresourceRange,
 };
 
 use crate::ffi::{DeviceNext, InstanceNext};
@@ -23,8 +23,15 @@ pub struct InstanceData {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceFeatures {
     pub dynamic_rendering: bool,
-    pub depth_stencil_resolve: bool,
     pub separate_depth_stencil_layouts: bool,
+    pub depth_resolve_modes: u32,
+    pub stencil_resolve_modes: u32,
+}
+
+impl DeviceFeatures {
+    pub fn supports_depth_resolve(self) -> bool {
+        self.dynamic_rendering && self.depth_resolve_modes != 0 && self.stencil_resolve_modes != 0
+    }
 }
 
 pub struct DeviceData {
@@ -86,6 +93,10 @@ pub struct PhysicalDeviceData {
     pub memory_heaps: Vec<MemoryHeap>,
     pub memory_types: Vec<MemoryType>,
     pub queue_families: Vec<QueueFamilyInfo>,
+    pub query_period: f32,
+    pub query_valid_bits: u32,
+    pub depth_resolve_modes: u32,
+    pub stencil_resolve_modes: u32,
 }
 
 impl PhysicalDeviceData {
@@ -103,6 +114,10 @@ impl PhysicalDeviceData {
             memory_heaps: Vec::new(),
             memory_types: Vec::new(),
             queue_families: Vec::new(),
+            query_period: 0.0,
+            query_valid_bits: 0,
+            depth_resolve_modes: 0,
+            stencil_resolve_modes: 0,
         }
     }
 
@@ -147,6 +162,7 @@ pub enum ResourceEntry {
         linear: bool,
         layouts: SubresourceLayouts,
         swapchain: bool,
+        readable: bool,
     },
     View {
         image: ObjectId,
@@ -166,7 +182,7 @@ impl ResourceEntry {
 pub struct PendingObject {
     pub name: String,
     pub object: Object,
-    pub destroyed: bool,
+    pub written: bool,
 }
 
 pub struct Layer {
@@ -183,6 +199,7 @@ pub struct Layer {
     pub sequence: u64,
     pub recording_sequence: u32,
     pub queue_sequence: u32,
+    pub acquire_sequence: u64,
     pub finished: bool,
     pub boundary_taken: bool,
     pub instances: HashMap<usize, InstanceData>,
@@ -194,6 +211,7 @@ pub struct Layer {
     pub recording_children: BTreeMap<u32, BTreeSet<u32>>,
     pub frame_recordings: BTreeSet<u32>,
     pub last_frame_recordings: BTreeSet<u32>,
+    pub submitted_recordings: BTreeSet<u32>,
     pub physical_devices: HashMap<usize, PhysicalDeviceData>,
     pub physical_device_instances: HashMap<usize, vk::Instance>,
     pub swapchains: HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>,
@@ -238,6 +256,7 @@ impl Layer {
             sequence: 0,
             recording_sequence: 0,
             queue_sequence: 0,
+            acquire_sequence: 0,
             finished: false,
             boundary_taken: false,
             instances: HashMap::new(),
@@ -249,6 +268,7 @@ impl Layer {
             recording_children: BTreeMap::new(),
             frame_recordings: BTreeSet::new(),
             last_frame_recordings: BTreeSet::new(),
+            submitted_recordings: BTreeSet::new(),
             physical_devices: HashMap::new(),
             physical_device_instances: HashMap::new(),
             swapchains: HashMap::new(),
@@ -418,6 +438,47 @@ impl Layer {
             .and_then(|entry| entry.1.get(image_index as usize).copied())
     }
 
+    pub fn record_acquire(
+        &mut self,
+        swapchain: vk::SwapchainKHR,
+        image_index: u32,
+        semaphore: Option<ObjectId>,
+        device_group: bool,
+    ) {
+        if !self.capturing() {
+            return;
+        }
+        let image = self.swapchain_image(swapchain, image_index);
+        if image.is_none() {
+            self.warning(format!(
+                "swapchain 0x{:x} acquired image {image_index} before its images were enumerated",
+                swapchain.as_raw()
+            ));
+        }
+        self.acquire_sequence = self.acquire_sequence.saturating_add(1);
+        let sequence = self.acquire_sequence;
+        let swapchain_id = self.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
+        if let Some(image) = image {
+            self.set_image_layouts(
+                image,
+                &present_range(),
+                vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
+            );
+            if self.frame_used.insert(image) {
+                self.referenced.insert(image);
+            }
+        }
+        self.record(Record::Acquire(Acquire {
+            sequence,
+            swapchain: swapchain_id,
+            image: image.unwrap_or(ObjectId::NONE),
+            image_index,
+            semaphore,
+            device_group,
+            frame_index: self.present_count + 1,
+        }));
+    }
+
     pub fn register_queue(
         &mut self,
         queue: vk::Queue,
@@ -487,6 +548,18 @@ impl Layer {
         self.object_ids.contains_key(&(kind, handle))
     }
 
+    pub fn pipeline_kind(&self, handle: usize) -> Option<ObjectKind> {
+        if self
+            .object_ids
+            .contains_key(&(ObjectKind::GraphicsPipeline, handle))
+        {
+            return Some(ObjectKind::GraphicsPipeline);
+        }
+        self.object_ids
+            .contains_key(&(ObjectKind::ComputePipeline, handle))
+            .then_some(ObjectKind::ComputePipeline)
+    }
+
     pub fn register_object(
         &mut self,
         kind: ObjectKind,
@@ -500,7 +573,7 @@ impl Layer {
             PendingObject {
                 name: String::new(),
                 object,
-                destroyed: false,
+                written: false,
             },
         );
         self.resources.insert(id, entry);
@@ -515,19 +588,62 @@ impl Layer {
         self.pending.get_mut(&id).map(|entry| &mut entry.object)
     }
 
-    pub fn destroy_object(&mut self, kind: ObjectKind, handle: usize) {
-        if let Some(id) = self.object_ids.remove(&(kind, handle)) {
-            if let Some(entry) = self.pending.get_mut(&id) {
-                entry.destroyed = true;
-            }
-            self.resources.remove(&id);
-            self.record(Record::ObjectDestroyed(id));
+    fn write_object(&mut self, id: ObjectId) {
+        let Some(entry) = self.pending.get_mut(&id) else {
+            return;
+        };
+        if entry.written {
+            return;
         }
+        entry.written = true;
+        let payload = Record::encode_object_created(id, &entry.name, &entry.object)
+            .expect("lampas object record encoding must succeed");
+        self.objects
+            .push(lampas_capture::ids::OBJECT_CREATED, &payload)
+            .expect("lampas object stream append must succeed");
+    }
+
+    pub fn destroy_object(&mut self, kind: ObjectKind, handle: usize) {
+        let Some(id) = self.object_ids.remove(&(kind, handle)) else {
+            return;
+        };
+        self.write_object(id);
+        self.handles.remove(&id);
+        self.resources.remove(&id);
+        self.descriptor_sets.remove(&id);
+        self.pending.remove(&id);
+        self.referenced.remove(&id);
+        self.record(Record::ObjectDestroyed(id));
     }
 
     pub fn destroy_resource(&mut self, kind: ObjectKind, id: ObjectId) {
         if let Some(handle) = self.handles.get(&id).copied() {
             self.destroy_object(kind, handle);
+        }
+    }
+
+    pub fn reset_command_pool(&mut self, pool: usize) {
+        let recordings: Vec<u32> = self
+            .command_buffers
+            .values()
+            .filter(|data| data.pool == pool && data.recording != 0)
+            .map(|data| data.recording)
+            .collect();
+        for data in self.command_buffers.values_mut() {
+            if data.pool == pool {
+                data.recording = 0;
+            }
+        }
+        for recording in recordings {
+            if self.submitted_recordings.contains(&recording) {
+                continue;
+            }
+            self.recordings.remove(&recording);
+            self.recorded_commands.remove(&recording);
+            self.recording_children.remove(&recording);
+            self.referenced_descriptor_sets.remove(&recording);
+            self.frame_recordings.remove(&recording);
+            self.last_frame_recordings.remove(&recording);
         }
     }
 
@@ -547,6 +663,7 @@ impl Layer {
 
     pub fn name_object(&mut self, kind: ObjectKind, handle: usize, name: String) {
         if let Some(id) = self.object_ids.get(&(kind, handle)).copied() {
+            self.write_object(id);
             if let Some(entry) = self.pending.get_mut(&id) {
                 entry.name = name.clone();
             }
@@ -560,6 +677,105 @@ impl Layer {
 
     pub fn record_capture_info(&mut self, info: CaptureInfo) {
         self.record(Record::CaptureInfo(info));
+    }
+
+    pub fn record_query_results(
+        &mut self,
+        pool: ObjectId,
+        device: usize,
+        first: u32,
+        count: u32,
+        data: *const std::ffi::c_void,
+        stride: u64,
+        flags: vk::QueryResultFlags,
+    ) {
+        let Some(Object::QueryPool(query_pool)) =
+            self.pending.get(&pool).map(|entry| &entry.object)
+        else {
+            return;
+        };
+        let kind = query_pool.kind;
+        let physical = self.devices.get(&device).map(|data| data.physical_device);
+        let index = physical
+            .and_then(|physical| {
+                self.physical_devices
+                    .get(&(physical.as_raw() as usize))
+                    .map(|data| data.index)
+            })
+            .unwrap_or(0);
+        let width = if flags.contains(vk::QueryResultFlags::TYPE_64) {
+            8u64
+        } else {
+            4u64
+        };
+        let with_availability = flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
+        let element = if with_availability { width * 2 } else { width };
+        let step = stride.max(element);
+        let base = data.cast::<u8>();
+        let read = |offset: u64| -> u64 {
+            unsafe {
+                if width == 8 {
+                    std::ptr::read_unaligned(base.add(offset as usize).cast::<u64>())
+                } else {
+                    u64::from(std::ptr::read_unaligned(
+                        base.add(offset as usize).cast::<u32>(),
+                    ))
+                }
+            }
+        };
+        let mut values = Vec::with_capacity(count as usize);
+        for position in 0..count {
+            let offset = u64::from(position) * step;
+            if with_availability {
+                let available = unsafe { std::ptr::read_unaligned(base.add(offset as usize)) };
+                if available == 0 {
+                    continue;
+                }
+                values.push((u64::from(first + position), read(offset + width)));
+            } else {
+                values.push((u64::from(first + position), read(offset)));
+            }
+        }
+        if values.is_empty() {
+            return;
+        }
+        let valid_bits = self.query_valid_bits(index);
+        let mask = if valid_bits == 0 || valid_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid_bits) - 1
+        };
+        let ticks = values
+            .iter()
+            .map(|(_, value)| *value & mask)
+            .min()
+            .unwrap_or(0);
+        let timestamp = QueryTimestamp {
+            device: index,
+            calibration: 0.0,
+            ticks,
+            period: self.query_period(index),
+            valid_bits,
+            values,
+        };
+        let _ = kind;
+        self.record(Record::QueryTimestamp(timestamp));
+    }
+
+    fn query_period(&self, device: u32) -> f32 {
+        self.physical_devices
+            .values()
+            .find(|data| data.index == device)
+            .map(|data| data.query_period)
+            .unwrap_or(0.0)
+    }
+
+    fn query_valid_bits(&self, device: u32) -> u32 {
+        self.physical_devices
+            .values()
+            .find(|data| data.index == device)
+            .map(|data| data.query_valid_bits)
+            .unwrap_or(64)
     }
 
     pub fn record_device_info(&mut self, info: DeviceInfo) {
@@ -594,6 +810,39 @@ impl Layer {
         }
     }
 
+    pub fn pixel_format_of_view(&self, view: ObjectId) -> Option<PixelFormat> {
+        match self.resources.get(&self.image_of_view(view)?) {
+            Some(ResourceEntry::Image { pixel_format, .. }) => *pixel_format,
+            _ => None,
+        }
+    }
+
+    pub fn physical_device_of(&self, device: vk::Device) -> Option<vk::PhysicalDevice> {
+        self.devices
+            .get(&(device.as_raw() as usize))
+            .map(|data| data.physical_device)
+    }
+
+    pub fn format_supports_transfer(&self, device: vk::Device, format: vk::Format) -> bool {
+        let Some(physical) = self.physical_device_of(device) else {
+            return false;
+        };
+        let Some(instance) = self.instance_for_physical_device(physical) else {
+            return false;
+        };
+        let Some(next) = self.instance_next(instance) else {
+            return false;
+        };
+        let mut properties = vk::FormatProperties::default();
+        unsafe { (next.get_physical_device_format_properties)(physical, format, &mut properties) };
+        properties
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+            && properties
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::TRANSFER_DST)
+    }
+
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
         match self.pending.get(&view).map(|entry| &entry.object) {
             Some(Object::ImageView(image_view)) => Some((
@@ -624,16 +873,60 @@ impl Layer {
         }
     }
 
+    pub fn render_pass_clear(
+        &self,
+        render_pass: ObjectId,
+        index: u32,
+        value: &vk::ClearValue,
+    ) -> ClearValue {
+        let depth_stencil = match self.render_pass(render_pass) {
+            Some(pass) => match pass.attachments.get(index as usize) {
+                Some(attachment) => depth_stencil_format(attachment.format),
+                None => false,
+            },
+            None => false,
+        };
+        if depth_stencil {
+            unsafe {
+                ClearValue::DepthStencil {
+                    depth: value.depth_stencil.depth,
+                    stencil: value.depth_stencil.stencil,
+                }
+            }
+        } else {
+            let format = self
+                .render_pass(render_pass)
+                .and_then(|pass| pass.attachments.get(index as usize))
+                .and_then(|attachment| PixelFormat::from_vulkan_raw(attachment.format));
+            match format.and_then(PixelFormat::numeric_class) {
+                Some(lampas_image::NumericClass::Uint) => {
+                    ClearValue::Uint(unsafe { value.color.uint32 })
+                }
+                Some(lampas_image::NumericClass::Sint) => {
+                    ClearValue::Sint(unsafe { value.color.int32 })
+                }
+                Some(lampas_image::NumericClass::Float) | None => {
+                    ClearValue::Float(unsafe { value.color.float32 })
+                }
+            }
+        }
+    }
+
     pub fn bind_memory(&mut self, id: ObjectId, memory: ObjectId, offset: u64) {
         let binding = MemoryBinding {
             memory: Some(memory),
             offset,
         };
-        match self.pending.get_mut(&id).map(|entry| &mut entry.object) {
-            Some(Object::Buffer(buffer)) => buffer.memory = binding,
-            Some(Object::Image(image)) => image.memory = binding,
-            _ => {}
-        }
+        let Some(object) = self.object(id) else {
+            return;
+        };
+        object.set_memory(binding);
+        self.write_object_memory(id, binding);
+    }
+
+    fn write_object_memory(&mut self, id: ObjectId, binding: MemoryBinding) {
+        self.write_object(id);
+        self.record(Record::ObjectMemory { id, binding });
     }
 
     pub fn register_descriptor_set(&mut self, set: ObjectId, pool: usize) {
@@ -766,24 +1059,11 @@ impl Layer {
     }
 
     pub fn flush_objects(&mut self) {
-        let mut created = Vec::new();
-        let mut destroyed = Vec::new();
-        for (id, entry) in std::mem::take(&mut self.pending) {
-            if entry.destroyed {
-                destroyed.push(id);
-            }
-            created.push(Record::ObjectCreated {
-                id,
-                name: entry.name,
-                object: Box::new(entry.object),
-            });
+        let ids: Vec<ObjectId> = self.pending.keys().copied().collect();
+        for id in ids {
+            self.write_object(id);
         }
-        for record in created {
-            self.push(record);
-        }
-        for id in destroyed {
-            self.push(Record::ObjectDestroyed(id));
-        }
+        self.pending.clear();
     }
 
     fn push(&mut self, record: Record) {
@@ -793,6 +1073,21 @@ impl Layer {
         self.objects
             .push(record.chunk_id(), &payload)
             .expect("lampas capture stream append must succeed");
+    }
+}
+
+fn depth_stencil_format(format: u32) -> bool {
+    PixelFormat::from_vulkan_raw(format)
+        .is_some_and(|format| format.is_depth() || matches!(format, PixelFormat::S8Uint))
+}
+
+pub fn present_range() -> SubresourceRange {
+    SubresourceRange {
+        aspect: 1,
+        base_mip_level: 0,
+        level_count: lampas_model::vulkan::layout::REMAINING_MIP_LEVELS,
+        base_array_layer: 0,
+        layer_count: lampas_model::vulkan::layout::REMAINING_ARRAY_LAYERS,
     }
 }
 
@@ -806,9 +1101,14 @@ pub fn layer() -> MutexGuard<'static, Layer> {
 }
 
 pub fn missing_function(name: &str) {
-    layer().warning(format!(
+    warning_now(format!(
         "the next Vulkan implementation provides no {name}; the call was not recorded or forwarded"
     ));
+}
+
+pub fn warning_now(message: String) {
+    let mut layer = layer();
+    layer.warning(message);
 }
 
 pub fn instance_next(instance: vk::Instance) -> Option<InstanceNext> {

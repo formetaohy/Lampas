@@ -315,6 +315,7 @@ version = "0.1.0"
 dependencies = [
  "lampas-capture",
  "lampas-core",
+ "lampas-image",
  "lampas-model",
  "thiserror",
 ]
@@ -368,6 +369,7 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "thiserror",
+ "xxhash-rust",
 ]
 
 [[package]]

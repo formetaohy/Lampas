@@ -246,6 +246,7 @@ pub struct InstanceNext {
     pub get_physical_device_memory_properties2: Option<FnGetPhysicalDeviceMemoryProperties2>,
     pub get_physical_device_queue_family_properties2:
         Option<FnGetPhysicalDeviceQueueFamilyProperties2>,
+    pub get_physical_device_format_properties: FnGetPhysicalDeviceFormatProperties,
     pub get_instance_proc_addr: GetInstanceProcAddr,
     pub get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
 }
@@ -304,6 +305,11 @@ impl InstanceNext {
                 get_physical_device_queue_family_properties2: load_alias!(
                     c"vkGetPhysicalDeviceQueueFamilyProperties2",
                     c"vkGetPhysicalDeviceQueueFamilyProperties2KHR"
+                ),
+                get_physical_device_format_properties: instance_function(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceFormatProperties",
                 ),
                 get_instance_proc_addr,
             }
@@ -503,6 +509,19 @@ pub type FnDestroySwapchain = for<'a> unsafe extern "system" fn(
 );
 pub type FnGetSwapchainImages =
     unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *mut u32, *mut vk::Image) -> vk::Result;
+pub type FnAcquireNextImage = unsafe extern "system" fn(
+    vk::Device,
+    vk::SwapchainKHR,
+    u64,
+    vk::Semaphore,
+    vk::Fence,
+    *mut u32,
+) -> vk::Result;
+pub type FnAcquireNextImage2 = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AcquireNextImageInfoKHR<'_>,
+    *mut u32,
+) -> vk::Result;
 pub type FnGetDeviceQueue = unsafe extern "system" fn(vk::Device, u32, u32, *mut vk::Queue);
 pub type FnGetDeviceQueue2 =
     unsafe extern "system" fn(vk::Device, *const vk::DeviceQueueInfo2, *mut vk::Queue);
@@ -744,6 +763,92 @@ pub type FnCmdPipelineBarrier = unsafe extern "system" fn(
 );
 pub type FnCmdPipelineBarrier2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DependencyInfo<'a>);
+pub type FnCreateQueryPool = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::QueryPoolCreateInfo<'_>,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::QueryPool,
+) -> vk::Result;
+pub type FnDestroyQueryPool =
+    unsafe extern "system" fn(vk::Device, vk::QueryPool, *const vk::AllocationCallbacks<'_>);
+pub type FnGetQueryPoolResults = unsafe extern "system" fn(
+    vk::Device,
+    vk::QueryPool,
+    u32,
+    u32,
+    usize,
+    *mut c_void,
+    vk::DeviceSize,
+    vk::QueryResultFlags,
+) -> vk::Result;
+pub type FnCmdResetQueryPool =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, u32);
+pub type FnCmdBeginQuery =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, vk::QueryControlFlags);
+pub type FnCmdEndQuery = unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32);
+pub type FnCmdWriteTimestamp =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags, vk::QueryPool, u32);
+pub type FnCmdWriteTimestamp2 =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags2, vk::QueryPool, u32);
+pub type FnCmdCopyQueryPoolResults = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::QueryPool,
+    u32,
+    u32,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    vk::QueryResultFlags,
+);
+pub type FnCmdSetEvent =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Event, vk::PipelineStageFlags);
+pub type FnCmdSetEvent2 =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Event, *const vk::DependencyInfo<'_>);
+pub type FnCmdResetEvent =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Event, vk::PipelineStageFlags);
+pub type FnCmdResetEvent2 =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Event, vk::PipelineStageFlags2);
+pub type FnCmdWaitEvents = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::Event,
+    vk::PipelineStageFlags,
+    vk::PipelineStageFlags,
+    u32,
+    *const vk::MemoryBarrier,
+    u32,
+    *const vk::BufferMemoryBarrier,
+    u32,
+    *const vk::ImageMemoryBarrier,
+);
+pub type FnCmdWaitEvents2 = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::Event,
+    *const vk::DependencyInfo<'_>,
+);
+pub type FnResetCommandPool =
+    unsafe extern "system" fn(vk::Device, vk::CommandPool, vk::CommandPoolResetFlags) -> vk::Result;
+pub type FnCreateEvent = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::EventCreateInfo<'_>,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::Event,
+) -> vk::Result;
+pub type FnDestroyEvent =
+    unsafe extern "system" fn(vk::Device, vk::Event, *const vk::AllocationCallbacks<'_>);
+pub type FnCmdSetDepthBias2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DepthBiasInfoEXT<'a>);
+pub type FnCmdSetBool = unsafe extern "system" fn(vk::CommandBuffer, vk::Bool32);
+pub type FnCmdSetUint = unsafe extern "system" fn(vk::CommandBuffer, u32);
+pub type FnCmdSetBoolArray = unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Bool32);
+pub type FnCmdSetColorBlendEquation =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::ColorBlendEquationEXT);
+pub type FnCmdSetTessellationDomainOrigin =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::TessellationDomainOrigin);
+pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16, vk::Bool32);
+pub type FnGetPhysicalDeviceFormatProperties =
+    unsafe extern "system" fn(vk::PhysicalDevice, vk::Format, *mut vk::FormatProperties);
 pub type FnCmdBeginDebugUtilsLabel =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DebugUtilsLabelEXT<'a>);
 pub type FnCmdEndDebugUtilsLabel = unsafe extern "system" fn(vk::CommandBuffer);
@@ -814,7 +919,6 @@ pub type FnCmdSetCullMode = unsafe extern "system" fn(vk::CommandBuffer, vk::Cul
 pub type FnCmdSetFrontFace = unsafe extern "system" fn(vk::CommandBuffer, vk::FrontFace);
 pub type FnCmdSetPrimitiveTopology =
     unsafe extern "system" fn(vk::CommandBuffer, vk::PrimitiveTopology);
-pub type FnCmdSetBool = unsafe extern "system" fn(vk::CommandBuffer, vk::Bool32);
 pub type FnCmdSetDepthCompareOp = unsafe extern "system" fn(vk::CommandBuffer, vk::CompareOp);
 pub type FnCmdSetDepthBias = unsafe extern "system" fn(vk::CommandBuffer, f32, f32, f32);
 pub type FnCmdSetStencilOp = unsafe extern "system" fn(
@@ -932,6 +1036,8 @@ pub struct DeviceNext {
     pub create_swapchain: Option<FnCreateSwapchain>,
     pub destroy_swapchain: Option<FnDestroySwapchain>,
     pub get_swapchain_images: Option<FnGetSwapchainImages>,
+    pub acquire_next_image: Option<FnAcquireNextImage>,
+    pub acquire_next_image2: Option<FnAcquireNextImage2>,
     pub get_device_queue: FnGetDeviceQueue,
     pub get_device_queue2: Option<FnGetDeviceQueue2>,
     pub allocate_memory: FnAllocateMemory,
@@ -1038,6 +1144,34 @@ pub struct DeviceNext {
     pub cmd_trace_rays_nv: Option<FnCmdTraceRaysNv>,
     pub create_command_pool: FnCreateCommandPool,
     pub destroy_command_pool: FnDestroyCommandPool,
+    pub create_query_pool: FnCreateQueryPool,
+    pub destroy_query_pool: FnDestroyQueryPool,
+    pub get_query_pool_results: FnGetQueryPoolResults,
+    pub cmd_reset_query_pool: Option<FnCmdResetQueryPool>,
+    pub cmd_begin_query: Option<FnCmdBeginQuery>,
+    pub cmd_end_query: Option<FnCmdEndQuery>,
+    pub cmd_write_timestamp: Option<FnCmdWriteTimestamp>,
+    pub cmd_write_timestamp2: Option<FnCmdWriteTimestamp2>,
+    pub cmd_copy_query_pool_results: Option<FnCmdCopyQueryPoolResults>,
+    pub cmd_set_event: Option<FnCmdSetEvent>,
+    pub cmd_set_event2: Option<FnCmdSetEvent2>,
+    pub cmd_reset_event: Option<FnCmdResetEvent>,
+    pub cmd_reset_event2: Option<FnCmdResetEvent2>,
+    pub cmd_wait_events: Option<FnCmdWaitEvents>,
+    pub cmd_wait_events2: Option<FnCmdWaitEvents2>,
+    pub reset_command_pool: Option<FnResetCommandPool>,
+    pub create_event: FnCreateEvent,
+    pub destroy_event: FnDestroyEvent,
+    pub cmd_set_depth_bias2: Option<FnCmdSetDepthBias2>,
+    pub cmd_set_alpha_to_coverage_enable: Option<FnCmdSetBool>,
+    pub cmd_set_color_blend_enable: Option<FnCmdSetBoolArray>,
+    pub cmd_set_color_blend_equation: Option<FnCmdSetColorBlendEquation>,
+    pub cmd_set_logic_op_enable: Option<FnCmdSetBool>,
+    pub cmd_set_patch_control_points: Option<FnCmdSetUint>,
+    pub cmd_set_tessellation_domain_origin: Option<FnCmdSetTessellationDomainOrigin>,
+    pub cmd_set_depth_clip_enable: Option<FnCmdSetBool>,
+    pub cmd_set_depth_clip_negative_one_to_one: Option<FnCmdSetBool>,
+    pub cmd_set_line_stipple: Option<FnCmdSetLineStipple>,
     pub get_device_proc_addr: GetDeviceProcAddr,
 }
 
@@ -1111,6 +1245,8 @@ impl DeviceNext {
                 create_swapchain: load_optional!(c"vkCreateSwapchainKHR"),
                 destroy_swapchain: load_optional!(c"vkDestroySwapchainKHR"),
                 get_swapchain_images: load_optional!(c"vkGetSwapchainImagesKHR"),
+                acquire_next_image: load_optional!(c"vkAcquireNextImageKHR"),
+                acquire_next_image2: load_optional!(c"vkAcquireNextImage2KHR"),
                 get_device_queue: load!(c"vkGetDeviceQueue"),
                 get_device_queue2: load_optional!(c"vkGetDeviceQueue2"),
                 allocate_memory: load!(c"vkAllocateMemory"),
@@ -1295,6 +1431,43 @@ impl DeviceNext {
                 cmd_trace_rays_nv: load_optional!(c"vkCmdTraceRaysNV"),
                 create_command_pool: load!(c"vkCreateCommandPool"),
                 destroy_command_pool: load!(c"vkDestroyCommandPool"),
+                create_query_pool: load!(c"vkCreateQueryPool"),
+                destroy_query_pool: load!(c"vkDestroyQueryPool"),
+                get_query_pool_results: load!(c"vkGetQueryPoolResults"),
+                cmd_reset_query_pool: load_optional!(c"vkCmdResetQueryPool"),
+                cmd_begin_query: load_optional!(c"vkCmdBeginQuery"),
+                cmd_end_query: load_optional!(c"vkCmdEndQuery"),
+                cmd_write_timestamp: load_optional!(c"vkCmdWriteTimestamp"),
+                cmd_write_timestamp2: load_alias!(
+                    c"vkCmdWriteTimestamp2",
+                    c"vkCmdWriteTimestamp2KHR"
+                ),
+                cmd_copy_query_pool_results: load_optional!(c"vkCmdCopyQueryPoolResults"),
+                cmd_set_event: load_optional!(c"vkCmdSetEvent"),
+                cmd_set_event2: load_alias!(c"vkCmdSetEvent2", c"vkCmdSetEvent2KHR"),
+                cmd_reset_event: load_optional!(c"vkCmdResetEvent"),
+                cmd_reset_event2: load_alias!(c"vkCmdResetEvent2", c"vkCmdResetEvent2KHR"),
+                cmd_wait_events: load_optional!(c"vkCmdWaitEvents"),
+                cmd_wait_events2: load_alias!(c"vkCmdWaitEvents2", c"vkCmdWaitEvents2KHR"),
+                reset_command_pool: load_optional!(c"vkResetCommandPool"),
+                create_event: load!(c"vkCreateEvent"),
+                destroy_event: load!(c"vkDestroyEvent"),
+                cmd_set_depth_bias2: load_optional!(c"vkCmdSetDepthBias2EXT"),
+                cmd_set_alpha_to_coverage_enable: load_optional!(
+                    c"vkCmdSetAlphaToCoverageEnableEXT"
+                ),
+                cmd_set_color_blend_enable: load_optional!(c"vkCmdSetColorBlendEnableEXT"),
+                cmd_set_color_blend_equation: load_optional!(c"vkCmdSetColorBlendEquationEXT"),
+                cmd_set_logic_op_enable: load_optional!(c"vkCmdSetLogicOpEnableEXT"),
+                cmd_set_patch_control_points: load_optional!(c"vkCmdSetPatchControlPointsEXT"),
+                cmd_set_tessellation_domain_origin: load_optional!(
+                    c"vkCmdSetTessellationDomainOriginEXT"
+                ),
+                cmd_set_depth_clip_enable: load_optional!(c"vkCmdSetDepthClipEnableEXT"),
+                cmd_set_depth_clip_negative_one_to_one: load_optional!(
+                    c"vkCmdSetDepthClipNegativeOneToOneEXT"
+                ),
+                cmd_set_line_stipple: load_optional!(c"vkCmdSetLineStippleEXT"),
                 get_device_proc_addr,
             }
         }

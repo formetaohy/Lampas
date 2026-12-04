@@ -12,6 +12,12 @@ pub enum Error {
         #[source]
         source: vk::Result,
     },
+    #[error("submission {sequence} on queue {queue} failed: {source}")]
+    Submission {
+        sequence: u64,
+        queue: u32,
+        source: vk::Result,
+    },
     #[error("the captured device does not support {0}")]
     MissingExtension(&'static str),
     #[error("the capture contains no Vulkan device")]

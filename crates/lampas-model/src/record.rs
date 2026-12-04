@@ -1,4 +1,4 @@
-use lampas_capture::ChunkId;
+﻿use lampas_capture::ChunkId;
 use lampas_capture::ids;
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
@@ -8,8 +8,8 @@ use crate::error::Result;
 use crate::vulkan::content::{ContentSnapshot, ContentStage};
 use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
-    CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, InstanceInfo, Object,
-    PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin, Submission,
+    Acquire, CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, InstanceInfo,
+    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin, Submission,
 };
 
 #[derive(Clone, Debug)]
@@ -28,6 +28,10 @@ pub enum Record {
     ObjectNamed {
         id: ObjectId,
         name: String,
+    },
+    ObjectMemory {
+        id: ObjectId,
+        binding: MemoryBinding,
     },
     DescriptorSetSnapshot {
         set: ObjectId,
@@ -56,13 +60,23 @@ pub enum Record {
         command: Command,
     },
     Submit(Submission),
+    Acquire(Acquire),
     Present(Present),
     FrameBegin(u32),
     FrameEnd(u32),
+    QueryTimestamp(crate::vulkan::query::QueryTimestamp),
     Warning(String),
 }
 
 impl Record {
+    pub fn encode_object_created(id: ObjectId, name: &str, object: &Object) -> Result<Vec<u8>> {
+        let mut writer = Writer::new();
+        writer.u32(id.raw());
+        writer.string(name)?;
+        object.encode(&mut writer)?;
+        Ok(writer.finish())
+    }
+
     pub fn chunk_id(&self) -> ChunkId {
         match self {
             Self::CaptureInfo(_) => ids::CAPTURE_INFO,
@@ -73,6 +87,7 @@ impl Record {
             Self::ObjectCreated { .. } => ids::OBJECT_CREATED,
             Self::ObjectDestroyed(_) => ids::OBJECT_DESTROYED,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
+            Self::ObjectMemory { .. } => ids::OBJECT_MEMORY,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
             Self::Content(_) => ids::CONTENT,
@@ -81,9 +96,11 @@ impl Record {
             Self::CommandBuffer { .. } => ids::COMMAND_BUFFER,
             Self::Command { .. } => ids::COMMAND,
             Self::Submit(_) => ids::SUBMIT,
+            Self::Acquire(_) => ids::ACQUIRE,
             Self::Present(_) => ids::PRESENT,
             Self::FrameBegin(_) => ids::FRAME_BEGIN,
             Self::FrameEnd(_) => ids::FRAME_END,
+            Self::QueryTimestamp(_) => ids::QUERY_TIMESTAMP,
             Self::Warning(_) => ids::WARNING,
         }
     }
@@ -105,6 +122,10 @@ impl Record {
             Self::ObjectNamed { id, name } => {
                 writer.u32(id.raw());
                 writer.string(name)?;
+            }
+            Self::ObjectMemory { id, binding } => {
+                writer.u32(id.raw());
+                binding.encode(&mut writer);
             }
             Self::DescriptorSetSnapshot {
                 set,
@@ -148,8 +169,10 @@ impl Record {
                 command.encode(&mut writer)?;
             }
             Self::Submit(submission) => submission.encode(&mut writer)?,
+            Self::Acquire(acquire) => acquire.encode(&mut writer)?,
             Self::Present(present) => present.encode(&mut writer)?,
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
+            Self::QueryTimestamp(timestamp) => timestamp.encode(&mut writer)?,
             Self::Warning(message) => writer.string(message)?,
         }
         Ok(writer.finish())
@@ -179,6 +202,11 @@ impl Record {
             Self::ObjectNamed {
                 id: ObjectId::from_raw(reader.u32()?),
                 name: reader.string()?,
+            }
+        } else if id == ids::OBJECT_MEMORY {
+            Self::ObjectMemory {
+                id: ObjectId::from_raw(reader.u32()?),
+                binding: MemoryBinding::decode(&mut reader)?,
             }
         } else if id == ids::DESCRIPTOR_WRITE {
             Self::DescriptorSetSnapshot {
@@ -215,12 +243,16 @@ impl Record {
             }
         } else if id == ids::SUBMIT {
             Self::Submit(Submission::decode(&mut reader)?)
+        } else if id == ids::ACQUIRE {
+            Self::Acquire(Acquire::decode(&mut reader)?)
         } else if id == ids::PRESENT {
             Self::Present(Present::decode(&mut reader)?)
         } else if id == ids::FRAME_BEGIN {
             Self::FrameBegin(reader.u32()?)
         } else if id == ids::FRAME_END {
             Self::FrameEnd(reader.u32()?)
+        } else if id == ids::QUERY_TIMESTAMP {
+            Self::QueryTimestamp(crate::vulkan::query::QueryTimestamp::decode(&mut reader)?)
         } else if id == ids::WARNING {
             Self::Warning(reader.string()?)
         } else {

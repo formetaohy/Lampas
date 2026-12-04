@@ -208,6 +208,7 @@ impl Layer {
         for recording in &command_buffers {
             for reachable in self.reachable_recordings(recording.recording) {
                 self.frame_recordings.insert(reachable);
+                self.submitted_recordings.insert(reachable);
             }
         }
         let sequence = self.next_sequence();
@@ -324,14 +325,23 @@ impl Layer {
                             .get(&render_pass)
                             .cloned()
                             .unwrap_or_default();
-                        for ((image, range), layout) in attachments.iter().zip(layouts.iter()) {
-                            self.set_image_layouts(*image, range, *layout);
+                        for (resolved, layout) in attachments.iter().zip(layouts.iter()) {
+                            if let Some((image, range)) = resolved {
+                                self.set_image_layouts(*image, range, *layout);
+                            }
                         }
                     }
                 }
                 Command::ExecuteCommands { command_buffers } => {
                     for child in command_buffers {
                         self.commit_recording_layouts(child.recording, visited);
+                    }
+                }
+                Command::WaitEvents { image_barriers, .. } => {
+                    for barrier in image_barriers {
+                        if let Some(image) = barrier.image {
+                            self.set_image_layouts(image, &barrier.range, barrier.new_layout);
+                        }
                     }
                 }
                 Command::NextSubpass { .. }
@@ -369,7 +379,14 @@ impl Layer {
                 | Command::DrawMeshTasksIndirectCount { .. }
                 | Command::DispatchBase { .. }
                 | Command::TraceRays { .. }
-                | Command::PushDescriptorSet { .. } => {}
+                | Command::PushDescriptorSet { .. }
+                | Command::ResetQueryPool { .. }
+                | Command::BeginQuery { .. }
+                | Command::EndQuery { .. }
+                | Command::WriteTimestamp { .. }
+                | Command::CopyQueryPoolResults { .. }
+                | Command::SetEvent { .. }
+                | Command::ResetEvent { .. } => {}
             }
         }
     }
@@ -378,7 +395,7 @@ impl Layer {
         &self,
         framebuffer: ObjectId,
         attachments: &[ObjectId],
-    ) -> Vec<(ObjectId, SubresourceRange)> {
+    ) -> Vec<Option<(ObjectId, SubresourceRange)>> {
         let views: Vec<ObjectId> = if attachments.is_empty() {
             self.framebuffer(framebuffer)
                 .map(|framebuffer| framebuffer.attachments.clone())
@@ -386,10 +403,7 @@ impl Layer {
         } else {
             attachments.to_vec()
         };
-        views
-            .iter()
-            .filter_map(|view| self.view_range(*view))
-            .collect()
+        views.iter().map(|view| self.view_range(*view)).collect()
     }
 
     fn open_frame_start(&mut self) {
@@ -421,7 +435,7 @@ impl Layer {
         for command in commands {
             fn insert(layouts: &mut BTreeMap<ObjectId, u32>, image: ObjectId, layout: u32) {
                 if layout != 0 && !image.is_none() {
-                    layouts.entry(image).or_insert(layout);
+                    layouts.insert(image, layout);
                 }
             }
             match command {
@@ -473,7 +487,7 @@ impl Layer {
                 Command::Barrier { image_barriers, .. } => {
                     for barrier in image_barriers {
                         if let Some(image) = barrier.image {
-                            insert(layouts, image, barrier.new_layout);
+                            insert(layouts, image, barrier.old_layout);
                         }
                     }
                 }
@@ -681,6 +695,17 @@ impl Layer {
                         .filter(|image| !image.is_none()),
                 );
             }
+            Command::WaitEvents { image_barriers, .. } => {
+                used.extend(
+                    image_barriers
+                        .iter()
+                        .filter_map(|barrier| barrier.image)
+                        .filter(|image| !image.is_none()),
+                );
+            }
+            Command::CopyQueryPoolResults { destination, .. } => {
+                used.insert(*destination);
+            }
             Command::ExecuteCommands { command_buffers } => {
                 for recording in command_buffers {
                     self.collect_recording_resources(recording.recording, used, visited);
@@ -703,7 +728,13 @@ impl Layer {
             | Command::ClearAttachments { .. }
             | Command::DrawMeshTasks { .. }
             | Command::DispatchBase { .. }
-            | Command::TraceRays { .. } => {}
+            | Command::TraceRays { .. }
+            | Command::ResetQueryPool { .. }
+            | Command::BeginQuery { .. }
+            | Command::EndQuery { .. }
+            | Command::WriteTimestamp { .. }
+            | Command::SetEvent { .. }
+            | Command::ResetEvent { .. } => {}
         }
     }
 
@@ -805,6 +836,8 @@ impl Layer {
             .retain(|recording, _| keep.contains(recording));
         self.referenced_descriptor_sets
             .retain(|recording, _| keep.contains(recording));
+        self.submitted_recordings
+            .retain(|recording| keep.contains(recording));
     }
 
     fn build_job(&mut self, trigger: Option<vk::Queue>, flush: bool) -> CaptureJob {
@@ -892,7 +925,7 @@ impl Layer {
                     linear,
                     layouts,
                     swapchain,
-                    ..
+                    readable,
                 }) => {
                     let Some(format) = pixel_format else {
                         warnings.push(format!(
@@ -900,6 +933,12 @@ impl Layer {
                         ));
                         continue;
                     };
+                    if !readable {
+                        warnings.push(format!(
+                            "image #{id} has no transfer support on this device and was captured without content"
+                        ));
+                        continue;
+                    }
 
                     if !swapchain && !self.image_is_bound(id) {
                         continue;
@@ -1077,6 +1116,8 @@ impl Layer {
         for message in warnings {
             self.warning(message);
         }
+        let mut batch = Vec::with_capacity(captured.len() * 3);
+        let mut seen: BTreeSet<(ObjectId, u64)> = BTreeSet::new();
         for captured in captured {
             let resource = captured.content.resource();
             let snapshot = ContentSnapshot {
@@ -1084,6 +1125,11 @@ impl Layer {
                 layouts: captured.layouts,
                 content: captured.content,
             };
+            let fingerprint = content_fingerprint(&snapshot.content);
+            if !seen.insert((resource, fingerprint)) {
+                continue;
+            }
+            let mut unit = Vec::with_capacity(3);
             for record in [
                 Record::ContentHeader { resource, stage },
                 Record::ContentSummary {
@@ -1095,18 +1141,18 @@ impl Layer {
                 let payload = record
                     .encode()
                     .expect("lampas content header encoding must succeed");
-                self.contents
-                    .push(record.chunk_id(), &payload)
-                    .expect("lampas content header append must succeed");
+                unit.push((record.chunk_id(), payload));
             }
             let record = Record::Content(snapshot);
             let payload = record
                 .encode()
                 .expect("lampas content encoding must succeed");
-            self.contents
-                .push(record.chunk_id(), &payload)
-                .expect("lampas content stream append must succeed");
+            unit.push((record.chunk_id(), payload));
+            batch.push(unit);
         }
+        self.contents
+            .push_batch(batch)
+            .expect("lampas content stream append must succeed");
     }
 
     fn ensure_frame_open(&mut self) {
@@ -1131,6 +1177,7 @@ impl Layer {
         if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
+        self.flush_objects();
         let layouts: Vec<ImageLayout> = self
             .resources
             .iter()
@@ -1179,6 +1226,41 @@ impl Layer {
         self.swapchains.clear();
         self.presented_image = None;
     }
+}
+
+fn content_fingerprint(content: &lampas_model::vulkan::Content) -> u64 {
+    use lampas_model::vulkan::Content;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    match content {
+        Content::Buffer { data, .. } => {
+            hasher.update(&[0]);
+            hasher.update(data);
+        }
+        Content::Image {
+            format,
+            extent,
+            samples,
+            resolve,
+            layers,
+            ..
+        } => {
+            hasher.update(&[1]);
+            hasher.update(&format.code().to_le_bytes());
+            for value in extent {
+                hasher.update(&value.to_le_bytes());
+            }
+            hasher.update(&samples.to_le_bytes());
+            hasher.update(&resolve.to_le_bytes());
+            for layer in layers {
+                hasher.update(&layer.mip_level.to_le_bytes());
+                hasher.update(&layer.array_layer.to_le_bytes());
+                hasher.update(&[layer.aspect.code()]);
+                hasher.update(&layer.row_pitch.to_le_bytes());
+                hasher.update(&layer.data);
+            }
+        }
+    }
+    hasher.digest()
 }
 
 fn image_aspects(format: lampas_image::PixelFormat) -> Vec<lampas_image::ImageAspect> {

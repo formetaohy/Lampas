@@ -4,7 +4,7 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_image::PixelFormat;
-use lampas_model::vulkan::layout::{REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, aspect_flag};
+use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     Attachment, BufferBarrier, Command, Content, DescriptorBindingContent, DynamicState,
     ImageBarrier, MemoryBarrier, Object, SemaphoreSignal, Submission, SubresourceRange,
@@ -15,14 +15,20 @@ use crate::descriptor;
 use crate::error::{Error, check};
 use crate::object::Scene;
 
+const SUBMISSION_TIMEOUT_NANOSECONDS: u64 = 30_000_000_000;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub compare: bool,
+    pub validate: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { compare: true }
+        Self {
+            compare: true,
+            validate: false,
+        }
     }
 }
 
@@ -51,10 +57,10 @@ pub struct Report {
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     trace("create context");
-    let context = Context::create(capture)?;
+    let context = Context::create(capture, options.validate)?;
     trace("create scene");
-    let mut scene = Scene::create(&context, capture)?;
     let mut warnings = capture.warnings.clone();
+    let mut scene = Scene::create(&context, capture, &mut warnings)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture, &mut warnings)?;
     trace("upload contents");
@@ -325,7 +331,8 @@ impl Replayer {
                     }
                 }
                 let area = rect(render_area);
-                let clears: Vec<vk::ClearValue> = clear_values.iter().map(raw_clear).collect();
+                let clears: Vec<vk::ClearValue> =
+                    clear_values.iter().copied().map(raw_clear).collect();
                 let render_pass_handle = *self
                     .scene
                     .render_passes
@@ -888,7 +895,7 @@ impl Replayer {
                 }
                 let ranges: Vec<vk::ImageSubresourceRange> =
                     ranges.iter().map(subresource_range).collect();
-                let clear = raw_clear(value);
+                let clear = raw_clear(*value);
                 unsafe {
                     self.context.device.cmd_clear_color_image(
                         buffer,
@@ -991,7 +998,7 @@ impl Replayer {
                 }
             }
             Command::SetDynamic(state) => {
-                self.record_dynamic(buffer, *state)?;
+                self.record_dynamic(buffer, state.clone())?;
             }
             Command::ClearAttachments { attachments, rects } => {
                 let attachments: Vec<vk::ClearAttachment> = attachments
@@ -1000,7 +1007,7 @@ impl Replayer {
                         vk::ClearAttachment::default()
                             .aspect_mask(vk::ImageAspectFlags::from_raw(attachment.aspect))
                             .color_attachment(attachment.color_attachment)
-                            .clear_value(raw_clear(&attachment.value))
+                            .clear_value(raw_clear(attachment.value))
                     })
                     .collect();
                 let rects: Vec<vk::ClearRect> = rects
@@ -1042,6 +1049,175 @@ impl Replayer {
             },
             Command::TraceRays { .. } => {
                 return Err(Error::UnsupportedCommand("ray tracing dispatch"));
+            }
+            Command::ResetQueryPool { pool, first, count } => {
+                let handle = self.scene.query_pool(*pool)?;
+                unsafe {
+                    self.context
+                        .device
+                        .cmd_reset_query_pool(buffer, handle, *first, *count)
+                };
+            }
+            Command::BeginQuery {
+                pool, query, flags, ..
+            } => {
+                let handle = self.scene.query_pool(*pool)?;
+                unsafe {
+                    self.context.device.cmd_begin_query(
+                        buffer,
+                        handle,
+                        *query,
+                        vk::QueryControlFlags::from_raw(*flags),
+                    )
+                };
+            }
+            Command::EndQuery { pool, query } => {
+                let handle = self.scene.query_pool(*pool)?;
+                unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
+            }
+            Command::WriteTimestamp { stage, pool, query } => {
+                let handle = self.scene.query_pool(*pool)?;
+                unsafe {
+                    self.context.device.cmd_write_timestamp2(
+                        buffer,
+                        vk::PipelineStageFlags2::from_raw(*stage),
+                        handle,
+                        *query,
+                    )
+                };
+            }
+            Command::CopyQueryPoolResults {
+                pool,
+                first,
+                count,
+                destination,
+                offset,
+                stride,
+                flags,
+            } => {
+                let handle = self.scene.query_pool(*pool)?;
+                let target = *self
+                    .scene
+                    .buffers
+                    .get(destination)
+                    .ok_or(Error::MissingObject(destination.raw()))?;
+                unsafe {
+                    self.context.device.cmd_copy_query_pool_results(
+                        buffer,
+                        handle,
+                        *first,
+                        *count,
+                        target,
+                        *offset,
+                        *stride,
+                        vk::QueryResultFlags::from_raw(*flags),
+                    )
+                };
+            }
+            Command::SetEvent { event, stage } => {
+                let handle = self.scene.event(*event)?;
+                unsafe {
+                    self.context.device.cmd_set_event(
+                        buffer,
+                        handle,
+                        vk::PipelineStageFlags::from_raw(*stage as u32),
+                    )
+                };
+            }
+            Command::ResetEvent { event, stage } => {
+                let handle = self.scene.event(*event)?;
+                unsafe {
+                    self.context.device.cmd_reset_event(
+                        buffer,
+                        handle,
+                        vk::PipelineStageFlags::from_raw(*stage as u32),
+                    )
+                };
+            }
+            Command::WaitEvents {
+                events,
+                source_stage,
+                destination_stage,
+                memory_barriers,
+                buffer_barriers,
+                image_barriers,
+            } => {
+                let handles: Vec<vk::Event> = events
+                    .iter()
+                    .map(|event| self.scene.event(*event))
+                    .collect::<Result<_, _>>()?;
+                let memory: Vec<vk::MemoryBarrier> = memory_barriers
+                    .iter()
+                    .map(|barrier| {
+                        vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::from_raw(
+                                barrier.source_access as u32,
+                            ))
+                            .dst_access_mask(vk::AccessFlags::from_raw(
+                                barrier.destination_access as u32,
+                            ))
+                    })
+                    .collect();
+                let buffers: Vec<vk::BufferMemoryBarrier> = buffer_barriers
+                    .iter()
+                    .map(|barrier| {
+                        vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::from_raw(
+                                barrier.source_access as u32,
+                            ))
+                            .dst_access_mask(vk::AccessFlags::from_raw(
+                                barrier.destination_access as u32,
+                            ))
+                            .buffer(
+                                barrier
+                                    .buffer
+                                    .and_then(|buffer| self.scene.buffers.get(&buffer).copied())
+                                    .unwrap_or(vk::Buffer::null()),
+                            )
+                            .offset(barrier.offset)
+                            .size(barrier.size)
+                    })
+                    .collect();
+                let images: Vec<vk::ImageMemoryBarrier> = image_barriers
+                    .iter()
+                    .map(|barrier| {
+                        vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::from_raw(
+                                barrier.source_access as u32,
+                            ))
+                            .dst_access_mask(vk::AccessFlags::from_raw(
+                                barrier.destination_access as u32,
+                            ))
+                            .old_layout(image_layout(barrier.old_layout))
+                            .new_layout(image_layout(barrier.new_layout))
+                            .image(
+                                barrier
+                                    .image
+                                    .and_then(|image| self.scene.images.get(&image).copied())
+                                    .unwrap_or(vk::Image::null()),
+                            )
+                            .subresource_range(subresource_range(&barrier.range))
+                    })
+                    .collect();
+                unsafe {
+                    self.context.device.cmd_wait_events(
+                        buffer,
+                        &handles,
+                        vk::PipelineStageFlags::from_raw(*source_stage as u32),
+                        vk::PipelineStageFlags::from_raw(*destination_stage as u32),
+                        &memory,
+                        &buffers,
+                        &images,
+                    )
+                };
+                for barrier in image_barriers {
+                    if let Some(image) = barrier.image {
+                        self.scene
+                            .layouts
+                            .entry(image)
+                            .and_modify(|layouts| layouts.set(&barrier.range, barrier.new_layout));
+                    }
+                }
             }
         }
         Ok(())
@@ -1196,6 +1372,116 @@ impl Replayer {
                 DynamicState::DepthBounds { min, max } => {
                     device.cmd_set_depth_bounds(buffer, min, max)
                 }
+                DynamicState::DepthBias2 {
+                    constant,
+                    clamp,
+                    slope,
+                    clamp_enable,
+                } => {
+                    let Some(set) = self.context.optional.set_depth_bias2 else {
+                        return Err(Error::UnsupportedCommand("dynamic depth bias 2"));
+                    };
+                    set(
+                        buffer,
+                        &vk::DepthBiasInfoEXT::default()
+                            .depth_bias_constant_factor(constant)
+                            .depth_bias_clamp(clamp)
+                            .depth_bias_slope_factor(slope),
+                    );
+                    let _ = clamp_enable;
+                }
+                DynamicState::AlphaToCoverageEnable(value) => {
+                    let Some(set) = self.context.optional.set_alpha_to_coverage_enable else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic alpha to coverage enable",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::ColorBlendEnable { first, masks } => {
+                    let Some(set) = self.context.optional.set_color_blend_enable else {
+                        return Err(Error::UnsupportedCommand("dynamic color blend enable"));
+                    };
+                    let enables: Vec<vk::Bool32> = masks
+                        .iter()
+                        .map(|mask| vk::Bool32::from(*mask != 0))
+                        .collect();
+                    set(buffer, first, enables.as_ptr());
+                }
+                DynamicState::ColorBlendEquation { first, equations } => {
+                    let Some(set) = self.context.optional.set_color_blend_equation else {
+                        return Err(Error::UnsupportedCommand("dynamic color blend equation"));
+                    };
+                    let values: Vec<vk::ColorBlendEquationEXT> = equations
+                        .iter()
+                        .map(|equation| {
+                            vk::ColorBlendEquationEXT::default()
+                                .src_color_blend_factor(vk::BlendFactor::from_raw(
+                                    equation.source_color as i32,
+                                ))
+                                .dst_color_blend_factor(vk::BlendFactor::from_raw(
+                                    equation.destination_color as i32,
+                                ))
+                                .color_blend_op(vk::BlendOp::from_raw(equation.color_op as i32))
+                                .src_alpha_blend_factor(vk::BlendFactor::from_raw(
+                                    equation.source_alpha as i32,
+                                ))
+                                .dst_alpha_blend_factor(vk::BlendFactor::from_raw(
+                                    equation.destination_alpha as i32,
+                                ))
+                                .alpha_blend_op(vk::BlendOp::from_raw(equation.alpha_op as i32))
+                        })
+                        .collect();
+                    set(buffer, first, values.as_ptr());
+                }
+                DynamicState::LogicOpEnable(value) => {
+                    let Some(set) = self.context.optional.set_logic_op_enable else {
+                        return Err(Error::UnsupportedCommand("dynamic logic op enable"));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::PatchControlPoints(value) => {
+                    let Some(set) = self.context.optional.set_patch_control_points else {
+                        return Err(Error::UnsupportedCommand("dynamic patch control points"));
+                    };
+                    set(buffer, value);
+                }
+                DynamicState::TessellationDomainOrigin(value) => {
+                    let Some(set) = self.context.optional.set_tessellation_domain_origin else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic tessellation domain origin",
+                        ));
+                    };
+                    set(buffer, vk::TessellationDomainOrigin::from_raw(value as i32));
+                }
+                DynamicState::DepthClipEnable(value) => {
+                    let Some(set) = self.context.optional.set_depth_clip_enable else {
+                        return Err(Error::UnsupportedCommand("dynamic depth clip enable"));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::DepthClipNegativeOneToOne(value) => {
+                    let Some(set) = self.context.optional.set_depth_clip_negative_one_to_one else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic depth clip negative one to one",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::LineStipple { factor, pattern } => {
+                    let Some(set) = self.context.optional.set_line_stipple else {
+                        return Err(Error::UnsupportedCommand("dynamic line stipple"));
+                    };
+                    set(buffer, u32::from(factor), pattern, 0);
+                }
+                DynamicState::SampleLocations { .. } => {
+                    return Err(Error::UnsupportedCommand("dynamic sample locations"));
+                }
+                DynamicState::RenderingAttachmentLocations(_) => {
+                    return Err(Error::UnsupportedCommand(
+                        "dynamic rendering attachment locations",
+                    ));
+                }
             }
         }
         Ok(())
@@ -1301,7 +1587,7 @@ impl Replayer {
             .resolve_mode(vk::ResolveModeFlags::from_raw(attachment.resolve_mode))
             .load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
             .store_op(vk::AttachmentStoreOp::from_raw(attachment.store_op as i32))
-            .clear_value(raw_clear(&attachment.clear)))
+            .clear_value(raw_clear(attachment.clear)))
     }
 
     fn view_layout(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
@@ -1337,13 +1623,17 @@ impl Replayer {
         render_pass: ObjectId,
         framebuffer: ObjectId,
     ) {
-        let Some(framebuffer_object) = capture.framebuffer(framebuffer) else {
-            return;
-        };
         let Some(render_pass_object) = capture.render_pass(render_pass) else {
             return;
         };
-        for (index, view) in framebuffer_object.attachments.iter().enumerate() {
+        let views: Vec<ObjectId> = match self.scene.framebuffer_views.get(&framebuffer) {
+            Some(views) => views.clone(),
+            None => capture
+                .framebuffer(framebuffer)
+                .map(|framebuffer| framebuffer.attachments.clone())
+                .unwrap_or_default(),
+        };
+        for (index, view) in views.iter().enumerate() {
             let Some(attachment) = render_pass_object.attachments.get(index) else {
                 continue;
             };
@@ -1608,10 +1898,30 @@ impl Replayer {
             .command_buffer_infos(&buffers)
             .wait_semaphore_infos(&wait_infos)
             .signal_semaphore_infos(&signal_infos);
-        check("vkQueueSubmit2", unsafe {
+        let fence = check("vkCreateFence", unsafe {
             self.context
                 .device
-                .queue_submit2(queue, &[info], vk::Fence::null())
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        })?;
+        let result = unsafe { self.context.device.queue_submit2(queue, &[info], fence) };
+        if let Err(source) = result {
+            unsafe { self.context.device.destroy_fence(fence, None) };
+            return Err(Error::Submission {
+                sequence: submission.sequence,
+                queue: submission.queue,
+                source,
+            });
+        }
+        let waited = unsafe {
+            self.context
+                .device
+                .wait_for_fences(&[fence], true, SUBMISSION_TIMEOUT_NANOSECONDS)
+        };
+        unsafe { self.context.device.destroy_fence(fence, None) };
+        waited.map_err(|source| Error::Submission {
+            sequence: submission.sequence,
+            queue: submission.queue,
+            source,
         })?;
         trace(&format!("submitted {} command buffers", buffers.len()));
         Ok(())
@@ -1664,11 +1974,12 @@ impl Replayer {
                 aspects.push(aspect);
             }
         }
-        for aspect in &aspects {
+        for layer in layers {
+            let aspect = aspect_flag(layer.aspect);
             let Some(layouts) = self.scene.layouts.get(&image) else {
                 return Err(Error::ImageLayout(image));
             };
-            for run in layouts.runs(*aspect, 0, REMAINING_MIP_LEVELS, 0, REMAINING_ARRAY_LAYERS) {
+            for run in layouts.runs(aspect, layer.mip_level, 1, layer.array_layer, 1) {
                 let current = image_layout(run.layout);
                 if current == vk::ImageLayout::UNDEFINED {
                     return Err(Error::ImageLayout(image));
@@ -1733,7 +2044,8 @@ impl Replayer {
                         vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
                     );
                 }
-            })?;
+                Ok::<(), Error>(())
+            })??;
         }
         let pointer = check("vkMapMemory", unsafe {
             self.context.device.map_memory(
@@ -1801,48 +2113,41 @@ struct SubmissionPlan {
 }
 
 fn submit_plan(capture: &Capture, submissions: &[&Submission]) -> Vec<SubmissionPlan> {
-    let timeline: HashSet<ObjectId> = capture
-        .objects
-        .iter()
-        .filter_map(|entry| match &entry.object {
-            Object::Semaphore(semaphore) if semaphore.timeline => Some(entry.id),
-            _ => None,
-        })
-        .collect();
-    let mut binary_signaled: HashMap<ObjectId, bool> = HashMap::new();
-    let mut timeline_signaled: HashMap<ObjectId, u64> = HashMap::new();
+    let mut timeline: HashSet<ObjectId> = HashSet::new();
+    for entry in capture.objects.iter() {
+        if let Object::Semaphore(semaphore) = &entry.object
+            && semaphore.timeline
+        {
+            timeline.insert(entry.id);
+        }
+    }
+    let mut binary_signaled: HashSet<ObjectId> = HashSet::new();
+    let mut timeline_value: std::collections::HashMap<ObjectId, u64> =
+        std::collections::HashMap::new();
     let mut plans = Vec::with_capacity(submissions.len());
     for submission in submissions {
         let mut waits = Vec::new();
         for wait in &submission.waits {
-            if timeline.contains(&wait.semaphore) {
-                let signaled = timeline_signaled.get(&wait.semaphore).copied().unwrap_or(0);
-                if wait.value > 0 && signaled >= wait.value {
-                    waits.push(*wait);
-                }
-            } else if binary_signaled
-                .get(&wait.semaphore)
-                .copied()
-                .unwrap_or(false)
-            {
+            let available = if timeline.contains(&wait.semaphore) {
+                timeline_value
+                    .get(&wait.semaphore)
+                    .is_some_and(|value| *value >= wait.value)
+            } else {
+                binary_signaled.contains(&wait.semaphore)
+            };
+            if available {
                 waits.push(*wait);
-                binary_signaled.insert(wait.semaphore, false);
             }
         }
         let mut signals = Vec::new();
         for signal in &submission.signals {
             if timeline.contains(&signal.semaphore) {
-                let entry = timeline_signaled.entry(signal.semaphore).or_insert(0);
+                let entry = timeline_value.entry(signal.semaphore).or_insert(0);
                 *entry = (*entry).max(signal.value);
-                signals.push(*signal);
-            } else if !binary_signaled
-                .get(&signal.semaphore)
-                .copied()
-                .unwrap_or(false)
-            {
-                binary_signaled.insert(signal.semaphore, true);
-                signals.push(*signal);
+            } else {
+                binary_signaled.insert(signal.semaphore);
             }
+            signals.push(*signal);
         }
         plans.push(SubmissionPlan { waits, signals });
     }

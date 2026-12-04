@@ -26,6 +26,8 @@ pub enum Error {
     PayloadOverflow { id: ChunkId },
     #[error("capture ends without an end marker")]
     MissingEnd,
+    #[error("content cannot be read before the capture has been scanned and verified")]
+    UnverifiedAccess,
     #[error("capture file hash mismatch")]
     HashMismatch,
     #[error("capture declares {declared} chunks but contains {actual}")]

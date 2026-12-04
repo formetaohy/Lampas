@@ -48,6 +48,7 @@ pub mod ids {
     pub const OBJECT_CREATED: ChunkId = chunk_id(b"OBJC");
     pub const OBJECT_DESTROYED: ChunkId = chunk_id(b"OBJD");
     pub const OBJECT_NAMED: ChunkId = chunk_id(b"OBJN");
+    pub const OBJECT_MEMORY: ChunkId = chunk_id(b"OBJM");
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
     pub const IMAGE_STATE: ChunkId = chunk_id(b"IMGS");
     pub const CONTENT: ChunkId = chunk_id(b"CONT");
@@ -58,8 +59,10 @@ pub mod ids {
     pub const COMMAND_BUFFER: ChunkId = chunk_id(b"CMDB");
     pub const COMMAND: ChunkId = chunk_id(b"COMD");
     pub const SUBMIT: ChunkId = chunk_id(b"SUBM");
+    pub const ACQUIRE: ChunkId = chunk_id(b"ACQU");
     pub const PRESENT: ChunkId = chunk_id(b"PRES");
     pub const FRAME_BEGIN: ChunkId = chunk_id(b"FRMB");
     pub const FRAME_END: ChunkId = chunk_id(b"FRME");
+    pub const QUERY_TIMESTAMP: ChunkId = chunk_id(b"QTSM");
     pub const END: ChunkId = chunk_id(b"END ");
 }

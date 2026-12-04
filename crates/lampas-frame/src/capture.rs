@@ -6,9 +6,10 @@ use lampas_capture::CaptureReader;
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBinding,
-    DescriptorBindingContent, DescriptorContent, DeviceInfo, InstanceInfo, LayoutRange, Object,
-    PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
+    Acquire, CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBinding,
+    DescriptorBindingContent, DescriptorContent, DeviceInfo, InstanceInfo, LayoutRange,
+    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin,
+    Submission,
 };
 use thiserror::Error;
 
@@ -115,6 +116,12 @@ impl ObjectTable {
         }
     }
 
+    pub fn set_memory(&mut self, id: ObjectId, binding: MemoryBinding) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.object.set_memory(binding);
+        }
+    }
+
     pub fn apply_descriptor_snapshot(
         &mut self,
         id: ObjectId,
@@ -158,9 +165,9 @@ impl ObjectTable {
 #[derive(Clone, Debug)]
 pub enum FrameOp {
     Submit(Submission),
+    Acquire(Acquire),
     Present(Present),
 }
-
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub api: GraphicsApi,
@@ -178,6 +185,7 @@ pub struct Capture {
     pub content_sizes: BTreeMap<(ObjectId, ContentStage), u64>,
     pub content_resources: BTreeSet<ObjectId>,
     pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
+    pub query_timestamps: Vec<(ObjectId, crate::QueryTimestamp)>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
@@ -216,10 +224,9 @@ impl Capture {
                 continue;
             }
             let chunk = reader.read_record_at(location.offset)?;
-            let record = Record::decode(chunk.id, &chunk.data).map_err(|source| Error::Record {
-                chunk: chunk.id,
-                source,
-            })?;
+            let Some(record) = decode_record(&chunk)? else {
+                continue;
+            };
             self.insert_content(record);
         }
         Ok(())
@@ -268,6 +275,7 @@ impl Capture {
             content_sizes: BTreeMap::new(),
             content_resources: BTreeSet::new(),
             image_layouts: BTreeMap::new(),
+            query_timestamps: Vec::new(),
             frame_ops: Vec::new(),
             warnings: Vec::new(),
             frame_begin: None,
@@ -282,10 +290,9 @@ impl Capture {
         } else {
             reader.next_chunk()?
         } {
-            let record = Record::decode(chunk.id, &chunk.data).map_err(|source| Error::Record {
-                chunk: chunk.id,
-                source,
-            })?;
+            let Some(record) = decode_record(&chunk)? else {
+                continue;
+            };
             match record {
                 Record::CaptureInfo(info) => capture.info = Some(info),
                 Record::Instance(info) => capture.instance = Some(info),
@@ -307,6 +314,9 @@ impl Capture {
                 }
                 Record::ObjectDestroyed(id) => capture.objects.mark_destroyed(id),
                 Record::ObjectNamed { id, name } => capture.objects.rename(id, name),
+                Record::ObjectMemory { id, binding } => {
+                    capture.objects.set_memory(id, binding);
+                }
                 Record::DescriptorSetSnapshot {
                     set,
                     sequence,
@@ -367,8 +377,14 @@ impl Capture {
                         .insert(submission.sequence, submission.descriptor_sequence);
                     capture.frame_ops.push(FrameOp::Submit(submission));
                 }
+                Record::Acquire(acquire) => {
+                    capture.frame_ops.push(FrameOp::Acquire(acquire));
+                }
                 Record::Present(present) => {
                     capture.frame_ops.push(FrameOp::Present(present));
+                }
+                Record::QueryTimestamp(timestamp) => {
+                    capture.query_timestamps.push((ObjectId::NONE, timestamp));
                 }
                 Record::FrameBegin(index) => capture.frame_begin = Some(index),
                 Record::FrameEnd(index) => capture.frame_end = Some(index),
@@ -382,15 +398,19 @@ impl Capture {
             .into_iter()
             .map(|(recording, commands)| (recording, Arc::from(commands)))
             .collect();
-        let snapshots: Vec<(ObjectId, u64, Vec<DescriptorBindingContent>)> = capture
-            .descriptor_snapshots
-            .iter()
-            .map(|((set, sequence), bindings)| (*set, *sequence, bindings.clone()))
-            .collect();
-        for (set, sequence, bindings) in snapshots {
-            capture
-                .objects
-                .apply_descriptor_snapshot(set, sequence, &bindings);
+        let mut latest: BTreeMap<ObjectId, u64> = BTreeMap::new();
+        for (set, sequence) in capture.descriptor_snapshots.keys() {
+            let entry = latest.entry(*set).or_insert(*sequence);
+            if *sequence > *entry {
+                *entry = *sequence;
+            }
+        }
+        for (set, sequence) in latest {
+            if let Some(bindings) = capture.descriptor_snapshots.get(&(set, sequence)) {
+                capture
+                    .objects
+                    .apply_descriptor_snapshot(set, sequence, bindings);
+            }
         }
         if capture.frame_ops.is_empty() {
             return Err(Error::NoFrame);
@@ -407,7 +427,15 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Submit(submission) => Some(submission),
-                FrameOp::Present(_) => None,
+                FrameOp::Acquire(_) | FrameOp::Present(_) => None,
+            })
+    }
+    pub fn acquires(&self) -> impl Iterator<Item = &Acquire> {
+        self.frame_ops
+            .iter()
+            .filter_map(|operation| match operation {
+                FrameOp::Acquire(acquire) => Some(acquire),
+                FrameOp::Submit(_) | FrameOp::Present(_) => None,
             })
     }
 
@@ -416,7 +444,7 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Present(present) => Some(present),
-                FrameOp::Submit(_) => None,
+                FrameOp::Submit(_) | FrameOp::Acquire(_) => None,
             })
     }
 
@@ -593,20 +621,11 @@ impl Capture {
         None
     }
 
-    pub fn descriptor_label(
+    pub fn descriptor_content_label(
         &self,
-        set: ObjectId,
-        sequence: u64,
-        binding: u32,
-        array_index: u32,
-        dynamic: u32,
+        content: &DescriptorContent,
+        dynamic: Option<u32>,
     ) -> String {
-        self.descriptor_content(set, sequence, binding, array_index)
-            .map(|content| self.descriptor_content_label(content, dynamic))
-            .unwrap_or_default()
-    }
-
-    pub fn descriptor_content_label(&self, content: &DescriptorContent, dynamic: u32) -> String {
         match content {
             DescriptorContent::Unused => String::new(),
             DescriptorContent::Buffer {
@@ -619,11 +638,8 @@ impl Capture {
                 } else {
                     format!("{size} B")
                 };
-                format!(
-                    "{} +{} ({range})",
-                    self.object_label(*buffer),
-                    offset + u64::from(dynamic)
-                )
+                let offset = offset + u64::from(dynamic.unwrap_or(0));
+                format!("{} +{offset} ({range})", self.object_label(*buffer))
             }
             DescriptorContent::Image { view, sampler, .. } => {
                 let sampler = sampler
@@ -633,6 +649,37 @@ impl Capture {
             }
             DescriptorContent::TexelBuffer { view } => self.object_label(*view),
         }
+    }
+
+    pub fn descriptor_label(
+        &self,
+        set: ObjectId,
+        sequence: u64,
+        binding: u32,
+        array_index: u32,
+        dynamic: Option<u32>,
+    ) -> String {
+        self.descriptor_content(set, sequence, binding, array_index)
+            .map(|content| self.descriptor_content_label(content, dynamic))
+            .unwrap_or_default()
+    }
+
+    pub fn query_timestamp(&self, pool: ObjectId) -> Option<&crate::QueryTimestamp> {
+        if pool.is_none() {
+            return self
+                .query_timestamps
+                .first()
+                .map(|(_, timestamp)| timestamp);
+        }
+        self.query_timestamps
+            .iter()
+            .find(|(resource, _)| *resource == pool)
+            .map(|(_, timestamp)| timestamp)
+            .or_else(|| {
+                self.query_timestamps
+                    .first()
+                    .map(|(_, timestamp)| timestamp)
+            })
     }
 
     pub fn recording_label(&self, recording: Recording) -> String {
@@ -647,6 +694,48 @@ fn is_dynamic(descriptor_type: u32) -> bool {
     const UNIFORM_BUFFER_DYNAMIC: u32 = 8;
     const STORAGE_BUFFER_DYNAMIC: u32 = 9;
     descriptor_type == UNIFORM_BUFFER_DYNAMIC || descriptor_type == STORAGE_BUFFER_DYNAMIC
+}
+
+fn is_known_chunk(id: lampas_capture::ChunkId) -> bool {
+    use lampas_capture::ids;
+    [
+        ids::CAPTURE_INFO,
+        ids::INSTANCE,
+        ids::PHYSICAL_DEVICE,
+        ids::DEVICE,
+        ids::OBJECT_CREATED,
+        ids::OBJECT_DESTROYED,
+        ids::OBJECT_NAMED,
+        ids::OBJECT_MEMORY,
+        ids::DESCRIPTOR_WRITE,
+        ids::IMAGE_STATE,
+        ids::CONTENT,
+        ids::CONTENT_HEADER,
+        ids::CONTENT_SUMMARY,
+        ids::QUEUE,
+        ids::WARNING,
+        ids::COMMAND_BUFFER,
+        ids::COMMAND,
+        ids::SUBMIT,
+        ids::ACQUIRE,
+        ids::PRESENT,
+        ids::FRAME_BEGIN,
+        ids::FRAME_END,
+        ids::QUERY_TIMESTAMP,
+    ]
+    .contains(&id)
+}
+
+fn decode_record(chunk: &lampas_capture::Chunk) -> Result<Option<Record>, Error> {
+    if !is_known_chunk(chunk.id) {
+        return Ok(None);
+    }
+    Record::decode(chunk.id, &chunk.data)
+        .map(Some)
+        .map_err(|source| Error::Record {
+            chunk: chunk.id,
+            source,
+        })
 }
 
 fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDeviceInfo) {

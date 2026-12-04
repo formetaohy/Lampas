@@ -629,9 +629,9 @@ impl Snapshot {
             .aspects
             .iter()
             .any(|aspect| *aspect != ImageAspect::Color);
-        if depth && !(self.features.dynamic_rendering && self.features.depth_stencil_resolve) {
+        if depth && !self.features.supports_depth_resolve() {
             warnings.push(format!(
-                "image #{} is a multisampled depth or stencil attachment and the device did not enable dynamic rendering depth and stencil resolve",
+                "image #{} is a multisampled depth or stencil attachment and the device reports no depth and stencil resolve modes",
                 request.id
             ));
             return None;

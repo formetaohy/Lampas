@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use lampas_frame::{Capture, EventKind, Frame, ObjectEntry};
@@ -167,7 +168,7 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
     rows.push((
         "events".to_owned(),
         format!(
-            "{} (markers {}, passes {}, draws {}, dispatches {}, copies {}, clears {}, barriers {})",
+            "{} (markers {}, passes {}, draws {}, dispatches {}, copies {}, clears {}, barriers {}, queries {})",
             stats.events,
             stats.markers,
             stats.passes,
@@ -175,7 +176,8 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
             stats.dispatches,
             stats.copies,
             stats.clears,
-            stats.barriers
+            stats.barriers,
+            stats.queries
         ),
     ));
     let mut counts = std::collections::BTreeMap::new();
@@ -296,6 +298,45 @@ pub fn dynamic_label(state: DynamicState) -> String {
             mask,
         } => format!("color write mask {attachment_count} attachments {mask:#010x}"),
         DynamicState::DepthBounds { min, max } => format!("depth bounds {min}..{max}"),
+        DynamicState::DepthBias2 {
+            constant,
+            clamp,
+            slope,
+            clamp_enable,
+        } => format!(
+            "depth bias 2 constant {constant} clamp {clamp} slope {slope} clamp enable {clamp_enable}"
+        ),
+        DynamicState::AlphaToCoverageEnable(value) => format!("alpha to coverage {value}"),
+        DynamicState::ColorBlendEnable { first, masks } => format!(
+            "color blend enable from {first}: {}",
+            masks
+                .iter()
+                .map(|mask| if *mask != 0 { "on" } else { "off" })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        DynamicState::ColorBlendEquation { first, equations } => format!(
+            "color blend equation from {first}: {} attachments",
+            equations.len()
+        ),
+        DynamicState::LogicOpEnable(value) => format!("logic op enable {value}"),
+        DynamicState::PatchControlPoints(value) => format!("patch control points {value}"),
+        DynamicState::TessellationDomainOrigin(value) => {
+            format!("tessellation domain origin {value}")
+        }
+        DynamicState::DepthClipEnable(value) => format!("depth clip {value}"),
+        DynamicState::DepthClipNegativeOneToOne(value) => {
+            format!("depth clip negative one to one {value}")
+        }
+        DynamicState::LineStipple { factor, pattern } => {
+            format!("line stipple factor {factor} pattern {pattern:#06x}")
+        }
+        DynamicState::SampleLocations { locations } => {
+            format!("sample locations {} samples", locations.len())
+        }
+        DynamicState::RenderingAttachmentLocations(value) => {
+            format!("rendering attachment locations {}, {}", value[0], value[1])
+        }
     }
 }
 
@@ -313,20 +354,21 @@ fn stencil_line(label: &str, state: &StencilOpState) -> String {
 }
 
 fn attachment_line(capture: &Capture, attachment: &lampas_frame::EventAttachment) -> String {
-    let clear = attachment
-        .clear
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let clear = attachment.clear.summary();
     let resolve = attachment
         .resolve
         .map(|resolve| format!(" resolve {}", capture.object_label(resolve)))
         .unwrap_or_default();
+    let format = attachment
+        .format
+        .map(|format| format!(" {format}"))
+        .unwrap_or_default();
     format!(
-        "  [{}] {} -> {}{resolve}  layout {}  load {}  store {}  clear {}",
+        "  [{}] {} -> {}{resolve}{format}  {}  layout {}  load {}  store {}  clear {}",
         attachment.index,
         capture.object_label(attachment.view),
         capture.object_label(attachment.image),
+        attachment.usage.name(),
         names::image_layout(attachment.layout).unwrap_or("unknown"),
         names::attachment_load_op(attachment.load_op).unwrap_or("unknown"),
         names::attachment_store_op(attachment.store_op).unwrap_or("unknown"),
@@ -379,8 +421,11 @@ pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
         ));
     }
     output.push('\n');
-    match state
-        .pipeline
+    let pipeline = match event.kind {
+        lampas_frame::EventKind::Dispatch => state.compute_pipeline,
+        _ => state.pipeline,
+    };
+    match pipeline
         .and_then(|pipeline| capture.objects.get(pipeline))
         .map(|entry| &entry.object)
     {
@@ -530,22 +575,18 @@ pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
             scissor.offset[0], scissor.offset[1], scissor.extent[0], scissor.extent[1]
         ));
     }
-    output.push_str(&format!(
-        "  push constants  {} bytes{}\n",
-        state.push_constants.len(),
-        if state.push_constants.is_empty() {
-            String::new()
-        } else {
-            format!(
-                ": {}",
-                state
-                    .push_constants
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            )
-        }
-    ));
+    for range in &state.push_constants {
+        output.push_str(&format!(
+            "  push constants   stages {} offset {}  {}\n",
+            names::shader_stage(range.stages),
+            range.offset,
+            range
+                .data
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ));
+    }
     output.push('\n');
     output.push_str("descriptors\n");
     let bindings = event.descriptors(capture);
@@ -662,11 +703,20 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
     output
 }
 
-pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
+pub fn resources(
+    capture: &Capture,
+    kind: Option<&str>,
+    filter: Option<&BTreeSet<lampas_core::ObjectId>>,
+) -> String {
     let mut table = Table::new(&["id", "kind", "name", "content", "layout", "details"]);
     for entry in capture.objects.iter() {
         if let Some(filter) = kind
             && !kind_matches(entry, filter)
+        {
+            continue;
+        }
+        if let Some(allowed) = filter
+            && !allowed.contains(&entry.id)
         {
             continue;
         }
@@ -691,6 +741,42 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
         return "no resources matched\n".to_owned();
     }
     table.render()
+}
+
+pub fn usage(capture: &Capture, frame: &Frame, resource: lampas_core::ObjectId) -> String {
+    let mut table = Table::new(&["event", "kind", "access", "label"]);
+    for event in &frame.events {
+        for edge in &event.edges {
+            if edge.resource != resource {
+                continue;
+            }
+            let transition = match (edge.previous_layout, edge.layout) {
+                (Some(previous), Some(layout)) => format!(
+                    " {} -> {}",
+                    names::image_layout(previous).unwrap_or("unknown"),
+                    names::image_layout(layout).unwrap_or("unknown")
+                ),
+                _ => String::new(),
+            };
+            table.row([
+                event.id.to_string(),
+                event.kind.name().to_owned(),
+                format!("{}{transition}", edge.access.name()),
+                event.label.clone(),
+            ]);
+        }
+    }
+    let mut output = format!(
+        "resource {}  {}\n",
+        resource,
+        capture.object_label(resource)
+    );
+    if table.is_empty() {
+        output.push_str("no event touches this resource\n");
+        return output;
+    }
+    output.push_str(&table.render());
+    output
 }
 
 pub fn layout_summary(capture: &Capture, id: lampas_core::ObjectId) -> String {
@@ -897,6 +983,13 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             "queue family {}  flags {:#x}",
             command_pool.queue_family, command_pool.flags
         ),
+        Object::QueryPool(query_pool) => format!(
+            "{}  {} queries  statistics {:#x}",
+            query_pool.kind.name(),
+            query_pool.count,
+            query_pool.statistics
+        ),
+        Object::Event(event) => format!("flags {:#x}", event.flags),
     }
 }
 
@@ -1162,6 +1255,165 @@ pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
         capture.warnings.len()
     ));
     Ok(output)
+}
+
+pub struct Difference {
+    pub submissions: (usize, usize),
+    pub events: (usize, usize),
+    pub draws: (usize, usize),
+    pub dispatches: (usize, usize),
+    pub resources: (usize, usize),
+    pub shader_bytes: (u64, u64),
+    pub content_bytes: (u64, u64),
+    pub warnings: (usize, usize),
+    pub resources_only_left: Vec<(u32, String)>,
+    pub resources_only_right: Vec<(u32, String)>,
+}
+
+pub fn difference(left: &Capture, right: &Capture) -> Difference {
+    let left_frame = Frame::build(left);
+    let right_frame = Frame::build(right);
+    let left_stats = left_frame.stats();
+    let right_stats = right_frame.stats();
+    let shader_bytes = |capture: &Capture| -> u64 {
+        capture
+            .objects
+            .iter()
+            .filter_map(|entry| match &entry.object {
+                Object::Shader(shader) => Some((shader.code.len() * 4) as u64),
+                _ => None,
+            })
+            .sum()
+    };
+    let keys = |capture: &Capture| -> Vec<(u32, String)> {
+        capture
+            .objects
+            .iter()
+            .map(|entry| (entry.id.raw(), entry.object.kind().name().to_owned()))
+            .collect()
+    };
+    let left_keys = keys(left);
+    let right_keys = keys(right);
+    Difference {
+        submissions: (left.submissions().count(), right.submissions().count()),
+        events: (left_stats.events, right_stats.events),
+        draws: (left_stats.draws, right_stats.draws),
+        dispatches: (left_stats.dispatches, right_stats.dispatches),
+        resources: (left.objects.len(), right.objects.len()),
+        shader_bytes: (shader_bytes(left), shader_bytes(right)),
+        content_bytes: (left.content_bytes(), right.content_bytes()),
+        warnings: (left.warnings.len(), right.warnings.len()),
+        resources_only_left: left_keys
+            .iter()
+            .filter(|(id, _)| !right_keys.iter().any(|(other, _)| other == id))
+            .cloned()
+            .collect(),
+        resources_only_right: right_keys
+            .iter()
+            .filter(|(id, _)| !left_keys.iter().any(|(other, _)| other == id))
+            .cloned()
+            .collect(),
+    }
+}
+
+pub fn diff(left: &Capture, left_path: &Path, right: &Capture, right_path: &Path) -> String {
+    let difference = difference(left, right);
+    let mut table = Table::new(&["field", "left", "right", "same"]);
+    let mut row = |field: &str, left: String, right: String| {
+        let same = left == right;
+        table.row([field.to_owned(), left, right, same.to_string()]);
+    };
+    row(
+        "api",
+        left.api.name().to_owned(),
+        right.api.name().to_owned(),
+    );
+    row(
+        "submissions",
+        difference.submissions.0.to_string(),
+        difference.submissions.1.to_string(),
+    );
+    row(
+        "events",
+        difference.events.0.to_string(),
+        difference.events.1.to_string(),
+    );
+    row(
+        "draws",
+        difference.draws.0.to_string(),
+        difference.draws.1.to_string(),
+    );
+    row(
+        "dispatches",
+        difference.dispatches.0.to_string(),
+        difference.dispatches.1.to_string(),
+    );
+    row(
+        "resources",
+        difference.resources.0.to_string(),
+        difference.resources.1.to_string(),
+    );
+    row(
+        "shader bytes",
+        format_bytes(difference.shader_bytes.0),
+        format_bytes(difference.shader_bytes.1),
+    );
+    row(
+        "content bytes",
+        format_bytes(difference.content_bytes.0),
+        format_bytes(difference.content_bytes.1),
+    );
+    row(
+        "warnings",
+        difference.warnings.0.to_string(),
+        difference.warnings.1.to_string(),
+    );
+    let mut output = format!(
+        "left  {}\nright {}\n",
+        left_path.display(),
+        right_path.display()
+    );
+    output.push_str(&table.render());
+    if !difference.resources_only_left.is_empty() {
+        output.push_str("only in left\n");
+        for (id, kind) in &difference.resources_only_left {
+            output.push_str(&format!("  #{id} {kind}\n"));
+        }
+    }
+    if !difference.resources_only_right.is_empty() {
+        output.push_str("only in right\n");
+        for (id, kind) in &difference.resources_only_right {
+            output.push_str(&format!("  #{id} {kind}\n"));
+        }
+    }
+    output
+}
+
+pub fn timing(capture: &Capture) -> String {
+    if capture.query_timestamps.is_empty() {
+        return "no query timestamps were captured in this frame\n".to_owned();
+    }
+    let mut table = Table::new(&["pool", "query", "ticks", "nanoseconds"]);
+    for (pool, timestamp) in &capture.query_timestamps {
+        for (query, value) in &timestamp.values {
+            table.row([
+                pool.to_string(),
+                query.to_string(),
+                value.to_string(),
+                timestamp
+                    .nanoseconds(*query)
+                    .map(|nanoseconds| format!("{nanoseconds:.3}"))
+                    .unwrap_or_else(|| "unavailable".to_owned()),
+            ]);
+        }
+    }
+    let first = &capture.query_timestamps[0].1;
+    let mut output = format!(
+        "device {}  period {} ns  valid bits {}\n",
+        first.device, first.period, first.valid_bits
+    );
+    output.push_str(&table.render());
+    output
 }
 
 pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {

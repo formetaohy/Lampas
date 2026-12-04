@@ -28,6 +28,8 @@ pub enum Error {
     Image(#[from] lampas_image::Error),
     #[error("json encoding failure: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("capture validation failure: {0}")]
+    Capture(#[from] lampas_capture::Error),
     #[error("no program was given; usage: lampas capture -- <program> [args...]")]
     MissingProgram,
     #[error("the lampas executable has no parent directory")]
@@ -49,6 +51,8 @@ pub enum Error {
     MissingContent(u32, lampas_model::vulkan::ContentStage),
     #[error("{path} has no file extension; use .raw, .png or .exr")]
     MissingExtension { path: PathBuf },
+    #[error("content needs either --out or --dir")]
+    MissingDestination,
     #[error("{path} uses an unsupported extension {extension}; use .raw, .png or .exr")]
     UnsupportedExtension { path: PathBuf, extension: String },
     #[error("capture {0} contains no presented image")]
@@ -62,8 +66,19 @@ pub enum Error {
     },
     #[error("capture {path} has no event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
+    #[error("capture {path} has no resource {resource}")]
+    MissingResource { path: PathBuf, resource: u32 },
     #[error("replayed image differs from the capture in {differing} of {total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
+}
+
+impl Error {
+    pub const fn exit_code(&self) -> i32 {
+        match self {
+            Self::ReplayMismatch { .. } => 3,
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -159,6 +174,16 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Filter by resource kind")]
         kind: Option<String>,
+        #[arg(long, help = "Only list resources read or written by this event")]
+        used_by: Option<u32>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "Show which events read or write a resource")]
+    Usage {
+        capture: PathBuf,
+        #[arg(help = "Resource id from the resources listing")]
+        resource: u32,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -184,8 +209,13 @@ enum Command {
             help = "Image aspect to export; defaults to the first captured aspect"
         )]
         aspect: Option<AspectArg>,
+        #[arg(
+            long,
+            help = "Export every subresource into this directory instead of one file"
+        )]
+        dir: Option<PathBuf>,
         #[arg(long, help = "Destination file; .raw, .png and .exr are supported")]
-        out: PathBuf,
+        out: Option<PathBuf>,
     },
     #[command(about = "Export the presented image")]
     Screenshot {
@@ -203,6 +233,8 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, help = "Do not compare the replayed image with the capture")]
         skip_compare: bool,
+        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        validate: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -229,7 +261,24 @@ enum Command {
         json: bool,
     },
     #[command(about = "Verify a capture file")]
-    Validate { capture: PathBuf },
+    Validate {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "List GPU query timestamps captured in the frame")]
+    Timing {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "Compare two captures")]
+    Diff {
+        left: PathBuf,
+        right: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Inspect the capture layer installation")]
     Layer {
         #[command(subcommand)]
@@ -312,13 +361,55 @@ pub fn run() -> Result<(), Error> {
         Command::Resources {
             capture,
             kind,
+            used_by,
             json,
         } => {
             let data = Capture::load_metadata(&capture)?;
+            let filter = match used_by {
+                Some(event) => {
+                    let frame = Frame::build(&data);
+                    let edges = frame
+                        .events
+                        .iter()
+                        .find(|candidate| candidate.id.raw() == event)
+                        .map(|entry| entry.edges.clone())
+                        .ok_or(Error::MissingEvent {
+                            path: capture.clone(),
+                            event,
+                        })?;
+                    Some(
+                        edges
+                            .into_iter()
+                            .map(|edge| edge.resource)
+                            .collect::<BTreeSet<_>>(),
+                    )
+                }
+                None => None,
+            };
             if json {
-                json::encode(&json::resources(&data, kind.as_deref()))?
+                json::encode(&json::resources(&data, kind.as_deref(), filter.as_ref()))?
             } else {
-                report::resources(&data, kind.as_deref())
+                report::resources(&data, kind.as_deref(), filter.as_ref())
+            }
+        }
+        Command::Usage {
+            capture,
+            resource,
+            json,
+        } => {
+            let data = Capture::load_metadata(&capture)?;
+            let frame = Frame::build(&data);
+            let target = lampas_core::ObjectId::from_raw(resource);
+            if data.objects.get(target).is_none() {
+                return Err(Error::MissingResource {
+                    path: capture,
+                    resource,
+                });
+            }
+            if json {
+                json::encode(&json::usage(&data, &frame, target))?
+            } else {
+                report::usage(&data, &frame, target)
             }
         }
         Command::Content {
@@ -328,27 +419,48 @@ pub fn run() -> Result<(), Error> {
             mip,
             layer,
             aspect,
+            dir,
             out,
         } => {
             let metadata = Capture::load_metadata(&capture)?;
-            let target = content::target(&metadata, &capture, id)?;
-            let data = Capture::load_content(&capture, &BTreeSet::from([target]))?;
-            let exported = content::export(
-                &data,
-                &capture,
-                Some(target.raw()),
-                stage.into(),
-                mip,
-                layer,
-                aspect.map(Into::into),
-                &out,
-            )?;
-            format!(
-                "wrote {} bytes to {} ({})\n",
-                exported.bytes,
-                out.display(),
-                exported.format
-            )
+            if let Some(directory) = dir {
+                let target = content::target(&metadata, &capture, id)?;
+                let data = Capture::load_content(&capture, &BTreeSet::from([target]))?;
+                let exported = content::export_all(
+                    &data,
+                    &capture,
+                    Some(target.raw()),
+                    stage.into(),
+                    aspect.map(Into::into),
+                    &directory,
+                )?;
+                format!(
+                    "wrote {} files ({} bytes) to {}\n",
+                    exported.files.len(),
+                    exported.bytes,
+                    directory.display()
+                )
+            } else {
+                let out = out.ok_or(Error::MissingDestination)?;
+                let target = content::target(&metadata, &capture, id)?;
+                let data = Capture::load_content(&capture, &BTreeSet::from([target]))?;
+                let exported = content::export(
+                    &data,
+                    &capture,
+                    Some(target.raw()),
+                    stage.into(),
+                    mip,
+                    layer,
+                    aspect.map(Into::into),
+                    &out,
+                )?;
+                format!(
+                    "wrote {} bytes to {} ({})\n",
+                    exported.bytes,
+                    out.display(),
+                    exported.format
+                )
+            }
         }
         Command::Screenshot { capture, out } => {
             let metadata = Capture::load_metadata(&capture)?;
@@ -366,6 +478,7 @@ pub fn run() -> Result<(), Error> {
             capture,
             out,
             skip_compare,
+            validate,
             json,
         } => {
             let mut data = Capture::load_metadata(&capture)?;
@@ -379,6 +492,7 @@ pub fn run() -> Result<(), Error> {
                 &data,
                 &lampas_replay::Options {
                     compare: !skip_compare,
+                    validate,
                 },
             )?;
             if let Some(path) = out.as_ref() {
@@ -453,7 +567,31 @@ pub fn run() -> Result<(), Error> {
                 report::submissions(&data)
             }
         }
-        Command::Validate { capture } => report::validate(&capture)?,
+        Command::Validate { capture, json } => {
+            if json {
+                json::encode(&json::validate(&capture)?)?
+            } else {
+                report::validate(&capture)?
+            }
+        }
+        Command::Timing { capture, json } => {
+            let data = Capture::load_metadata(&capture)?;
+            if json {
+                json::encode(&json::timing(&data))?
+            } else {
+                report::timing(&data)
+            }
+        }
+        Command::Diff { left, right, json } => {
+            let left_data = Capture::load_metadata(&left)?;
+            let right_data = Capture::load_metadata(&right)?;
+            let difference = report::diff(&left_data, &left, &right_data, &right);
+            if json {
+                json::encode(&json::diff(&left_data, &left, &right_data, &right))?
+            } else {
+                difference
+            }
+        }
         Command::Layer { command } => match command {
             LayerCommand::Path => {
                 let executable = std::env::current_exe()?;

@@ -54,8 +54,8 @@ pub fn device_extensions(info: &vk::DeviceCreateInfo<'_>) -> Vec<String> {
 
 pub fn device_features(
     info: &vk::DeviceCreateInfo<'_>,
-    api_version: u32,
-    extensions: &[String],
+    _api_version: u32,
+    _extensions: &[String],
 ) -> crate::state::DeviceFeatures {
     let mut features = crate::state::DeviceFeatures::default();
     if let Some(features12) = unsafe {
@@ -86,59 +86,10 @@ pub fn device_features(
         let rendering = unsafe { &*rendering };
         features.dynamic_rendering |= rendering.dynamic_rendering == vk::TRUE;
     }
-    features.depth_stencil_resolve = features.dynamic_rendering
-        && (api_version >= vk::API_VERSION_1_2
-            || extensions
-                .iter()
-                .any(|extension| extension == "VK_KHR_depth_stencil_resolve"));
     features
 }
 pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
-    Some(match format {
-        vk::Format::R8_UNORM => PixelFormat::R8Unorm,
-        vk::Format::R8_SNORM => PixelFormat::R8Snorm,
-        vk::Format::R8_UINT => PixelFormat::R8Uint,
-        vk::Format::R8_SINT => PixelFormat::R8Sint,
-        vk::Format::R8G8_UNORM => PixelFormat::Rg8Unorm,
-        vk::Format::R8G8_SNORM => PixelFormat::Rg8Snorm,
-        vk::Format::R8G8_UINT => PixelFormat::Rg8Uint,
-        vk::Format::R8G8_SINT => PixelFormat::Rg8Sint,
-        vk::Format::R8G8B8A8_UNORM => PixelFormat::Rgba8Unorm,
-        vk::Format::R8G8B8A8_SNORM => PixelFormat::Rgba8Snorm,
-        vk::Format::R8G8B8A8_UINT => PixelFormat::Rgba8Uint,
-        vk::Format::R8G8B8A8_SINT => PixelFormat::Rgba8Sint,
-        vk::Format::R8G8B8A8_SRGB => PixelFormat::Rgba8Srgb,
-        vk::Format::B8G8R8A8_UNORM => PixelFormat::Bgra8Unorm,
-        vk::Format::B8G8R8A8_SRGB => PixelFormat::Bgra8Srgb,
-        vk::Format::R16_UNORM => PixelFormat::R16Unorm,
-        vk::Format::R16_SFLOAT => PixelFormat::R16Float,
-        vk::Format::R16_UINT => PixelFormat::R16Uint,
-        vk::Format::R16G16_UNORM => PixelFormat::Rg16Unorm,
-        vk::Format::R16G16_SFLOAT => PixelFormat::Rg16Float,
-        vk::Format::R16G16B16A16_UNORM => PixelFormat::Rgba16Unorm,
-        vk::Format::R16G16B16A16_SFLOAT => PixelFormat::Rgba16Float,
-        vk::Format::R16G16B16A16_UINT => PixelFormat::Rgba16Uint,
-        vk::Format::R32_UINT => PixelFormat::R32Uint,
-        vk::Format::R32_SINT => PixelFormat::R32Sint,
-        vk::Format::R32_SFLOAT => PixelFormat::R32Float,
-        vk::Format::R32G32_SFLOAT => PixelFormat::Rg32Float,
-        vk::Format::R32G32B32A32_SFLOAT => PixelFormat::Rgba32Float,
-        vk::Format::R32G32B32A32_UINT => PixelFormat::Rgba32Uint,
-        vk::Format::A2R10G10B10_UNORM_PACK32 => PixelFormat::Rgb10a2Unorm,
-        vk::Format::B10G11R11_UFLOAT_PACK32 => PixelFormat::R11g11b10Float,
-        vk::Format::D16_UNORM => PixelFormat::Depth16Unorm,
-        vk::Format::S8_UINT => PixelFormat::S8Uint,
-        vk::Format::D32_SFLOAT => PixelFormat::Depth32Float,
-        vk::Format::D24_UNORM_S8_UINT => PixelFormat::Depth24UnormStencil8,
-        vk::Format::D32_SFLOAT_S8_UINT => PixelFormat::Depth32FloatStencil8,
-        vk::Format::BC1_RGBA_UNORM_BLOCK => PixelFormat::Bc1RgbaUnorm,
-        vk::Format::BC1_RGBA_SRGB_BLOCK => PixelFormat::Bc1RgbaSrgb,
-        vk::Format::BC3_UNORM_BLOCK => PixelFormat::Bc3RgbaUnorm,
-        vk::Format::BC3_SRGB_BLOCK => PixelFormat::Bc3RgbaSrgb,
-        vk::Format::BC7_UNORM_BLOCK => PixelFormat::Bc7RgbaUnorm,
-        vk::Format::BC7_SRGB_BLOCK => PixelFormat::Bc7RgbaSrgb,
-        _ => return None,
-    })
+    PixelFormat::from_vulkan_raw(format.as_raw() as u32)
 }
 
 pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {

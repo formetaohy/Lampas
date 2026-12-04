@@ -11,6 +11,93 @@ use lampas_model::vulkan::{
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 
+const ARENA_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+const ARENA_ALIGNMENT: u64 = 256;
+
+struct ArenaBlock {
+    memory: vk::DeviceMemory,
+    cursor: u64,
+    size: u64,
+}
+
+#[derive(Default)]
+struct Arena {
+    blocks: BTreeMap<u32, Vec<ArenaBlock>>,
+}
+
+impl Arena {
+    fn allocate(
+        &mut self,
+        context: &Context,
+        bits: u32,
+        size: u64,
+        alignment: u64,
+    ) -> Result<(vk::DeviceMemory, u64), Error> {
+        let memory_type = context
+            .find_memory_type(
+                bits,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let alignment = alignment.max(ARENA_ALIGNMENT);
+        let blocks = self.blocks.entry(memory_type).or_default();
+        let available = match blocks.last() {
+            Some(block) => {
+                let offset = align_up(block.cursor, alignment);
+                (offset + size <= block.size).then_some(offset)
+            }
+            None => None,
+        };
+        match available {
+            Some(offset) => {
+                let block = blocks.last_mut().expect("lampas arena block exists");
+                block.cursor = offset + size;
+                Ok((block.memory, offset))
+            }
+            None => {
+                blocks.push(ArenaBlock {
+                    memory: vk::DeviceMemory::null(),
+                    cursor: 0,
+                    size: size.max(ARENA_BLOCK_BYTES),
+                });
+                let block = blocks.last_mut().expect("lampas arena block exists");
+                allocate_in(context, memory_type, block, size)
+            }
+        }
+    }
+
+    fn destroy(&mut self, device: &ash::Device) {
+        unsafe {
+            for block in std::mem::take(&mut self.blocks).into_values().flatten() {
+                if block.memory != vk::DeviceMemory::null() {
+                    device.free_memory(block.memory, None);
+                }
+            }
+        }
+    }
+}
+
+fn allocate_in(
+    context: &Context,
+    memory_type: u32,
+    block: &mut ArenaBlock,
+    size: u64,
+) -> Result<(vk::DeviceMemory, u64), Error> {
+    let allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(block.size)
+        .memory_type_index(memory_type);
+    block.memory = check("vkAllocateMemory", unsafe {
+        context.device.allocate_memory(&allocate, None)
+    })?;
+    block.cursor = size;
+    Ok((block.memory, 0))
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    value.div_ceil(alignment) * alignment
+}
+
 pub struct Scene {
     pub buffers: HashMap<ObjectId, vk::Buffer>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
@@ -35,16 +122,23 @@ pub struct Scene {
     pub push_sets: HashMap<(u32, usize), vk::DescriptorSet>,
     pub push_bindings: HashMap<(u32, usize), Vec<DescriptorBindingContent>>,
     pub semaphores: HashMap<ObjectId, vk::Semaphore>,
+    pub query_pools: HashMap<ObjectId, vk::QueryPool>,
+    pub events: HashMap<ObjectId, vk::Event>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
     pub families: Vec<u32>,
     pub concurrent_resources: HashSet<ObjectId>,
     pub framebuffer_views: HashMap<ObjectId, Vec<ObjectId>>,
     memory: HashMap<ObjectId, vk::DeviceMemory>,
+    arena: Arena,
 }
 
 impl Scene {
-    pub fn create(context: &Context, capture: &Capture) -> Result<Self, Error> {
+    pub fn create(
+        context: &Context,
+        capture: &Capture,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, Error> {
         let mut families: Vec<u32> = capture
             .queues
             .values()
@@ -79,12 +173,15 @@ impl Scene {
             push_sets: HashMap::new(),
             push_bindings: HashMap::new(),
             semaphores: HashMap::new(),
+            query_pools: HashMap::new(),
+            events: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
             families,
             concurrent_resources: HashSet::new(),
             framebuffer_views: HashMap::new(),
             memory: HashMap::new(),
+            arena: Arena::default(),
         };
         for entry in capture.objects.iter() {
             match &entry.object {
@@ -96,6 +193,9 @@ impl Scene {
                 }
                 Object::Semaphore(semaphore) => {
                     scene.create_semaphore(context, entry.id, semaphore)?;
+                }
+                Object::QueryPool(pool) => {
+                    scene.create_query_pool(context, entry.id, pool)?;
                 }
                 _ => {}
             }
@@ -144,7 +244,7 @@ impl Scene {
                 scene.create_pipeline_layout(context, entry.id, layout)?;
             }
         }
-        crate::pipeline::create_pipelines(&mut scene, context, capture)?;
+        crate::pipeline::create_pipelines(&mut scene, context, capture, warnings)?;
         for id in capture.contents.keys().copied() {
             if let Some(content) = capture.resource_content(id)
                 && let Some(start) = content.start.as_ref()
@@ -196,31 +296,67 @@ impl Scene {
         self.concurrent_resources.contains(&id)
     }
 
+    pub fn query_pool(&self, id: ObjectId) -> Result<vk::QueryPool, Error> {
+        self.query_pools
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn event(&self, id: ObjectId) -> Result<vk::Event, Error> {
+        self.events
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
     fn allocate_and_bind_buffer(
         &mut self,
         context: &Context,
         id: ObjectId,
         handle: vk::Buffer,
     ) -> Result<(), Error> {
-        let requirements = unsafe { context.device.get_buffer_memory_requirements(handle) };
-        let memory_type = context
-            .find_memory_type(
-                requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::empty(),
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .ok_or(Error::MemoryType)?;
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size.max(1))
-            .memory_type_index(memory_type);
-        let memory = check("vkAllocateMemory", unsafe {
-            context.device.allocate_memory(&allocate, None)
-        })?;
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut requirements = vk::MemoryRequirements2::default();
+        requirements = requirements.push_next(&mut dedicated);
+        let query = vk::BufferMemoryRequirementsInfo2::default().buffer(handle);
+        unsafe {
+            context
+                .device
+                .get_buffer_memory_requirements2(&query, &mut requirements)
+        };
+        let memory_requirements = requirements.memory_requirements;
+        let requires_dedicated = dedicated.requires_dedicated_allocation == vk::TRUE;
+        let (memory, offset) = if requires_dedicated {
+            let memory_type = context
+                .find_memory_type(
+                    memory_requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::empty(),
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .ok_or(Error::MemoryType)?;
+            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(memory_requirements.size.max(1))
+                .memory_type_index(memory_type)
+                .push_next(&mut dedicated_info);
+            let memory = check("vkAllocateMemory", unsafe {
+                context.device.allocate_memory(&info, None)
+            })?;
+            self.memory.insert(id, memory);
+            (memory, 0)
+        } else {
+            self.arena.allocate(
+                context,
+                memory_requirements.memory_type_bits,
+                memory_requirements.size.max(1),
+                memory_requirements.alignment,
+            )?
+        };
         check("vkBindBufferMemory", unsafe {
-            context.device.bind_buffer_memory(handle, memory, 0)
+            context.device.bind_buffer_memory(handle, memory, offset)
         })?;
         self.buffers.insert(id, handle);
-        self.memory.insert(id, memory);
         Ok(())
     }
 
@@ -277,26 +413,48 @@ impl Scene {
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
         })?;
-        let requirements = unsafe { context.device.get_image_memory_requirements(handle) };
-        let memory_type = context
-            .find_memory_type(
-                requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::empty(),
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .ok_or(Error::MemoryType)?;
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size.max(1))
-            .memory_type_index(memory_type);
-        let memory = check("vkAllocateMemory", unsafe {
-            context.device.allocate_memory(&allocate, None)
-        })?;
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut requirements = vk::MemoryRequirements2::default();
+        requirements = requirements.push_next(&mut dedicated);
+        let query = vk::ImageMemoryRequirementsInfo2::default().image(handle);
+        unsafe {
+            context
+                .device
+                .get_image_memory_requirements2(&query, &mut requirements)
+        };
+        let memory_requirements = requirements.memory_requirements;
+        let requires_dedicated = dedicated.requires_dedicated_allocation == vk::TRUE;
+        let (memory, offset) = if requires_dedicated {
+            let memory_type = context
+                .find_memory_type(
+                    memory_requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::empty(),
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .ok_or(Error::MemoryType)?;
+            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(handle);
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(memory_requirements.size.max(1))
+                .memory_type_index(memory_type)
+                .push_next(&mut dedicated_info);
+            let memory = check("vkAllocateMemory", unsafe {
+                context.device.allocate_memory(&info, None)
+            })?;
+            self.memory.insert(id, memory);
+            (memory, 0)
+        } else {
+            self.arena.allocate(
+                context,
+                memory_requirements.memory_type_bits,
+                memory_requirements.size.max(1),
+                memory_requirements.alignment,
+            )?
+        };
         check("vkBindImageMemory", unsafe {
-            context.device.bind_image_memory(handle, memory, 0)
+            context.device.bind_image_memory(handle, memory, offset)
         })?;
 
         self.images.insert(id, handle);
-        self.memory.insert(id, memory);
         self.image_formats
             .insert(id, vk::Format::from_raw(image.format as i32));
         self.image_samples
@@ -431,6 +589,30 @@ impl Scene {
             })?
         };
         self.semaphores.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_query_pool(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        pool: &lampas_model::vulkan::QueryPool,
+    ) -> Result<(), Error> {
+        let query_type = match pool.kind {
+            lampas_model::vulkan::QueryKind::Occlusion => vk::QueryType::OCCLUSION,
+            lampas_model::vulkan::QueryKind::PipelineStatistics => {
+                vk::QueryType::PIPELINE_STATISTICS
+            }
+            lampas_model::vulkan::QueryKind::Timestamp => vk::QueryType::TIMESTAMP,
+        };
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(query_type)
+            .query_count(pool.count)
+            .pipeline_statistics(vk::QueryPipelineStatisticFlags::from_raw(pool.statistics));
+        let handle = check("vkCreateQueryPool", unsafe {
+            context.device.create_query_pool(&info, None)
+        })?;
+        self.query_pools.insert(id, handle);
         Ok(())
     }
 
@@ -589,15 +771,12 @@ impl Scene {
             .attachments
             .iter()
             .zip(view_formats.iter())
-            .map(|(_, formats)| {
+            .map(|(attachment, formats)| {
+                let mut usage =
+                    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+                usage |= context.attachment_usage(vk::Format::from_raw(attachment.format as i32));
                 vk::FramebufferAttachmentImageInfo::default()
-                    .usage(
-                        vk::ImageUsageFlags::COLOR_ATTACHMENT
-                            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                            | vk::ImageUsageFlags::INPUT_ATTACHMENT
-                            | vk::ImageUsageFlags::TRANSFER_SRC
-                            | vk::ImageUsageFlags::TRANSFER_DST,
-                    )
+                    .usage(usage)
                     .width(framebuffer.extent[0])
                     .height(framebuffer.extent[1])
                     .layer_count(framebuffer.layers.max(1))
@@ -768,6 +947,12 @@ impl Scene {
             for semaphore in std::mem::take(&mut self.semaphores).into_values() {
                 device.destroy_semaphore(semaphore, None);
             }
+            for pool in std::mem::take(&mut self.query_pools).into_values() {
+                device.destroy_query_pool(pool, None);
+            }
+            for event in std::mem::take(&mut self.events).into_values() {
+                device.destroy_event(event, None);
+            }
             for pipeline in std::mem::take(&mut self.graphics_pipelines).into_values() {
                 device.destroy_pipeline(pipeline, None);
             }
@@ -804,6 +989,7 @@ impl Scene {
             for buffer in std::mem::take(&mut self.buffers).into_values() {
                 device.destroy_buffer(buffer, None);
             }
+            self.arena.destroy(device);
             for memory in std::mem::take(&mut self.memory).into_values() {
                 device.free_memory(memory, None);
             }

@@ -1,5 +1,6 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
+use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     Attachment, BufferBarrier, BufferCopy, BufferImageCopy, Command, ImageBarrier, ImageBlit,
     ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers, SubresourceRange, Viewport,
@@ -11,20 +12,104 @@ fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
 }
 
-fn raw_clear(value: &vk::ClearValue) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(value).cast::<u8>(),
-            bytes.as_mut_ptr(),
-            16,
-        );
+fn color_clear(value: &vk::ClearColorValue) -> ClearValue {
+    ClearValue::Float(unsafe { value.float32 })
+}
+
+fn uint_clear(value: &vk::ClearColorValue) -> ClearValue {
+    ClearValue::Uint(unsafe { value.uint32 })
+}
+
+fn sint_clear(value: &vk::ClearColorValue) -> ClearValue {
+    ClearValue::Sint(unsafe { value.int32 })
+}
+
+fn clear_attachment_value(value: &vk::ClearValue, aspect: vk::ImageAspectFlags) -> ClearValue {
+    if aspect.contains(vk::ImageAspectFlags::DEPTH)
+        || aspect.contains(vk::ImageAspectFlags::STENCIL)
+    {
+        unsafe {
+            ClearValue::DepthStencil {
+                depth: value.depth_stencil.depth,
+                stencil: value.depth_stencil.stencil,
+            }
+        }
+    } else {
+        let color = unsafe { value.color };
+        color_clear(&color)
     }
-    bytes
+}
+
+fn typed_color_clear(
+    format: Option<lampas_image::PixelFormat>,
+    value: &vk::ClearColorValue,
+) -> ClearValue {
+    match format.and_then(lampas_image::PixelFormat::numeric_class) {
+        Some(lampas_image::NumericClass::Uint) => uint_clear(value),
+        Some(lampas_image::NumericClass::Sint) => sint_clear(value),
+        Some(lampas_image::NumericClass::Float) | None => color_clear(value),
+    }
 }
 
 fn rect(offset: [i32; 2], extent: [u32; 2]) -> Rect {
     Rect { offset, extent }
+}
+
+fn memory_barriers_one(count: u32, barriers: *const vk::MemoryBarrier) -> Vec<MemoryBarrier> {
+    if barriers.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(barriers, count as usize) }
+        .iter()
+        .map(|barrier| MemoryBarrier {
+            source_stage: u64::from(barrier.src_access_mask.as_raw()),
+            source_access: u64::from(barrier.src_access_mask.as_raw()),
+            destination_stage: u64::from(barrier.dst_access_mask.as_raw()),
+            destination_access: u64::from(barrier.dst_access_mask.as_raw()),
+        })
+        .collect()
+}
+
+fn buffer_barriers_one(
+    layer: &mut Layer,
+    count: u32,
+    barriers: *const vk::BufferMemoryBarrier,
+) -> Vec<BufferBarrier> {
+    if barriers.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(barriers, count as usize) }
+        .iter()
+        .map(|barrier| BufferBarrier {
+            buffer: if barrier.buffer.is_null() {
+                None
+            } else {
+                Some(layer.object_id(ObjectKind::Buffer, handle_of(barrier.buffer)))
+            },
+            offset: barrier.offset,
+            size: barrier.size,
+            source_stage: u64::from(barrier.src_access_mask.as_raw()),
+            source_access: u64::from(barrier.src_access_mask.as_raw()),
+            destination_stage: u64::from(barrier.dst_access_mask.as_raw()),
+            destination_access: u64::from(barrier.dst_access_mask.as_raw()),
+            source_queue_family: barrier.src_queue_family_index,
+            destination_queue_family: barrier.dst_queue_family_index,
+        })
+        .collect()
+}
+
+fn image_barriers_one(
+    layer: &mut Layer,
+    count: u32,
+    barriers: *const vk::ImageMemoryBarrier,
+) -> Vec<ImageBarrier> {
+    if barriers.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(barriers, count as usize) }
+        .iter()
+        .map(|barrier| image_barrier_one(layer, barrier, 0, 0))
+        .collect()
 }
 
 fn subresource_range(range: &vk::ImageSubresourceRange) -> SubresourceRange {
@@ -132,21 +217,35 @@ fn buffer_barrier_two(layer: &mut Layer, barrier: &vk::BufferMemoryBarrier2<'_>)
     }
 }
 
-fn attachment(layer: &mut Layer, color: &vk::RenderingAttachmentInfo<'_>) -> Attachment {
-    let resolve_view = if color.resolve_image_view.is_null() {
+fn attachment(
+    layer: &mut Layer,
+    info: &vk::RenderingAttachmentInfo<'_>,
+    depth_stencil: bool,
+) -> Attachment {
+    let resolve_view = if info.resolve_image_view.is_null() {
         None
     } else {
-        Some(layer.object_id(ObjectKind::ImageView, handle_of(color.resolve_image_view)))
+        Some(layer.object_id(ObjectKind::ImageView, handle_of(info.resolve_image_view)))
+    };
+    let view = layer.object_id(ObjectKind::ImageView, handle_of(info.image_view));
+    let clear = if depth_stencil {
+        ClearValue::DepthStencil {
+            depth: unsafe { info.clear_value.depth_stencil.depth },
+            stencil: unsafe { info.clear_value.depth_stencil.stencil },
+        }
+    } else {
+        let color = unsafe { info.clear_value.color };
+        typed_color_clear(layer.pixel_format_of_view(view), &color)
     };
     Attachment {
-        view: layer.object_id(ObjectKind::ImageView, handle_of(color.image_view)),
+        view,
         resolve_view,
-        resolve_mode: color.resolve_mode.as_raw(),
-        resolve_layout: color.resolve_image_layout.as_raw() as u32,
-        layout: color.image_layout.as_raw() as u32,
-        load_op: color.load_op.as_raw() as u32,
-        store_op: color.store_op.as_raw() as u32,
-        clear: raw_clear(&color.clear_value),
+        resolve_mode: info.resolve_mode.as_raw(),
+        resolve_layout: info.resolve_image_layout.as_raw() as u32,
+        layout: info.image_layout.as_raw() as u32,
+        load_op: info.load_op.as_raw() as u32,
+        store_op: info.store_op.as_raw() as u32,
+        clear,
     }
 }
 
@@ -280,7 +379,11 @@ fn record_begin_render_pass(
         Vec::new()
     } else {
         (0..begin_info.clear_value_count as usize)
-            .map(|index| raw_clear(unsafe { &*begin_info.p_clear_values.add(index) }))
+            .map(|index| {
+                layer.render_pass_clear(render_pass, index as u32, unsafe {
+                    &*begin_info.p_clear_values.add(index)
+                })
+            })
             .collect()
     };
     let attachments = unsafe {
@@ -462,6 +565,7 @@ pub unsafe extern "system" fn begin_rendering(
         return;
     };
     let Some(next_begin) = next.cmd_begin_rendering else {
+        drop(layer);
         state::missing_function("vkCmdBeginRendering");
         return;
     };
@@ -485,20 +589,26 @@ pub unsafe extern "system" fn begin_rendering(
             )
         }
         .iter()
-        .map(|color| attachment(&mut layer, color))
+        .map(|color| attachment(&mut layer, color, false))
         .collect()
     };
     let depth = if info.p_depth_attachment.is_null() {
         None
     } else {
-        Some(attachment(&mut layer, unsafe { &*info.p_depth_attachment }))
+        Some(attachment(
+            &mut layer,
+            unsafe { &*info.p_depth_attachment },
+            true,
+        ))
     };
     let stencil = if info.p_stencil_attachment.is_null() {
         None
     } else {
-        Some(attachment(&mut layer, unsafe {
-            &*info.p_stencil_attachment
-        }))
+        Some(attachment(
+            &mut layer,
+            unsafe { &*info.p_stencil_attachment },
+            true,
+        ))
     };
     let area = rect(
         [info.render_area.offset.x, info.render_area.offset.y],
@@ -527,6 +637,7 @@ pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
         return;
     };
     let Some(next_end) = next.cmd_end_rendering else {
+        drop(layer);
         state::missing_function("vkCmdEndRendering");
         return;
     };
@@ -1971,10 +2082,14 @@ pub unsafe extern "system" fn clear_color_image(
         return;
     }
     let id = layer.object_id(ObjectKind::Image, handle_of(image));
+    let format = match layer.resource(id) {
+        Some(crate::state::ResourceEntry::Image { pixel_format, .. }) => *pixel_format,
+        _ => None,
+    };
     let clear = if value.is_null() {
-        [0u8; 16]
+        ClearValue::ZERO
     } else {
-        raw_clear(unsafe { &*value.cast::<vk::ClearValue>() })
+        typed_color_clear(format, unsafe { &*value })
     };
     layer.record_command(
         command_buffer,
@@ -2268,7 +2383,7 @@ pub unsafe extern "system" fn clear_attachments(
             .map(|attachment| lampas_model::vulkan::ClearAttachment {
                 aspect: attachment.aspect_mask.as_raw(),
                 color_attachment: attachment.color_attachment,
-                value: raw_clear(unsafe { &*std::ptr::from_ref(&attachment.clear_value) }),
+                value: clear_attachment_value(&attachment.clear_value, attachment.aspect_mask),
             })
             .collect()
     };
@@ -3252,6 +3367,579 @@ pub unsafe extern "system" fn execute_commands(
         command_buffer,
         Command::ExecuteCommands {
             command_buffers: children,
+        },
+    );
+}
+
+pub unsafe extern "system" fn reset_query_pool(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    first: u32,
+    count: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(reset) = next.cmd_reset_query_pool else {
+        return;
+    };
+    unsafe { reset(command_buffer, query_pool, first, count) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
+    layer.record_command(
+        command_buffer,
+        Command::ResetQueryPool { pool, first, count },
+    );
+}
+
+pub unsafe extern "system" fn begin_query(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    query: u32,
+    flags: vk::QueryControlFlags,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(begin) = next.cmd_begin_query else {
+        return;
+    };
+    unsafe { begin(command_buffer, query_pool, query, flags) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
+    layer.record_command(
+        command_buffer,
+        Command::BeginQuery {
+            pool,
+            query,
+            flags: flags.as_raw(),
+            index: 0,
+        },
+    );
+}
+
+pub unsafe extern "system" fn end_query(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    query: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(end) = next.cmd_end_query else {
+        return;
+    };
+    unsafe { end(command_buffer, query_pool, query) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
+    layer.record_command(command_buffer, Command::EndQuery { pool, query });
+}
+
+pub unsafe extern "system" fn write_timestamp(
+    command_buffer: vk::CommandBuffer,
+    stage: vk::PipelineStageFlags,
+    query_pool: vk::QueryPool,
+    query: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(write) = next.cmd_write_timestamp else {
+        return;
+    };
+    unsafe { write(command_buffer, stage, query_pool, query) };
+    record_timestamp(command_buffer, stage.as_raw() as u64, query_pool, query);
+}
+
+pub unsafe extern "system" fn write_timestamp2(
+    command_buffer: vk::CommandBuffer,
+    stage: vk::PipelineStageFlags2,
+    query_pool: vk::QueryPool,
+    query: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(write) = next.cmd_write_timestamp2 else {
+        return;
+    };
+    unsafe { write(command_buffer, stage, query_pool, query) };
+    record_timestamp(command_buffer, stage.as_raw(), query_pool, query);
+}
+
+fn record_timestamp(
+    command_buffer: vk::CommandBuffer,
+    stage: u64,
+    query_pool: vk::QueryPool,
+    query: u32,
+) {
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
+    layer.record_command(
+        command_buffer,
+        Command::WriteTimestamp { stage, pool, query },
+    );
+}
+
+pub unsafe extern "system" fn copy_query_pool_results(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    first: u32,
+    count: u32,
+    destination: vk::Buffer,
+    offset: vk::DeviceSize,
+    stride: vk::DeviceSize,
+    flags: vk::QueryResultFlags,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(copy) = next.cmd_copy_query_pool_results else {
+        return;
+    };
+    unsafe {
+        copy(
+            command_buffer,
+            query_pool,
+            first,
+            count,
+            destination,
+            offset,
+            stride,
+            flags,
+        )
+    };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
+    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(destination));
+    layer.record_command(
+        command_buffer,
+        Command::CopyQueryPoolResults {
+            pool,
+            first,
+            count,
+            destination: buffer,
+            offset,
+            stride,
+            flags: flags.as_raw(),
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_event(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    stage: vk::PipelineStageFlags,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_set_event else {
+        return;
+    };
+    unsafe { call(command_buffer, event, stage) };
+    record_event(command_buffer, event, stage.as_raw() as u64, false);
+}
+
+pub unsafe extern "system" fn set_event2(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    dependency: *const vk::DependencyInfo<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_set_event2 else {
+        return;
+    };
+    unsafe { call(command_buffer, event, dependency) };
+    record_event(command_buffer, event, 0, false);
+}
+
+pub unsafe extern "system" fn reset_event(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    stage: vk::PipelineStageFlags,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_reset_event else {
+        return;
+    };
+    unsafe { call(command_buffer, event, stage) };
+    record_event(command_buffer, event, stage.as_raw() as u64, true);
+}
+
+pub unsafe extern "system" fn reset_event2(
+    command_buffer: vk::CommandBuffer,
+    event: vk::Event,
+    stage: vk::PipelineStageFlags2,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_reset_event2 else {
+        return;
+    };
+    unsafe { call(command_buffer, event, stage) };
+    record_event(command_buffer, event, stage.as_raw(), true);
+}
+
+fn record_event(command_buffer: vk::CommandBuffer, event: vk::Event, stage: u64, reset: bool) {
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let event = layer.object_id(ObjectKind::Event, handle_of(event));
+    layer.record_command(
+        command_buffer,
+        if reset {
+            Command::ResetEvent { event, stage }
+        } else {
+            Command::SetEvent { event, stage }
+        },
+    );
+}
+
+pub unsafe extern "system" fn wait_events(
+    command_buffer: vk::CommandBuffer,
+    event_count: u32,
+    events: *const vk::Event,
+    source_stage: vk::PipelineStageFlags,
+    destination_stage: vk::PipelineStageFlags,
+    memory_barrier_count: u32,
+    memory_barriers: *const vk::MemoryBarrier,
+    buffer_barrier_count: u32,
+    buffer_barriers: *const vk::BufferMemoryBarrier,
+    image_barrier_count: u32,
+    image_barriers: *const vk::ImageMemoryBarrier,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_wait_events else {
+        return;
+    };
+    unsafe {
+        call(
+            command_buffer,
+            event_count,
+            events,
+            source_stage,
+            destination_stage,
+            memory_barrier_count,
+            memory_barriers,
+            buffer_barrier_count,
+            buffer_barriers,
+            image_barrier_count,
+            image_barriers,
+        )
+    };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let events: Vec<lampas_core::ObjectId> = if events.is_null() || event_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(events, event_count as usize) }
+            .iter()
+            .map(|event| layer.object_id(ObjectKind::Event, handle_of(*event)))
+            .collect()
+    };
+    let memory_barriers = memory_barriers_one(memory_barrier_count, memory_barriers);
+    let buffer_barriers = buffer_barriers_one(&mut layer, buffer_barrier_count, buffer_barriers);
+    let image_barriers = image_barriers_one(&mut layer, image_barrier_count, image_barriers);
+    layer.record_command(
+        command_buffer,
+        Command::WaitEvents {
+            events,
+            source_stage: source_stage.as_raw() as u64,
+            destination_stage: destination_stage.as_raw() as u64,
+            memory_barriers,
+            buffer_barriers,
+            image_barriers,
+        },
+    );
+}
+
+pub unsafe extern "system" fn wait_events2(
+    command_buffer: vk::CommandBuffer,
+    event_count: u32,
+    events: *const vk::Event,
+    dependencies: *const vk::DependencyInfo<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_wait_events2 else {
+        return;
+    };
+    unsafe { call(command_buffer, event_count, events, dependencies) };
+    let mut layer = state::layer();
+    if !layer.capturing() || events.is_null() || event_count == 0 {
+        return;
+    }
+    let events: Vec<lampas_core::ObjectId> =
+        unsafe { std::slice::from_raw_parts(events, event_count as usize) }
+            .iter()
+            .map(|event| layer.object_id(ObjectKind::Event, handle_of(*event)))
+            .collect();
+    layer.record_command(
+        command_buffer,
+        Command::WaitEvents {
+            events,
+            source_stage: 0,
+            destination_stage: 0,
+            memory_barriers: Vec::new(),
+            buffer_barriers: Vec::new(),
+            image_barriers: Vec::new(),
+        },
+    );
+}
+
+pub unsafe extern "system" fn reset_command_pool(
+    device: vk::Device,
+    command_pool: vk::CommandPool,
+    flags: vk::CommandPoolResetFlags,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(reset) = next.reset_command_pool else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { reset(device, command_pool, flags) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let mut layer = state::layer();
+    layer.reset_command_pool(handle_of(command_pool));
+    result
+}
+
+pub unsafe extern "system" fn set_depth_bias2(
+    command_buffer: vk::CommandBuffer,
+    bias_info: *const vk::DepthBiasInfoEXT<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_depth_bias2 else {
+        return;
+    };
+    unsafe { set(command_buffer, bias_info) };
+    if bias_info.is_null() {
+        return;
+    }
+    let info = unsafe { &*bias_info };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DepthBias2 {
+            constant: info.depth_bias_constant_factor,
+            clamp: info.depth_bias_clamp,
+            slope: info.depth_bias_slope_factor,
+            clamp_enable: false,
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_alpha_to_coverage_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_alpha_to_coverage_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::AlphaToCoverageEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_color_blend_enable(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    enables: *const vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_color_blend_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, first, enables) };
+    if enables.is_null() {
+        return;
+    }
+    let masks = unsafe { std::slice::from_raw_parts(enables, 8) }
+        .iter()
+        .map(|value| u32::from(*value != 0))
+        .collect();
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ColorBlendEnable { first, masks },
+    );
+}
+
+pub unsafe extern "system" fn set_color_blend_equation(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    equations: *const vk::ColorBlendEquationEXT,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_color_blend_equation else {
+        return;
+    };
+    unsafe { set(command_buffer, first, equations) };
+    if equations.is_null() {
+        return;
+    }
+    let values = unsafe { std::slice::from_raw_parts(equations, 8) }
+        .iter()
+        .map(|equation| lampas_model::vulkan::ColorBlendEquation {
+            source_color: equation.src_color_blend_factor.as_raw() as u32,
+            destination_color: equation.dst_color_blend_factor.as_raw() as u32,
+            color_op: equation.color_blend_op.as_raw() as u32,
+            source_alpha: equation.src_alpha_blend_factor.as_raw() as u32,
+            destination_alpha: equation.dst_alpha_blend_factor.as_raw() as u32,
+            alpha_op: equation.alpha_blend_op.as_raw() as u32,
+        })
+        .collect();
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ColorBlendEquation {
+            first,
+            equations: values,
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_logic_op_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_logic_op_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::LogicOpEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_patch_control_points(
+    command_buffer: vk::CommandBuffer,
+    points: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_patch_control_points else {
+        return;
+    };
+    unsafe { set(command_buffer, points) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::PatchControlPoints(points),
+    );
+}
+
+pub unsafe extern "system" fn set_tessellation_domain_origin(
+    command_buffer: vk::CommandBuffer,
+    origin: vk::TessellationDomainOrigin,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_tessellation_domain_origin else {
+        return;
+    };
+    unsafe { set(command_buffer, origin) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::TessellationDomainOrigin(origin.as_raw() as u32),
+    );
+}
+
+pub unsafe extern "system" fn set_depth_clip_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_depth_clip_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DepthClipEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_depth_clip_negative_one_to_one(
+    command_buffer: vk::CommandBuffer,
+    negative_one_to_one: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_depth_clip_negative_one_to_one else {
+        return;
+    };
+    unsafe { set(command_buffer, negative_one_to_one) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DepthClipNegativeOneToOne(negative_one_to_one != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_line_stipple(
+    command_buffer: vk::CommandBuffer,
+    factor: u32,
+    pattern: u16,
+    line_stipple_enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_line_stipple else {
+        return;
+    };
+    unsafe { set(command_buffer, factor, pattern, line_stipple_enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::LineStipple {
+            factor: factor as u16,
+            pattern,
         },
     );
 }

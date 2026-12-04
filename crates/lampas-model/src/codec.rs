@@ -1,4 +1,5 @@
 use lampas_core::binary::{Reader, Writer};
+use lampas_image::ClearValue;
 
 use crate::error::Result;
 
@@ -89,16 +90,50 @@ pub fn get_option_u64(reader: &mut Reader<'_>) -> Result<Option<u64>> {
     }
 }
 
-pub fn put_clear(writer: &mut Writer, value: &[u8; 16]) {
-    writer.bytes(value);
+pub fn put_clear(writer: &mut Writer, value: ClearValue) {
+    match value {
+        ClearValue::Float(components) => {
+            writer.u8(0);
+            for component in components {
+                writer.f32(component);
+            }
+        }
+        ClearValue::Uint(components) => {
+            writer.u8(1);
+            for component in components {
+                writer.u32(component);
+            }
+        }
+        ClearValue::Sint(components) => {
+            writer.u8(2);
+            for component in components {
+                writer.i32(component);
+            }
+        }
+        ClearValue::DepthStencil { depth, stencil } => {
+            writer.u8(3);
+            writer.f32(depth);
+            writer.u32(stencil);
+        }
+    }
 }
 
-pub fn get_clear(reader: &mut Reader<'_>) -> Result<[u8; 16]> {
-    let mut value = [0u8; 16];
-    for byte in &mut value {
-        *byte = reader.u8()?;
-    }
-    Ok(value)
+pub fn get_clear(reader: &mut Reader<'_>) -> Result<ClearValue> {
+    Ok(match reader.u8()? {
+        0 => ClearValue::Float([reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?]),
+        1 => ClearValue::Uint([reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?]),
+        2 => ClearValue::Sint([reader.i32()?, reader.i32()?, reader.i32()?, reader.i32()?]),
+        3 => ClearValue::DepthStencil {
+            depth: reader.f32()?,
+            stencil: reader.u32()?,
+        },
+        value => {
+            return Err(crate::error::Error::UnknownTag {
+                kind: "clear value",
+                value: u32::from(value),
+            });
+        }
+    })
 }
 
 pub fn put_ints<const N: usize>(writer: &mut Writer, value: &[i32; N]) {

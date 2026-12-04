@@ -124,7 +124,65 @@ impl BlockSize {
     }
 }
 
+const fn vulkan_format_code(format: PixelFormat) -> Option<u32> {
+    Some(match format {
+        PixelFormat::R8Unorm => 9,
+        PixelFormat::R8Snorm => 10,
+        PixelFormat::R8Uint => 13,
+        PixelFormat::R8Sint => 14,
+        PixelFormat::Rg8Unorm => 16,
+        PixelFormat::Rg8Snorm => 17,
+        PixelFormat::Rg8Uint => 20,
+        PixelFormat::Rg8Sint => 21,
+        PixelFormat::Rgba8Unorm => 37,
+        PixelFormat::Rgba8Snorm => 38,
+        PixelFormat::Rgba8Uint => 41,
+        PixelFormat::Rgba8Sint => 42,
+        PixelFormat::Rgba8Srgb => 43,
+        PixelFormat::Bgra8Unorm => 44,
+        PixelFormat::Bgra8Srgb => 50,
+        PixelFormat::R16Unorm => 70,
+        PixelFormat::R16Float => 76,
+        PixelFormat::R16Uint => 74,
+        PixelFormat::Rg16Unorm => 77,
+        PixelFormat::Rg16Float => 83,
+        PixelFormat::Rgba16Unorm => 91,
+        PixelFormat::Rgba16Float => 97,
+        PixelFormat::Rgba16Uint => 95,
+        PixelFormat::R32Uint => 98,
+        PixelFormat::R32Sint => 99,
+        PixelFormat::R32Float => 100,
+        PixelFormat::Rg32Float => 103,
+        PixelFormat::Rgba32Float => 109,
+        PixelFormat::Rgba32Uint => 107,
+        PixelFormat::Rgb10a2Unorm => 58,
+        PixelFormat::R11g11b10Float => 122,
+        PixelFormat::Depth16Unorm => 124,
+        PixelFormat::Depth32Float => 126,
+        PixelFormat::Depth24UnormStencil8 => 129,
+        PixelFormat::Depth32FloatStencil8 => 130,
+        PixelFormat::S8Uint => 127,
+        PixelFormat::Bc1RgbaUnorm => 133,
+        PixelFormat::Bc1RgbaSrgb => 134,
+        PixelFormat::Bc3RgbaUnorm => 137,
+        PixelFormat::Bc3RgbaSrgb => 138,
+        PixelFormat::Bc7RgbaUnorm => 145,
+        PixelFormat::Bc7RgbaSrgb => 146,
+    })
+}
+
 impl PixelFormat {
+    pub fn from_vulkan_raw(format: u32) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|candidate| vulkan_format_code(*candidate) == Some(format))
+    }
+
+    pub fn vulkan_code(self) -> Option<u32> {
+        vulkan_format_code(self)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::R8Unorm => "VK_FORMAT_R8_UNORM",

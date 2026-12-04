@@ -51,13 +51,20 @@ pub fn upload(
             Content::Image {
                 extent,
                 samples,
+                resolve,
                 layers,
                 ..
             } => {
                 if *samples > 1 {
-                    warnings.push(format!(
-                        "image #{id} is multisampled and its captured resolved content cannot be restored"
-                    ));
+                    if *resolve == 0 {
+                        warnings.push(format!(
+                            "image #{id} is multisampled and its captured content carries no resolve mode"
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "image #{id} is multisampled and its captured content cannot be restored as samples"
+                        ));
+                    }
                     continue;
                 }
                 let mut offset = cursor;
@@ -85,22 +92,23 @@ pub fn upload(
             .device
             .map_memory(staging.memory, 0, cursor, vk::MemoryMapFlags::empty())
     })?;
-    write_contents(pointer, &placements, &contents);
+    write_contents(pointer, &placements, &contents)?;
     unsafe { context.device.unmap_memory(staging.memory) };
+    let recorded = context.one_shot(queue, family, |command_buffer| {
+        record_uploads(
+            &context.device,
+            command_buffer,
+            staging.buffer,
+            &placements,
+            &contents,
+            scene,
+        )
+    })?;
     unsafe {
-        context.one_shot(queue, family, |command_buffer| {
-            record_uploads(
-                &context.device,
-                command_buffer,
-                staging.buffer,
-                &placements,
-                &contents,
-                scene,
-            );
-        })?;
         context.device.destroy_buffer(staging.buffer, None);
         context.device.free_memory(staging.memory, None);
     }
+    recorded?;
     scene.start_contents = contents;
     Ok(())
 }
@@ -142,15 +150,14 @@ fn write_contents(
     pointer: *mut c_void,
     placements: &[Placement],
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
-) {
+) -> Result<(), Error> {
     let base = pointer.cast::<u8>();
     for placement in placements {
         match placement {
             Placement::Buffer { id, size, offset } => {
-                let Content::Buffer { data, .. } =
-                    &contents.get(id).expect("replay start content").content
-                else {
-                    continue;
+                let snapshot = contents.get(id).ok_or(Error::MissingObject(id.raw()))?;
+                let Content::Buffer { data, .. } = &snapshot.content else {
+                    return Err(Error::MissingContent(*id));
                 };
                 let length = (*size as usize).min(data.len());
                 unsafe {
@@ -162,10 +169,9 @@ fn write_contents(
                 }
             }
             Placement::Image { id, layers, .. } => {
-                let Content::Image { layers: source, .. } =
-                    &contents.get(id).expect("replay start content").content
-                else {
-                    continue;
+                let snapshot = contents.get(id).ok_or(Error::MissingObject(id.raw()))?;
+                let Content::Image { layers: source, .. } = &snapshot.content else {
+                    return Err(Error::MissingContent(*id));
                 };
                 for (layer, offset) in layers {
                     let data = &source
@@ -175,7 +181,7 @@ fn write_contents(
                                 && source.array_layer == layer.array_layer
                                 && source.aspect == layer.aspect
                         })
-                        .expect("replay content layer")
+                        .ok_or(Error::MissingContent(*id))?
                         .data;
                     let length = data.len().min(layer.data.len());
                     unsafe {
@@ -189,6 +195,7 @@ fn write_contents(
             }
         }
     }
+    Ok(())
 }
 
 fn record_uploads(
@@ -198,7 +205,7 @@ fn record_uploads(
     placements: &[Placement],
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     scene: &mut Scene,
-) {
+) -> Result<(), Error> {
     for placement in placements {
         match placement {
             Placement::Buffer {
@@ -208,13 +215,23 @@ fn record_uploads(
                     .src_offset(*offset)
                     .dst_offset(0)
                     .size(*size);
-                let buffer = scene.buffers.get(id).copied().expect("replay buffer");
+                let buffer = scene
+                    .buffers
+                    .get(id)
+                    .copied()
+                    .ok_or(Error::MissingObject(id.raw()))?;
                 unsafe {
                     device.cmd_copy_buffer(command_buffer, staging, buffer, &[region]);
                 }
             }
-            Placement::Image { id, extent, layers } => {
-                let image = scene.images.get(id).copied().expect("replay image");
+            Placement::Image {
+                id, extent, layers, ..
+            } => {
+                let image = scene
+                    .images
+                    .get(id)
+                    .copied()
+                    .ok_or(Error::MissingObject(id.raw()))?;
                 let mut uploaded_aspects = Vec::new();
                 for (layer, _) in layers {
                     if !uploaded_aspects.contains(&layer.aspect) {
@@ -222,42 +239,17 @@ fn record_uploads(
                     }
                 }
                 for aspect in &uploaded_aspects {
-                    let range = SubresourceRange {
-                        aspect: aspect_flag(*aspect),
-                        base_mip_level: 0,
-                        level_count: REMAINING_MIP_LEVELS,
-                        base_array_layer: 0,
-                        layer_count: REMAINING_ARRAY_LAYERS,
-                    };
-                    scene
-                        .ensure_layout(
-                            device,
-                            command_buffer,
-                            *id,
-                            &range,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        )
-                        .expect("replay content layout");
+                    scene.ensure_layout(
+                        device,
+                        command_buffer,
+                        *id,
+                        &full_range(*aspect),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )?;
                 }
                 for (layer, offset) in layers {
-                    let image_extent = mip_extent(*extent, layer.mip_level);
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(*offset)
-                        .buffer_row_length(0)
-                        .buffer_image_height(0)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(aspect_flags(layer.aspect))
-                                .mip_level(layer.mip_level)
-                                .base_array_layer(layer.array_layer)
-                                .layer_count(1),
-                        )
-                        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                        .image_extent(vk::Extent3D {
-                            width: image_extent[0],
-                            height: image_extent[1],
-                            depth: image_extent[2],
-                        });
+                    let region =
+                        upload_region(layer, *offset, mip_extent(*extent, layer.mip_level));
                     unsafe {
                         device.cmd_copy_buffer_to_image(
                             command_buffer,
@@ -268,39 +260,61 @@ fn record_uploads(
                         );
                     }
                 }
-                let snapshot = contents.get(id).expect("replay start content");
+                let snapshot = contents.get(id).ok_or(Error::MissingObject(id.raw()))?;
                 if snapshot.layouts.is_empty() {
                     continue;
                 }
                 for aspect in &uploaded_aspects {
-                    let range = SubresourceRange {
-                        aspect: aspect_flag(*aspect),
-                        base_mip_level: 0,
-                        level_count: REMAINING_MIP_LEVELS,
-                        base_array_layer: 0,
-                        layer_count: REMAINING_ARRAY_LAYERS,
-                    };
                     if let Some(layouts) = scene.layouts.get_mut(id) {
                         layouts.set(
-                            &range,
+                            &full_range(*aspect),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32,
                         );
                     }
                 }
-                for layout in &snapshot.layouts {
-                    scene
-                        .ensure_layout(
-                            device,
-                            command_buffer,
-                            *id,
-                            &layout.range,
-                            image_layout(layout.layout),
-                        )
-                        .expect("replay content layout");
+                for entry in &snapshot.layouts {
+                    scene.ensure_layout(
+                        device,
+                        command_buffer,
+                        *id,
+                        &entry.range,
+                        image_layout(entry.layout),
+                    )?;
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn full_range(aspect: ImageAspect) -> SubresourceRange {
+    SubresourceRange {
+        aspect: aspect_flag(aspect),
+        base_mip_level: 0,
+        level_count: REMAINING_MIP_LEVELS,
+        base_array_layer: 0,
+        layer_count: REMAINING_ARRAY_LAYERS,
+    }
+}
+
+fn upload_region(layer: &ContentLayer, offset: u64, extent: [u32; 3]) -> vk::BufferImageCopy {
+    vk::BufferImageCopy::default()
+        .buffer_offset(offset)
+        .buffer_row_length(0)
+        .buffer_image_height(0)
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(aspect_flags(layer.aspect))
+                .mip_level(layer.mip_level)
+                .base_array_layer(layer.array_layer)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+        .image_extent(vk::Extent3D {
+            width: extent[0],
+            height: extent[1],
+            depth: extent[2],
+        })
 }
 
 fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {

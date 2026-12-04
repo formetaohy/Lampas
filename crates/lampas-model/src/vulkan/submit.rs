@@ -1,8 +1,16 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::{get_vec, put_vec};
+use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
 use crate::error::Result;
+
+fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
+    put_option_u32(writer, value.map(|id| id.raw()));
+}
+
+fn get_option_object(reader: &mut Reader<'_>) -> Result<Option<ObjectId>> {
+    Ok(get_option_u32(reader)?.map(ObjectId::from_raw))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct RecordingInheritance {
@@ -149,6 +157,42 @@ pub struct PresentSwapchain {
     pub swapchain: ObjectId,
     pub image: ObjectId,
     pub image_index: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Acquire {
+    pub sequence: u64,
+    pub swapchain: ObjectId,
+    pub image: ObjectId,
+    pub image_index: u32,
+    pub semaphore: Option<ObjectId>,
+    pub device_group: bool,
+    pub frame_index: u32,
+}
+
+impl Acquire {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.sequence);
+        writer.u32(self.swapchain.raw());
+        writer.u32(self.image.raw());
+        writer.u32(self.image_index);
+        put_option_object(writer, self.semaphore);
+        writer.bool(self.device_group);
+        writer.u32(self.frame_index);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sequence: reader.u64()?,
+            swapchain: ObjectId::from_raw(reader.u32()?),
+            image: ObjectId::from_raw(reader.u32()?),
+            image_index: reader.u32()?,
+            semaphore: get_option_object(reader)?,
+            device_group: reader.bool()?,
+            frame_index: reader.u32()?,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

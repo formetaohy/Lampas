@@ -1,5 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_image::ClearValue;
 
 use crate::codec::{
     get_bytes, get_clear, get_ints, get_option_u64, get_uints, get_vec, put_bytes, put_clear,
@@ -13,7 +14,7 @@ use crate::vulkan::submit::Recording;
 pub struct ClearAttachment {
     pub aspect: u32,
     pub color_attachment: u32,
-    pub value: [u8; 16],
+    pub value: ClearValue,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -143,7 +144,7 @@ pub struct Attachment {
     pub layout: u32,
     pub load_op: u32,
     pub store_op: u32,
-    pub clear: [u8; 16],
+    pub clear: ClearValue,
 }
 
 #[derive(Clone, Debug)]
@@ -153,7 +154,7 @@ pub enum Command {
         render_pass: ObjectId,
         render_area: Rect,
         subpass_contents: u32,
-        clear_values: Vec<[u8; 16]>,
+        clear_values: Vec<ClearValue>,
         attachments: Vec<ObjectId>,
     },
     NextSubpass {
@@ -282,7 +283,7 @@ pub enum Command {
     ClearColorImage {
         image: ObjectId,
         layout: u32,
-        value: [u8; 16],
+        value: ClearValue,
         ranges: Vec<SubresourceRange>,
     },
     ClearDepthStencilImage {
@@ -362,6 +363,51 @@ pub enum Command {
         layout: ObjectId,
         set: u32,
         bindings: Vec<crate::vulkan::object::DescriptorBindingContent>,
+    },
+    ResetQueryPool {
+        pool: ObjectId,
+        first: u32,
+        count: u32,
+    },
+    BeginQuery {
+        pool: ObjectId,
+        query: u32,
+        flags: u32,
+        index: u32,
+    },
+    EndQuery {
+        pool: ObjectId,
+        query: u32,
+    },
+    WriteTimestamp {
+        stage: u64,
+        pool: ObjectId,
+        query: u32,
+    },
+    CopyQueryPoolResults {
+        pool: ObjectId,
+        first: u32,
+        count: u32,
+        destination: ObjectId,
+        offset: u64,
+        stride: u64,
+        flags: u32,
+    },
+    SetEvent {
+        event: ObjectId,
+        stage: u64,
+    },
+    ResetEvent {
+        event: ObjectId,
+        stage: u64,
+    },
+    WaitEvents {
+        events: Vec<ObjectId>,
+        source_stage: u64,
+        destination_stage: u64,
+        memory_barriers: Vec<MemoryBarrier>,
+        buffer_barriers: Vec<BufferBarrier>,
+        image_barriers: Vec<ImageBarrier>,
     },
 }
 
@@ -469,7 +515,7 @@ fn put_attachment(writer: &mut Writer, attachment: &Attachment) {
     writer.u32(attachment.layout);
     writer.u32(attachment.load_op);
     writer.u32(attachment.store_op);
-    put_clear(writer, &attachment.clear);
+    put_clear(writer, attachment.clear);
 }
 
 fn get_attachment(reader: &mut Reader<'_>) -> Result<Attachment> {
@@ -664,7 +710,7 @@ fn get_image_resolve(reader: &mut Reader<'_>) -> Result<ImageResolve> {
 fn put_clear_attachment(writer: &mut Writer, attachment: &ClearAttachment) {
     writer.u32(attachment.aspect);
     writer.u32(attachment.color_attachment);
-    put_clear(writer, &attachment.value);
+    put_clear(writer, attachment.value);
 }
 
 fn get_clear_attachment(reader: &mut Reader<'_>) -> Result<ClearAttachment> {
@@ -706,7 +752,7 @@ impl Command {
                 put_rect(writer, render_area);
                 writer.u32(*subpass_contents);
                 put_vec(writer, clear_values, |writer, value| {
-                    put_clear(writer, value);
+                    put_clear(writer, *value);
                     Ok(())
                 })?;
                 put_vec(writer, attachments, |writer, view| {
@@ -943,7 +989,7 @@ impl Command {
                 writer.u8(20);
                 put_object(writer, *image);
                 writer.u32(*layout);
-                put_clear(writer, value);
+                put_clear(writer, *value);
                 put_vec(writer, ranges, |writer, range| {
                     put_range(writer, range);
                     Ok(())
@@ -1158,6 +1204,91 @@ impl Command {
                 put_object(writer, *layout);
                 writer.u32(*set);
                 put_vec(writer, bindings, |writer, binding| binding.encode(writer))?;
+            }
+            Self::ResetQueryPool { pool, first, count } => {
+                writer.u8(40);
+                put_object(writer, *pool);
+                writer.u32(*first);
+                writer.u32(*count);
+            }
+            Self::BeginQuery {
+                pool,
+                query,
+                flags,
+                index,
+            } => {
+                writer.u8(41);
+                put_object(writer, *pool);
+                writer.u32(*query);
+                writer.u32(*flags);
+                writer.u32(*index);
+            }
+            Self::EndQuery { pool, query } => {
+                writer.u8(42);
+                put_object(writer, *pool);
+                writer.u32(*query);
+            }
+            Self::WriteTimestamp { stage, pool, query } => {
+                writer.u8(43);
+                writer.u64(*stage);
+                put_object(writer, *pool);
+                writer.u32(*query);
+            }
+            Self::CopyQueryPoolResults {
+                pool,
+                first,
+                count,
+                destination,
+                offset,
+                stride,
+                flags,
+            } => {
+                writer.u8(44);
+                put_object(writer, *pool);
+                writer.u32(*first);
+                writer.u32(*count);
+                put_object(writer, *destination);
+                writer.u64(*offset);
+                writer.u64(*stride);
+                writer.u32(*flags);
+            }
+            Self::SetEvent { event, stage } => {
+                writer.u8(45);
+                put_object(writer, *event);
+                writer.u64(*stage);
+            }
+            Self::ResetEvent { event, stage } => {
+                writer.u8(46);
+                put_object(writer, *event);
+                writer.u64(*stage);
+            }
+            Self::WaitEvents {
+                events,
+                source_stage,
+                destination_stage,
+                memory_barriers,
+                buffer_barriers,
+                image_barriers,
+            } => {
+                writer.u8(47);
+                put_vec(writer, events, |writer, event| {
+                    put_object(writer, *event);
+                    Ok(())
+                })?;
+                writer.u64(*source_stage);
+                writer.u64(*destination_stage);
+                put_vec(writer, memory_barriers, |writer, barrier| {
+                    put_memory_barrier(writer, barrier);
+                    Ok(())
+                })?;
+                put_vec(writer, buffer_barriers, |writer, barrier| {
+                    put_buffer_barrier(writer, barrier);
+                    Ok(())
+                })?;
+                put_vec(writer, image_barriers, |writer, barrier| {
+                    put_image_barrier(writer, barrier);
+                    Ok(())
+                })?;
             }
         }
         Ok(())
@@ -1387,6 +1518,51 @@ impl Command {
                     reader,
                     crate::vulkan::object::DescriptorBindingContent::decode,
                 )?,
+            },
+            40 => Self::ResetQueryPool {
+                pool: get_object(reader)?,
+                first: reader.u32()?,
+                count: reader.u32()?,
+            },
+            41 => Self::BeginQuery {
+                pool: get_object(reader)?,
+                query: reader.u32()?,
+                flags: reader.u32()?,
+                index: reader.u32()?,
+            },
+            42 => Self::EndQuery {
+                pool: get_object(reader)?,
+                query: reader.u32()?,
+            },
+            43 => Self::WriteTimestamp {
+                stage: reader.u64()?,
+                pool: get_object(reader)?,
+                query: reader.u32()?,
+            },
+            44 => Self::CopyQueryPoolResults {
+                pool: get_object(reader)?,
+                first: reader.u32()?,
+                count: reader.u32()?,
+                destination: get_object(reader)?,
+                offset: reader.u64()?,
+                stride: reader.u64()?,
+                flags: reader.u32()?,
+            },
+            45 => Self::SetEvent {
+                event: get_object(reader)?,
+                stage: reader.u64()?,
+            },
+            46 => Self::ResetEvent {
+                event: get_object(reader)?,
+                stage: reader.u64()?,
+            },
+            47 => Self::WaitEvents {
+                events: get_vec(reader, get_object)?,
+                source_stage: reader.u64()?,
+                destination_stage: reader.u64()?,
+                memory_barriers: get_vec(reader, get_memory_barrier)?,
+                buffer_barriers: get_vec(reader, get_buffer_barrier)?,
+                image_barriers: get_vec(reader, get_image_barrier)?,
             },
             value => {
                 return Err(Error::UnknownTag {

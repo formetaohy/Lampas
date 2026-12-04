@@ -68,6 +68,7 @@ pub struct EventStatsJson {
     pub copies: usize,
     pub clears: usize,
     pub barriers: usize,
+    pub queries: usize,
 }
 
 #[derive(Serialize)]
@@ -211,6 +212,7 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
             copies: stats.copies,
             clears: stats.clears,
             barriers: stats.barriers,
+            queries: stats.queries,
         },
         resources: counts
             .into_iter()
@@ -234,7 +236,14 @@ pub struct DescriptorJson {
     pub set: u32,
     pub binding: u32,
     pub array_index: u32,
-    pub resource: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<u32>,
+    pub offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub label: String,
 }
 
 #[derive(Serialize)]
@@ -256,6 +265,7 @@ pub struct IndexBufferJson {
 #[derive(Serialize)]
 pub struct DrawStateJson {
     pub pipeline: Option<u32>,
+    pub compute_pipeline: Option<u32>,
     pub vertex_buffers: Vec<VertexBufferJson>,
     pub index_buffer: Option<IndexBufferJson>,
     pub viewports: Vec<[f32; 6]>,
@@ -263,6 +273,240 @@ pub struct DrawStateJson {
     pub dynamic_states: Vec<String>,
     pub push_constant_bytes: usize,
     pub descriptors: Vec<DescriptorJson>,
+}
+
+#[derive(Serialize)]
+pub struct UsageEntryJson {
+    pub event: u32,
+    pub kind: String,
+    pub access: &'static str,
+    pub label: String,
+}
+
+#[derive(Serialize)]
+pub struct UsageJson {
+    pub resource: u32,
+    pub name: String,
+    pub kind: String,
+    pub events: Vec<UsageEntryJson>,
+}
+
+pub fn usage(capture: &Capture, frame: &Frame, resource: lampas_core::ObjectId) -> UsageJson {
+    let entry = capture.objects.get(resource);
+    UsageJson {
+        resource: resource.raw(),
+        name: entry.map(|entry| entry.name.clone()).unwrap_or_default(),
+        kind: entry
+            .map(|entry| entry.object.kind().name().to_owned())
+            .unwrap_or_default(),
+        events: frame
+            .events
+            .iter()
+            .flat_map(|event| {
+                event
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.resource == resource)
+                    .map(|edge| UsageEntryJson {
+                        event: event.id.raw(),
+                        kind: event.kind.name().to_owned(),
+                        access: edge.access.name(),
+                        label: event.label.clone(),
+                    })
+            })
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct SideCountJson {
+    pub left: u64,
+    pub right: u64,
+    pub same: bool,
+}
+
+#[derive(Serialize)]
+pub struct ResourceKeyJson {
+    pub id: u32,
+    pub kind: String,
+}
+
+#[derive(Serialize)]
+pub struct DiffJson {
+    pub left: String,
+    pub right: String,
+    pub api: SideCountJson,
+    pub submissions: SideCountJson,
+    pub events: SideCountJson,
+    pub draws: SideCountJson,
+    pub dispatches: SideCountJson,
+    pub resources: SideCountJson,
+    pub shader_bytes: SideCountJson,
+    pub content_bytes: SideCountJson,
+    pub warnings: SideCountJson,
+    pub resources_only_left: Vec<ResourceKeyJson>,
+    pub resources_only_right: Vec<ResourceKeyJson>,
+}
+
+pub fn diff(
+    left: &Capture,
+    left_path: &std::path::Path,
+    right: &Capture,
+    right_path: &std::path::Path,
+) -> DiffJson {
+    let difference = crate::report::difference(left, right);
+    let api = SideCountJson {
+        left: u64::from(left.api.code()),
+        right: u64::from(right.api.code()),
+        same: left.api == right.api,
+    };
+    DiffJson {
+        left: left_path.display().to_string(),
+        right: right_path.display().to_string(),
+        api,
+        submissions: SideCountJson {
+            left: difference.submissions.0 as u64,
+            right: difference.submissions.1 as u64,
+            same: difference.submissions.0 == difference.submissions.1,
+        },
+        events: SideCountJson {
+            left: difference.events.0 as u64,
+            right: difference.events.1 as u64,
+            same: difference.events.0 == difference.events.1,
+        },
+        draws: SideCountJson {
+            left: difference.draws.0 as u64,
+            right: difference.draws.1 as u64,
+            same: difference.draws.0 == difference.draws.1,
+        },
+        dispatches: SideCountJson {
+            left: difference.dispatches.0 as u64,
+            right: difference.dispatches.1 as u64,
+            same: difference.dispatches.0 == difference.dispatches.1,
+        },
+        resources: SideCountJson {
+            left: difference.resources.0 as u64,
+            right: difference.resources.1 as u64,
+            same: difference.resources.0 == difference.resources.1,
+        },
+        shader_bytes: SideCountJson {
+            left: difference.shader_bytes.0,
+            right: difference.shader_bytes.1,
+            same: difference.shader_bytes.0 == difference.shader_bytes.1,
+        },
+        content_bytes: SideCountJson {
+            left: difference.content_bytes.0,
+            right: difference.content_bytes.1,
+            same: difference.content_bytes.0 == difference.content_bytes.1,
+        },
+        warnings: SideCountJson {
+            left: difference.warnings.0 as u64,
+            right: difference.warnings.1 as u64,
+            same: difference.warnings.0 == difference.warnings.1,
+        },
+        resources_only_left: difference
+            .resources_only_left
+            .into_iter()
+            .map(|(id, kind)| ResourceKeyJson { id, kind })
+            .collect(),
+        resources_only_right: difference
+            .resources_only_right
+            .into_iter()
+            .map(|(id, kind)| ResourceKeyJson { id, kind })
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct TimingEntryJson {
+    pub pool: u32,
+    pub query: u64,
+    pub value: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nanoseconds: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct TimingJson {
+    pub device: u32,
+    pub period: f32,
+    pub valid_bits: u32,
+    pub entries: Vec<TimingEntryJson>,
+}
+
+pub fn timing(capture: &Capture) -> TimingJson {
+    let mut entries = Vec::new();
+    let mut device = 0;
+    let mut period = 0.0f32;
+    let mut valid_bits = 64u32;
+    for (pool, timestamp) in &capture.query_timestamps {
+        device = timestamp.device;
+        period = timestamp.period;
+        valid_bits = timestamp.valid_bits;
+        for (query, value) in &timestamp.values {
+            entries.push(TimingEntryJson {
+                pool: pool.raw(),
+                query: *query,
+                value: *value,
+                nanoseconds: timestamp.nanoseconds(*query),
+            });
+        }
+    }
+    TimingJson {
+        device,
+        period,
+        valid_bits,
+        entries,
+    }
+}
+
+#[derive(Serialize)]
+pub struct ValidateJson {
+    pub capture: String,
+    pub valid: bool,
+    pub api: String,
+    pub chunks: u64,
+    pub raw_bytes: u64,
+    pub stored_bytes: u64,
+    pub compressed_chunks: u64,
+}
+
+pub fn validate(path: &std::path::Path) -> Result<ValidateJson, crate::Error> {
+    let stats = lampas_capture::validate(path)?;
+    Ok(ValidateJson {
+        capture: path.display().to_string(),
+        valid: true,
+        api: stats.api.name().to_owned(),
+        chunks: stats.chunks,
+        raw_bytes: stats.raw_bytes,
+        stored_bytes: stats.stored_bytes,
+        compressed_chunks: stats.compressed_chunks,
+    })
+}
+
+#[derive(Serialize)]
+pub struct ResourceEdgeJson {
+    pub resource: u32,
+    pub label: String,
+    pub access: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_layout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AttachmentJson {
+    pub index: u32,
+    pub view: u32,
+    pub image: u32,
+    pub resolve: Option<u32>,
+    pub format: Option<String>,
+    pub usage: String,
+    pub layout: String,
+    pub load_op: String,
+    pub store_op: String,
+    pub clear: String,
 }
 
 #[derive(Serialize)]
@@ -278,6 +522,8 @@ pub struct EventJson {
     pub targets: Vec<u32>,
     pub depth_target: Option<u32>,
     pub render_area: [u32; 4],
+    pub edges: Vec<ResourceEdgeJson>,
+    pub attachments: Vec<AttachmentJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<DrawStateJson>,
 }
@@ -325,6 +571,7 @@ pub fn event(capture: &Capture, frame: &Frame, id: u32) -> Option<EventJson> {
 fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
     let state = event.state.as_ref().map(|state| DrawStateJson {
         pipeline: state.pipeline.map(|pipeline| pipeline.raw()),
+        compute_pipeline: state.compute_pipeline.map(|pipeline| pipeline.raw()),
         vertex_buffers: state
             .vertex_buffers
             .iter()
@@ -374,7 +621,11 @@ fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
             .into_iter()
             .map(crate::report::dynamic_label)
             .collect(),
-        push_constant_bytes: state.push_constants.len(),
+        push_constant_bytes: state
+            .push_constants
+            .iter()
+            .map(|range| range.data.len())
+            .sum(),
         descriptors: event
             .descriptors(capture)
             .into_iter()
@@ -382,10 +633,51 @@ fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
                 set: binding.slot,
                 binding: binding.binding,
                 array_index: binding.array_index,
-                resource: binding.label,
+                resource: binding.resource.map(|resource| resource.raw()),
+                sampler: binding.secondary.map(|sampler| sampler.raw()),
+                offset: binding.offset,
+                size: binding.size,
+                label: binding.label,
             })
             .collect(),
     });
+    let edges = event
+        .edges
+        .iter()
+        .map(|edge| ResourceEdgeJson {
+            resource: edge.resource.raw(),
+            label: capture.object_label(edge.resource),
+            access: edge.access.name(),
+            previous_layout: edge
+                .previous_layout
+                .map(|layout| names::image_layout(layout).unwrap_or("unknown").to_owned()),
+            layout: edge
+                .layout
+                .map(|layout| names::image_layout(layout).unwrap_or("unknown").to_owned()),
+        })
+        .collect();
+    let attachments = event
+        .attachments
+        .iter()
+        .map(|attachment| AttachmentJson {
+            index: attachment.index,
+            view: attachment.view.raw(),
+            image: attachment.image.raw(),
+            resolve: attachment.resolve.map(|resolve| resolve.raw()),
+            format: attachment.format.map(|format| format.to_string()),
+            usage: attachment.usage.name().to_owned(),
+            layout: names::image_layout(attachment.layout)
+                .unwrap_or("unknown")
+                .to_owned(),
+            load_op: names::attachment_load_op(attachment.load_op)
+                .unwrap_or("unknown")
+                .to_owned(),
+            store_op: names::attachment_store_op(attachment.store_op)
+                .unwrap_or("unknown")
+                .to_owned(),
+            clear: attachment.clear.summary(),
+        })
+        .collect();
     EventJson {
         id: event.id.raw(),
         parent: event.parent.map(|parent| frame.events[parent].id.raw()),
@@ -398,6 +690,8 @@ fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
         targets: event.targets.iter().map(|target| target.raw()).collect(),
         depth_target: event.depth_target.map(|target| target.raw()),
         render_area: event.render_area,
+        edges,
+        attachments,
         state,
     }
 }
@@ -482,11 +776,20 @@ pub fn replay(
     }
 }
 
-pub fn resources(capture: &Capture, kind: Option<&str>) -> ResourcesJson {
+pub fn resources(
+    capture: &Capture,
+    kind: Option<&str>,
+    filter: Option<&std::collections::BTreeSet<lampas_core::ObjectId>>,
+) -> ResourcesJson {
     let mut entries = Vec::new();
     for entry in capture.objects.iter() {
         if let Some(filter) = kind
             && !crate::report::kind_matches(entry, filter)
+        {
+            continue;
+        }
+        if let Some(allowed) = filter
+            && !allowed.contains(&entry.id)
         {
             continue;
         }

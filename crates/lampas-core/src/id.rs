@@ -70,9 +70,11 @@ pub enum ObjectKind {
     Memory,
     Semaphore,
     Fence,
+    Event,
     CommandPool,
     CommandBuffer,
     Swapchain,
+    QueryPool,
 }
 
 impl ObjectKind {
@@ -94,9 +96,11 @@ impl ObjectKind {
             Self::Memory => "memory",
             Self::Semaphore => "semaphore",
             Self::Fence => "fence",
+            Self::Event => "event",
             Self::CommandPool => "command pool",
             Self::CommandBuffer => "command buffer",
             Self::Swapchain => "swapchain",
+            Self::QueryPool => "query pool",
         }
     }
 }

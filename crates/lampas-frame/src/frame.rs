@@ -1,8 +1,10 @@
 use lampas_core::{EventId, ObjectId};
 use lampas_model::vulkan::{
-    Attachment, AttachmentReference, Command, DescriptorBindingContent, DynamicKind, DynamicState,
-    Object, Rect, RenderPassSubpass, Viewport,
+    Attachment, AttachmentReference, Command, DescriptorBindingContent, DescriptorContent,
+    DynamicKind, DynamicState, Object, Rect, RenderPassSubpass, Viewport,
 };
+
+const GRAPHICS_BIND_POINT: u32 = 0;
 
 use crate::capture::{Capture, FrameOp};
 
@@ -15,6 +17,7 @@ pub enum EventKind {
     Copy,
     Clear,
     Barrier,
+    Query,
     Execute,
     Label,
     Present,
@@ -30,10 +33,15 @@ impl EventKind {
             Self::Copy => "copy",
             Self::Clear => "clear",
             Self::Barrier => "barrier",
+            Self::Query => "query",
             Self::Execute => "execute",
             Self::Label => "label",
             Self::Present => "present",
         }
+    }
+
+    pub const fn is_action(self) -> bool {
+        matches!(self, Self::Draw | Self::Dispatch | Self::Copy | Self::Clear)
     }
 }
 
@@ -43,10 +51,53 @@ pub struct EventAttachment {
     pub view: ObjectId,
     pub image: ObjectId,
     pub resolve: Option<ObjectId>,
+    pub format: Option<lampas_image::PixelFormat>,
+    pub usage: AttachmentUsage,
     pub layout: u32,
     pub load_op: u32,
     pub store_op: u32,
-    pub clear: [u8; 16],
+    pub clear: lampas_image::ClearValue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttachmentUsage {
+    Color,
+    DepthStencil,
+    Input,
+    Resolve,
+}
+
+impl AttachmentUsage {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Color => "color",
+            Self::DepthStencil => "depth_stencil",
+            Self::Input => "input",
+            Self::Resolve => "resolve",
+        }
+    }
+
+    pub const fn reads(self) -> bool {
+        matches!(self, Self::Input)
+    }
+
+    pub const fn writes(self) -> bool {
+        matches!(self, Self::Color | Self::DepthStencil | Self::Resolve)
+    }
+}
+
+impl EventAttachment {
+    pub fn clear_color(&self) -> Option<[f64; 4]> {
+        self.clear.color()
+    }
+
+    pub fn clear_depth(&self) -> Option<f32> {
+        self.clear.depth()
+    }
+
+    pub fn clear_stencil(&self) -> Option<u32> {
+        self.clear.stencil()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -77,13 +128,22 @@ pub struct DescriptorSlotState {
 #[derive(Clone, Debug, Default)]
 pub struct DrawState {
     pub pipeline: Option<ObjectId>,
+    pub compute_pipeline: Option<ObjectId>,
     pub descriptor_sets: Vec<DescriptorSlotState>,
+    pub compute_descriptor_sets: Vec<DescriptorSlotState>,
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
     pub viewports: Vec<Viewport>,
     pub scissors: Vec<Rect>,
-    pub push_constants: Vec<u8>,
+    pub push_constants: Vec<PushConstantRange>,
     pub dynamic: Vec<DynamicState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PushConstantRange {
+    pub stages: u32,
+    pub offset: u32,
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,55 +151,70 @@ pub struct ResolvedBinding {
     pub slot: u32,
     pub binding: u32,
     pub array_index: u32,
+    pub resource: Option<ObjectId>,
+    pub secondary: Option<ObjectId>,
+    pub offset: u64,
+    pub size: Option<u64>,
     pub label: String,
 }
 
 impl DrawState {
+    fn dynamic_offset(
+        &self,
+        slot: &DescriptorSlotState,
+        capture: &Capture,
+        binding: u32,
+        array_index: u32,
+    ) -> Option<u32> {
+        let index = capture.dynamic_index(slot.set, binding, array_index)?;
+        slot.dynamic_offsets.get(index as usize).copied()
+    }
+
     pub fn descriptors(&self, capture: &Capture, sequence: u64) -> Vec<ResolvedBinding> {
         let mut resolved = Vec::new();
         for slot in &self.descriptor_sets {
-            if let Some(inline) = &slot.inline {
-                for entry in inline {
-                    let index = capture
-                        .dynamic_index(slot.set, entry.binding, entry.array_index)
-                        .unwrap_or(0);
-                    let dynamic = slot
-                        .dynamic_offsets
-                        .get(index as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    resolved.push(ResolvedBinding {
-                        slot: slot.slot,
-                        binding: entry.binding,
-                        array_index: entry.array_index,
-                        label: capture.descriptor_content_label(&entry.content, dynamic),
-                    });
-                }
-                continue;
-            }
-            let Some(entries) = capture.descriptor_bindings(slot.set, sequence) else {
-                continue;
+            let entries: &[DescriptorBindingContent] = match &slot.inline {
+                Some(bindings) => bindings,
+                None => match capture.descriptor_bindings(slot.set, sequence) {
+                    Some(bindings) => bindings,
+                    None => continue,
+                },
             };
             for entry in entries {
-                let index = capture
-                    .dynamic_index(slot.set, entry.binding, entry.array_index)
-                    .unwrap_or(0);
-                let dynamic = slot
-                    .dynamic_offsets
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or(0);
+                let dynamic = self.dynamic_offset(slot, capture, entry.binding, entry.array_index);
+                let (resource, secondary, offset, size) = match &entry.content {
+                    DescriptorContent::Unused => (None, None, 0, None),
+                    DescriptorContent::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } => (
+                        (!buffer.is_none()).then_some(*buffer),
+                        None,
+                        offset + u64::from(dynamic.unwrap_or(0)),
+                        (*size != 0 && *size != u64::MAX).then_some(*size),
+                    ),
+                    DescriptorContent::Image { view, sampler, .. } => (
+                        capture
+                            .image_of_view(*view)
+                            .or_else(|| (!view.is_none()).then_some(*view)),
+                        *sampler,
+                        0,
+                        None,
+                    ),
+                    DescriptorContent::TexelBuffer { view } => {
+                        ((!view.is_none()).then_some(*view), None, 0, None)
+                    }
+                };
                 resolved.push(ResolvedBinding {
                     slot: slot.slot,
                     binding: entry.binding,
                     array_index: entry.array_index,
-                    label: capture.descriptor_label(
-                        slot.set,
-                        sequence,
-                        entry.binding,
-                        entry.array_index,
-                        dynamic,
-                    ),
+                    resource,
+                    secondary,
+                    offset,
+                    size,
+                    label: capture.descriptor_content_label(&entry.content, dynamic),
                 });
             }
         }
@@ -165,17 +240,92 @@ impl DrawState {
         }
     }
 
-    pub fn dynamic(&self, kind: DynamicKind) -> Option<DynamicState> {
-        self.dynamic
-            .iter()
-            .find(|existing| existing.kind() == kind)
-            .copied()
+    pub fn dynamic(&self, kind: DynamicKind) -> Option<&DynamicState> {
+        self.dynamic.iter().find(|existing| existing.kind() == kind)
     }
 
     pub fn sorted_dynamic(&self) -> Vec<DynamicState> {
         let mut states = self.dynamic.clone();
         states.sort_by_key(|state| state.kind().tag());
         states
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourceAccess {
+    Read,
+    Write,
+    ReadWrite,
+    Transition,
+}
+
+impl ResourceAccess {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+            Self::Transition => "transition",
+        }
+    }
+
+    pub const fn writes(self) -> bool {
+        matches!(self, Self::Write | Self::ReadWrite)
+    }
+
+    pub const fn reads(self) -> bool {
+        matches!(self, Self::Read | Self::ReadWrite)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceEdge {
+    pub resource: ObjectId,
+    pub access: ResourceAccess,
+    pub previous_layout: Option<u32>,
+    pub layout: Option<u32>,
+}
+
+impl ResourceEdge {
+    pub const fn read(resource: ObjectId) -> Self {
+        Self {
+            resource,
+            access: ResourceAccess::Read,
+            previous_layout: None,
+            layout: None,
+        }
+    }
+
+    pub const fn write(resource: ObjectId) -> Self {
+        Self {
+            resource,
+            access: ResourceAccess::Write,
+            previous_layout: None,
+            layout: None,
+        }
+    }
+
+    pub const fn transition(resource: ObjectId, previous_layout: u32, layout: u32) -> Self {
+        Self {
+            resource,
+            access: ResourceAccess::Transition,
+            previous_layout: Some(previous_layout),
+            layout: Some(layout),
+        }
+    }
+
+    pub fn synchronize(resource: ObjectId, reads: bool, writes: bool) -> Self {
+        Self {
+            resource,
+            access: match (reads, writes) {
+                (true, true) => ResourceAccess::ReadWrite,
+                (true, false) => ResourceAccess::Read,
+                (false, true) => ResourceAccess::Write,
+                (false, false) => ResourceAccess::Transition,
+            },
+            previous_layout: None,
+            layout: None,
+        }
     }
 }
 
@@ -193,6 +343,7 @@ pub struct Event {
     pub depth_target: Option<ObjectId>,
     pub attachments: Vec<EventAttachment>,
     pub render_area: [u32; 4],
+    pub edges: Vec<ResourceEdge>,
     pub state: Option<DrawState>,
 }
 
@@ -215,6 +366,7 @@ pub struct FrameStats {
     pub copies: usize,
     pub clears: usize,
     pub barriers: usize,
+    pub queries: usize,
 }
 
 pub struct Frame {
@@ -235,6 +387,16 @@ impl Frame {
                         walker.begin_command_buffer();
                         walker.walk_recording(recording.recording);
                     }
+                }
+                FrameOp::Acquire(acquire) => {
+                    walker.queue = 0;
+                    walker.submission = acquire.sequence;
+                    let label = format!(
+                        "Acquire {} image {}",
+                        capture.object_label(acquire.swapchain),
+                        acquire.image_index
+                    );
+                    walker.push_leaf(EventKind::Present, label);
                 }
                 FrameOp::Present(present) => {
                     walker.queue = present.queue;
@@ -272,6 +434,7 @@ impl Frame {
                 EventKind::Copy => stats.copies += 1,
                 EventKind::Clear => stats.clears += 1,
                 EventKind::Barrier => stats.barriers += 1,
+                EventKind::Query => stats.queries += 1,
                 EventKind::Execute | EventKind::Label | EventKind::Present => {}
             }
         }
@@ -288,7 +451,7 @@ struct Walker<'a> {
     events: Vec<Event>,
     roots: Vec<usize>,
     draws: Vec<usize>,
-    stack: Vec<usize>,
+    stack: Vec<(usize, EventKind)>,
     state: DrawState,
     saved: Vec<DrawState>,
     targets: Vec<ObjectId>,
@@ -298,7 +461,7 @@ struct Walker<'a> {
     current_framebuffer: Option<ObjectId>,
     current_attachments: Vec<ObjectId>,
     current_subpass: u32,
-    pass_clear_values: Vec<[u8; 16]>,
+    pass_clear_values: Vec<lampas_image::ClearValue>,
     render_area: [u32; 4],
     next_event: u32,
     visiting: Vec<u32>,
@@ -324,7 +487,7 @@ impl<'a> Walker<'a> {
             current_attachments: Vec::new(),
             current_subpass: 0,
             pass_clear_values: Vec::new(),
-            render_area: [0, 0, 0, 0],
+            render_area: [0; 4],
             next_event: 0,
             visiting: Vec::new(),
             queue: 0,
@@ -340,7 +503,7 @@ impl<'a> Walker<'a> {
     }
 
     fn push_event(&mut self, kind: EventKind, label: String) -> usize {
-        let parent = self.stack.last().copied();
+        let parent = self.stack.last().map(|(index, _)| *index);
         let depth = self.stack.len() as u32;
         let index = self.events.len();
         self.events.push(Event {
@@ -351,11 +514,15 @@ impl<'a> Walker<'a> {
             label,
             queue: self.queue,
             submission: self.submission,
-            pipeline: self.state.pipeline,
+            pipeline: match kind {
+                EventKind::Dispatch => self.state.compute_pipeline,
+                _ => self.state.pipeline,
+            },
             targets: self.targets.clone(),
             depth_target: self.depth_target,
             attachments: self.attachments.clone(),
             render_area: self.render_area,
+            edges: Vec::new(),
             state: None,
         });
         self.next_event += 1;
@@ -374,13 +541,38 @@ impl<'a> Walker<'a> {
         index
     }
 
-    fn open(&mut self, kind: EventKind, label: String) {
-        let index = self.push_event(kind, label);
-        self.stack.push(index);
+    fn push_leaf_with(
+        &mut self,
+        kind: EventKind,
+        label: String,
+        edges: Vec<ResourceEdge>,
+    ) -> usize {
+        let index = self.push_leaf(kind, label);
+        self.events[index].edges = edges;
+        index
     }
 
-    fn close(&mut self) {
-        self.stack.pop();
+    fn open(&mut self, kind: EventKind, label: String) {
+        let index = self.push_event(kind, label);
+        self.stack.push((index, kind));
+    }
+
+    fn close(&mut self, kind: EventKind) {
+        match self
+            .stack
+            .iter()
+            .rposition(|(_, candidate)| *candidate == kind)
+        {
+            Some(position) => {
+                self.stack.truncate(position);
+            }
+            None => {
+                self.push_leaf(
+                    EventKind::Label,
+                    format!("unbalanced {} end with no matching begin", kind.name()),
+                );
+            }
+        }
     }
 
     fn walk_recording(&mut self, recording: u32) {
@@ -407,7 +599,7 @@ impl<'a> Walker<'a> {
                 let name = name.clone();
                 self.open(EventKind::Marker, name);
             }
-            Command::MarkerEnd => self.close(),
+            Command::MarkerEnd => self.close(EventKind::Marker),
             Command::InsertLabel { name } => {
                 let name = name.clone();
                 self.push_leaf(EventKind::Label, name);
@@ -460,7 +652,7 @@ impl<'a> Walker<'a> {
                 }
             }
             Command::EndRenderPass => {
-                self.close();
+                self.close(EventKind::Pass);
                 self.clear_pass();
             }
             Command::BeginRendering {
@@ -483,6 +675,7 @@ impl<'a> Walker<'a> {
                         color,
                         color.resolve_view,
                         index as u32,
+                        AttachmentUsage::Color,
                     ));
                 }
                 let depth_index = colors.len() as u32;
@@ -495,6 +688,7 @@ impl<'a> Walker<'a> {
                         depth,
                         depth.resolve_view,
                         depth_index,
+                        AttachmentUsage::DepthStencil,
                     ));
                 }
                 if let Some(stencil) = stencil {
@@ -503,6 +697,7 @@ impl<'a> Walker<'a> {
                         stencil,
                         stencil.resolve_view,
                         depth_index + 1,
+                        AttachmentUsage::DepthStencil,
                     ));
                 }
                 self.render_area = [
@@ -516,16 +711,27 @@ impl<'a> Walker<'a> {
                 self.open(EventKind::Pass, label);
             }
             Command::EndRendering => {
-                self.close();
+                self.close(EventKind::Pass);
                 self.clear_pass();
             }
-            Command::BindPipeline { pipeline, .. } => self.state.pipeline = Some(*pipeline),
+            Command::BindPipeline {
+                bind_point,
+                pipeline,
+            } => {
+                if *bind_point == GRAPHICS_BIND_POINT {
+                    self.state.pipeline = Some(*pipeline);
+                } else {
+                    self.state.compute_pipeline = Some(*pipeline);
+                }
+            }
             Command::BindDescriptorSets {
+                bind_point,
                 first_set,
                 sets,
                 dynamic_offsets,
                 ..
             } => {
+                let compute = *bind_point != GRAPHICS_BIND_POINT;
                 let mut consumed = 0usize;
                 for (index, set) in sets.iter().enumerate() {
                     let Some(slot) = first_set.checked_add(index as u32) else {
@@ -535,14 +741,14 @@ impl<'a> Walker<'a> {
                     let end = (consumed + count as usize).min(dynamic_offsets.len());
                     let offsets = dynamic_offsets[consumed..end].to_vec();
                     consumed = end;
-                    self.state
-                        .descriptor_sets
-                        .retain(|existing| existing.slot != slot);
-                    let position = self
-                        .state
-                        .descriptor_sets
-                        .partition_point(|existing| existing.slot < slot);
-                    self.state.descriptor_sets.insert(
+                    let target = if compute {
+                        &mut self.state.compute_descriptor_sets
+                    } else {
+                        &mut self.state.descriptor_sets
+                    };
+                    target.retain(|existing| existing.slot != slot);
+                    let position = target.partition_point(|existing| existing.slot < slot);
+                    target.insert(
                         position,
                         DescriptorSlotState {
                             slot,
@@ -553,24 +759,45 @@ impl<'a> Walker<'a> {
                     );
                 }
             }
-            Command::PushDescriptorSet { set, bindings, .. } => {
+            Command::PushDescriptorSet {
+                bind_point,
+                set,
+                bindings,
+                ..
+            } => {
+                let compute = *bind_point != GRAPHICS_BIND_POINT;
                 let slot = *set;
-                self.state
-                    .descriptor_sets
-                    .retain(|existing| existing.slot != slot);
-                let position = self
-                    .state
-                    .descriptor_sets
-                    .partition_point(|existing| existing.slot < slot);
-                self.state.descriptor_sets.insert(
-                    position,
-                    DescriptorSlotState {
-                        slot,
-                        set: ObjectId::NONE,
-                        inline: Some(bindings.clone()),
-                        dynamic_offsets: Vec::new(),
-                    },
-                );
+                let target = if compute {
+                    &mut self.state.compute_descriptor_sets
+                } else {
+                    &mut self.state.descriptor_sets
+                };
+                match target.iter_mut().find(|existing| existing.slot == slot) {
+                    Some(existing) => {
+                        let merged = existing.inline.get_or_insert_with(Vec::new);
+                        for write in bindings {
+                            match merged.iter_mut().find(|current| {
+                                current.binding == write.binding
+                                    && current.array_index == write.array_index
+                            }) {
+                                Some(current) => current.content = write.content.clone(),
+                                None => merged.push(write.clone()),
+                            }
+                        }
+                    }
+                    None => {
+                        let position = target.partition_point(|existing| existing.slot < slot);
+                        target.insert(
+                            position,
+                            DescriptorSlotState {
+                                slot,
+                                set: ObjectId::NONE,
+                                inline: Some(bindings.clone()),
+                                dynamic_offsets: Vec::new(),
+                            },
+                        );
+                    }
+                }
             }
             Command::BindVertexBuffer {
                 binding,
@@ -610,12 +837,19 @@ impl<'a> Walker<'a> {
                     size: *size,
                 })
             }
-            Command::PushConstants { offset, data, .. } => {
-                let end = *offset as usize + data.len();
-                if self.state.push_constants.len() < end {
-                    self.state.push_constants.resize(end, 0);
-                }
-                self.state.push_constants[*offset as usize..end].copy_from_slice(data);
+            Command::PushConstants {
+                stages,
+                offset,
+                data,
+            } => {
+                self.state
+                    .push_constants
+                    .retain(|existing| existing.stages != *stages);
+                self.state.push_constants.push(PushConstantRange {
+                    stages: *stages,
+                    offset: *offset,
+                    data: data.clone(),
+                });
             }
             Command::SetViewport { first, viewports } => {
                 let first = *first as usize;
@@ -635,10 +869,22 @@ impl<'a> Walker<'a> {
                 }
                 self.state.scissors[first..first + scissors.len()].copy_from_slice(scissors);
             }
-            Command::SetDynamic(state) => self.state.apply_dynamic(*state),
+            Command::SetDynamic(state) => self.state.apply_dynamic(state.clone()),
             Command::ClearAttachments { attachments, .. } => {
+                let mut edges = Vec::new();
+                for clear in attachments {
+                    let image = self
+                        .attachments
+                        .iter()
+                        .find(|attachment| attachment.index == clear.color_attachment)
+                        .map(|attachment| attachment.image)
+                        .filter(|image| !image.is_none());
+                    if let Some(image) = image {
+                        edges.push(ResourceEdge::write(image));
+                    }
+                }
                 let label = format!("ClearAttachments({} attachments)", attachments.len());
-                self.push_leaf(EventKind::Clear, label);
+                self.push_leaf_with(EventKind::Clear, label, edges);
             }
             Command::Draw {
                 vertex_count,
@@ -649,7 +895,7 @@ impl<'a> Walker<'a> {
                 let label = format!(
                     "Draw({vertex_count} vertices, {instance_count} instances, first {first_vertex}, base {first_instance})"
                 );
-                self.push_leaf(EventKind::Draw, label);
+                self.push_draw(label);
             }
             Command::DrawIndexed {
                 index_count,
@@ -661,9 +907,10 @@ impl<'a> Walker<'a> {
                 let label = format!(
                     "DrawIndexed({index_count} indices, {instance_count} instances, first {first_index}, vertex offset {vertex_offset}, base {first_instance})"
                 );
-                self.push_leaf(EventKind::Draw, label);
+                self.push_draw(label);
             }
             Command::DrawIndirect {
+                buffer,
                 draw_count,
                 indexed,
                 ..
@@ -674,9 +921,11 @@ impl<'a> Walker<'a> {
                     "DrawIndirect"
                 };
                 let label = format!("{kind}({draw_count} draws)");
-                self.push_leaf(EventKind::Draw, label);
+                self.push_draw_with(label, vec![ResourceEdge::read(*buffer)]);
             }
             Command::DrawIndirectCount {
+                buffer,
+                count_buffer,
                 max_draw_count,
                 indexed,
                 ..
@@ -687,7 +936,13 @@ impl<'a> Walker<'a> {
                     "DrawIndirectCount"
                 };
                 let label = format!("{kind}(up to {max_draw_count} draws)");
-                self.push_leaf(EventKind::Draw, label);
+                self.push_draw_with(
+                    label,
+                    vec![
+                        ResourceEdge::read(*buffer),
+                        ResourceEdge::read(*count_buffer),
+                    ],
+                );
             }
             Command::DrawMeshTasks {
                 group_count_x,
@@ -696,23 +951,32 @@ impl<'a> Walker<'a> {
             } => {
                 let label =
                     format!("DrawMeshTasks({group_count_x} x {group_count_y} x {group_count_z})");
-                self.push_leaf(EventKind::Draw, label);
+                self.push_draw(label);
             }
-            Command::DrawMeshTasksIndirect { draw_count, .. } => {
-                self.push_leaf(
-                    EventKind::Draw,
-                    format!("DrawMeshTasksIndirect({draw_count} draws)"),
-                );
+            Command::DrawMeshTasksIndirect {
+                buffer, draw_count, ..
+            } => {
+                let label = format!("DrawMeshTasksIndirect({draw_count} draws)");
+                self.push_draw_with(label, vec![ResourceEdge::read(*buffer)]);
             }
-            Command::DrawMeshTasksIndirectCount { max_draw_count, .. } => {
-                self.push_leaf(
-                    EventKind::Draw,
-                    format!("DrawMeshTasksIndirectCount(up to {max_draw_count} draws)"),
+            Command::DrawMeshTasksIndirectCount {
+                buffer,
+                count_buffer,
+                max_draw_count,
+                ..
+            } => {
+                let label = format!("DrawMeshTasksIndirectCount(up to {max_draw_count} draws)");
+                self.push_draw_with(
+                    label,
+                    vec![
+                        ResourceEdge::read(*buffer),
+                        ResourceEdge::read(*count_buffer),
+                    ],
                 );
             }
             Command::Dispatch { x, y, z } => {
                 let label = format!("Dispatch({x} x {y} x {z})");
-                self.push_leaf(EventKind::Dispatch, label);
+                self.push_dispatch(label);
             }
             Command::DispatchBase {
                 base_x,
@@ -725,27 +989,42 @@ impl<'a> Walker<'a> {
                 let label = format!(
                     "DispatchBase({group_count_x} x {group_count_y} x {group_count_z} from {base_x}, {base_y}, {base_z})"
                 );
-                self.push_leaf(EventKind::Dispatch, label);
+                self.push_dispatch(label);
             }
-            Command::DispatchIndirect { .. } => {
-                self.push_leaf(EventKind::Dispatch, "DispatchIndirect".to_owned());
+            Command::DispatchIndirect { buffer, .. } => {
+                let mut edges = self.dispatch_edges();
+                edges.push(ResourceEdge::read(*buffer));
+                let index = self.push_leaf(EventKind::Dispatch, "DispatchIndirect".to_owned());
+                self.events[index].edges = edges;
             }
             Command::TraceRays {
                 width,
                 height,
                 depth,
             } => {
-                self.push_leaf(
-                    EventKind::Dispatch,
-                    format!("TraceRays({width} x {height} x {depth})"),
+                self.push_dispatch(format!("TraceRays({width} x {height} x {depth})"));
+            }
+            Command::CopyBuffer {
+                source,
+                destination,
+                regions,
+            } => {
+                let label = format!("CopyBuffer({} regions)", regions.len());
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![
+                        ResourceEdge::read(*source),
+                        ResourceEdge::write(*destination),
+                    ],
                 );
             }
-            Command::CopyBuffer { regions, .. } => {
-                let label = format!("CopyBuffer({} regions)", regions.len());
-                self.push_leaf(EventKind::Copy, label);
-            }
             Command::CopyBufferImage {
-                to_image, regions, ..
+                buffer,
+                image,
+                to_image,
+                regions,
+                ..
             } => {
                 let kind = if *to_image {
                     "CopyBufferToImage"
@@ -753,19 +1032,64 @@ impl<'a> Walker<'a> {
                     "CopyImageToBuffer"
                 };
                 let label = format!("{kind}({} regions)", regions.len());
-                self.push_leaf(EventKind::Copy, label);
+                let (read, write) = if *to_image {
+                    (*buffer, *image)
+                } else {
+                    (*image, *buffer)
+                };
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![ResourceEdge::read(read), ResourceEdge::write(write)],
+                );
             }
-            Command::CopyImage { regions, .. } => {
+            Command::CopyImage {
+                source,
+                destination,
+                regions,
+                ..
+            } => {
                 let label = format!("CopyImage({} regions)", regions.len());
-                self.push_leaf(EventKind::Copy, label);
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![
+                        ResourceEdge::read(*source),
+                        ResourceEdge::write(*destination),
+                    ],
+                );
             }
-            Command::BlitImage { regions, .. } => {
+            Command::BlitImage {
+                source,
+                destination,
+                regions,
+                ..
+            } => {
                 let label = format!("BlitImage({} regions)", regions.len());
-                self.push_leaf(EventKind::Copy, label);
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![
+                        ResourceEdge::read(*source),
+                        ResourceEdge::write(*destination),
+                    ],
+                );
             }
-            Command::ResolveImage { regions, .. } => {
+            Command::ResolveImage {
+                source,
+                destination,
+                regions,
+                ..
+            } => {
                 let label = format!("ResolveImage({} regions)", regions.len());
-                self.push_leaf(EventKind::Copy, label);
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![
+                        ResourceEdge::read(*source),
+                        ResourceEdge::write(*destination),
+                    ],
+                );
             }
             Command::ClearColorImage { image, ranges, .. } => {
                 let label = format!(
@@ -773,7 +1097,7 @@ impl<'a> Walker<'a> {
                     self.capture.object_label(*image),
                     ranges.len()
                 );
-                self.push_leaf(EventKind::Clear, label);
+                self.push_leaf_with(EventKind::Clear, label, vec![ResourceEdge::write(*image)]);
             }
             Command::ClearDepthStencilImage { image, ranges, .. } => {
                 let label = format!(
@@ -781,14 +1105,14 @@ impl<'a> Walker<'a> {
                     self.capture.object_label(*image),
                     ranges.len()
                 );
-                self.push_leaf(EventKind::Clear, label);
+                self.push_leaf_with(EventKind::Clear, label, vec![ResourceEdge::write(*image)]);
             }
             Command::FillBuffer { buffer, size, .. } => {
                 let label = format!(
                     "FillBuffer({}, {size} bytes)",
                     self.capture.object_label(*buffer)
                 );
-                self.push_leaf(EventKind::Clear, label);
+                self.push_leaf_with(EventKind::Clear, label, vec![ResourceEdge::write(*buffer)]);
             }
             Command::UpdateBuffer { buffer, data, .. } => {
                 let label = format!(
@@ -796,7 +1120,7 @@ impl<'a> Walker<'a> {
                     self.capture.object_label(*buffer),
                     data.len()
                 );
-                self.push_leaf(EventKind::Copy, label);
+                self.push_leaf_with(EventKind::Copy, label, vec![ResourceEdge::write(*buffer)]);
             }
             Command::Barrier {
                 buffer_barriers,
@@ -810,7 +1134,27 @@ impl<'a> Walker<'a> {
                     image_barriers.len(),
                     memory_barriers.len()
                 );
-                self.push_leaf(EventKind::Barrier, label);
+                let mut edges = Vec::new();
+                for barrier in buffer_barriers {
+                    if let Some(buffer) = barrier.buffer {
+                        edges.push(ResourceEdge {
+                            resource: buffer,
+                            access: ResourceAccess::Transition,
+                            previous_layout: None,
+                            layout: None,
+                        });
+                    }
+                }
+                for barrier in image_barriers {
+                    if let Some(image) = barrier.image {
+                        edges.push(ResourceEdge::transition(
+                            image,
+                            barrier.old_layout,
+                            barrier.new_layout,
+                        ));
+                    }
+                }
+                self.push_leaf_with(EventKind::Barrier, label, edges);
             }
             Command::ExecuteCommands { command_buffers } => {
                 let label = format!("ExecuteCommands({})", command_buffers.len());
@@ -820,6 +1164,205 @@ impl<'a> Walker<'a> {
                     self.walk_recording(recording.recording);
                     self.state = self.saved.pop().expect("lampas saved state is balanced");
                 }
+            }
+            Command::ResetQueryPool { pool, first, count } => {
+                let label = format!(
+                    "ResetQueryPool({}, {count} queries from {first})",
+                    self.capture.object_label(*pool)
+                );
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::BeginQuery { pool, query, .. } => {
+                let label = format!(
+                    "BeginQuery({}, query {query})",
+                    self.capture.object_label(*pool)
+                );
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::EndQuery { pool, query } => {
+                let label = format!(
+                    "EndQuery({}, query {query})",
+                    self.capture.object_label(*pool)
+                );
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::WriteTimestamp { stage, pool, query } => {
+                let mut label = format!(
+                    "WriteTimestamp({}, query {query}, stage {stage:#x})",
+                    self.capture.object_label(*pool)
+                );
+                if let Some(nanoseconds) = self
+                    .capture
+                    .query_timestamp(*pool)
+                    .and_then(|timestamp| timestamp.nanoseconds(u64::from(*query)))
+                {
+                    label.push_str(&format!(" = {nanoseconds:.3} ns"));
+                }
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::CopyQueryPoolResults {
+                pool,
+                first,
+                count,
+                destination,
+                ..
+            } => {
+                let label = format!(
+                    "CopyQueryPoolResults({}, {count} from {first} to {})",
+                    self.capture.object_label(*pool),
+                    self.capture.object_label(*destination)
+                );
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![ResourceEdge::write(*destination)],
+                );
+            }
+            Command::SetEvent { event, .. } => {
+                let label = format!("SetEvent({})", self.capture.object_label(*event));
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::ResetEvent { event, .. } => {
+                let label = format!("ResetEvent({})", self.capture.object_label(*event));
+                self.push_leaf(EventKind::Query, label);
+            }
+            Command::WaitEvents {
+                events,
+                image_barriers,
+                buffer_barriers,
+                ..
+            } => {
+                let label = format!(
+                    "WaitEvents({} events, {} buffers, {} images)",
+                    events.len(),
+                    buffer_barriers.len(),
+                    image_barriers.len()
+                );
+                let mut edges = Vec::new();
+                for event in events {
+                    edges.push(ResourceEdge::read(*event));
+                }
+                for barrier in buffer_barriers {
+                    if let Some(buffer) = barrier.buffer {
+                        edges.push(ResourceEdge::transition(buffer, 0, 0));
+                    }
+                }
+                for barrier in image_barriers {
+                    if let Some(image) = barrier.image {
+                        edges.push(ResourceEdge::transition(
+                            image,
+                            barrier.old_layout,
+                            barrier.new_layout,
+                        ));
+                    }
+                }
+                self.push_leaf_with(EventKind::Barrier, label, edges);
+            }
+        }
+    }
+
+    fn attachment_format(&self, view: ObjectId) -> Option<lampas_image::PixelFormat> {
+        let image = self.capture.image_of_view(view)?;
+        match self.capture.objects.get(image).map(|entry| &entry.object) {
+            Some(Object::Image(image)) => lampas_image::PixelFormat::from_vulkan_raw(image.format),
+            _ => None,
+        }
+    }
+
+    fn push_draw(&mut self, label: String) {
+        self.push_draw_with(label, Vec::new());
+    }
+
+    fn push_draw_with(&mut self, label: String, extra: Vec<ResourceEdge>) {
+        let mut edges = self.draw_edges();
+        edges.extend(extra);
+        self.push_leaf_with(EventKind::Draw, label, edges);
+    }
+
+    fn push_dispatch(&mut self, label: String) {
+        let edges = self.dispatch_edges();
+        self.push_leaf_with(EventKind::Dispatch, label, edges);
+    }
+
+    fn dispatch_edges(&self) -> Vec<ResourceEdge> {
+        let mut edges = Vec::new();
+        for slot in &self.state.compute_descriptor_sets {
+            self.slot_edges(slot, &mut edges);
+        }
+        edges
+    }
+
+    fn slot_edges(&self, slot: &DescriptorSlotState, edges: &mut Vec<ResourceEdge>) {
+        if let Some(inline) = &slot.inline {
+            self.binding_edges(inline, edges);
+            return;
+        }
+        if let Some(bindings) = self
+            .capture
+            .descriptor_bindings(slot.set, self.capture.descriptor_sequence(self.submission))
+        {
+            self.binding_edges(bindings, edges);
+        }
+    }
+
+    fn draw_edges(&self) -> Vec<ResourceEdge> {
+        let mut edges: Vec<ResourceEdge> = self
+            .targets
+            .iter()
+            .chain(self.depth_target.iter())
+            .filter(|id| !id.is_none())
+            .map(|id| ResourceEdge::write(*id))
+            .collect();
+        for attachment in &self.attachments {
+            if attachment.usage == AttachmentUsage::Input && !attachment.image.is_none() {
+                edges.push(ResourceEdge::read(attachment.image));
+            }
+            if let Some(resolve) = attachment.resolve
+                && !resolve.is_none()
+            {
+                edges.push(ResourceEdge::write(resolve));
+            }
+        }
+        for vertex in &self.state.vertex_buffers {
+            if !vertex.buffer.is_none() {
+                edges.push(ResourceEdge::read(vertex.buffer));
+            }
+        }
+        if let Some(index) = &self.state.index_buffer
+            && !index.buffer.is_none()
+        {
+            edges.push(ResourceEdge::read(index.buffer));
+        }
+        for slot in self
+            .state
+            .descriptor_sets
+            .iter()
+            .chain(self.state.compute_descriptor_sets.iter())
+        {
+            self.slot_edges(slot, &mut edges);
+        }
+        edges
+    }
+
+    fn binding_edges(&self, bindings: &[DescriptorBindingContent], edges: &mut Vec<ResourceEdge>) {
+        for binding in bindings {
+            match &binding.content {
+                DescriptorContent::Buffer { buffer, .. } => {
+                    if !buffer.is_none() {
+                        edges.push(ResourceEdge::read(*buffer));
+                    }
+                }
+                DescriptorContent::Image { view, .. } => {
+                    if let Some(image) = self.capture.image_of_view(*view) {
+                        edges.push(ResourceEdge::read(image));
+                    }
+                }
+                DescriptorContent::TexelBuffer { view } => {
+                    if let Some(image) = self.capture.image_of_view(*view) {
+                        edges.push(ResourceEdge::read(image));
+                    }
+                }
+                DescriptorContent::Unused => {}
             }
         }
     }
@@ -845,7 +1388,8 @@ impl<'a> Walker<'a> {
     fn collect_targets(&mut self) {
         self.targets.clear();
         for attachment in &self.attachments {
-            if !attachment.image.is_none()
+            if attachment.usage.writes()
+                && !attachment.image.is_none()
                 && Some(attachment.image) != self.depth_target
                 && !self.targets.contains(&attachment.image)
             {
@@ -876,7 +1420,7 @@ impl<'a> Walker<'a> {
         &mut self,
         framebuffer: ObjectId,
         render_pass: ObjectId,
-        clear_values: &[[u8; 16]],
+        clear_values: &[lampas_image::ClearValue],
         subpass_index: usize,
         attachments: &[ObjectId],
     ) -> Vec<EventAttachment> {
@@ -899,28 +1443,41 @@ impl<'a> Walker<'a> {
         } else {
             attachments
         };
-        let mut indices: Vec<u32> = subpass
-            .colors
-            .iter()
-            .map(|reference| reference.attachment)
-            .collect();
-        if let Some(depth) = subpass.depth_stencil {
-            indices.push(depth.attachment);
+        let mut entries: Vec<(u32, AttachmentUsage)> = Vec::new();
+        for reference in &subpass.input {
+            entries.push((reference.attachment, AttachmentUsage::Input));
         }
-        indices.extend(
-            subpass
-                .resolves
-                .iter()
-                .filter(|reference| reference.attachment != u32::MAX)
-                .map(|reference| reference.attachment),
-        );
-        indices.retain(|index| (*index as usize) < views.len());
-        indices.dedup();
-        indices
+        for reference in &subpass.colors {
+            entries.push((reference.attachment, AttachmentUsage::Color));
+        }
+        if let Some(depth) = subpass.depth_stencil {
+            entries.push((depth.attachment, AttachmentUsage::DepthStencil));
+        }
+        for reference in &subpass.resolves {
+            if reference.attachment != u32::MAX {
+                entries.push((reference.attachment, AttachmentUsage::Resolve));
+            }
+        }
+        let mut seen: Vec<u32> = Vec::new();
+        entries.retain(|(index, _)| {
+            if (*index as usize) >= views.len() || seen.contains(index) {
+                return false;
+            }
+            seen.push(*index);
+            true
+        });
+        entries
             .into_iter()
-            .map(|index| {
+            .map(|(index, usage)| {
                 let view = views[index as usize];
                 let description = pass.attachments.get(index as usize);
+                let subpass_layout = subpass
+                    .input
+                    .iter()
+                    .chain(subpass.colors.iter())
+                    .chain(subpass.depth_stencil.iter())
+                    .find(|reference| reference.attachment == index)
+                    .map(|reference| reference.layout);
                 let resolve = resolve_attachment(&subpass, index).and_then(|reference| {
                     views
                         .get(reference.attachment as usize)
@@ -931,10 +1488,17 @@ impl<'a> Walker<'a> {
                     view,
                     image: self.capture.image_of_view(view).unwrap_or(ObjectId::NONE),
                     resolve,
-                    layout: description.map(|value| value.initial_layout).unwrap_or(0),
+                    format: self.attachment_format(view),
+                    usage,
+                    layout: subpass_layout
+                        .or_else(|| description.map(|value| value.initial_layout))
+                        .unwrap_or(0),
                     load_op: description.map(|value| value.load_op).unwrap_or(0),
                     store_op: description.map(|value| value.store_op).unwrap_or(0),
-                    clear: clear_values.get(index as usize).copied().unwrap_or([0; 16]),
+                    clear: clear_values
+                        .get(index as usize)
+                        .copied()
+                        .unwrap_or(lampas_image::ClearValue::ZERO),
                 }
             })
             .collect()
@@ -976,14 +1540,22 @@ fn rendering_attachment(
     attachment: &Attachment,
     resolve_view: Option<ObjectId>,
     index: u32,
+    usage: AttachmentUsage,
 ) -> EventAttachment {
+    let image = capture
+        .image_of_view(attachment.view)
+        .unwrap_or(ObjectId::NONE);
+    let format = match capture.objects.get(image).map(|entry| &entry.object) {
+        Some(Object::Image(image)) => lampas_image::PixelFormat::from_vulkan_raw(image.format),
+        _ => None,
+    };
     EventAttachment {
         index,
         view: attachment.view,
-        image: capture
-            .image_of_view(attachment.view)
-            .unwrap_or(ObjectId::NONE),
+        image,
         resolve: resolve_view.and_then(|view| capture.image_of_view(view)),
+        format,
+        usage,
         layout: attachment.layout,
         load_op: attachment.load_op,
         store_op: attachment.store_op,

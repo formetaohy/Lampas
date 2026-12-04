@@ -162,6 +162,7 @@ enum TypeInfo {
         count: u32,
     },
     Array {
+        element: u32,
         length: u32,
     },
 }
@@ -268,12 +269,15 @@ fn collect_types(module: &Module) -> HashMap<u32, TypeInfo> {
                 members: instruction.operands.iter().filter_map(id_ref).collect(),
             },
             Op::TypeArray => {
-                let [Operand::IdRef(_element), Operand::IdRef(length)] =
+                let [Operand::IdRef(element), Operand::IdRef(length)] =
                     instruction.operands.as_slice()
                 else {
                     continue;
                 };
-                TypeInfo::Array { length: *length }
+                TypeInfo::Array {
+                    element: *element,
+                    length: *length,
+                }
             }
             _ => continue,
         };
@@ -529,7 +533,8 @@ fn uniform_constant_kind(
     variable: u32,
     comparison_samplers: &HashSet<u32>,
 ) -> Option<BindingKind> {
-    match types.get(&pointee?)? {
+    let pointee = peel_array(types, pointee?)?;
+    match types.get(&pointee)? {
         TypeInfo::Image {
             sampled,
             depth,
@@ -540,7 +545,7 @@ fn uniform_constant_kind(
             1 => Some(sampled_image_kind(*depth, *arrayed, *multisampled)),
             _ => None,
         },
-        TypeInfo::SampledImage { image } => match types.get(image)? {
+        TypeInfo::SampledImage { image } => match types.get(&peel_array(types, *image)?)? {
             TypeInfo::Image {
                 depth,
                 arrayed,
@@ -554,6 +559,17 @@ fn uniform_constant_kind(
         }),
         _ => None,
     }
+}
+
+fn peel_array(types: &HashMap<u32, TypeInfo>, type_id: u32) -> Option<u32> {
+    let mut current = type_id;
+    for _ in 0..MAX_TYPE_DEPTH {
+        match types.get(&current)? {
+            TypeInfo::Array { element, .. } => current = *element,
+            _ => return Some(current),
+        }
+    }
+    None
 }
 
 fn sampled_image_kind(depth: u32, arrayed: bool, multisampled: bool) -> BindingKind {
@@ -640,9 +656,9 @@ fn type_size(
         TypeInfo::Matrix { column, count } => {
             let column_size = type_size(*column, types, decorations, constants, depth + 1)?;
             let column_alignment = vector_alignment(types, *column)?;
-            round_up(column_size, column_alignment).checked_mul(*count)
+            round_up(column_size, column_alignment)?.checked_mul(*count)
         }
-        TypeInfo::Array { length } => {
+        TypeInfo::Array { length, .. } => {
             let stride = decorations
                 .targets
                 .get(&type_id)
@@ -652,12 +668,14 @@ fn type_size(
         }
         TypeInfo::Struct { members } => {
             let mut end = 0;
+            let mut alignment = 1;
             for (index, member) in members.iter().enumerate() {
                 let offset = *decorations.member_offsets.get(&(type_id, index as u32))?;
                 let member_size = type_size(*member, types, decorations, constants, depth + 1)?;
                 end = end.max(offset.checked_add(member_size)?);
+                alignment = alignment.max(type_alignment(types, *member)?);
             }
-            Some(end)
+            round_up(end, alignment)
         }
         TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
         TypeInfo::Pointer { .. } => None,
@@ -681,6 +699,23 @@ fn vector_alignment(types: &HashMap<u32, TypeInfo>, type_id: u32) -> Option<u32>
     }
 }
 
-fn round_up(value: u32, alignment: u32) -> u32 {
-    value.div_ceil(alignment) * alignment
+fn type_alignment(types: &HashMap<u32, TypeInfo>, type_id: u32) -> Option<u32> {
+    match types.get(&type_id)? {
+        TypeInfo::Scalar { width } => Some(width / 8),
+        TypeInfo::Vector { .. } | TypeInfo::Matrix { .. } => vector_alignment(types, type_id),
+        TypeInfo::Array { element, .. } => type_alignment(types, *element),
+        TypeInfo::Struct { members } => members.iter().try_fold(1, |alignment: u32, member| {
+            let candidate = type_alignment(types, *member)?;
+            Some(alignment.max(candidate))
+        }),
+        TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
+        TypeInfo::Pointer { .. } => None,
+    }
+}
+
+fn round_up(value: u32, alignment: u32) -> Option<u32> {
+    if alignment == 0 {
+        return None;
+    }
+    value.div_ceil(alignment).checked_mul(alignment)
 }
