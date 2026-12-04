@@ -1,8 +1,36 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
-use lampas_model::vulkan::Submission;
+use lampas_model::vulkan::{Present, SemaphoreSignal};
 
 use crate::state;
+
+fn semaphore_signal(
+    layer: &mut state::Layer,
+    semaphore: vk::Semaphore,
+    value: u64,
+    stage_mask: u64,
+) -> SemaphoreSignal {
+    SemaphoreSignal {
+        semaphore: layer.object_id(ObjectKind::Semaphore, semaphore.as_raw() as usize),
+        value,
+        stage_mask,
+    }
+}
+
+fn binary_signals(
+    layer: &mut state::Layer,
+    count: u32,
+    semaphores: *const vk::Semaphore,
+) -> Vec<SemaphoreSignal> {
+    if semaphores.is_null() || count == 0 {
+        return Vec::new();
+    }
+    let handles = unsafe { std::slice::from_raw_parts(semaphores, count as usize) }.to_vec();
+    handles
+        .into_iter()
+        .map(|semaphore| semaphore_signal(layer, semaphore, 0, 0))
+        .collect()
+}
 
 pub unsafe extern "system" fn submit(
     queue: vk::Queue,
@@ -32,20 +60,108 @@ pub unsafe extern "system" fn submit(
                     submit.command_buffer_count as usize,
                 )
             }
-            .iter()
-            .map(|command_buffer| {
-                layer.object_id(ObjectKind::CommandBuffer, command_buffer.as_raw() as usize)
-            })
-            .collect()
+            .to_vec()
         };
-        layer.record_submit(Submission {
-            queue: 0,
-            command_buffers,
-            wait_semaphores: submit.wait_semaphore_count,
-            signal_semaphores: submit.signal_semaphore_count,
-        });
+        let mut recordings = Vec::with_capacity(command_buffers.len());
+        for command_buffer in command_buffers {
+            match layer.recording_of(command_buffer) {
+                Some(recording) => recordings.push(recording),
+                None => layer.warning(
+                    "capture submitted a command buffer that was never recorded".to_owned(),
+                ),
+            }
+        }
+        let waits = binary_signals(
+            &mut layer,
+            submit.wait_semaphore_count,
+            submit.p_wait_semaphores,
+        );
+        let signals = binary_signals(
+            &mut layer,
+            submit.signal_semaphore_count,
+            submit.p_signal_semaphores,
+        );
+        layer.record_submit(queue, recordings, waits, signals);
     }
     result
+}
+
+pub unsafe extern "system" fn submit2(
+    queue: vk::Queue,
+    submit_count: u32,
+    submits: *const vk::SubmitInfo2<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let layer = state::layer();
+    let Some(next) = layer
+        .queue_data(queue)
+        .map(|data| std::sync::Arc::clone(&data.next))
+    else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(next_submit) = next.queue_submit2 else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    drop(layer);
+    let result = unsafe { next_submit(queue, submit_count, submits, fence) };
+    if result != vk::Result::SUCCESS || submits.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
+    for submit in submits {
+        let mut recordings = Vec::new();
+        if !submit.p_command_buffer_infos.is_null() {
+            let infos = unsafe {
+                std::slice::from_raw_parts(
+                    submit.p_command_buffer_infos,
+                    submit.command_buffer_info_count as usize,
+                )
+            };
+            for info in infos {
+                if info.command_buffer.is_null() {
+                    continue;
+                }
+                match layer.recording_of(info.command_buffer) {
+                    Some(recording) => recordings.push(recording),
+                    None => layer.warning(
+                        "capture submitted a command buffer that was never recorded".to_owned(),
+                    ),
+                }
+            }
+        }
+        let waits = semaphore_submits(
+            &mut layer,
+            submit.wait_semaphore_info_count,
+            submit.p_wait_semaphore_infos,
+        );
+        let signals = semaphore_submits(
+            &mut layer,
+            submit.signal_semaphore_info_count,
+            submit.p_signal_semaphore_infos,
+        );
+        layer.record_submit(queue, recordings, waits, signals);
+    }
+    result
+}
+
+fn semaphore_submits(
+    layer: &mut state::Layer,
+    count: u32,
+    infos: *const vk::SemaphoreSubmitInfo<'_>,
+) -> Vec<SemaphoreSignal> {
+    if infos.is_null() || count == 0 {
+        return Vec::new();
+    }
+    let entries = unsafe { std::slice::from_raw_parts(infos, count as usize) };
+    entries
+        .iter()
+        .filter(|info| !info.semaphore.is_null())
+        .map(|info| semaphore_signal(layer, info.semaphore, info.value, info.stage_mask.as_raw()))
+        .collect()
 }
 
 pub unsafe extern "system" fn present(
@@ -58,26 +174,50 @@ pub unsafe extern "system" fn present(
     let Some(next_present) = next.queue_present else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let result = unsafe { next_present(queue, present_info) };
     if present_info.is_null() {
-        return result;
+        return unsafe { next_present(queue, present_info) };
     }
     let info = unsafe { &*present_info };
-    let swapchain = if info.p_swapchains.is_null() || info.swapchain_count == 0 {
-        vk::SwapchainKHR::null()
-    } else {
-        unsafe { *info.p_swapchains }
+    let job = {
+        let mut layer = state::layer();
+        if !layer.capturing() || info.p_swapchains.is_null() || info.swapchain_count == 0 {
+            None
+        } else {
+            let swapchain = unsafe { *info.p_swapchains };
+            let image_index = if info.p_image_indices.is_null() {
+                0
+            } else {
+                unsafe { *info.p_image_indices }
+            };
+            let swapchain_id = layer.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
+            let image = match layer.swapchain_image(swapchain, image_index) {
+                Some(image) => {
+                    layer.set_image_layout(image, vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32);
+                    image
+                }
+                None => {
+                    layer.warning("the presented swapchain image was never enumerated".to_owned());
+                    lampas_core::ObjectId::from_raw(0)
+                }
+            };
+            let frame_index = layer.present_count + 1;
+            layer.sequence += 1;
+            let sequence = layer.sequence;
+            let present = Present {
+                sequence,
+                swapchain: swapchain_id,
+                image,
+                image_index,
+                frame_index,
+            };
+            layer.prepare_present(present, queue)
+        }
     };
-    let image_index = if info.p_image_indices.is_null() {
-        0
-    } else {
-        unsafe { *info.p_image_indices }
-    };
-    let mut layer = state::layer();
-    if !layer.capturing() {
-        return result;
+    let result = unsafe { next_present(queue, present_info) };
+    if let Some(job) = job {
+        let (contents, warnings) = job.execute();
+        let mut layer = state::layer();
+        layer.complete(contents, warnings);
     }
-    let swapchain = layer.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
-    layer.record_present(swapchain, image_index);
     result
 }

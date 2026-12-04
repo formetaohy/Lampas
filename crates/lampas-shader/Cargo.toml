@@ -1,0 +1,14 @@
+[package]
+name = "lampas-shader"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rspirv = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

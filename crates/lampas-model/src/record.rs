@@ -3,11 +3,12 @@ use lampas_capture::ids;
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::get_vec;
+use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
+use crate::vulkan::content::{Content, ImageState};
 use crate::vulkan::{
     CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, InstanceInfo, Object,
-    PhysicalDeviceInfo, Present, Submission,
+    PhysicalDeviceInfo, Present, QueueInfo, Submission,
 };
 
 #[derive(Clone, Debug)]
@@ -16,6 +17,7 @@ pub enum Record {
     Instance(InstanceInfo),
     PhysicalDevice(PhysicalDeviceInfo),
     Device(DeviceInfo),
+    Queue(QueueInfo),
     ObjectCreated {
         id: ObjectId,
         name: String,
@@ -30,12 +32,14 @@ pub enum Record {
         set: ObjectId,
         bindings: Vec<DescriptorBindingContent>,
     },
+    ImageState(ImageState),
+    Content(Content),
     CommandBuffer {
         id: ObjectId,
-        name: String,
+        recording: u32,
     },
     Command {
-        command_buffer: ObjectId,
+        recording: u32,
         command: Command,
     },
     Submit(Submission),
@@ -52,10 +56,13 @@ impl Record {
             Self::Instance(_) => ids::INSTANCE,
             Self::PhysicalDevice(_) => ids::PHYSICAL_DEVICE,
             Self::Device(_) => ids::DEVICE,
+            Self::Queue(_) => ids::QUEUE,
             Self::ObjectCreated { .. } => ids::OBJECT_CREATED,
             Self::ObjectDestroyed(_) => ids::OBJECT_DESTROYED,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::DescriptorSetUpdated { .. } => ids::DESCRIPTOR_WRITE,
+            Self::ImageState(_) => ids::IMAGE_STATE,
+            Self::Content(_) => ids::CONTENT,
             Self::CommandBuffer { .. } => ids::COMMAND_BUFFER,
             Self::Command { .. } => ids::COMMAND,
             Self::Submit(_) => ids::SUBMIT,
@@ -73,6 +80,7 @@ impl Record {
             Self::Instance(info) => info.encode(&mut writer)?,
             Self::PhysicalDevice(info) => info.encode(&mut writer)?,
             Self::Device(info) => info.encode(&mut writer)?,
+            Self::Queue(info) => info.encode(&mut writer)?,
             Self::ObjectCreated { id, name, object } => {
                 writer.u32(id.raw());
                 writer.string(name)?;
@@ -85,19 +93,18 @@ impl Record {
             }
             Self::DescriptorSetUpdated { set, bindings } => {
                 writer.u32(set.raw());
-                crate::codec::put_vec(&mut writer, bindings, |writer, binding| {
+                put_vec(&mut writer, bindings, |writer, binding| {
                     binding.encode(writer)
                 })?;
             }
-            Self::CommandBuffer { id, name } => {
+            Self::ImageState(state) => state.encode(&mut writer)?,
+            Self::Content(content) => content.encode(&mut writer)?,
+            Self::CommandBuffer { id, recording } => {
                 writer.u32(id.raw());
-                writer.string(name)?;
+                writer.u32(*recording);
             }
-            Self::Command {
-                command_buffer,
-                command,
-            } => {
-                writer.u32(command_buffer.raw());
+            Self::Command { recording, command } => {
+                writer.u32(*recording);
                 command.encode(&mut writer)?;
             }
             Self::Submit(submission) => submission.encode(&mut writer)?,
@@ -118,6 +125,8 @@ impl Record {
             Self::PhysicalDevice(PhysicalDeviceInfo::decode(&mut reader)?)
         } else if id == ids::DEVICE {
             Self::Device(DeviceInfo::decode(&mut reader)?)
+        } else if id == ids::QUEUE {
+            Self::Queue(QueueInfo::decode(&mut reader)?)
         } else if id == ids::OBJECT_CREATED {
             Self::ObjectCreated {
                 id: ObjectId::from_raw(reader.u32()?),
@@ -136,14 +145,18 @@ impl Record {
                 set: ObjectId::from_raw(reader.u32()?),
                 bindings: get_vec(&mut reader, DescriptorBindingContent::decode)?,
             }
+        } else if id == ids::IMAGE_STATE {
+            Self::ImageState(ImageState::decode(&mut reader)?)
+        } else if id == ids::CONTENT {
+            Self::Content(Content::decode(&mut reader)?)
         } else if id == ids::COMMAND_BUFFER {
             Self::CommandBuffer {
                 id: ObjectId::from_raw(reader.u32()?),
-                name: reader.string()?,
+                recording: reader.u32()?,
             }
         } else if id == ids::COMMAND {
             Self::Command {
-                command_buffer: ObjectId::from_raw(reader.u32()?),
+                recording: reader.u32()?,
                 command: Command::decode(&mut reader)?,
             }
         } else if id == ids::SUBMIT {

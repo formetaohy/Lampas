@@ -1,20 +1,124 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::{get_vec, put_vec};
+use crate::codec::{
+    get_bytes, get_clear, get_ints, get_option_u64, get_uints, get_vec, put_bytes, put_clear,
+    put_ints, put_option_u64, put_uints, put_vec,
+};
 use crate::error::{Error, Result};
+use crate::vulkan::submit::Recording;
 
-#[derive(Clone, Debug)]
-pub struct ColorAttachment {
-    pub view: ObjectId,
-    pub load: bool,
-    pub clear: [u8; 16],
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rect {
+    pub offset: [i32; 2],
+    pub extent: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubresourceRange {
+    pub aspect: u32,
+    pub base_mip_level: u32,
+    pub level_count: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubresourceLayers {
+    pub aspect: u32,
+    pub mip_level: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BufferCopy {
+    pub source_offset: u64,
+    pub destination_offset: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BufferImageCopy {
+    pub buffer_offset: u64,
+    pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+    pub image_subresource: SubresourceLayers,
+    pub image_offset: [i32; 3],
+    pub image_extent: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImageCopy {
+    pub source_subresource: SubresourceLayers,
+    pub source_offset: [i32; 3],
+    pub destination_subresource: SubresourceLayers,
+    pub destination_offset: [i32; 3],
+    pub extent: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImageBlit {
+    pub source_subresource: SubresourceLayers,
+    pub source_offsets: [[i32; 3]; 2],
+    pub destination_subresource: SubresourceLayers,
+    pub destination_offsets: [[i32; 3]; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImageResolve {
+    pub source_subresource: SubresourceLayers,
+    pub source_offset: [i32; 3],
+    pub destination_subresource: SubresourceLayers,
+    pub destination_offset: [i32; 3],
+    pub extent: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemoryBarrier {
+    pub source_access: u64,
+    pub destination_access: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BufferBarrier {
+    pub buffer: Option<ObjectId>,
+    pub offset: u64,
+    pub size: u64,
+    pub source_access: u64,
+    pub destination_access: u64,
+    pub source_queue_family: u32,
+    pub destination_queue_family: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImageBarrier {
+    pub image: Option<ObjectId>,
+    pub old_layout: u32,
+    pub new_layout: u32,
+    pub range: SubresourceRange,
+    pub source_access: u64,
+    pub destination_access: u64,
+    pub source_queue_family: u32,
+    pub destination_queue_family: u32,
 }
 
 #[derive(Clone, Debug)]
-pub struct DepthAttachment {
+pub struct Attachment {
     pub view: ObjectId,
-    pub load: bool,
+    pub layout: u32,
+    pub load_op: u32,
+    pub store_op: u32,
     pub clear: [u8; 16],
 }
 
@@ -22,28 +126,38 @@ pub struct DepthAttachment {
 pub enum Command {
     BeginRenderPass {
         framebuffer: ObjectId,
-        render_area: [i32; 4],
+        render_area: Rect,
+        subpass_contents: u32,
         clear_values: Vec<[u8; 16]>,
+    },
+    NextSubpass {
+        subpass_contents: u32,
     },
     EndRenderPass,
     BeginRendering {
-        colors: Vec<ColorAttachment>,
-        depth: Option<DepthAttachment>,
-        extent: [u32; 2],
+        area: Rect,
+        colors: Vec<Attachment>,
+        depth: Option<Attachment>,
+        stencil: Option<Attachment>,
     },
     EndRendering,
     BindPipeline {
+        bind_point: u32,
         pipeline: ObjectId,
     },
     BindDescriptorSets {
+        bind_point: u32,
         layout: ObjectId,
         first_set: u32,
         sets: Vec<ObjectId>,
+        dynamic_offsets: Vec<u32>,
     },
     BindVertexBuffer {
         binding: u32,
         buffer: ObjectId,
         offset: u64,
+        size: Option<u64>,
+        stride: Option<u64>,
     },
     BindIndexBuffer {
         buffer: ObjectId,
@@ -51,22 +165,17 @@ pub enum Command {
         index_type: u32,
     },
     PushConstants {
+        stages: u32,
         offset: u32,
         data: Vec<u8>,
     },
     SetViewport {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        min_depth: f32,
-        max_depth: f32,
+        first: u32,
+        viewports: Vec<Viewport>,
     },
     SetScissor {
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
+        first: u32,
+        scissors: Vec<Rect>,
     },
     Draw {
         vertex_count: u32,
@@ -85,7 +194,16 @@ pub enum Command {
         buffer: ObjectId,
         offset: u64,
         draw_count: u32,
-        stride: u32,
+        stride: Option<u32>,
+        indexed: bool,
+    },
+    DrawIndirectCount {
+        buffer: ObjectId,
+        offset: u64,
+        count_buffer: ObjectId,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: Option<u32>,
         indexed: bool,
     },
     Dispatch {
@@ -100,33 +218,61 @@ pub enum Command {
     CopyBuffer {
         source: ObjectId,
         destination: ObjectId,
-        regions: u32,
+        regions: Vec<BufferCopy>,
     },
     CopyBufferImage {
         buffer: ObjectId,
         image: ObjectId,
         to_image: bool,
-        regions: u32,
+        regions: Vec<BufferImageCopy>,
     },
     CopyImage {
         source: ObjectId,
         destination: ObjectId,
-        regions: u32,
+        regions: Vec<ImageCopy>,
     },
     BlitImage {
         source: ObjectId,
         destination: ObjectId,
-        regions: u32,
+        filter: u32,
+        regions: Vec<ImageBlit>,
+    },
+    ResolveImage {
+        source: ObjectId,
+        destination: ObjectId,
+        regions: Vec<ImageResolve>,
     },
     ClearColorImage {
         image: ObjectId,
+        layout: u32,
+        value: [u8; 16],
+        ranges: Vec<SubresourceRange>,
     },
     ClearDepthStencilImage {
         image: ObjectId,
+        layout: u32,
+        depth: f32,
+        stencil: u32,
+        ranges: Vec<SubresourceRange>,
+    },
+    FillBuffer {
+        buffer: ObjectId,
+        offset: u64,
+        size: u64,
+        data: u32,
+    },
+    UpdateBuffer {
+        buffer: ObjectId,
+        offset: u64,
+        data: Vec<u8>,
     },
     PipelineBarrier {
-        buffer_barriers: u32,
-        image_barriers: u32,
+        source_stage: u64,
+        destination_stage: u64,
+        dependency_flags: u32,
+        memory_barriers: Vec<MemoryBarrier>,
+        buffer_barriers: Vec<BufferBarrier>,
+        image_barriers: Vec<ImageBarrier>,
     },
     MarkerBegin {
         name: String,
@@ -137,8 +283,286 @@ pub enum Command {
         name: String,
     },
     ExecuteCommands {
-        command_buffers: Vec<ObjectId>,
+        command_buffers: Vec<Recording>,
     },
+}
+
+fn put_object(writer: &mut Writer, id: ObjectId) {
+    writer.u32(id.raw());
+}
+
+fn get_object(reader: &mut Reader<'_>) -> Result<ObjectId> {
+    Ok(ObjectId::from_raw(reader.u32()?))
+}
+
+fn put_optional_object(writer: &mut Writer, id: Option<ObjectId>) {
+    match id {
+        Some(id) => {
+            writer.bool(true);
+            put_object(writer, id);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_object(reader: &mut Reader<'_>) -> Result<Option<ObjectId>> {
+    if reader.bool()? {
+        Ok(Some(get_object(reader)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_rect(writer: &mut Writer, rect: &Rect) {
+    put_ints(writer, &rect.offset);
+    put_uints(writer, &rect.extent);
+}
+
+fn get_rect(reader: &mut Reader<'_>) -> Result<Rect> {
+    Ok(Rect {
+        offset: get_ints(reader)?,
+        extent: get_uints(reader)?,
+    })
+}
+
+fn put_viewport(writer: &mut Writer, viewport: &Viewport) {
+    for value in [
+        viewport.x,
+        viewport.y,
+        viewport.width,
+        viewport.height,
+        viewport.min_depth,
+        viewport.max_depth,
+    ] {
+        writer.f32(value);
+    }
+}
+
+fn get_viewport(reader: &mut Reader<'_>) -> Result<Viewport> {
+    Ok(Viewport {
+        x: reader.f32()?,
+        y: reader.f32()?,
+        width: reader.f32()?,
+        height: reader.f32()?,
+        min_depth: reader.f32()?,
+        max_depth: reader.f32()?,
+    })
+}
+
+fn put_range(writer: &mut Writer, range: &SubresourceRange) {
+    writer.u32(range.aspect);
+    writer.u32(range.base_mip_level);
+    writer.u32(range.level_count);
+    writer.u32(range.base_array_layer);
+    writer.u32(range.layer_count);
+}
+
+fn get_range(reader: &mut Reader<'_>) -> Result<SubresourceRange> {
+    Ok(SubresourceRange {
+        aspect: reader.u32()?,
+        base_mip_level: reader.u32()?,
+        level_count: reader.u32()?,
+        base_array_layer: reader.u32()?,
+        layer_count: reader.u32()?,
+    })
+}
+
+fn put_layers(writer: &mut Writer, layers: &SubresourceLayers) {
+    writer.u32(layers.aspect);
+    writer.u32(layers.mip_level);
+    writer.u32(layers.base_array_layer);
+    writer.u32(layers.layer_count);
+}
+
+fn get_layers(reader: &mut Reader<'_>) -> Result<SubresourceLayers> {
+    Ok(SubresourceLayers {
+        aspect: reader.u32()?,
+        mip_level: reader.u32()?,
+        base_array_layer: reader.u32()?,
+        layer_count: reader.u32()?,
+    })
+}
+
+fn put_attachment(writer: &mut Writer, attachment: &Attachment) {
+    put_object(writer, attachment.view);
+    writer.u32(attachment.layout);
+    writer.u32(attachment.load_op);
+    writer.u32(attachment.store_op);
+    put_clear(writer, &attachment.clear);
+}
+
+fn get_attachment(reader: &mut Reader<'_>) -> Result<Attachment> {
+    Ok(Attachment {
+        view: get_object(reader)?,
+        layout: reader.u32()?,
+        load_op: reader.u32()?,
+        store_op: reader.u32()?,
+        clear: get_clear(reader)?,
+    })
+}
+
+fn put_optional_attachment(writer: &mut Writer, attachment: &Option<Attachment>) {
+    match attachment {
+        Some(attachment) => {
+            writer.bool(true);
+            put_attachment(writer, attachment);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_attachment(reader: &mut Reader<'_>) -> Result<Option<Attachment>> {
+    if reader.bool()? {
+        Ok(Some(get_attachment(reader)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_memory_barrier(writer: &mut Writer, barrier: &MemoryBarrier) {
+    writer.u64(barrier.source_access);
+    writer.u64(barrier.destination_access);
+}
+
+fn get_memory_barrier(reader: &mut Reader<'_>) -> Result<MemoryBarrier> {
+    Ok(MemoryBarrier {
+        source_access: reader.u64()?,
+        destination_access: reader.u64()?,
+    })
+}
+
+fn put_buffer_barrier(writer: &mut Writer, barrier: &BufferBarrier) {
+    put_optional_object(writer, barrier.buffer);
+    writer.u64(barrier.offset);
+    writer.u64(barrier.size);
+    writer.u64(barrier.source_access);
+    writer.u64(barrier.destination_access);
+    writer.u32(barrier.source_queue_family);
+    writer.u32(barrier.destination_queue_family);
+}
+
+fn get_buffer_barrier(reader: &mut Reader<'_>) -> Result<BufferBarrier> {
+    Ok(BufferBarrier {
+        buffer: get_optional_object(reader)?,
+        offset: reader.u64()?,
+        size: reader.u64()?,
+        source_access: reader.u64()?,
+        destination_access: reader.u64()?,
+        source_queue_family: reader.u32()?,
+        destination_queue_family: reader.u32()?,
+    })
+}
+
+fn put_image_barrier(writer: &mut Writer, barrier: &ImageBarrier) {
+    put_optional_object(writer, barrier.image);
+    writer.u32(barrier.old_layout);
+    writer.u32(barrier.new_layout);
+    put_range(writer, &barrier.range);
+    writer.u64(barrier.source_access);
+    writer.u64(barrier.destination_access);
+    writer.u32(barrier.source_queue_family);
+    writer.u32(barrier.destination_queue_family);
+}
+
+fn get_image_barrier(reader: &mut Reader<'_>) -> Result<ImageBarrier> {
+    Ok(ImageBarrier {
+        image: get_optional_object(reader)?,
+        old_layout: reader.u32()?,
+        new_layout: reader.u32()?,
+        range: get_range(reader)?,
+        source_access: reader.u64()?,
+        destination_access: reader.u64()?,
+        source_queue_family: reader.u32()?,
+        destination_queue_family: reader.u32()?,
+    })
+}
+
+fn put_buffer_copy(writer: &mut Writer, region: &BufferCopy) {
+    writer.u64(region.source_offset);
+    writer.u64(region.destination_offset);
+    writer.u64(region.size);
+}
+
+fn get_buffer_copy(reader: &mut Reader<'_>) -> Result<BufferCopy> {
+    Ok(BufferCopy {
+        source_offset: reader.u64()?,
+        destination_offset: reader.u64()?,
+        size: reader.u64()?,
+    })
+}
+
+fn put_buffer_image_copy(writer: &mut Writer, region: &BufferImageCopy) {
+    writer.u64(region.buffer_offset);
+    writer.u32(region.buffer_row_length);
+    writer.u32(region.buffer_image_height);
+    put_layers(writer, &region.image_subresource);
+    put_ints(writer, &region.image_offset);
+    put_uints(writer, &region.image_extent);
+}
+
+fn get_buffer_image_copy(reader: &mut Reader<'_>) -> Result<BufferImageCopy> {
+    Ok(BufferImageCopy {
+        buffer_offset: reader.u64()?,
+        buffer_row_length: reader.u32()?,
+        buffer_image_height: reader.u32()?,
+        image_subresource: get_layers(reader)?,
+        image_offset: get_ints(reader)?,
+        image_extent: get_uints(reader)?,
+    })
+}
+
+fn put_image_copy(writer: &mut Writer, region: &ImageCopy) {
+    put_layers(writer, &region.source_subresource);
+    put_ints(writer, &region.source_offset);
+    put_layers(writer, &region.destination_subresource);
+    put_ints(writer, &region.destination_offset);
+    put_uints(writer, &region.extent);
+}
+
+fn get_image_copy(reader: &mut Reader<'_>) -> Result<ImageCopy> {
+    Ok(ImageCopy {
+        source_subresource: get_layers(reader)?,
+        source_offset: get_ints(reader)?,
+        destination_subresource: get_layers(reader)?,
+        destination_offset: get_ints(reader)?,
+        extent: get_uints(reader)?,
+    })
+}
+
+fn put_image_blit(writer: &mut Writer, region: &ImageBlit) {
+    put_layers(writer, &region.source_subresource);
+    put_ints(writer, &region.source_offsets[0]);
+    put_ints(writer, &region.source_offsets[1]);
+    put_layers(writer, &region.destination_subresource);
+    put_ints(writer, &region.destination_offsets[0]);
+    put_ints(writer, &region.destination_offsets[1]);
+}
+
+fn get_image_blit(reader: &mut Reader<'_>) -> Result<ImageBlit> {
+    Ok(ImageBlit {
+        source_subresource: get_layers(reader)?,
+        source_offsets: [get_ints(reader)?, get_ints(reader)?],
+        destination_subresource: get_layers(reader)?,
+        destination_offsets: [get_ints(reader)?, get_ints(reader)?],
+    })
+}
+
+fn put_image_resolve(writer: &mut Writer, region: &ImageResolve) {
+    put_layers(writer, &region.source_subresource);
+    put_ints(writer, &region.source_offset);
+    put_layers(writer, &region.destination_subresource);
+    put_ints(writer, &region.destination_offset);
+    put_uints(writer, &region.extent);
+}
+
+fn get_image_resolve(reader: &mut Reader<'_>) -> Result<ImageResolve> {
+    Ok(ImageResolve {
+        source_subresource: get_layers(reader)?,
+        source_offset: get_ints(reader)?,
+        destination_subresource: get_layers(reader)?,
+        destination_offset: get_ints(reader)?,
+        extent: get_uints(reader)?,
+    })
 }
 
 impl Command {
@@ -147,58 +571,60 @@ impl Command {
             Self::BeginRenderPass {
                 framebuffer,
                 render_area,
+                subpass_contents,
                 clear_values,
             } => {
                 writer.u8(0);
-                writer.u32(framebuffer.raw());
-                for value in render_area {
-                    writer.i32(*value);
-                }
+                put_object(writer, *framebuffer);
+                put_rect(writer, render_area);
+                writer.u32(*subpass_contents);
                 put_vec(writer, clear_values, |writer, value| {
-                    writer.bytes(value);
+                    put_clear(writer, value);
                     Ok(())
                 })?;
             }
             Self::EndRenderPass => writer.u8(1),
             Self::BeginRendering {
+                area,
                 colors,
                 depth,
-                extent,
+                stencil,
             } => {
                 writer.u8(2);
-                put_vec(writer, colors, |writer, color| {
-                    writer.u32(color.view.raw());
-                    writer.bool(color.load);
-                    writer.bytes(&color.clear);
+                put_rect(writer, area);
+                put_vec(writer, colors, |writer, attachment| {
+                    put_attachment(writer, attachment);
                     Ok(())
                 })?;
-                match depth {
-                    Some(depth) => {
-                        writer.bool(true);
-                        writer.u32(depth.view.raw());
-                        writer.bool(depth.load);
-                        writer.bytes(&depth.clear);
-                    }
-                    None => writer.bool(false),
-                }
-                writer.u32(extent[0]);
-                writer.u32(extent[1]);
+                put_optional_attachment(writer, depth);
+                put_optional_attachment(writer, stencil);
             }
             Self::EndRendering => writer.u8(3),
-            Self::BindPipeline { pipeline } => {
+            Self::BindPipeline {
+                bind_point,
+                pipeline,
+            } => {
                 writer.u8(4);
-                writer.u32(pipeline.raw());
+                writer.u32(*bind_point);
+                put_object(writer, *pipeline);
             }
             Self::BindDescriptorSets {
+                bind_point,
                 layout,
                 first_set,
                 sets,
+                dynamic_offsets,
             } => {
                 writer.u8(5);
-                writer.u32(layout.raw());
+                writer.u32(*bind_point);
+                put_object(writer, *layout);
                 writer.u32(*first_set);
                 put_vec(writer, sets, |writer, id| {
-                    writer.u32(id.raw());
+                    put_object(writer, *id);
+                    Ok(())
+                })?;
+                put_vec(writer, dynamic_offsets, |writer, value| {
+                    writer.u32(*value);
                     Ok(())
                 })?;
             }
@@ -206,11 +632,15 @@ impl Command {
                 binding,
                 buffer,
                 offset,
+                size,
+                stride,
             } => {
                 writer.u8(6);
                 writer.u32(*binding);
-                writer.u32(buffer.raw());
+                put_object(writer, *buffer);
                 writer.u64(*offset);
+                put_option_u64(writer, *size);
+                put_option_u64(writer, *stride);
             }
             Self::BindIndexBuffer {
                 buffer,
@@ -218,40 +648,35 @@ impl Command {
                 index_type,
             } => {
                 writer.u8(7);
-                writer.u32(buffer.raw());
+                put_object(writer, *buffer);
                 writer.u64(*offset);
                 writer.u32(*index_type);
             }
-            Self::PushConstants { offset, data } => {
+            Self::PushConstants {
+                stages,
+                offset,
+                data,
+            } => {
                 writer.u8(8);
+                writer.u32(*stages);
                 writer.u32(*offset);
-                writer.count(data.len())?;
-                writer.bytes(data);
+                put_bytes(writer, data)?;
             }
-            Self::SetViewport {
-                x,
-                y,
-                width,
-                height,
-                min_depth,
-                max_depth,
-            } => {
+            Self::SetViewport { first, viewports } => {
                 writer.u8(9);
-                for value in [x, y, width, height, min_depth, max_depth] {
-                    writer.f32(*value);
-                }
+                writer.u32(*first);
+                put_vec(writer, viewports, |writer, viewport| {
+                    put_viewport(writer, viewport);
+                    Ok(())
+                })?;
             }
-            Self::SetScissor {
-                x,
-                y,
-                width,
-                height,
-            } => {
+            Self::SetScissor { first, scissors } => {
                 writer.u8(10);
-                writer.i32(*x);
-                writer.i32(*y);
-                writer.u32(*width);
-                writer.u32(*height);
+                writer.u32(*first);
+                put_vec(writer, scissors, |writer, scissor| {
+                    put_rect(writer, scissor);
+                    Ok(())
+                })?;
             }
             Self::Draw {
                 vertex_count,
@@ -287,10 +712,10 @@ impl Command {
                 indexed,
             } => {
                 writer.u8(13);
-                writer.u32(buffer.raw());
+                put_object(writer, *buffer);
                 writer.u64(*offset);
                 writer.u32(*draw_count);
-                writer.u32(*stride);
+                put_option_u64(writer, stride.map(u64::from));
                 writer.bool(*indexed);
             }
             Self::Dispatch { x, y, z } => {
@@ -301,7 +726,7 @@ impl Command {
             }
             Self::DispatchIndirect { buffer, offset } => {
                 writer.u8(15);
-                writer.u32(buffer.raw());
+                put_object(writer, *buffer);
                 writer.u64(*offset);
             }
             Self::CopyBuffer {
@@ -310,9 +735,12 @@ impl Command {
                 regions,
             } => {
                 writer.u8(16);
-                writer.u32(source.raw());
-                writer.u32(destination.raw());
-                writer.u32(*regions);
+                put_object(writer, *source);
+                put_object(writer, *destination);
+                put_vec(writer, regions, |writer, region| {
+                    put_buffer_copy(writer, region);
+                    Ok(())
+                })?;
             }
             Self::CopyBufferImage {
                 buffer,
@@ -321,10 +749,13 @@ impl Command {
                 regions,
             } => {
                 writer.u8(17);
-                writer.u32(buffer.raw());
-                writer.u32(image.raw());
+                put_object(writer, *buffer);
+                put_object(writer, *image);
                 writer.bool(*to_image);
-                writer.u32(*regions);
+                put_vec(writer, regions, |writer, region| {
+                    put_buffer_image_copy(writer, region);
+                    Ok(())
+                })?;
             }
             Self::CopyImage {
                 source,
@@ -332,35 +763,84 @@ impl Command {
                 regions,
             } => {
                 writer.u8(18);
-                writer.u32(source.raw());
-                writer.u32(destination.raw());
-                writer.u32(*regions);
+                put_object(writer, *source);
+                put_object(writer, *destination);
+                put_vec(writer, regions, |writer, region| {
+                    put_image_copy(writer, region);
+                    Ok(())
+                })?;
             }
             Self::BlitImage {
                 source,
                 destination,
+                filter,
                 regions,
             } => {
                 writer.u8(19);
-                writer.u32(source.raw());
-                writer.u32(destination.raw());
-                writer.u32(*regions);
+                put_object(writer, *source);
+                put_object(writer, *destination);
+                writer.u32(*filter);
+                put_vec(writer, regions, |writer, region| {
+                    put_image_blit(writer, region);
+                    Ok(())
+                })?;
             }
-            Self::ClearColorImage { image } => {
+            Self::ClearColorImage {
+                image,
+                layout,
+                value,
+                ranges,
+            } => {
                 writer.u8(20);
-                writer.u32(image.raw());
+                put_object(writer, *image);
+                writer.u32(*layout);
+                put_clear(writer, value);
+                put_vec(writer, ranges, |writer, range| {
+                    put_range(writer, range);
+                    Ok(())
+                })?;
             }
-            Self::ClearDepthStencilImage { image } => {
+            Self::ClearDepthStencilImage {
+                image,
+                layout,
+                depth,
+                stencil,
+                ranges,
+            } => {
                 writer.u8(21);
-                writer.u32(image.raw());
+                put_object(writer, *image);
+                writer.u32(*layout);
+                writer.f32(*depth);
+                writer.u32(*stencil);
+                put_vec(writer, ranges, |writer, range| {
+                    put_range(writer, range);
+                    Ok(())
+                })?;
             }
             Self::PipelineBarrier {
+                source_stage,
+                destination_stage,
+                dependency_flags,
+                memory_barriers,
                 buffer_barriers,
                 image_barriers,
             } => {
                 writer.u8(22);
-                writer.u32(*buffer_barriers);
-                writer.u32(*image_barriers);
+                writer.u64(*source_stage);
+                writer.u64(*destination_stage);
+                writer.u32(*dependency_flags);
+                put_vec(writer, memory_barriers, |writer, barrier| {
+                    put_memory_barrier(writer, barrier);
+                    Ok(())
+                })?;
+                put_vec(writer, buffer_barriers, |writer, barrier| {
+                    put_buffer_barrier(writer, barrier);
+                    Ok(())
+                })?;
+                put_vec(writer, image_barriers, |writer, barrier| {
+                    put_image_barrier(writer, barrier);
+                    Ok(())
+                })?;
             }
             Self::MarkerBegin { name, color } => {
                 writer.u8(23);
@@ -376,10 +856,68 @@ impl Command {
             }
             Self::ExecuteCommands { command_buffers } => {
                 writer.u8(26);
-                put_vec(writer, command_buffers, |writer, id| {
-                    writer.u32(id.raw());
+                put_vec(writer, command_buffers, |writer, recording| {
+                    writer.u32(recording.buffer.raw());
+                    writer.u32(recording.recording);
                     Ok(())
                 })?;
+            }
+            Self::NextSubpass { subpass_contents } => {
+                writer.u8(27);
+                writer.u32(*subpass_contents);
+            }
+            Self::ResolveImage {
+                source,
+                destination,
+                regions,
+            } => {
+                writer.u8(28);
+                put_object(writer, *source);
+                put_object(writer, *destination);
+                put_vec(writer, regions, |writer, region| {
+                    put_image_resolve(writer, region);
+                    Ok(())
+                })?;
+            }
+            Self::FillBuffer {
+                buffer,
+                offset,
+                size,
+                data,
+            } => {
+                writer.u8(29);
+                put_object(writer, *buffer);
+                writer.u64(*offset);
+                writer.u64(*size);
+                writer.u32(*data);
+            }
+            Self::UpdateBuffer {
+                buffer,
+                offset,
+                data,
+            } => {
+                writer.u8(30);
+                put_object(writer, *buffer);
+                writer.u64(*offset);
+                put_bytes(writer, data)?;
+            }
+            Self::DrawIndirectCount {
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+                indexed,
+            } => {
+                writer.u8(31);
+                put_object(writer, *buffer);
+                writer.u64(*offset);
+                put_object(writer, *count_buffer);
+                writer.u64(*count_offset);
+                writer.u32(*max_draw_count);
+                put_option_u64(writer, stride.map(u64::from));
+                writer.bool(*indexed);
             }
         }
         Ok(())
@@ -387,87 +925,55 @@ impl Command {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(match reader.u8()? {
-            0 => {
-                let framebuffer = ObjectId::from_raw(reader.u32()?);
-                let render_area = [reader.i32()?, reader.i32()?, reader.i32()?, reader.i32()?];
-                let clear_values = get_vec(reader, |reader| {
-                    let mut value = [0u8; 16];
-                    for byte in &mut value {
-                        *byte = reader.u8()?;
-                    }
-                    Ok(value)
-                })?;
-                Self::BeginRenderPass {
-                    framebuffer,
-                    render_area,
-                    clear_values,
-                }
-            }
+            0 => Self::BeginRenderPass {
+                framebuffer: get_object(reader)?,
+                render_area: get_rect(reader)?,
+                subpass_contents: reader.u32()?,
+                clear_values: get_vec(reader, get_clear)?,
+            },
             1 => Self::EndRenderPass,
-            2 => {
-                let colors = get_vec(reader, |reader| {
-                    let view = ObjectId::from_raw(reader.u32()?);
-                    let load = reader.bool()?;
-                    let mut clear = [0u8; 16];
-                    for byte in &mut clear {
-                        *byte = reader.u8()?;
-                    }
-                    Ok(ColorAttachment { view, load, clear })
-                })?;
-                let depth = if reader.bool()? {
-                    let view = ObjectId::from_raw(reader.u32()?);
-                    let load = reader.bool()?;
-                    let mut clear = [0u8; 16];
-                    for byte in &mut clear {
-                        *byte = reader.u8()?;
-                    }
-                    Some(DepthAttachment { view, load, clear })
-                } else {
-                    None
-                };
-                let extent = [reader.u32()?, reader.u32()?];
-                Self::BeginRendering {
-                    colors,
-                    depth,
-                    extent,
-                }
-            }
+            2 => Self::BeginRendering {
+                area: get_rect(reader)?,
+                colors: get_vec(reader, get_attachment)?,
+                depth: get_optional_attachment(reader)?,
+                stencil: get_optional_attachment(reader)?,
+            },
             3 => Self::EndRendering,
             4 => Self::BindPipeline {
-                pipeline: ObjectId::from_raw(reader.u32()?),
+                bind_point: reader.u32()?,
+                pipeline: get_object(reader)?,
             },
             5 => Self::BindDescriptorSets {
-                layout: ObjectId::from_raw(reader.u32()?),
+                bind_point: reader.u32()?,
+                layout: get_object(reader)?,
                 first_set: reader.u32()?,
-                sets: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+                sets: get_vec(reader, get_object)?,
+                dynamic_offsets: get_vec(reader, |reader| Ok(reader.u32()?))?,
             },
             6 => Self::BindVertexBuffer {
                 binding: reader.u32()?,
-                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer: get_object(reader)?,
                 offset: reader.u64()?,
+                size: get_option_u64(reader)?,
+                stride: get_option_u64(reader)?,
             },
             7 => Self::BindIndexBuffer {
-                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer: get_object(reader)?,
                 offset: reader.u64()?,
                 index_type: reader.u32()?,
             },
             8 => Self::PushConstants {
+                stages: reader.u32()?,
                 offset: reader.u32()?,
-                data: reader.bytes()?,
+                data: get_bytes(reader)?,
             },
             9 => Self::SetViewport {
-                x: reader.f32()?,
-                y: reader.f32()?,
-                width: reader.f32()?,
-                height: reader.f32()?,
-                min_depth: reader.f32()?,
-                max_depth: reader.f32()?,
+                first: reader.u32()?,
+                viewports: get_vec(reader, get_viewport)?,
             },
             10 => Self::SetScissor {
-                x: reader.i32()?,
-                y: reader.i32()?,
-                width: reader.u32()?,
-                height: reader.u32()?,
+                first: reader.u32()?,
+                scissors: get_vec(reader, get_rect)?,
             },
             11 => Self::Draw {
                 vertex_count: reader.u32()?,
@@ -483,10 +989,10 @@ impl Command {
                 first_instance: reader.u32()?,
             },
             13 => Self::DrawIndirect {
-                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer: get_object(reader)?,
                 offset: reader.u64()?,
                 draw_count: reader.u32()?,
-                stride: reader.u32()?,
+                stride: get_option_u64(reader)?.map(|value| value as u32),
                 indexed: reader.bool()?,
             },
             14 => Self::Dispatch {
@@ -495,39 +1001,51 @@ impl Command {
                 z: reader.u32()?,
             },
             15 => Self::DispatchIndirect {
-                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer: get_object(reader)?,
                 offset: reader.u64()?,
             },
             16 => Self::CopyBuffer {
-                source: ObjectId::from_raw(reader.u32()?),
-                destination: ObjectId::from_raw(reader.u32()?),
-                regions: reader.u32()?,
+                source: get_object(reader)?,
+                destination: get_object(reader)?,
+                regions: get_vec(reader, get_buffer_copy)?,
             },
             17 => Self::CopyBufferImage {
-                buffer: ObjectId::from_raw(reader.u32()?),
-                image: ObjectId::from_raw(reader.u32()?),
+                buffer: get_object(reader)?,
+                image: get_object(reader)?,
                 to_image: reader.bool()?,
-                regions: reader.u32()?,
+                regions: get_vec(reader, get_buffer_image_copy)?,
             },
             18 => Self::CopyImage {
-                source: ObjectId::from_raw(reader.u32()?),
-                destination: ObjectId::from_raw(reader.u32()?),
-                regions: reader.u32()?,
+                source: get_object(reader)?,
+                destination: get_object(reader)?,
+                regions: get_vec(reader, get_image_copy)?,
             },
             19 => Self::BlitImage {
-                source: ObjectId::from_raw(reader.u32()?),
-                destination: ObjectId::from_raw(reader.u32()?),
-                regions: reader.u32()?,
+                source: get_object(reader)?,
+                destination: get_object(reader)?,
+                filter: reader.u32()?,
+                regions: get_vec(reader, get_image_blit)?,
             },
             20 => Self::ClearColorImage {
-                image: ObjectId::from_raw(reader.u32()?),
+                image: get_object(reader)?,
+                layout: reader.u32()?,
+                value: get_clear(reader)?,
+                ranges: get_vec(reader, get_range)?,
             },
             21 => Self::ClearDepthStencilImage {
-                image: ObjectId::from_raw(reader.u32()?),
+                image: get_object(reader)?,
+                layout: reader.u32()?,
+                depth: reader.f32()?,
+                stencil: reader.u32()?,
+                ranges: get_vec(reader, get_range)?,
             },
             22 => Self::PipelineBarrier {
-                buffer_barriers: reader.u32()?,
-                image_barriers: reader.u32()?,
+                source_stage: reader.u64()?,
+                destination_stage: reader.u64()?,
+                dependency_flags: reader.u32()?,
+                memory_barriers: get_vec(reader, get_memory_barrier)?,
+                buffer_barriers: get_vec(reader, get_buffer_barrier)?,
+                image_barriers: get_vec(reader, get_image_barrier)?,
             },
             23 => Self::MarkerBegin {
                 name: reader.string()?,
@@ -538,7 +1056,40 @@ impl Command {
                 name: reader.string()?,
             },
             26 => Self::ExecuteCommands {
-                command_buffers: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+                command_buffers: get_vec(reader, |reader| {
+                    Ok(Recording {
+                        buffer: get_object(reader)?,
+                        recording: reader.u32()?,
+                    })
+                })?,
+            },
+            27 => Self::NextSubpass {
+                subpass_contents: reader.u32()?,
+            },
+            28 => Self::ResolveImage {
+                source: get_object(reader)?,
+                destination: get_object(reader)?,
+                regions: get_vec(reader, get_image_resolve)?,
+            },
+            29 => Self::FillBuffer {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                size: reader.u64()?,
+                data: reader.u32()?,
+            },
+            30 => Self::UpdateBuffer {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                data: get_bytes(reader)?,
+            },
+            31 => Self::DrawIndirectCount {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                count_buffer: get_object(reader)?,
+                count_offset: reader.u64()?,
+                max_draw_count: reader.u32()?,
+                stride: get_option_u64(reader)?.map(|value| value as u32),
+                indexed: reader.bool()?,
             },
             value => {
                 return Err(Error::UnknownTag {

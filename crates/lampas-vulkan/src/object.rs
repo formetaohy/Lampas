@@ -1,13 +1,33 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
-use lampas_model::Record;
-use lampas_model::vulkan::{DescriptorBindingContent, DescriptorContent, DescriptorSet, Object};
+use lampas_model::vulkan::{
+    DescriptorBindingContent, DescriptorContent, DescriptorSet, Memory, Object, Semaphore,
+};
 
-use crate::state;
+use crate::state::{self, Layer, ResourceEntry};
 use crate::translate;
+
+const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+);
+const IMAGE_TRANSFER_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::TRANSFER_SRC.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
 
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
+}
+
+fn with_usage<'a>(info: &vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
+    let mut patched = *info;
+    patched.usage |= TRANSFER_USAGE;
+    patched
+}
+
+fn with_image_usage<'a>(info: &vk::ImageCreateInfo<'a>) -> vk::ImageCreateInfo<'a> {
+    let mut patched = *info;
+    patched.usage |= IMAGE_TRANSFER_USAGE;
+    patched
 }
 
 pub unsafe extern "system" fn create_buffer(
@@ -19,21 +39,30 @@ pub unsafe extern "system" fn create_buffer(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
-    if result != vk::Result::SUCCESS || buffer.is_null() || create_info.is_null() {
+    if create_info.is_null() || buffer.is_null() {
+        return unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
+    }
+    let patches = with_usage(unsafe { &*create_info });
+    let mut info = create_info;
+    let capturing = { state::layer().capturing() };
+    if capturing {
+        info = &patches;
+    }
+    let result = unsafe { (next.create_buffer)(device, info, allocator, buffer) };
+    if !capturing {
+        return result;
+    }
+    if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
-    if !layer.capturing() {
-        return result;
-    }
-    let object = Object::Buffer(translate::buffer(unsafe { &*create_info }));
-    layer.register_object(
-        ObjectKind::Buffer,
-        handle_of(unsafe { *buffer }),
-        String::new(),
-        object,
-    );
+    let created = unsafe { *buffer };
+    let object = Object::Buffer(translate::buffer(&patches));
+    let entry = ResourceEntry::Buffer {
+        device: device.as_raw() as usize,
+        size: patches.size,
+    };
+    layer.register_object(ObjectKind::Buffer, handle_of(created), object, entry);
     result
 }
 
@@ -59,20 +88,43 @@ pub unsafe extern "system" fn create_image(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { (next.create_image)(device, create_info, allocator, image) };
-    if result != vk::Result::SUCCESS || image.is_null() || create_info.is_null() {
+    if create_info.is_null() || image.is_null() {
+        return unsafe { (next.create_image)(device, create_info, allocator, image) };
+    }
+    let patches = with_image_usage(unsafe { &*create_info });
+    let mut info = create_info;
+    let capturing = { state::layer().capturing() };
+    if capturing {
+        info = &patches;
+    }
+    let result = unsafe { (next.create_image)(device, info, allocator, image) };
+    if !capturing {
+        return result;
+    }
+    if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
-    if !layer.capturing() {
-        return result;
-    }
-    let object = Object::Image(translate::image(unsafe { &*create_info }));
+    let created = unsafe { *image };
+    let entry = ResourceEntry::Image {
+        device: device.as_raw() as usize,
+        format: patches.format.as_raw() as u32,
+        pixel_format: translate::pixel_format(patches.format),
+        extent: [
+            patches.extent.width,
+            patches.extent.height,
+            patches.extent.depth,
+        ],
+        mip_levels: patches.mip_levels,
+        array_layers: patches.array_layers,
+        layout: 0,
+        swapchain: false,
+    };
     layer.register_object(
         ObjectKind::Image,
-        handle_of(unsafe { *image }),
-        String::new(),
-        object,
+        handle_of(created),
+        Object::Image(translate::image(&patches)),
+        entry,
     );
     result
 }
@@ -113,8 +165,8 @@ pub unsafe extern "system" fn create_image_view(
     layer.register_object(
         ObjectKind::ImageView,
         handle_of(unsafe { *image_view }),
-        String::new(),
         object,
+        ResourceEntry::View { image },
     );
     result
 }
@@ -153,8 +205,8 @@ pub unsafe extern "system" fn create_sampler(
     layer.register_object(
         ObjectKind::Sampler,
         handle_of(unsafe { *sampler }),
-        String::new(),
         object,
+        ResourceEntry::Other,
     );
     result
 }
@@ -194,8 +246,8 @@ pub unsafe extern "system" fn create_shader_module(
     layer.register_object(
         ObjectKind::Shader,
         handle_of(unsafe { *shader_module }),
-        String::new(),
         object,
+        ResourceEntry::Other,
     );
     result
 }
@@ -231,13 +283,53 @@ pub unsafe extern "system" fn create_render_pass(
         return result;
     }
     let object = Object::RenderPass(translate::render_pass(unsafe { &*create_info }));
-    layer.register_object(
-        ObjectKind::RenderPass,
-        handle_of(unsafe { *render_pass }),
-        String::new(),
-        object,
-    );
+    register_render_pass(&mut layer, unsafe { *render_pass }, object);
     result
+}
+
+pub unsafe extern "system" fn create_render_pass2(
+    device: vk::Device,
+    create_info: *const vk::RenderPassCreateInfo2<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    render_pass: *mut vk::RenderPass,
+) -> vk::Result {
+    let layer = state::layer();
+    let Some(next) = layer.device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(next_create) = next.create_render_pass2 else {
+        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
+    };
+    drop(layer);
+    let result = unsafe { next_create(device, create_info, allocator, render_pass) };
+    if result != vk::Result::SUCCESS || render_pass.is_null() || create_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let object = Object::RenderPass(translate::render_pass2(unsafe { &*create_info }));
+    register_render_pass(&mut layer, unsafe { *render_pass }, object);
+    result
+}
+
+fn register_render_pass(layer: &mut Layer, render_pass: vk::RenderPass, object: Object) {
+    let final_layouts = match &object {
+        Object::RenderPass(pass) => pass
+            .attachments
+            .iter()
+            .map(|attachment| attachment.final_layout)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let id = layer.register_object(
+        ObjectKind::RenderPass,
+        handle_of(render_pass),
+        object,
+        ResourceEntry::Other,
+    );
+    layer.render_pass_final_layouts.insert(id, final_layouts);
 }
 
 pub unsafe extern "system" fn destroy_render_pass(
@@ -250,7 +342,15 @@ pub unsafe extern "system" fn destroy_render_pass(
     };
     unsafe { (next.destroy_render_pass)(device, render_pass, allocator) };
     let mut layer = state::layer();
-    layer.destroy_object(ObjectKind::RenderPass, handle_of(render_pass));
+    let handle = handle_of(render_pass);
+    if let Some(id) = layer
+        .object_ids
+        .get(&(ObjectKind::RenderPass, handle))
+        .copied()
+    {
+        layer.render_pass_final_layouts.remove(&id);
+    }
+    layer.destroy_object(ObjectKind::RenderPass, handle);
 }
 
 pub unsafe extern "system" fn create_framebuffer(
@@ -271,12 +371,21 @@ pub unsafe extern "system" fn create_framebuffer(
         return result;
     }
     let object = Object::Framebuffer(translate::framebuffer(&mut layer, unsafe { &*create_info }));
-    layer.register_object(
+    let images = match &object {
+        Object::Framebuffer(framebuffer) => framebuffer
+            .attachments
+            .iter()
+            .map(|view| layer.image_of_view(*view).unwrap_or(*view))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let id = layer.register_object(
         ObjectKind::Framebuffer,
         handle_of(unsafe { *framebuffer }),
-        String::new(),
         object,
+        ResourceEntry::Other,
     );
+    layer.framebuffer_images.insert(id, images);
     result
 }
 
@@ -290,7 +399,15 @@ pub unsafe extern "system" fn destroy_framebuffer(
     };
     unsafe { (next.destroy_framebuffer)(device, framebuffer, allocator) };
     let mut layer = state::layer();
-    layer.destroy_object(ObjectKind::Framebuffer, handle_of(framebuffer));
+    let handle = handle_of(framebuffer);
+    if let Some(id) = layer
+        .object_ids
+        .get(&(ObjectKind::Framebuffer, handle))
+        .copied()
+    {
+        layer.framebuffer_images.remove(&id);
+    }
+    layer.destroy_object(ObjectKind::Framebuffer, handle);
 }
 
 pub unsafe extern "system" fn create_descriptor_set_layout(
@@ -316,8 +433,8 @@ pub unsafe extern "system" fn create_descriptor_set_layout(
     layer.register_object(
         ObjectKind::DescriptorSetLayout,
         handle_of(unsafe { *layout }),
-        String::new(),
         object,
+        ResourceEntry::Other,
     );
     result
 }
@@ -358,8 +475,8 @@ pub unsafe extern "system" fn create_pipeline_layout(
     layer.register_object(
         ObjectKind::PipelineLayout,
         handle_of(unsafe { *layout }),
-        String::new(),
         object,
+        ResourceEntry::Other,
     );
     result
 }
@@ -412,8 +529,8 @@ pub unsafe extern "system" fn create_graphics_pipelines(
         layer.register_object(
             ObjectKind::GraphicsPipeline,
             handle_of(*pipeline),
-            String::new(),
             object,
+            ResourceEntry::Other,
         );
     }
     result
@@ -454,8 +571,8 @@ pub unsafe extern "system" fn create_compute_pipelines(
         layer.register_object(
             ObjectKind::ComputePipeline,
             handle_of(*pipeline),
-            String::new(),
             object,
+            ResourceEntry::Other,
         );
     }
     result
@@ -471,8 +588,9 @@ pub unsafe extern "system" fn destroy_pipeline(
     };
     unsafe { (next.destroy_pipeline)(device, pipeline, allocator) };
     let mut layer = state::layer();
-    layer.destroy_object(ObjectKind::GraphicsPipeline, handle_of(pipeline));
-    layer.destroy_object(ObjectKind::ComputePipeline, handle_of(pipeline));
+    let handle = handle_of(pipeline);
+    layer.destroy_object(ObjectKind::GraphicsPipeline, handle);
+    layer.destroy_object(ObjectKind::ComputePipeline, handle);
 }
 
 pub unsafe extern "system" fn allocate_descriptor_sets(
@@ -505,8 +623,8 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
         layer.register_object(
             ObjectKind::DescriptorSet,
             handle_of(*set),
-            String::new(),
             Object::DescriptorSet(DescriptorSet { layout }),
+            ResourceEntry::Other,
         );
     }
     result
@@ -543,12 +661,12 @@ pub unsafe extern "system" fn update_descriptor_sets(
         if bindings.is_empty() {
             continue;
         }
-        layer.record(Record::DescriptorSetUpdated { set, bindings });
+        layer.apply_descriptor_write(set, &bindings);
     }
 }
 
 fn descriptor_writes(
-    layer: &mut state::Layer,
+    layer: &mut Layer,
     write: &vk::WriteDescriptorSet<'_>,
 ) -> Vec<DescriptorBindingContent> {
     let descriptor_type = write.descriptor_type.as_raw() as u32;
@@ -646,17 +764,29 @@ pub unsafe extern "system" fn create_swapchain(
     let Some(next_create) = next.create_swapchain else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
+    let capturing = layer.capturing();
     drop(layer);
-    let result = unsafe { next_create(device, create_info, allocator, swapchain) };
-    if result != vk::Result::SUCCESS || swapchain.is_null() || create_info.is_null() {
+    let mut patched = match create_info.is_null() {
+        true => None,
+        false => Some(unsafe { *create_info }),
+    };
+    if let Some(info) = patched.as_mut() {
+        info.image_usage |= IMAGE_TRANSFER_USAGE;
+    }
+    let info = match (&patched, capturing) {
+        (Some(patched), true) => patched as *const vk::SwapchainCreateInfoKHR<'_>,
+        _ => create_info,
+    };
+    let result = unsafe { next_create(device, info, allocator, swapchain) };
+    if result != vk::Result::SUCCESS || swapchain.is_null() {
         return result;
     }
     let mut layer = state::layer();
     if !layer.capturing() {
         return result;
     }
-    let info = unsafe { &*create_info };
-    layer.register_swapchain_template(
+    let info = unsafe { &*info };
+    layer.register_swapchain(
         unsafe { *swapchain },
         crate::state::SwapchainTemplate {
             format: info.image_format.as_raw() as u32,
@@ -667,8 +797,8 @@ pub unsafe extern "system" fn create_swapchain(
     layer.register_object(
         ObjectKind::Swapchain,
         handle_of(unsafe { *swapchain }),
-        String::new(),
         object,
+        ResourceEntry::Other,
     );
     result
 }
@@ -688,6 +818,9 @@ pub unsafe extern "system" fn destroy_swapchain(
     drop(layer);
     unsafe { next_destroy(device, swapchain, allocator) };
     let mut layer = state::layer();
+    for image in layer.unregister_swapchain(swapchain) {
+        layer.destroy_resource(ObjectKind::Image, image);
+    }
     layer.destroy_object(ObjectKind::Swapchain, handle_of(swapchain));
 }
 
@@ -706,7 +839,13 @@ pub unsafe extern "system" fn get_device_queue(
     }
     let handle = unsafe { *queue };
     let mut layer = state::layer();
-    layer.register_queue(handle, next);
+    layer.register_queue(
+        handle,
+        queue_family_index,
+        queue_index,
+        next,
+        device.as_raw() as usize,
+    );
 }
 
 pub unsafe extern "system" fn get_device_queue2(
@@ -723,12 +862,19 @@ pub unsafe extern "system" fn get_device_queue2(
     };
     drop(layer);
     unsafe { next_get(device, info, queue) };
-    if queue.is_null() {
+    if queue.is_null() || info.is_null() {
         return;
     }
     let handle = unsafe { *queue };
+    let info = unsafe { &*info };
     let mut layer = state::layer();
-    layer.register_queue(handle, next);
+    layer.register_queue(
+        handle,
+        info.queue_family_index,
+        info.queue_index,
+        next,
+        device.as_raw() as usize,
+    );
 }
 
 fn kind_for_object_type(object_type: vk::ObjectType) -> Option<ObjectKind> {
@@ -745,11 +891,13 @@ fn kind_for_object_type(object_type: vk::ObjectType) -> Option<ObjectKind> {
         vk::ObjectType::DESCRIPTOR_SET => ObjectKind::DescriptorSet,
         vk::ObjectType::SWAPCHAIN_KHR => ObjectKind::Swapchain,
         vk::ObjectType::COMMAND_BUFFER => ObjectKind::CommandBuffer,
+        vk::ObjectType::DEVICE_MEMORY => ObjectKind::Memory,
+        vk::ObjectType::SEMAPHORE => ObjectKind::Semaphore,
         _ => return None,
     })
 }
 
-fn name_object(layer: &mut state::Layer, object_type: vk::ObjectType, handle: u64, name: String) {
+fn name_object(layer: &mut Layer, object_type: vk::ObjectType, handle: u64, name: String) {
     if object_type == vk::ObjectType::PIPELINE {
         let handle = handle as usize;
         layer.name_object(ObjectKind::GraphicsPipeline, handle, name.clone());
@@ -826,6 +974,8 @@ pub unsafe extern "system" fn debug_marker_set_object_name(
         vk::DebugReportObjectTypeEXT::DESCRIPTOR_SET => vk::ObjectType::DESCRIPTOR_SET,
         vk::DebugReportObjectTypeEXT::COMMAND_BUFFER => vk::ObjectType::COMMAND_BUFFER,
         vk::DebugReportObjectTypeEXT::SWAPCHAIN_KHR => vk::ObjectType::SWAPCHAIN_KHR,
+        vk::DebugReportObjectTypeEXT::DEVICE_MEMORY => vk::ObjectType::DEVICE_MEMORY,
+        vk::DebugReportObjectTypeEXT::SEMAPHORE => vk::ObjectType::SEMAPHORE,
         _ => return result,
     };
     let name = translate::c_string(info.p_object_name);
@@ -861,6 +1011,7 @@ pub unsafe extern "system" fn get_swapchain_images(
         layer.warning("swapchain images queried for an unknown swapchain".to_owned());
         return result;
     };
+    let format = vk::Format::from_raw(template.format as i32);
     let created = unsafe { std::slice::from_raw_parts(images, *count as usize) };
     for image in created {
         let handle = handle_of(*image);
@@ -876,8 +1027,238 @@ pub unsafe extern "system" fn get_swapchain_images(
             usage: vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw(),
             tiling: vk::ImageTiling::OPTIMAL.as_raw() as u32,
             image_type: vk::ImageType::TYPE_2D.as_raw() as u32,
+            memory: lampas_model::vulkan::MemoryBinding::default(),
         });
-        layer.register_object(ObjectKind::Image, handle, String::new(), object);
+        let entry = ResourceEntry::Image {
+            device: device.as_raw() as usize,
+            format: template.format,
+            pixel_format: translate::pixel_format(format),
+            extent: [template.extent[0], template.extent[1], 1],
+            mip_levels: 1,
+            array_layers: 1,
+            layout: 0,
+            swapchain: true,
+        };
+        let id = layer.register_object(ObjectKind::Image, handle, object, entry);
+        layer.register_swapchain_image(swapchain, id);
     }
     result
+}
+
+pub unsafe extern "system" fn allocate_memory(
+    device: vk::Device,
+    allocate_info: *const vk::MemoryAllocateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    memory: *mut vk::DeviceMemory,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.allocate_memory)(device, allocate_info, allocator, memory) };
+    if result != vk::Result::SUCCESS || memory.is_null() || allocate_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let info = unsafe { &*allocate_info };
+    let created = unsafe { *memory };
+    let object = Object::Memory(Memory {
+        allocation_size: info.allocation_size,
+        memory_type_index: info.memory_type_index,
+    });
+    layer.register_object(
+        ObjectKind::Memory,
+        handle_of(created),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn free_memory(
+    device: vk::Device,
+    memory: vk::DeviceMemory,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.free_memory)(device, memory, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_object(ObjectKind::Memory, handle_of(memory));
+}
+
+pub unsafe extern "system" fn bind_buffer_memory(
+    device: vk::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    offset: vk::DeviceSize,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind) = next.bind_buffer_memory else {
+        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
+    };
+    let result = unsafe { bind(device, buffer, memory, offset) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
+    let memory = layer.object_id(ObjectKind::Memory, handle_of(memory));
+    layer.bind_memory(buffer, memory, offset);
+    result
+}
+
+pub unsafe extern "system" fn bind_image_memory(
+    device: vk::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    offset: vk::DeviceSize,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind) = next.bind_image_memory else {
+        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
+    };
+    let result = unsafe { bind(device, image, memory, offset) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let image = layer.object_id(ObjectKind::Image, handle_of(image));
+    let memory = layer.object_id(ObjectKind::Memory, handle_of(memory));
+    layer.bind_memory(image, memory, offset);
+    result
+}
+
+pub unsafe extern "system" fn bind_buffer_memory2(
+    device: vk::Device,
+    bind_count: u32,
+    binds: *const vk::BindBufferMemoryInfo<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind_all) = next.bind_buffer_memory2 else {
+        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
+    };
+    let result = unsafe { bind_all(device, bind_count, binds) };
+    if result != vk::Result::SUCCESS || binds.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let binds = unsafe { std::slice::from_raw_parts(binds, bind_count as usize) };
+    for bind in binds {
+        let buffer = layer.object_id(ObjectKind::Buffer, handle_of(bind.buffer));
+        let memory = layer.object_id(ObjectKind::Memory, handle_of(bind.memory));
+        layer.bind_memory(buffer, memory, bind.memory_offset);
+    }
+    result
+}
+
+pub unsafe extern "system" fn bind_image_memory2(
+    device: vk::Device,
+    bind_count: u32,
+    binds: *const vk::BindImageMemoryInfo<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind_all) = next.bind_image_memory2 else {
+        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
+    };
+    let result = unsafe { bind_all(device, bind_count, binds) };
+    if result != vk::Result::SUCCESS || binds.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let binds = unsafe { std::slice::from_raw_parts(binds, bind_count as usize) };
+    for bind in binds {
+        let image = layer.object_id(ObjectKind::Image, handle_of(bind.image));
+        let memory = layer.object_id(ObjectKind::Memory, handle_of(bind.memory));
+        layer.bind_memory(image, memory, bind.memory_offset);
+    }
+    result
+}
+
+pub unsafe extern "system" fn map_memory(
+    device: vk::Device,
+    memory: vk::DeviceMemory,
+    offset: vk::DeviceSize,
+    size: vk::DeviceSize,
+    flags: vk::MemoryMapFlags,
+    data: *mut *mut std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    unsafe { (next.map_memory)(device, memory, offset, size, flags, data) }
+}
+
+pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::DeviceMemory) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.unmap_memory)(device, memory) }
+}
+
+pub unsafe extern "system" fn create_semaphore(
+    device: vk::Device,
+    create_info: *const vk::SemaphoreCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    semaphore: *mut vk::Semaphore,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.create_semaphore)(device, create_info, allocator, semaphore) };
+    if result != vk::Result::SUCCESS || semaphore.is_null() || create_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let timeline = translate::timeline_value(unsafe { &*create_info });
+    let object = Object::Semaphore(Semaphore {
+        timeline: timeline.is_some(),
+        initial_value: timeline.unwrap_or(0),
+    });
+    layer.register_object(
+        ObjectKind::Semaphore,
+        handle_of(unsafe { *semaphore }),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_semaphore(
+    device: vk::Device,
+    semaphore: vk::Semaphore,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.destroy_semaphore)(device, semaphore, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_object(ObjectKind::Semaphore, handle_of(semaphore));
 }

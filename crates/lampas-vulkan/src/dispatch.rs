@@ -5,6 +5,7 @@ use ash::vk;
 pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
     let name = unsafe { CStr::from_ptr(name) };
     match name.to_bytes() {
+        b"vkDestroyDevice" => entry(crate::entry::destroy_device as *const ()),
         b"vkCreateBuffer" => entry(crate::object::create_buffer as *const ()),
         b"vkDestroyBuffer" => entry(crate::object::destroy_buffer as *const ()),
         b"vkCreateImage" => entry(crate::object::create_image as *const ()),
@@ -16,6 +17,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateShaderModule" => entry(crate::object::create_shader_module as *const ()),
         b"vkDestroyShaderModule" => entry(crate::object::destroy_shader_module as *const ()),
         b"vkCreateRenderPass" => entry(crate::object::create_render_pass as *const ()),
+        b"vkCreateRenderPass2" | b"vkCreateRenderPass2KHR" => {
+            entry(crate::object::create_render_pass2 as *const ())
+        }
         b"vkDestroyRenderPass" => entry(crate::object::destroy_render_pass as *const ()),
         b"vkCreateFramebuffer" => entry(crate::object::create_framebuffer as *const ()),
         b"vkDestroyFramebuffer" => entry(crate::object::destroy_framebuffer as *const ()),
@@ -39,33 +43,78 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetSwapchainImagesKHR" => entry(crate::object::get_swapchain_images as *const ()),
         b"vkGetDeviceQueue" => entry(crate::object::get_device_queue as *const ()),
         b"vkGetDeviceQueue2" => entry(crate::object::get_device_queue2 as *const ()),
+        b"vkAllocateMemory" => entry(crate::object::allocate_memory as *const ()),
+        b"vkFreeMemory" => entry(crate::object::free_memory as *const ()),
+        b"vkBindBufferMemory" => entry(crate::object::bind_buffer_memory as *const ()),
+        b"vkBindImageMemory" => entry(crate::object::bind_image_memory as *const ()),
+        b"vkBindBufferMemory2" | b"vkBindBufferMemory2KHR" => {
+            entry(crate::object::bind_buffer_memory2 as *const ())
+        }
+        b"vkBindImageMemory2" | b"vkBindImageMemory2KHR" => {
+            entry(crate::object::bind_image_memory2 as *const ())
+        }
+        b"vkMapMemory" => entry(crate::object::map_memory as *const ()),
+        b"vkUnmapMemory" => entry(crate::object::unmap_memory as *const ()),
+        b"vkCreateSemaphore" => entry(crate::object::create_semaphore as *const ()),
+        b"vkDestroySemaphore" => entry(crate::object::destroy_semaphore as *const ()),
         b"vkAllocateCommandBuffers" => entry(crate::command::allocate_command_buffers as *const ()),
         b"vkFreeCommandBuffers" => entry(crate::command::free_command_buffers as *const ()),
         b"vkResetCommandBuffer" => entry(crate::command::reset_command_buffer as *const ()),
         b"vkBeginCommandBuffer" => entry(crate::command::begin_command_buffer as *const ()),
         b"vkEndCommandBuffer" => entry(crate::command::end_command_buffer as *const ()),
         b"vkCmdBeginRenderPass" => entry(crate::command::begin_render_pass as *const ()),
+        b"vkCmdNextSubpass" => entry(crate::command::next_subpass as *const ()),
         b"vkCmdEndRenderPass" => entry(crate::command::end_render_pass as *const ()),
-        b"vkCmdBeginRendering" => entry(crate::command::begin_rendering as *const ()),
-        b"vkCmdEndRendering" => entry(crate::command::end_rendering as *const ()),
+        b"vkCmdBeginRendering" | b"vkCmdBeginRenderingKHR" => {
+            entry(crate::command::begin_rendering as *const ())
+        }
+        b"vkCmdEndRendering" | b"vkCmdEndRenderingKHR" => {
+            entry(crate::command::end_rendering as *const ())
+        }
         b"vkCmdBindPipeline" => entry(crate::command::bind_pipeline as *const ()),
         b"vkCmdBindDescriptorSets" => entry(crate::command::bind_descriptor_sets as *const ()),
         b"vkCmdBindVertexBuffers" => entry(crate::command::bind_vertex_buffers as *const ()),
-        b"vkCmdBindVertexBuffers2" => entry(crate::command::bind_vertex_buffers2 as *const ()),
+        b"vkCmdBindVertexBuffers2" | b"vkCmdBindVertexBuffers2EXT" => {
+            entry(crate::command::bind_vertex_buffers2 as *const ())
+        }
         b"vkCmdBindIndexBuffer" => entry(crate::command::bind_index_buffer as *const ()),
         b"vkCmdPushConstants" => entry(crate::command::push_constants as *const ()),
         b"vkCmdSetViewport" => entry(crate::command::set_viewport as *const ()),
         b"vkCmdSetScissor" => entry(crate::command::set_scissor as *const ()),
+        b"vkCmdSetViewportWithCount" | b"vkCmdSetViewportWithCountEXT" => {
+            entry(crate::command::set_viewport_with_count as *const ())
+        }
+        b"vkCmdSetScissorWithCount" | b"vkCmdSetScissorWithCountEXT" => {
+            entry(crate::command::set_scissor_with_count as *const ())
+        }
         b"vkCmdDraw" => entry(crate::command::draw as *const ()),
         b"vkCmdDrawIndexed" => entry(crate::command::draw_indexed as *const ()),
         b"vkCmdDrawIndirect" => entry(crate::command::draw_indirect as *const ()),
         b"vkCmdDrawIndexedIndirect" => entry(crate::command::draw_indexed_indirect as *const ()),
+        b"vkCmdDrawIndirectCount" | b"vkCmdDrawIndirectCountKHR" => {
+            entry(crate::command::draw_indirect_count as *const ())
+        }
+        b"vkCmdDrawIndexedIndirectCount" | b"vkCmdDrawIndexedIndirectCountKHR" => {
+            entry(crate::command::draw_indexed_indirect_count as *const ())
+        }
         b"vkCmdDispatch" => entry(crate::command::dispatch as *const ()),
         b"vkCmdDispatchIndirect" => entry(crate::command::dispatch_indirect as *const ()),
         b"vkCmdCopyBuffer" => entry(crate::command::copy_buffer as *const ()),
+        b"vkCmdCopyImage" => entry(crate::command::copy_image as *const ()),
+        b"vkCmdBlitImage" => entry(crate::command::blit_image as *const ()),
+        b"vkCmdResolveImage" => entry(crate::command::resolve_image as *const ()),
+        b"vkCmdClearColorImage" => entry(crate::command::clear_color_image as *const ()),
+        b"vkCmdClearDepthStencilImage" => {
+            entry(crate::command::clear_depth_stencil_image as *const ())
+        }
+        b"vkCmdFillBuffer" => entry(crate::command::fill_buffer as *const ()),
+        b"vkCmdUpdateBuffer" => entry(crate::command::update_buffer as *const ()),
         b"vkCmdCopyBufferToImage" => entry(crate::command::copy_buffer_to_image as *const ()),
         b"vkCmdCopyImageToBuffer" => entry(crate::command::copy_image_to_buffer as *const ()),
         b"vkCmdPipelineBarrier" => entry(crate::command::pipeline_barrier as *const ()),
+        b"vkCmdPipelineBarrier2" | b"vkCmdPipelineBarrier2KHR" => {
+            entry(crate::command::pipeline_barrier2 as *const ())
+        }
         b"vkCmdBeginDebugUtilsLabelEXT" => {
             entry(crate::command::begin_debug_utils_label as *const ())
         }
@@ -78,6 +127,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdDebugMarkerInsertEXT" => entry(crate::command::debug_marker_insert as *const ()),
         b"vkCmdExecuteCommands" => entry(crate::command::execute_commands as *const ()),
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
+        b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),
         b"vkSetDebugUtilsObjectNameEXT" => {
             entry(crate::object::set_debug_utils_object_name as *const ())

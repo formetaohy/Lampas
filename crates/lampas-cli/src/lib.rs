@@ -6,7 +6,10 @@ use lampas_frame::{Capture, Frame};
 use thiserror::Error;
 
 pub mod capture;
+pub mod content;
+pub mod json;
 pub mod report;
+pub mod shader;
 pub mod table;
 
 #[derive(Debug, Error)]
@@ -17,6 +20,10 @@ pub enum Error {
     Vulkan(#[from] lampas_vulkan::Error),
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
+    #[error("image encoding failure: {0}")]
+    Image(#[from] lampas_image::Error),
+    #[error("json encoding failure: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("no program was given; usage: lampas capture -- <program> [args...]")]
     MissingProgram,
     #[error("the lampas executable has no parent directory")]
@@ -33,6 +40,21 @@ pub enum Error {
         path: PathBuf,
         exit_code: Option<i32>,
         frame: u32,
+    },
+    #[error("resource {0} carries no captured content")]
+    MissingContent(u32),
+    #[error("{path} has no file extension; use .raw, .png or .exr")]
+    MissingExtension { path: PathBuf },
+    #[error("{path} uses an unsupported extension {extension}; use .raw, .png or .exr")]
+    UnsupportedExtension { path: PathBuf, extension: String },
+    #[error("capture {0} contains no presented image")]
+    NoPresentedImage(PathBuf),
+    #[error("mip level {mip} layer {layer} is not captured for resource {id}")]
+    MissingSubresource { id: u32, mip: u32, layer: u32 },
+    #[error("shader {id} could not be decoded: {source}")]
+    Shader {
+        id: u32,
+        source: lampas_shader::Error,
     },
 }
 
@@ -69,29 +91,69 @@ enum Command {
         program: Vec<OsString>,
     },
     #[command(about = "Show a capture overview")]
-    Summary { capture: PathBuf },
+    Summary {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "List frame events")]
     Events {
         capture: PathBuf,
-        #[arg(long, help = "Only list draw calls")]
+        #[arg(long, help = "Only list draw and dispatch calls")]
         draws: bool,
         #[arg(long, help = "Stop after this many events")]
         limit: Option<usize>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "List captured resources")]
     Resources {
         capture: PathBuf,
         #[arg(long, help = "Filter by resource kind")]
         kind: Option<String>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "Export captured buffer or image content")]
+    Content {
+        capture: PathBuf,
+        #[arg(long, help = "Resource id to export; defaults to the presented image")]
+        id: Option<u32>,
+        #[arg(long, default_value_t = 0, help = "Mip level to export")]
+        mip: u32,
+        #[arg(long, default_value_t = 0, help = "Array layer to export")]
+        layer: u32,
+        #[arg(long, help = "Destination file; .raw, .png and .exr are supported")]
+        out: PathBuf,
+    },
+    #[command(about = "Export the presented image")]
+    Screenshot {
+        capture: PathBuf,
+        #[arg(long, help = "Destination file; .png and .exr are supported")]
+        out: PathBuf,
     },
     #[command(about = "List shader modules")]
     Shaders {
         capture: PathBuf,
         #[arg(long, help = "Write SPIR-V modules into this directory")]
         dump: Option<PathBuf>,
+        #[arg(long, help = "Write spir-v assembly into this directory")]
+        disassemble: Option<PathBuf>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "List pipelines")]
-    Pipelines { capture: PathBuf },
+    Pipelines {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "List queue submissions and presents")]
+    Submissions {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Verify a capture file")]
     Validate { capture: PathBuf },
     #[command(about = "Inspect the capture layer installation")]
@@ -131,26 +193,79 @@ pub fn run() -> Result<(), Error> {
             })?;
             format!("capture written to {}\n", outcome.path.display())
         }
-        Command::Summary { capture } => {
+        Command::Summary { capture, json } => {
             let data = Capture::load(&capture)?;
-            report::summary(&data, &capture)
+            if json {
+                json::encode(&json::summary(&data, &capture))?
+            } else {
+                report::summary(&data, &capture)
+            }
         }
         Command::Events {
             capture,
             draws,
             limit,
+            json,
         } => {
             let data = Capture::load(&capture)?;
             let frame = Frame::build(&data);
-            report::events(&data, &frame, draws, limit)
+            if json {
+                json::encode(&json::events(&data, &frame, draws, limit))?
+            } else {
+                report::events(&data, &frame, draws, limit)
+            }
         }
-        Command::Resources { capture, kind } => {
+        Command::Resources {
+            capture,
+            kind,
+            json,
+        } => {
             let data = Capture::load(&capture)?;
-            report::resources(&data, kind.as_deref())
+            if json {
+                json::encode(&json::resources(&data, kind.as_deref()))?
+            } else {
+                report::resources(&data, kind.as_deref())
+            }
         }
-        Command::Shaders { capture, dump } => {
+        Command::Content {
+            capture,
+            id,
+            mip,
+            layer,
+            out,
+        } => {
             let data = Capture::load(&capture)?;
-            let mut text = report::shaders(&data);
+            let exported = content::export(&data, &capture, id, mip, layer, &out)?;
+            format!(
+                "wrote {} bytes to {} ({})\n",
+                exported.bytes,
+                out.display(),
+                exported.format
+            )
+        }
+        Command::Screenshot { capture, out } => {
+            let data = Capture::load(&capture)?;
+            let exported = content::export_presented(&data, &capture, &out)?;
+            format!(
+                "wrote {} bytes to {} ({})\n",
+                exported.bytes,
+                out.display(),
+                exported.format
+            )
+        }
+        Command::Shaders {
+            capture,
+            dump,
+            disassemble,
+            json,
+        } => {
+            let data = Capture::load(&capture)?;
+            let mut text = String::new();
+            if json {
+                text.push_str(&json::encode(&json::shaders(&data))?);
+            } else {
+                text.push_str(&report::shaders(&data));
+            }
             if let Some(directory) = dump {
                 let written = report::dump_shaders(&data, &directory)?;
                 text.push_str(&format!(
@@ -158,11 +273,30 @@ pub fn run() -> Result<(), Error> {
                     directory.display()
                 ));
             }
+            if let Some(directory) = disassemble {
+                let written = shader::disassemble_all(&data, &directory)?;
+                text.push_str(&format!(
+                    "wrote {written} SPIR-V assembly listings to {}\n",
+                    directory.display()
+                ));
+            }
             text
         }
-        Command::Pipelines { capture } => {
+        Command::Pipelines { capture, json } => {
             let data = Capture::load(&capture)?;
-            report::pipelines(&data)
+            if json {
+                json::encode(&json::pipelines(&data))?
+            } else {
+                report::pipelines(&data)
+            }
+        }
+        Command::Submissions { capture, json } => {
+            let data = Capture::load(&capture)?;
+            if json {
+                json::encode(&json::submissions(&data))?
+            } else {
+                report::submissions(&data)
+            }
         }
         Command::Validate { capture } => report::validate(&capture)?,
         Command::Layer { command } => match command {

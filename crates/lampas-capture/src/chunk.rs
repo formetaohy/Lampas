@@ -46,6 +46,9 @@ pub mod ids {
     pub const OBJECT_DESTROYED: ChunkId = chunk_id(b"OBJD");
     pub const OBJECT_NAMED: ChunkId = chunk_id(b"OBJN");
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
+    pub const IMAGE_STATE: ChunkId = chunk_id(b"IMGS");
+    pub const CONTENT: ChunkId = chunk_id(b"CONT");
+    pub const QUEUE: ChunkId = chunk_id(b"QUEU");
     pub const WARNING: ChunkId = chunk_id(b"WARN");
     pub const COMMAND_BUFFER: ChunkId = chunk_id(b"CMDB");
     pub const COMMAND: ChunkId = chunk_id(b"COMD");

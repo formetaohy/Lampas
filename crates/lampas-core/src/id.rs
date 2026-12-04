@@ -46,7 +46,7 @@ impl fmt::Display for EventId {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ObjectKind {
     Buffer,
     Image,
@@ -60,6 +60,9 @@ pub enum ObjectKind {
     DescriptorSetLayout,
     PipelineLayout,
     DescriptorSet,
+    Memory,
+    Semaphore,
+    Fence,
     CommandPool,
     CommandBuffer,
     Swapchain,
@@ -80,6 +83,9 @@ impl ObjectKind {
             Self::DescriptorSetLayout => "descriptor set layout",
             Self::PipelineLayout => "pipeline layout",
             Self::DescriptorSet => "descriptor set",
+            Self::Memory => "memory",
+            Self::Semaphore => "semaphore",
+            Self::Fence => "fence",
             Self::CommandPool => "command pool",
             Self::CommandBuffer => "command buffer",
             Self::Swapchain => "swapchain",

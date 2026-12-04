@@ -5,8 +5,8 @@ use lampas_capture::CaptureReader;
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    CaptureInfo, Command, DescriptorBindingContent, DescriptorContent, DeviceInfo, InstanceInfo,
-    Object, PhysicalDeviceInfo, Present, Submission,
+    CaptureInfo, Command, Content, DescriptorBindingContent, DescriptorContent, DeviceInfo,
+    InstanceInfo, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, Submission,
 };
 use thiserror::Error;
 
@@ -20,8 +20,6 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("the capture contains no frame")]
     NoFrame,
-    #[error("the capture contains no graphics api marker")]
-    NoApi,
     #[error("record {chunk} failed to decode: {source}")]
     Record {
         chunk: lampas_capture::ChunkId,
@@ -109,6 +107,19 @@ impl ObjectTable {
     pub fn descriptor_content(&self, id: ObjectId) -> Option<&[DescriptorBindingContent]> {
         self.entries.get(&id).map(|entry| entry.bindings.as_slice())
     }
+
+    pub fn count_of(&self, kind: lampas_core::ObjectKind) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.object.kind() == kind)
+            .count()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum FrameOp {
+    Submit(Submission),
+    Present(Present),
 }
 
 #[derive(Clone, Debug)]
@@ -118,11 +129,13 @@ pub struct Capture {
     pub instance: Option<InstanceInfo>,
     pub physical_devices: Vec<PhysicalDeviceInfo>,
     pub devices: Vec<DeviceInfo>,
+    pub queues: BTreeMap<u32, QueueInfo>,
     pub objects: ObjectTable,
-    pub command_buffers: BTreeMap<ObjectId, Vec<Command>>,
-    pub command_buffer_names: BTreeMap<ObjectId, String>,
-    pub submissions: Vec<Submission>,
-    pub presents: Vec<Present>,
+    pub recordings: BTreeMap<u32, ObjectId>,
+    pub commands: BTreeMap<u32, Vec<Command>>,
+    pub contents: BTreeMap<ObjectId, Content>,
+    pub image_layouts: BTreeMap<ObjectId, u32>,
+    pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
     pub frame_end: Option<u32>,
@@ -140,11 +153,13 @@ impl Capture {
             instance: None,
             physical_devices: Vec::new(),
             devices: Vec::new(),
+            queues: BTreeMap::new(),
             objects: ObjectTable::default(),
-            command_buffers: BTreeMap::new(),
-            command_buffer_names: BTreeMap::new(),
-            submissions: Vec::new(),
-            presents: Vec::new(),
+            recordings: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            contents: BTreeMap::new(),
+            image_layouts: BTreeMap::new(),
+            frame_ops: Vec::new(),
             warnings: Vec::new(),
             frame_begin: None,
             frame_end: None,
@@ -170,6 +185,9 @@ impl Capture {
                     }
                 },
                 Record::Device(info) => capture.devices.push(info),
+                Record::Queue(info) => {
+                    capture.queues.insert(info.id, info);
+                }
                 Record::ObjectCreated { id, name, object } => {
                     capture.objects.insert(id, name, object);
                 }
@@ -178,22 +196,25 @@ impl Capture {
                 Record::DescriptorSetUpdated { set, bindings } => {
                     capture.objects.apply_descriptor_write(set, &bindings);
                 }
-                Record::CommandBuffer { id, name } => {
-                    capture.command_buffers.insert(id, Vec::new());
-                    capture.command_buffer_names.insert(id, name);
+                Record::ImageState(state) => {
+                    capture.image_layouts.insert(state.image, state.layout);
                 }
-                Record::Command {
-                    command_buffer,
-                    command,
-                } => {
-                    capture
-                        .command_buffers
-                        .entry(command_buffer)
-                        .or_default()
-                        .push(command);
+                Record::Content(content) => {
+                    capture.contents.insert(content.resource(), content);
                 }
-                Record::Submit(submission) => capture.submissions.push(submission),
-                Record::Present(present) => capture.presents.push(present),
+                Record::CommandBuffer { id, recording } => {
+                    capture.recordings.insert(recording, id);
+                    capture.commands.entry(recording).or_default();
+                }
+                Record::Command { recording, command } => {
+                    capture.commands.entry(recording).or_default().push(command);
+                }
+                Record::Submit(submission) => {
+                    capture.frame_ops.push(FrameOp::Submit(submission));
+                }
+                Record::Present(present) => {
+                    capture.frame_ops.push(FrameOp::Present(present));
+                }
                 Record::FrameBegin(index) => capture.frame_begin = Some(index),
                 Record::FrameEnd(index) => capture.frame_end = Some(index),
                 Record::Warning(message) => capture.warnings.push(message),
@@ -202,7 +223,7 @@ impl Capture {
         let stats = reader.stats();
         capture.stored_bytes = stats.stored_bytes;
         capture.chunks = stats.chunks;
-        if capture.submissions.is_empty() && capture.presents.is_empty() {
+        if capture.frame_ops.is_empty() {
             return Err(Error::NoFrame);
         }
         Ok(capture)
@@ -212,10 +233,44 @@ impl Capture {
         self.frame_end.or(self.frame_begin)
     }
 
-    pub fn commands(&self, command_buffer: ObjectId) -> Option<&[Command]> {
-        self.command_buffers
-            .get(&command_buffer)
+    pub fn submissions(&self) -> impl Iterator<Item = &Submission> {
+        self.frame_ops
+            .iter()
+            .filter_map(|operation| match operation {
+                FrameOp::Submit(submission) => Some(submission),
+                FrameOp::Present(_) => None,
+            })
+    }
+
+    pub fn presents(&self) -> impl Iterator<Item = &Present> {
+        self.frame_ops
+            .iter()
+            .filter_map(|operation| match operation {
+                FrameOp::Present(present) => Some(present),
+                FrameOp::Submit(_) => None,
+            })
+    }
+
+    pub fn presented_image(&self) -> Option<ObjectId> {
+        self.presents().last().map(|present| present.image)
+    }
+
+    pub fn commands(&self, recording: u32) -> Option<&[Command]> {
+        self.commands
+            .get(&recording)
             .map(|commands| commands.as_slice())
+    }
+
+    pub fn recording_buffer(&self, recording: u32) -> Option<ObjectId> {
+        self.recordings.get(&recording).copied()
+    }
+
+    pub fn content(&self, id: ObjectId) -> Option<&Content> {
+        self.contents.get(&id)
+    }
+
+    pub fn image_layout(&self, id: ObjectId) -> Option<u32> {
+        self.image_layouts.get(&id).copied()
     }
 
     pub fn object_label(&self, id: ObjectId) -> String {
@@ -226,25 +281,68 @@ impl Capture {
         }
     }
 
-    pub fn descriptor_label(&self, id: ObjectId, binding: u32, array_index: u32) -> String {
-        let Some(bindings) = self.objects.descriptor_content(id) else {
-            return String::new();
-        };
-        let Some(binding) = bindings
+    pub fn buffer_span(&self, id: ObjectId) -> Option<u64> {
+        match self.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::Buffer(buffer)) => Some(buffer.size),
+            _ => None,
+        }
+    }
+
+    pub fn descriptor_content(
+        &self,
+        set: ObjectId,
+        binding: u32,
+        array_index: u32,
+    ) -> Option<&DescriptorContent> {
+        self.objects
+            .descriptor_content(set)?
             .iter()
             .find(|entry| entry.binding == binding && entry.array_index == array_index)
+            .map(|entry| &entry.content)
+    }
+
+    pub fn dynamic_index(&self, set: ObjectId, binding: u32) -> Option<u32> {
+        let Some(Object::DescriptorSet(descriptor_set)) =
+            self.objects.get(set).map(|entry| &entry.object)
         else {
+            return None;
+        };
+        let Some(Object::DescriptorSetLayout(layout)) = self
+            .objects
+            .get(descriptor_set.layout)
+            .map(|entry| &entry.object)
+        else {
+            return None;
+        };
+        layout
+            .bindings
+            .iter()
+            .filter(|candidate| is_dynamic(candidate.descriptor_type))
+            .position(|candidate| candidate.binding == binding)
+            .map(|position| position as u32)
+    }
+
+    pub fn descriptor_label(
+        &self,
+        set: ObjectId,
+        binding: u32,
+        array_index: u32,
+        dynamic: u32,
+    ) -> String {
+        let Some(content) = self.descriptor_content(set, binding, array_index) else {
             return String::new();
         };
-        match &binding.content {
+        match content {
             DescriptorContent::Unused => String::new(),
             DescriptorContent::Buffer {
                 buffer,
                 offset,
                 size,
-            } => {
-                format!("{} +{offset} ({size} B)", self.object_label(*buffer))
-            }
+            } => format!(
+                "{} +{} ({size} B)",
+                self.object_label(*buffer),
+                offset + u64::from(dynamic)
+            ),
             DescriptorContent::Image { view, sampler, .. } => {
                 let sampler = sampler
                     .map(|sampler| format!(", {}", self.object_label(sampler)))
@@ -254,6 +352,19 @@ impl Capture {
             DescriptorContent::TexelBuffer { view } => self.object_label(*view),
         }
     }
+
+    pub fn recording_label(&self, recording: Recording) -> String {
+        match self.recording_buffer(recording.recording) {
+            Some(buffer) => self.object_label(buffer),
+            None => format!("#{}", recording.buffer),
+        }
+    }
+}
+
+fn is_dynamic(descriptor_type: u32) -> bool {
+    const UNIFORM_BUFFER_DYNAMIC: u32 = 8;
+    const STORAGE_BUFFER_DYNAMIC: u32 = 9;
+    descriptor_type == UNIFORM_BUFFER_DYNAMIC || descriptor_type == STORAGE_BUFFER_DYNAMIC
 }
 
 fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDeviceInfo) {
@@ -283,5 +394,8 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     }
     if !incoming.memory_heaps.is_empty() {
         target.memory_heaps = incoming.memory_heaps;
+    }
+    if !incoming.memory_types.is_empty() {
+        target.memory_types = incoming.memory_types;
     }
 }

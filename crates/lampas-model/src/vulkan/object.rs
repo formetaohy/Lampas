@@ -5,6 +5,26 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
 use crate::error::{Error, Result};
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemoryBinding {
+    pub memory: Option<ObjectId>,
+    pub offset: u64,
+}
+
+impl MemoryBinding {
+    fn encode(&self, writer: &mut Writer) {
+        put_option_u32(writer, self.memory.map(|id| id.raw()));
+        writer.u64(self.offset);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            memory: get_option_u32(reader)?.map(ObjectId::from_raw),
+            offset: reader.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Object {
     Buffer(Buffer),
@@ -19,6 +39,8 @@ pub enum Object {
     DescriptorSetLayout(DescriptorSetLayout),
     PipelineLayout(PipelineLayout),
     DescriptorSet(DescriptorSet),
+    Memory(Memory),
+    Semaphore(Semaphore),
     Swapchain(Swapchain),
 }
 
@@ -37,6 +59,8 @@ impl Object {
             Self::DescriptorSetLayout(_) => ObjectKind::DescriptorSetLayout,
             Self::PipelineLayout(_) => ObjectKind::PipelineLayout,
             Self::DescriptorSet(_) => ObjectKind::DescriptorSet,
+            Self::Memory(_) => ObjectKind::Memory,
+            Self::Semaphore(_) => ObjectKind::Semaphore,
             Self::Swapchain(_) => ObjectKind::Swapchain,
         }
     }
@@ -95,6 +119,14 @@ impl Object {
                 writer.u8(12);
                 value.encode(writer)
             }
+            Self::Memory(value) => {
+                writer.u8(13);
+                value.encode(writer)
+            }
+            Self::Semaphore(value) => {
+                writer.u8(14);
+                value.encode(writer)
+            }
         }
     }
 
@@ -113,6 +145,8 @@ impl Object {
             10 => Self::PipelineLayout(PipelineLayout::decode(reader)?),
             11 => Self::DescriptorSet(DescriptorSet::decode(reader)?),
             12 => Self::Swapchain(Swapchain::decode(reader)?),
+            13 => Self::Memory(Memory::decode(reader)?),
+            14 => Self::Semaphore(Semaphore::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -127,14 +161,14 @@ impl Object {
 pub struct Buffer {
     pub size: u64,
     pub usage: u32,
-    pub memory_offset: u64,
+    pub memory: MemoryBinding,
 }
 
 impl Buffer {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.size);
         writer.u32(self.usage);
-        writer.u64(self.memory_offset);
+        self.memory.encode(writer);
         Ok(())
     }
 
@@ -142,7 +176,7 @@ impl Buffer {
         Ok(Self {
             size: reader.u64()?,
             usage: reader.u32()?,
-            memory_offset: reader.u64()?,
+            memory: MemoryBinding::decode(reader)?,
         })
     }
 }
@@ -157,6 +191,7 @@ pub struct Image {
     pub usage: u32,
     pub tiling: u32,
     pub image_type: u32,
+    pub memory: MemoryBinding,
 }
 
 impl Image {
@@ -171,6 +206,7 @@ impl Image {
         writer.u32(self.usage);
         writer.u32(self.tiling);
         writer.u32(self.image_type);
+        self.memory.encode(writer);
         Ok(())
     }
 
@@ -184,6 +220,7 @@ impl Image {
             usage: reader.u32()?,
             tiling: reader.u32()?,
             image_type: reader.u32()?,
+            memory: MemoryBinding::decode(reader)?,
         })
     }
 }
@@ -446,6 +483,8 @@ pub struct RenderPassAttachment {
     pub samples: u32,
     pub load_op: u32,
     pub store_op: u32,
+    pub initial_layout: u32,
+    pub final_layout: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -461,6 +500,8 @@ impl RenderPass {
             writer.u32(attachment.samples);
             writer.u32(attachment.load_op);
             writer.u32(attachment.store_op);
+            writer.u32(attachment.initial_layout);
+            writer.u32(attachment.final_layout);
             Ok(())
         })?;
         writer.u32(self.subpass_count);
@@ -475,6 +516,8 @@ impl RenderPass {
                     samples: reader.u32()?,
                     load_op: reader.u32()?,
                     store_op: reader.u32()?,
+                    initial_layout: reader.u32()?,
+                    final_layout: reader.u32()?,
                 })
             })?,
             subpass_count: reader.u32()?,
@@ -678,6 +721,48 @@ impl DescriptorSet {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             layout: ObjectId::from_raw(reader.u32()?),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Memory {
+    pub allocation_size: u64,
+    pub memory_type_index: u32,
+}
+
+impl Memory {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.allocation_size);
+        writer.u32(self.memory_type_index);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            allocation_size: reader.u64()?,
+            memory_type_index: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Semaphore {
+    pub timeline: bool,
+    pub initial_value: u64,
+}
+
+impl Semaphore {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.bool(self.timeline);
+        writer.u64(self.initial_value);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            timeline: reader.bool()?,
+            initial_value: reader.u64()?,
         })
     }
 }

@@ -9,6 +9,8 @@ pub enum Error {
     UnknownChunk(ChunkId),
     #[error("unknown {kind} discriminant {value}")]
     UnknownTag { kind: &'static str, value: u32 },
+    #[error("unknown pixel format code {code}")]
+    UnknownPixelFormat { code: u16 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

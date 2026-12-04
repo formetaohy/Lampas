@@ -166,6 +166,18 @@ pub unsafe fn device_function_optional<F: Copy>(
     Some(unsafe { std::mem::transmute_copy(&pointer) })
 }
 
+pub unsafe fn chain_find<T>(p_next: *const c_void, s_type: i32) -> Option<*const T> {
+    let mut node = p_next.cast::<ChainHeader>();
+    while !node.is_null() {
+        let header = unsafe { &*node };
+        if header.s_type == s_type {
+            return Some(node.cast::<T>());
+        }
+        node = header.p_next.cast::<ChainHeader>();
+    }
+    None
+}
+
 pub type FnDestroyInstance =
     for<'a> unsafe extern "system" fn(vk::Instance, *const vk::AllocationCallbacks<'a>);
 pub type FnEnumeratePhysicalDevices = for<'a> unsafe extern "system" fn(
@@ -177,6 +189,8 @@ pub type FnGetPhysicalDeviceProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut vk::PhysicalDeviceProperties);
 pub type FnGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut vk::PhysicalDeviceMemoryProperties);
+pub type FnGetPhysicalDeviceQueueFamilyProperties =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut vk::QueueFamilyProperties);
 
 #[derive(Clone, Copy)]
 pub struct InstanceNext {
@@ -184,6 +198,7 @@ pub struct InstanceNext {
     pub enumerate_physical_devices: FnEnumeratePhysicalDevices,
     pub get_physical_device_properties: FnGetPhysicalDeviceProperties,
     pub get_physical_device_memory_properties: FnGetPhysicalDeviceMemoryProperties,
+    pub get_physical_device_queue_family_properties: FnGetPhysicalDeviceQueueFamilyProperties,
     pub get_instance_proc_addr: GetInstanceProcAddr,
     pub get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
 }
@@ -217,12 +232,19 @@ impl InstanceNext {
                     instance,
                     c"vkGetPhysicalDeviceMemoryProperties",
                 ),
+                get_physical_device_queue_family_properties: instance_function(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceQueueFamilyProperties",
+                ),
                 get_instance_proc_addr,
             }
         }
     }
 }
 
+pub type FnDestroyDevice =
+    for<'a> unsafe extern "system" fn(vk::Device, *const vk::AllocationCallbacks<'a>);
 pub type FnCreateBuffer = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::BufferCreateInfo<'a>,
@@ -272,6 +294,12 @@ pub type FnDestroyShaderModule = for<'a> unsafe extern "system" fn(
 pub type FnCreateRenderPass = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::RenderPassCreateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::RenderPass,
+) -> vk::Result;
+pub type FnCreateRenderPass2 = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::RenderPassCreateInfo2<'a>,
     *const vk::AllocationCallbacks<'a>,
     *mut vk::RenderPass,
 ) -> vk::Result;
@@ -359,6 +387,59 @@ pub type FnGetSwapchainImages =
 pub type FnGetDeviceQueue = unsafe extern "system" fn(vk::Device, u32, u32, *mut vk::Queue);
 pub type FnGetDeviceQueue2 =
     unsafe extern "system" fn(vk::Device, *const vk::DeviceQueueInfo2, *mut vk::Queue);
+pub type FnAllocateMemory = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::MemoryAllocateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::DeviceMemory,
+) -> vk::Result;
+pub type FnFreeMemory = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::DeviceMemory,
+    *const vk::AllocationCallbacks<'a>,
+);
+pub type FnBindBufferMemory = unsafe extern "system" fn(
+    vk::Device,
+    vk::Buffer,
+    vk::DeviceMemory,
+    vk::DeviceSize,
+) -> vk::Result;
+pub type FnBindImageMemory = unsafe extern "system" fn(
+    vk::Device,
+    vk::Image,
+    vk::DeviceMemory,
+    vk::DeviceSize,
+) -> vk::Result;
+pub type FnBindBufferMemory2 = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::BindBufferMemoryInfo<'a>,
+) -> vk::Result;
+pub type FnBindImageMemory2 = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::BindImageMemoryInfo<'a>,
+) -> vk::Result;
+pub type FnMapMemory = unsafe extern "system" fn(
+    vk::Device,
+    vk::DeviceMemory,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    vk::MemoryMapFlags,
+    *mut *mut c_void,
+) -> vk::Result;
+pub type FnUnmapMemory = unsafe extern "system" fn(vk::Device, vk::DeviceMemory);
+pub type FnCreateSemaphore = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::SemaphoreCreateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::Semaphore,
+) -> vk::Result;
+pub type FnDestroySemaphore = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::Semaphore,
+    *const vk::AllocationCallbacks<'a>,
+);
 pub type FnAllocateCommandBuffers = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::CommandBufferAllocateInfo<'a>,
@@ -378,6 +459,7 @@ pub type FnCmdBeginRenderPass = for<'a> unsafe extern "system" fn(
     *const vk::RenderPassBeginInfo<'a>,
     vk::SubpassContents,
 );
+pub type FnCmdNextSubpass = unsafe extern "system" fn(vk::CommandBuffer, vk::SubpassContents);
 pub type FnCmdEndRenderPass = unsafe extern "system" fn(vk::CommandBuffer);
 pub type FnCmdBeginRendering =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::RenderingInfo<'a>);
@@ -424,12 +506,25 @@ pub type FnCmdSetViewport =
     unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Viewport);
 pub type FnCmdSetScissor =
     unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Rect2D);
+pub type FnCmdSetViewportWithCount =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Viewport);
+pub type FnCmdSetScissorWithCount =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Rect2D);
 pub type FnCmdDraw = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32, u32);
 pub type FnCmdDrawIndexed = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32, i32, u32);
 pub type FnCmdDrawIndirect =
     unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, u32, u32);
 pub type FnCmdDrawIndexedIndirect =
     unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, u32, u32);
+pub type FnCmdDrawIndirectCount = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::Buffer,
+    vk::DeviceSize,
+    u32,
+    u32,
+);
 pub type FnCmdDispatch = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
 pub type FnCmdDispatchIndirect =
     unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize);
@@ -439,6 +534,59 @@ pub type FnCmdCopyBuffer = unsafe extern "system" fn(
     vk::Buffer,
     u32,
     *const vk::BufferCopy,
+);
+pub type FnCmdCopyImage = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Image,
+    vk::ImageLayout,
+    vk::Image,
+    vk::ImageLayout,
+    u32,
+    *const vk::ImageCopy,
+);
+pub type FnCmdBlitImage = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Image,
+    vk::ImageLayout,
+    vk::Image,
+    vk::ImageLayout,
+    u32,
+    *const vk::ImageBlit,
+    vk::Filter,
+);
+pub type FnCmdResolveImage = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Image,
+    vk::ImageLayout,
+    vk::Image,
+    vk::ImageLayout,
+    u32,
+    *const vk::ImageResolve,
+);
+pub type FnCmdClearColorImage = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Image,
+    vk::ImageLayout,
+    *const vk::ClearColorValue,
+    u32,
+    *const vk::ImageSubresourceRange,
+);
+pub type FnCmdClearDepthStencilImage = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Image,
+    vk::ImageLayout,
+    *const vk::ClearDepthStencilValue,
+    u32,
+    *const vk::ImageSubresourceRange,
+);
+pub type FnCmdFillBuffer =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, vk::DeviceSize, u32);
+pub type FnCmdUpdateBuffer = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::DeviceSize,
+    *const c_void,
 );
 pub type FnCmdCopyBufferToImage = unsafe extern "system" fn(
     vk::CommandBuffer,
@@ -468,6 +616,8 @@ pub type FnCmdPipelineBarrier = unsafe extern "system" fn(
     u32,
     *const vk::ImageMemoryBarrier,
 );
+pub type FnCmdPipelineBarrier2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DependencyInfo<'a>);
 pub type FnCmdBeginDebugUtilsLabel =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DebugUtilsLabelEXT<'a>);
 pub type FnCmdEndDebugUtilsLabel = unsafe extern "system" fn(vk::CommandBuffer);
@@ -486,6 +636,12 @@ pub type FnQueueSubmit = for<'a> unsafe extern "system" fn(
     *const vk::SubmitInfo<'a>,
     vk::Fence,
 ) -> vk::Result;
+pub type FnQueueSubmit2 = for<'a> unsafe extern "system" fn(
+    vk::Queue,
+    u32,
+    *const vk::SubmitInfo2<'a>,
+    vk::Fence,
+) -> vk::Result;
 pub type FnQueuePresent =
     for<'a> unsafe extern "system" fn(vk::Queue, *const vk::PresentInfoKHR<'a>) -> vk::Result;
 pub type FnSetDebugUtilsObjectName = for<'a> unsafe extern "system" fn(
@@ -498,6 +654,7 @@ pub type FnDebugMarkerSetObjectName = for<'a> unsafe extern "system" fn(
 ) -> vk::Result;
 
 pub struct DeviceNext {
+    pub destroy_device: FnDestroyDevice,
     pub create_buffer: FnCreateBuffer,
     pub destroy_buffer: FnDestroyBuffer,
     pub create_image: FnCreateImage,
@@ -509,6 +666,7 @@ pub struct DeviceNext {
     pub create_shader_module: FnCreateShaderModule,
     pub destroy_shader_module: FnDestroyShaderModule,
     pub create_render_pass: FnCreateRenderPass,
+    pub create_render_pass2: Option<FnCreateRenderPass2>,
     pub destroy_render_pass: FnDestroyRenderPass,
     pub create_framebuffer: FnCreateFramebuffer,
     pub destroy_framebuffer: FnDestroyFramebuffer,
@@ -526,12 +684,23 @@ pub struct DeviceNext {
     pub get_swapchain_images: Option<FnGetSwapchainImages>,
     pub get_device_queue: FnGetDeviceQueue,
     pub get_device_queue2: Option<FnGetDeviceQueue2>,
+    pub allocate_memory: FnAllocateMemory,
+    pub free_memory: FnFreeMemory,
+    pub bind_buffer_memory: Option<FnBindBufferMemory>,
+    pub bind_image_memory: Option<FnBindImageMemory>,
+    pub bind_buffer_memory2: Option<FnBindBufferMemory2>,
+    pub bind_image_memory2: Option<FnBindImageMemory2>,
+    pub map_memory: FnMapMemory,
+    pub unmap_memory: FnUnmapMemory,
+    pub create_semaphore: FnCreateSemaphore,
+    pub destroy_semaphore: FnDestroySemaphore,
     pub allocate_command_buffers: FnAllocateCommandBuffers,
     pub free_command_buffers: FnFreeCommandBuffers,
     pub reset_command_buffer: FnResetCommandBuffer,
     pub begin_command_buffer: FnBeginCommandBuffer,
     pub end_command_buffer: FnEndCommandBuffer,
     pub cmd_begin_render_pass: FnCmdBeginRenderPass,
+    pub cmd_next_subpass: FnCmdNextSubpass,
     pub cmd_end_render_pass: FnCmdEndRenderPass,
     pub cmd_begin_rendering: Option<FnCmdBeginRendering>,
     pub cmd_end_rendering: Option<FnCmdEndRendering>,
@@ -543,16 +712,28 @@ pub struct DeviceNext {
     pub cmd_push_constants: FnCmdPushConstants,
     pub cmd_set_viewport: FnCmdSetViewport,
     pub cmd_set_scissor: FnCmdSetScissor,
+    pub cmd_set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
+    pub cmd_set_scissor_with_count: Option<FnCmdSetScissorWithCount>,
     pub cmd_draw: FnCmdDraw,
     pub cmd_draw_indexed: FnCmdDrawIndexed,
     pub cmd_draw_indirect: FnCmdDrawIndirect,
     pub cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
+    pub cmd_draw_indirect_count: Option<FnCmdDrawIndirectCount>,
+    pub cmd_draw_indexed_indirect_count: Option<FnCmdDrawIndirectCount>,
     pub cmd_dispatch: FnCmdDispatch,
     pub cmd_dispatch_indirect: FnCmdDispatchIndirect,
     pub cmd_copy_buffer: FnCmdCopyBuffer,
+    pub cmd_copy_image: FnCmdCopyImage,
+    pub cmd_blit_image: FnCmdBlitImage,
+    pub cmd_resolve_image: FnCmdResolveImage,
+    pub cmd_clear_color_image: FnCmdClearColorImage,
+    pub cmd_clear_depth_stencil_image: FnCmdClearDepthStencilImage,
+    pub cmd_fill_buffer: FnCmdFillBuffer,
+    pub cmd_update_buffer: FnCmdUpdateBuffer,
     pub cmd_copy_buffer_to_image: FnCmdCopyBufferToImage,
     pub cmd_copy_image_to_buffer: FnCmdCopyImageToBuffer,
     pub cmd_pipeline_barrier: FnCmdPipelineBarrier,
+    pub cmd_pipeline_barrier2: Option<FnCmdPipelineBarrier2>,
     pub cmd_begin_debug_utils_label: Option<FnCmdBeginDebugUtilsLabel>,
     pub cmd_end_debug_utils_label: Option<FnCmdEndDebugUtilsLabel>,
     pub cmd_insert_debug_utils_label: Option<FnCmdInsertDebugUtilsLabel>,
@@ -561,6 +742,7 @@ pub struct DeviceNext {
     pub cmd_debug_marker_insert: Option<FnCmdDebugMarkerInsert>,
     pub cmd_execute_commands: FnCmdExecuteCommands,
     pub queue_submit: FnQueueSubmit,
+    pub queue_submit2: Option<FnQueueSubmit2>,
     pub queue_present: Option<FnQueuePresent>,
     pub set_debug_utils_object_name: Option<FnSetDebugUtilsObjectName>,
     pub debug_marker_set_object_name: Option<FnDebugMarkerSetObjectName>,
@@ -581,6 +763,7 @@ impl DeviceNext {
                 };
             }
             Self {
+                destroy_device: load!(c"vkDestroyDevice"),
                 create_buffer: load!(c"vkCreateBuffer"),
                 destroy_buffer: load!(c"vkDestroyBuffer"),
                 create_image: load!(c"vkCreateImage"),
@@ -592,6 +775,7 @@ impl DeviceNext {
                 create_shader_module: load!(c"vkCreateShaderModule"),
                 destroy_shader_module: load!(c"vkDestroyShaderModule"),
                 create_render_pass: load!(c"vkCreateRenderPass"),
+                create_render_pass2: load_optional!(c"vkCreateRenderPass2"),
                 destroy_render_pass: load!(c"vkDestroyRenderPass"),
                 create_framebuffer: load!(c"vkCreateFramebuffer"),
                 destroy_framebuffer: load!(c"vkDestroyFramebuffer"),
@@ -609,12 +793,23 @@ impl DeviceNext {
                 get_swapchain_images: load_optional!(c"vkGetSwapchainImagesKHR"),
                 get_device_queue: load!(c"vkGetDeviceQueue"),
                 get_device_queue2: load_optional!(c"vkGetDeviceQueue2"),
+                allocate_memory: load!(c"vkAllocateMemory"),
+                free_memory: load!(c"vkFreeMemory"),
+                bind_buffer_memory: load_optional!(c"vkBindBufferMemory"),
+                bind_image_memory: load_optional!(c"vkBindImageMemory"),
+                bind_buffer_memory2: load_optional!(c"vkBindBufferMemory2"),
+                bind_image_memory2: load_optional!(c"vkBindImageMemory2"),
+                map_memory: load!(c"vkMapMemory"),
+                unmap_memory: load!(c"vkUnmapMemory"),
+                create_semaphore: load!(c"vkCreateSemaphore"),
+                destroy_semaphore: load!(c"vkDestroySemaphore"),
                 allocate_command_buffers: load!(c"vkAllocateCommandBuffers"),
                 free_command_buffers: load!(c"vkFreeCommandBuffers"),
                 reset_command_buffer: load!(c"vkResetCommandBuffer"),
                 begin_command_buffer: load!(c"vkBeginCommandBuffer"),
                 end_command_buffer: load!(c"vkEndCommandBuffer"),
                 cmd_begin_render_pass: load!(c"vkCmdBeginRenderPass"),
+                cmd_next_subpass: load!(c"vkCmdNextSubpass"),
                 cmd_end_render_pass: load!(c"vkCmdEndRenderPass"),
                 cmd_begin_rendering: load_optional!(c"vkCmdBeginRendering"),
                 cmd_end_rendering: load_optional!(c"vkCmdEndRendering"),
@@ -626,16 +821,28 @@ impl DeviceNext {
                 cmd_push_constants: load!(c"vkCmdPushConstants"),
                 cmd_set_viewport: load!(c"vkCmdSetViewport"),
                 cmd_set_scissor: load!(c"vkCmdSetScissor"),
+                cmd_set_viewport_with_count: load_optional!(c"vkCmdSetViewportWithCount"),
+                cmd_set_scissor_with_count: load_optional!(c"vkCmdSetScissorWithCount"),
                 cmd_draw: load!(c"vkCmdDraw"),
                 cmd_draw_indexed: load!(c"vkCmdDrawIndexed"),
                 cmd_draw_indirect: load!(c"vkCmdDrawIndirect"),
                 cmd_draw_indexed_indirect: load!(c"vkCmdDrawIndexedIndirect"),
+                cmd_draw_indirect_count: load_optional!(c"vkCmdDrawIndirectCount"),
+                cmd_draw_indexed_indirect_count: load_optional!(c"vkCmdDrawIndexedIndirectCount"),
                 cmd_dispatch: load!(c"vkCmdDispatch"),
                 cmd_dispatch_indirect: load!(c"vkCmdDispatchIndirect"),
                 cmd_copy_buffer: load!(c"vkCmdCopyBuffer"),
+                cmd_copy_image: load!(c"vkCmdCopyImage"),
+                cmd_blit_image: load!(c"vkCmdBlitImage"),
+                cmd_resolve_image: load!(c"vkCmdResolveImage"),
+                cmd_clear_color_image: load!(c"vkCmdClearColorImage"),
+                cmd_clear_depth_stencil_image: load!(c"vkCmdClearDepthStencilImage"),
+                cmd_fill_buffer: load!(c"vkCmdFillBuffer"),
+                cmd_update_buffer: load!(c"vkCmdUpdateBuffer"),
                 cmd_copy_buffer_to_image: load!(c"vkCmdCopyBufferToImage"),
                 cmd_copy_image_to_buffer: load!(c"vkCmdCopyImageToBuffer"),
                 cmd_pipeline_barrier: load!(c"vkCmdPipelineBarrier"),
+                cmd_pipeline_barrier2: load_optional!(c"vkCmdPipelineBarrier2"),
                 cmd_begin_debug_utils_label: load_optional!(c"vkCmdBeginDebugUtilsLabelEXT"),
                 cmd_end_debug_utils_label: load_optional!(c"vkCmdEndDebugUtilsLabelEXT"),
                 cmd_insert_debug_utils_label: load_optional!(c"vkCmdInsertDebugUtilsLabelEXT"),
@@ -644,6 +851,7 @@ impl DeviceNext {
                 cmd_debug_marker_insert: load_optional!(c"vkCmdDebugMarkerInsertEXT"),
                 cmd_execute_commands: load!(c"vkCmdExecuteCommands"),
                 queue_submit: load!(c"vkQueueSubmit"),
+                queue_submit2: load_optional!(c"vkQueueSubmit2"),
                 queue_present: load_optional!(c"vkQueuePresentKHR"),
                 set_debug_utils_object_name: load_optional!(c"vkSetDebugUtilsObjectNameEXT"),
                 debug_marker_set_object_name: load_optional!(c"vkDebugMarkerSetObjectNameEXT"),

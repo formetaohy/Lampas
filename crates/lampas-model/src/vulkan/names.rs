@@ -824,15 +824,14 @@ pub fn shader_stage(value: u32) -> String {
 }
 
 pub fn cull_mode(value: u32) -> String {
-    combine(
-        &[
-            (0, "NONE"),
-            (1, "FRONT"),
-            (2, "BACK"),
-            (3, "FRONT_AND_BACK"),
-        ],
-        value,
-    )
+    match value {
+        0 => "NONE",
+        1 => "FRONT",
+        2 => "BACK",
+        3 => "FRONT_AND_BACK",
+        _ => "unknown",
+    }
+    .to_owned()
 }
 
 pub fn queue_flag(value: u32) -> String {

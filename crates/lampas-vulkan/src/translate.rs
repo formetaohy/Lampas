@@ -2,10 +2,11 @@ use std::ffi::CStr;
 
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
+use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
     Buffer, ComputePipeline, DescriptorBinding, DescriptorSetLayout, Framebuffer, GraphicsPipeline,
-    Image, ImageView, MemoryHeap, PipelineLayout, PipelineStage, RenderPass, RenderPassAttachment,
-    Sampler, Shader, Swapchain, VertexAttribute, VertexBinding,
+    Image, ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo,
+    RenderPass, RenderPassAttachment, Sampler, Shader, Swapchain, VertexAttribute, VertexBinding,
 };
 
 use crate::state::Layer;
@@ -48,11 +49,58 @@ pub fn device_extensions(info: &vk::DeviceCreateInfo<'_>) -> Vec<String> {
     )
 }
 
+pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
+    Some(match format {
+        vk::Format::R8_UNORM => PixelFormat::R8Unorm,
+        vk::Format::R8_SNORM => PixelFormat::R8Snorm,
+        vk::Format::R8_UINT => PixelFormat::R8Uint,
+        vk::Format::R8_SINT => PixelFormat::R8Sint,
+        vk::Format::R8G8_UNORM => PixelFormat::Rg8Unorm,
+        vk::Format::R8G8_SNORM => PixelFormat::Rg8Snorm,
+        vk::Format::R8G8_UINT => PixelFormat::Rg8Uint,
+        vk::Format::R8G8_SINT => PixelFormat::Rg8Sint,
+        vk::Format::R8G8B8A8_UNORM => PixelFormat::Rgba8Unorm,
+        vk::Format::R8G8B8A8_SNORM => PixelFormat::Rgba8Snorm,
+        vk::Format::R8G8B8A8_UINT => PixelFormat::Rgba8Uint,
+        vk::Format::R8G8B8A8_SINT => PixelFormat::Rgba8Sint,
+        vk::Format::R8G8B8A8_SRGB => PixelFormat::Rgba8Srgb,
+        vk::Format::B8G8R8A8_UNORM => PixelFormat::Bgra8Unorm,
+        vk::Format::B8G8R8A8_SRGB => PixelFormat::Bgra8Srgb,
+        vk::Format::R16_UNORM => PixelFormat::R16Unorm,
+        vk::Format::R16_SFLOAT => PixelFormat::R16Float,
+        vk::Format::R16_UINT => PixelFormat::R16Uint,
+        vk::Format::R16G16_UNORM => PixelFormat::Rg16Unorm,
+        vk::Format::R16G16_SFLOAT => PixelFormat::Rg16Float,
+        vk::Format::R16G16B16A16_UNORM => PixelFormat::Rgba16Unorm,
+        vk::Format::R16G16B16A16_SFLOAT => PixelFormat::Rgba16Float,
+        vk::Format::R16G16B16A16_UINT => PixelFormat::Rgba16Uint,
+        vk::Format::R32_UINT => PixelFormat::R32Uint,
+        vk::Format::R32_SINT => PixelFormat::R32Sint,
+        vk::Format::R32_SFLOAT => PixelFormat::R32Float,
+        vk::Format::R32G32_SFLOAT => PixelFormat::Rg32Float,
+        vk::Format::R32G32B32A32_SFLOAT => PixelFormat::Rgba32Float,
+        vk::Format::R32G32B32A32_UINT => PixelFormat::Rgba32Uint,
+        vk::Format::A2R10G10B10_UNORM_PACK32 => PixelFormat::Rgb10a2Unorm,
+        vk::Format::B10G11R11_UFLOAT_PACK32 => PixelFormat::R11g11b10Float,
+        vk::Format::D16_UNORM => PixelFormat::Depth16Unorm,
+        vk::Format::D32_SFLOAT => PixelFormat::Depth32Float,
+        vk::Format::D24_UNORM_S8_UINT => PixelFormat::Depth24UnormStencil8,
+        vk::Format::D32_SFLOAT_S8_UINT => PixelFormat::Depth32FloatStencil8,
+        vk::Format::BC1_RGBA_UNORM_BLOCK => PixelFormat::Bc1RgbaUnorm,
+        vk::Format::BC1_RGBA_SRGB_BLOCK => PixelFormat::Bc1RgbaSrgb,
+        vk::Format::BC3_UNORM_BLOCK => PixelFormat::Bc3RgbaUnorm,
+        vk::Format::BC3_SRGB_BLOCK => PixelFormat::Bc3RgbaSrgb,
+        vk::Format::BC7_UNORM_BLOCK => PixelFormat::Bc7RgbaUnorm,
+        vk::Format::BC7_SRGB_BLOCK => PixelFormat::Bc7RgbaSrgb,
+        _ => return None,
+    })
+}
+
 pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
     Buffer {
         size: info.size,
         usage: info.usage.as_raw(),
-        memory_offset: 0,
+        memory: lampas_model::vulkan::MemoryBinding::default(),
     }
 }
 
@@ -66,6 +114,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         usage: info.usage.as_raw(),
         tiling: info.tiling.as_raw() as u32,
         image_type: info.image_type.as_raw() as u32,
+        memory: lampas_model::vulkan::MemoryBinding::default(),
     }
 }
 
@@ -110,17 +159,45 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
     } else {
         unsafe { std::slice::from_raw_parts(info.p_attachments, info.attachment_count as usize) }
             .iter()
+            .map(render_pass_attachment)
+            .collect()
+    };
+    RenderPass {
+        attachments,
+        subpass_count: info.subpass_count,
+    }
+}
+
+pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
+    let attachments = if info.p_attachments.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_attachments, info.attachment_count as usize) }
+            .iter()
             .map(|attachment| RenderPassAttachment {
                 format: attachment.format.as_raw() as u32,
                 samples: attachment.samples.as_raw(),
                 load_op: attachment.load_op.as_raw() as u32,
                 store_op: attachment.store_op.as_raw() as u32,
+                initial_layout: attachment.initial_layout.as_raw() as u32,
+                final_layout: attachment.final_layout.as_raw() as u32,
             })
             .collect()
     };
     RenderPass {
         attachments,
         subpass_count: info.subpass_count,
+    }
+}
+
+fn render_pass_attachment(attachment: &vk::AttachmentDescription) -> RenderPassAttachment {
+    RenderPassAttachment {
+        format: attachment.format.as_raw() as u32,
+        samples: attachment.samples.as_raw(),
+        load_op: attachment.load_op.as_raw() as u32,
+        store_op: attachment.store_op.as_raw() as u32,
+        initial_layout: attachment.initial_layout.as_raw() as u32,
+        final_layout: attachment.final_layout.as_raw() as u32,
     }
 }
 
@@ -383,23 +460,71 @@ pub fn memory_heaps(properties: &vk::PhysicalDeviceMemoryProperties) -> Vec<Memo
         .collect()
 }
 
+pub fn memory_types(properties: &vk::PhysicalDeviceMemoryProperties) -> Vec<MemoryType> {
+    properties.memory_types[..properties.memory_type_count as usize]
+        .iter()
+        .map(|memory_type| MemoryType {
+            flags: memory_type.property_flags.as_raw(),
+            heap: memory_type.heap_index,
+        })
+        .collect()
+}
+
 pub fn queue_families(
     info: &vk::DeviceCreateInfo<'_>,
-) -> Vec<lampas_model::vulkan::QueueFamilyInfo> {
+    physical_device: Option<&crate::state::PhysicalDeviceData>,
+) -> Vec<QueueFamilyInfo> {
     if info.p_queue_create_infos.is_null() {
         return Vec::new();
     }
-    unsafe {
+    let families = unsafe {
         std::slice::from_raw_parts(
             info.p_queue_create_infos,
             info.queue_create_info_count as usize,
         )
+    };
+    families
+        .iter()
+        .map(|queue| {
+            let flags = physical_device
+                .and_then(|data| {
+                    data.queue_families
+                        .iter()
+                        .find(|family| family.index == queue.queue_family_index)
+                })
+                .map(|family| family.flags)
+                .unwrap_or(0);
+            QueueFamilyInfo {
+                index: queue.queue_family_index,
+                queue_count: queue.queue_count,
+                flags,
+            }
+        })
+        .collect()
+}
+
+pub fn queue_family_properties(properties: &[vk::QueueFamilyProperties]) -> Vec<QueueFamilyInfo> {
+    properties
+        .iter()
+        .enumerate()
+        .map(|(index, property)| QueueFamilyInfo {
+            index: index as u32,
+            queue_count: property.queue_count,
+            flags: property.queue_flags.as_raw(),
+        })
+        .collect()
+}
+
+pub fn timeline_value(info: &vk::SemaphoreCreateInfo<'_>) -> Option<u64> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::SemaphoreTypeCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::SEMAPHORE_TYPE_CREATE_INFO.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    match info.semaphore_type {
+        vk::SemaphoreType::TIMELINE => Some(info.initial_value),
+        _ => None,
     }
-    .iter()
-    .map(|queue| lampas_model::vulkan::QueueFamilyInfo {
-        index: queue.queue_family_index,
-        queue_count: queue.queue_count,
-        flags: 0,
-    })
-    .collect()
 }

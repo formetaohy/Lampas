@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 ash = { workspace = true }
 lampas-capture = { workspace = true }
 lampas-core = { workspace = true }
+lampas-image = { workspace = true }
 lampas-model = { workspace = true }
 thiserror = { workspace = true }
 

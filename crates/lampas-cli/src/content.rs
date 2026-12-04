@@ -1,0 +1,116 @@
+use std::path::Path;
+
+use lampas_core::ObjectId;
+use lampas_frame::Capture;
+use lampas_model::vulkan::Content;
+
+use crate::Error;
+
+pub struct Exported {
+    pub bytes: u64,
+    pub format: &'static str,
+}
+
+pub fn export(
+    capture: &Capture,
+    capture_path: &Path,
+    id: Option<u32>,
+    mip: u32,
+    layer: u32,
+    out: &Path,
+) -> Result<Exported, Error> {
+    let id = match id {
+        Some(id) => ObjectId::from_raw(id),
+        None => capture
+            .presented_image()
+            .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf()))?,
+    };
+    let content = capture.content(id).ok_or(Error::MissingContent(id.raw()))?;
+    write_content(content, mip, layer, out)
+}
+
+pub fn export_presented(
+    capture: &Capture,
+    capture_path: &Path,
+    out: &Path,
+) -> Result<Exported, Error> {
+    let image = capture
+        .presented_image()
+        .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf()))?;
+    let content = capture
+        .content(image)
+        .ok_or(Error::MissingContent(image.raw()))?;
+    write_content(content, 0, 0, out)
+}
+
+fn write_content(content: &Content, mip: u32, layer: u32, out: &Path) -> Result<Exported, Error> {
+    let extension = out
+        .extension()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| Error::MissingExtension {
+            path: out.to_path_buf(),
+        })?
+        .to_lowercase();
+    let id = content.resource();
+    match content {
+        Content::Buffer { data, .. } => {
+            if extension != "raw" {
+                return Err(Error::UnsupportedExtension {
+                    path: out.to_path_buf(),
+                    extension,
+                });
+            }
+            std::fs::write(out, data)?;
+            Ok(Exported {
+                bytes: data.len() as u64,
+                format: "buffer",
+            })
+        }
+        Content::Image { format, extent, .. } => {
+            let subresource = content.layer(mip, layer).ok_or(Error::MissingSubresource {
+                id: id.raw(),
+                mip,
+                layer,
+            })?;
+            let width = (extent[0] >> mip).max(1);
+            let height = (extent[1] >> mip).max(1);
+            match extension.as_str() {
+                "raw" => {
+                    std::fs::write(out, &subresource.data)?;
+                    Ok(Exported {
+                        bytes: subresource.data.len() as u64,
+                        format: "image",
+                    })
+                }
+                "png" => {
+                    let rgba =
+                        format.to_rgba8(&subresource.data, width, height, subresource.row_pitch)?;
+                    let encoded = lampas_image::encode_png(width, height, &rgba)?;
+                    std::fs::write(out, &encoded)?;
+                    Ok(Exported {
+                        bytes: encoded.len() as u64,
+                        format: "png",
+                    })
+                }
+                "exr" => {
+                    let rgba = format.to_rgba32f(
+                        &subresource.data,
+                        width,
+                        height,
+                        subresource.row_pitch,
+                    )?;
+                    let encoded = lampas_image::encode_exr(width, height, &rgba)?;
+                    std::fs::write(out, &encoded)?;
+                    Ok(Exported {
+                        bytes: encoded.len() as u64,
+                        format: "exr",
+                    })
+                }
+                _ => Err(Error::UnsupportedExtension {
+                    path: out.to_path_buf(),
+                    extension,
+                }),
+            }
+        }
+    }
+}

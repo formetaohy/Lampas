@@ -1,0 +1,737 @@
+use crate::error::{Error, Result};
+
+type Sampler<T> = fn(&[u8]) -> [T; 4];
+
+macro_rules! pixel_formats {
+    ($($code:literal => $variant:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum PixelFormat {
+            $($variant),+
+        }
+
+        impl PixelFormat {
+            pub const ALL: &'static [PixelFormat] = &[$(PixelFormat::$variant),+];
+
+            pub const fn code(self) -> u16 {
+                match self {
+                    $(PixelFormat::$variant => $code),+
+                }
+            }
+
+            pub const fn from_code(code: u16) -> Option<Self> {
+                match code {
+                    $($code => Some(PixelFormat::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+pixel_formats! {
+    0 => R8Unorm,
+    1 => R8Snorm,
+    2 => R8Uint,
+    3 => R8Sint,
+    4 => Rg8Unorm,
+    5 => Rg8Snorm,
+    6 => Rg8Uint,
+    7 => Rg8Sint,
+    8 => Rgba8Unorm,
+    9 => Rgba8Snorm,
+    10 => Rgba8Uint,
+    11 => Rgba8Sint,
+    12 => Rgba8Srgb,
+    13 => Bgra8Unorm,
+    14 => Bgra8Srgb,
+    15 => R16Unorm,
+    16 => R16Float,
+    17 => R16Uint,
+    18 => Rg16Unorm,
+    19 => Rg16Float,
+    20 => Rgba16Unorm,
+    21 => Rgba16Float,
+    22 => Rgba16Uint,
+    23 => R32Uint,
+    24 => R32Sint,
+    25 => R32Float,
+    26 => Rg32Float,
+    27 => Rgba32Float,
+    28 => Rgba32Uint,
+    29 => Rgb10a2Unorm,
+    30 => R11g11b10Float,
+    31 => Depth16Unorm,
+    32 => Depth32Float,
+    33 => Depth24UnormStencil8,
+    34 => Depth32FloatStencil8,
+    35 => Bc1RgbaUnorm,
+    36 => Bc1RgbaSrgb,
+    37 => Bc3RgbaUnorm,
+    38 => Bc3RgbaSrgb,
+    39 => Bc7RgbaUnorm,
+    40 => Bc7RgbaSrgb,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BlockSize {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u32,
+}
+
+impl BlockSize {
+    const fn new(width: u32, height: u32, bytes: u32) -> Self {
+        Self {
+            width,
+            height,
+            bytes,
+        }
+    }
+}
+
+impl PixelFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::R8Unorm => "VK_FORMAT_R8_UNORM",
+            Self::R8Snorm => "VK_FORMAT_R8_SNORM",
+            Self::R8Uint => "VK_FORMAT_R8_UINT",
+            Self::R8Sint => "VK_FORMAT_R8_SINT",
+            Self::Rg8Unorm => "VK_FORMAT_R8G8_UNORM",
+            Self::Rg8Snorm => "VK_FORMAT_R8G8_SNORM",
+            Self::Rg8Uint => "VK_FORMAT_R8G8_UINT",
+            Self::Rg8Sint => "VK_FORMAT_R8G8_SINT",
+            Self::Rgba8Unorm => "VK_FORMAT_R8G8B8A8_UNORM",
+            Self::Rgba8Snorm => "VK_FORMAT_R8G8B8A8_SNORM",
+            Self::Rgba8Uint => "VK_FORMAT_R8G8B8A8_UINT",
+            Self::Rgba8Sint => "VK_FORMAT_R8G8B8A8_SINT",
+            Self::Rgba8Srgb => "VK_FORMAT_R8G8B8A8_SRGB",
+            Self::Bgra8Unorm => "VK_FORMAT_B8G8R8A8_UNORM",
+            Self::Bgra8Srgb => "VK_FORMAT_B8G8R8A8_SRGB",
+            Self::R16Unorm => "VK_FORMAT_R16_UNORM",
+            Self::R16Float => "VK_FORMAT_R16_SFLOAT",
+            Self::R16Uint => "VK_FORMAT_R16_UINT",
+            Self::Rg16Unorm => "VK_FORMAT_R16G16_UNORM",
+            Self::Rg16Float => "VK_FORMAT_R16G16_SFLOAT",
+            Self::Rgba16Unorm => "VK_FORMAT_R16G16B16A16_UNORM",
+            Self::Rgba16Float => "VK_FORMAT_R16G16B16A16_SFLOAT",
+            Self::Rgba16Uint => "VK_FORMAT_R16G16B16A16_UINT",
+            Self::R32Uint => "VK_FORMAT_R32_UINT",
+            Self::R32Sint => "VK_FORMAT_R32_SINT",
+            Self::R32Float => "VK_FORMAT_R32_SFLOAT",
+            Self::Rg32Float => "VK_FORMAT_R32G32_SFLOAT",
+            Self::Rgba32Float => "VK_FORMAT_R32G32B32A32_SFLOAT",
+            Self::Rgba32Uint => "VK_FORMAT_R32G32B32A32_UINT",
+            Self::Rgb10a2Unorm => "VK_FORMAT_A2B10G10R10_UNORM_PACK32",
+            Self::R11g11b10Float => "VK_FORMAT_B10G11R11_UFLOAT_PACK32",
+            Self::Depth16Unorm => "VK_FORMAT_D16_UNORM",
+            Self::Depth32Float => "VK_FORMAT_D32_SFLOAT",
+            Self::Depth24UnormStencil8 => "VK_FORMAT_D24_UNORM_S8_UINT",
+            Self::Depth32FloatStencil8 => "VK_FORMAT_D32_SFLOAT_S8_UINT",
+            Self::Bc1RgbaUnorm => "VK_FORMAT_BC1_RGBA_UNORM_BLOCK",
+            Self::Bc1RgbaSrgb => "VK_FORMAT_BC1_RGBA_SRGB_BLOCK",
+            Self::Bc3RgbaUnorm => "VK_FORMAT_BC3_UNORM_BLOCK",
+            Self::Bc3RgbaSrgb => "VK_FORMAT_BC3_SRGB_BLOCK",
+            Self::Bc7RgbaUnorm => "VK_FORMAT_BC7_UNORM_BLOCK",
+            Self::Bc7RgbaSrgb => "VK_FORMAT_BC7_SRGB_BLOCK",
+        }
+    }
+
+    pub fn block(self) -> BlockSize {
+        match self {
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => BlockSize::new(1, 1, 1),
+            Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rg8Uint
+            | Self::Rg8Sint
+            | Self::R16Unorm
+            | Self::R16Float
+            | Self::R16Uint
+            | Self::Depth16Unorm => BlockSize::new(1, 1, 2),
+            Self::Rgba8Unorm
+            | Self::Rgba8Snorm
+            | Self::Rgba8Uint
+            | Self::Rgba8Sint
+            | Self::Rgba8Srgb
+            | Self::Bgra8Unorm
+            | Self::Bgra8Srgb
+            | Self::Rg16Unorm
+            | Self::Rg16Float
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::R32Float
+            | Self::Rgb10a2Unorm
+            | Self::R11g11b10Float
+            | Self::Depth32Float
+            | Self::Depth24UnormStencil8 => BlockSize::new(1, 1, 4),
+            Self::Rgba16Unorm
+            | Self::Rgba16Float
+            | Self::Rgba16Uint
+            | Self::Rg32Float
+            | Self::Depth32FloatStencil8 => BlockSize::new(1, 1, 8),
+            Self::Rgba32Float | Self::Rgba32Uint => BlockSize::new(1, 1, 16),
+            Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaSrgb
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaSrgb => BlockSize::new(4, 4, 16),
+        }
+    }
+
+    pub fn is_compressed(self) -> bool {
+        matches!(
+            self,
+            Self::Bc1RgbaUnorm
+                | Self::Bc1RgbaSrgb
+                | Self::Bc3RgbaUnorm
+                | Self::Bc3RgbaSrgb
+                | Self::Bc7RgbaUnorm
+                | Self::Bc7RgbaSrgb
+        )
+    }
+
+    pub fn is_depth(self) -> bool {
+        matches!(
+            self,
+            Self::Depth16Unorm
+                | Self::Depth32Float
+                | Self::Depth24UnormStencil8
+                | Self::Depth32FloatStencil8
+        )
+    }
+
+    pub fn row_pitch(self, width: u32) -> u32 {
+        let block = self.block();
+        width.div_ceil(block.width).saturating_mul(block.bytes)
+    }
+
+    pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
+        let block = self.block();
+        let block_width = u64::from(block.width);
+        let block_height = u64::from(block.height);
+        let block_bytes = u64::from(block.bytes);
+        let mut level_bytes: u64 = 0;
+
+        for mip in 0..mip_levels {
+            let width = mip_dimension(extent[0], mip);
+            let height = mip_dimension(extent[1], mip);
+            let depth = mip_dimension(extent[2], mip);
+            let mip_bytes = width
+                .div_ceil(block_width)
+                .saturating_mul(height.div_ceil(block_height))
+                .saturating_mul(depth.div_ceil(block_height))
+                .saturating_mul(block_bytes);
+            level_bytes = level_bytes.saturating_add(mip_bytes);
+        }
+
+        level_bytes.saturating_mul(u64::from(array_layers))
+    }
+
+    pub fn to_rgba8(self, data: &[u8], width: u32, height: u32, row_pitch: u32) -> Result<Vec<u8>> {
+        validate_extent(width, height)?;
+        let sampler = self.rgba8_sampler()?;
+        self.decode_pixels(data, width, height, row_pitch, sampler)
+    }
+
+    pub fn to_rgba32f(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+    ) -> Result<Vec<f32>> {
+        validate_extent(width, height)?;
+        let sampler = self.rgba32f_sampler()?;
+        self.decode_pixels(data, width, height, row_pitch, sampler)
+    }
+
+    fn rgba8_sampler(self) -> Result<Sampler<u8>> {
+        match self {
+            Self::R8Unorm => Ok(|pixel| [pixel[0], 0, 0, 255]),
+            Self::R8Snorm => Ok(|pixel| [snorm8_to_unorm8(pixel[0] as i8), 0, 0, 255]),
+            Self::R8Uint => Ok(|pixel| [pixel[0], 0, 0, 255]),
+            Self::R8Sint => Ok(|pixel| [pixel[0], 0, 0, 255]),
+            Self::Rg8Unorm => Ok(|pixel| [pixel[0], pixel[1], 0, 255]),
+            Self::Rg8Snorm => Ok(|pixel| {
+                [
+                    snorm8_to_unorm8(pixel[0] as i8),
+                    snorm8_to_unorm8(pixel[1] as i8),
+                    0,
+                    255,
+                ]
+            }),
+            Self::Rg8Uint => Ok(|pixel| [pixel[0], pixel[1], 0, 255]),
+            Self::Rg8Sint => Ok(|pixel| [pixel[0], pixel[1], 0, 255]),
+            Self::Rgba8Unorm => Ok(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]),
+            Self::Rgba8Snorm => Ok(|pixel| {
+                [
+                    snorm8_to_unorm8(pixel[0] as i8),
+                    snorm8_to_unorm8(pixel[1] as i8),
+                    snorm8_to_unorm8(pixel[2] as i8),
+                    snorm8_to_unorm8(pixel[3] as i8),
+                ]
+            }),
+            Self::Rgba8Uint => Ok(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]),
+            Self::Rgba8Sint => Ok(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]),
+            Self::Rgba8Srgb => Ok(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]),
+            Self::Bgra8Unorm => Ok(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]]),
+            Self::Bgra8Srgb => Ok(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]]),
+            Self::R16Unorm => Ok(|pixel| [unorm16_to_unorm8(u16_at(pixel, 0)), 0, 0, 255]),
+            Self::R16Float => Ok(|pixel| [float_to_unorm8(half_at(pixel, 0)), 0, 0, 255]),
+            Self::R16Uint => Ok(|pixel| [u16_at(pixel, 0) as u8, 0, 0, 255]),
+            Self::Rg16Unorm => Ok(|pixel| {
+                [
+                    unorm16_to_unorm8(u16_at(pixel, 0)),
+                    unorm16_to_unorm8(u16_at(pixel, 1)),
+                    0,
+                    255,
+                ]
+            }),
+            Self::Rg16Float => Ok(|pixel| {
+                [
+                    float_to_unorm8(half_at(pixel, 0)),
+                    float_to_unorm8(half_at(pixel, 1)),
+                    0,
+                    255,
+                ]
+            }),
+            Self::Rgba16Unorm => Ok(|pixel| {
+                [
+                    unorm16_to_unorm8(u16_at(pixel, 0)),
+                    unorm16_to_unorm8(u16_at(pixel, 1)),
+                    unorm16_to_unorm8(u16_at(pixel, 2)),
+                    unorm16_to_unorm8(u16_at(pixel, 3)),
+                ]
+            }),
+            Self::Rgba16Float => Ok(|pixel| {
+                [
+                    float_to_unorm8(half_at(pixel, 0)),
+                    float_to_unorm8(half_at(pixel, 1)),
+                    float_to_unorm8(half_at(pixel, 2)),
+                    float_to_unorm8(half_at(pixel, 3)),
+                ]
+            }),
+            Self::Rgba16Uint => Ok(|pixel| {
+                [
+                    u16_at(pixel, 0) as u8,
+                    u16_at(pixel, 1) as u8,
+                    u16_at(pixel, 2) as u8,
+                    u16_at(pixel, 3) as u8,
+                ]
+            }),
+            Self::R32Uint => Ok(|pixel| [u32_at(pixel, 0) as u8, 0, 0, 255]),
+            Self::R32Sint => Ok(|pixel| [u32_at(pixel, 0) as u8, 0, 0, 255]),
+            Self::R32Float => Ok(|pixel| [float_to_unorm8(f32_at(pixel, 0)), 0, 0, 255]),
+            Self::Rg32Float => Ok(|pixel| {
+                [
+                    float_to_unorm8(f32_at(pixel, 0)),
+                    float_to_unorm8(f32_at(pixel, 1)),
+                    0,
+                    255,
+                ]
+            }),
+            Self::Rgba32Float => Ok(|pixel| {
+                [
+                    float_to_unorm8(f32_at(pixel, 0)),
+                    float_to_unorm8(f32_at(pixel, 1)),
+                    float_to_unorm8(f32_at(pixel, 2)),
+                    float_to_unorm8(f32_at(pixel, 3)),
+                ]
+            }),
+            Self::Rgba32Uint => Ok(|pixel| {
+                [
+                    u32_at(pixel, 0) as u8,
+                    u32_at(pixel, 1) as u8,
+                    u32_at(pixel, 2) as u8,
+                    u32_at(pixel, 3) as u8,
+                ]
+            }),
+            Self::Rgb10a2Unorm => Ok(|pixel| {
+                let packed = u32_at(pixel, 0);
+                [
+                    unorm10_to_unorm8(packed & 0x03ff),
+                    unorm10_to_unorm8((packed >> 10) & 0x03ff),
+                    unorm10_to_unorm8((packed >> 20) & 0x03ff),
+                    unorm2_to_unorm8(packed >> 30),
+                ]
+            }),
+            Self::R11g11b10Float => Ok(|pixel| {
+                let packed = u32_at(pixel, 0);
+                [
+                    float_to_unorm8(packed_ufloat(packed & 0x07ff, 6)),
+                    float_to_unorm8(packed_ufloat((packed >> 11) & 0x07ff, 6)),
+                    float_to_unorm8(packed_ufloat((packed >> 22) & 0x03ff, 5)),
+                    255,
+                ]
+            }),
+            Self::Depth16Unorm => Ok(|pixel| {
+                let depth = unorm16_to_unorm8(u16_at(pixel, 0));
+                [depth, depth, depth, 255]
+            }),
+            Self::Depth32Float => Ok(|pixel| {
+                let depth = float_to_unorm8(f32_at(pixel, 0));
+                [depth, depth, depth, 255]
+            }),
+            Self::Depth24UnormStencil8 => Err(Error::Undecodable(self)),
+            Self::Depth32FloatStencil8 => Ok(|pixel| {
+                let depth = float_to_unorm8(f32_at(pixel, 0));
+                [depth, depth, depth, 255]
+            }),
+            Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaSrgb
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaSrgb => Err(Error::Undecodable(self)),
+        }
+    }
+
+    fn rgba32f_sampler(self) -> Result<Sampler<f32>> {
+        match self {
+            Self::R8Unorm => Ok(|pixel| [unorm8_to_float(pixel[0]), 0.0, 0.0, 1.0]),
+            Self::R8Snorm => Ok(|pixel| [snorm8_to_float(pixel[0] as i8), 0.0, 0.0, 1.0]),
+            Self::R8Uint => Ok(|pixel| [f32::from(pixel[0]), 0.0, 0.0, 1.0]),
+            Self::R8Sint => Ok(|pixel| [f32::from(pixel[0] as i8), 0.0, 0.0, 1.0]),
+            Self::Rg8Unorm => Ok(|pixel| {
+                [
+                    unorm8_to_float(pixel[0]),
+                    unorm8_to_float(pixel[1]),
+                    0.0,
+                    1.0,
+                ]
+            }),
+            Self::Rg8Snorm => Ok(|pixel| {
+                [
+                    snorm8_to_float(pixel[0] as i8),
+                    snorm8_to_float(pixel[1] as i8),
+                    0.0,
+                    1.0,
+                ]
+            }),
+            Self::Rg8Uint => Ok(|pixel| [f32::from(pixel[0]), f32::from(pixel[1]), 0.0, 1.0]),
+            Self::Rg8Sint => Ok(|pixel| {
+                [
+                    f32::from(pixel[0] as i8),
+                    f32::from(pixel[1] as i8),
+                    0.0,
+                    1.0,
+                ]
+            }),
+            Self::Rgba8Unorm => Ok(|pixel| {
+                [
+                    unorm8_to_float(pixel[0]),
+                    unorm8_to_float(pixel[1]),
+                    unorm8_to_float(pixel[2]),
+                    unorm8_to_float(pixel[3]),
+                ]
+            }),
+            Self::Rgba8Snorm => Ok(|pixel| {
+                [
+                    snorm8_to_float(pixel[0] as i8),
+                    snorm8_to_float(pixel[1] as i8),
+                    snorm8_to_float(pixel[2] as i8),
+                    snorm8_to_float(pixel[3] as i8),
+                ]
+            }),
+            Self::Rgba8Uint => Ok(|pixel| {
+                [
+                    f32::from(pixel[0]),
+                    f32::from(pixel[1]),
+                    f32::from(pixel[2]),
+                    f32::from(pixel[3]),
+                ]
+            }),
+            Self::Rgba8Sint => Ok(|pixel| {
+                [
+                    f32::from(pixel[0] as i8),
+                    f32::from(pixel[1] as i8),
+                    f32::from(pixel[2] as i8),
+                    f32::from(pixel[3] as i8),
+                ]
+            }),
+            Self::Rgba8Srgb => Ok(|pixel| {
+                [
+                    unorm8_to_float(pixel[0]),
+                    unorm8_to_float(pixel[1]),
+                    unorm8_to_float(pixel[2]),
+                    unorm8_to_float(pixel[3]),
+                ]
+            }),
+            Self::Bgra8Unorm => Ok(|pixel| {
+                [
+                    unorm8_to_float(pixel[2]),
+                    unorm8_to_float(pixel[1]),
+                    unorm8_to_float(pixel[0]),
+                    unorm8_to_float(pixel[3]),
+                ]
+            }),
+            Self::Bgra8Srgb => Ok(|pixel| {
+                [
+                    unorm8_to_float(pixel[2]),
+                    unorm8_to_float(pixel[1]),
+                    unorm8_to_float(pixel[0]),
+                    unorm8_to_float(pixel[3]),
+                ]
+            }),
+            Self::R16Unorm => Ok(|pixel| [unorm16_to_float(u16_at(pixel, 0)), 0.0, 0.0, 1.0]),
+            Self::R16Float => Ok(|pixel| [half_at(pixel, 0), 0.0, 0.0, 1.0]),
+            Self::R16Uint => Ok(|pixel| [f32::from(u16_at(pixel, 0)), 0.0, 0.0, 1.0]),
+            Self::Rg16Unorm => Ok(|pixel| {
+                [
+                    unorm16_to_float(u16_at(pixel, 0)),
+                    unorm16_to_float(u16_at(pixel, 1)),
+                    0.0,
+                    1.0,
+                ]
+            }),
+            Self::Rg16Float => Ok(|pixel| [half_at(pixel, 0), half_at(pixel, 1), 0.0, 1.0]),
+            Self::Rgba16Unorm => Ok(|pixel| {
+                [
+                    unorm16_to_float(u16_at(pixel, 0)),
+                    unorm16_to_float(u16_at(pixel, 1)),
+                    unorm16_to_float(u16_at(pixel, 2)),
+                    unorm16_to_float(u16_at(pixel, 3)),
+                ]
+            }),
+            Self::Rgba16Float => Ok(|pixel| {
+                [
+                    half_at(pixel, 0),
+                    half_at(pixel, 1),
+                    half_at(pixel, 2),
+                    half_at(pixel, 3),
+                ]
+            }),
+            Self::Rgba16Uint => Ok(|pixel| {
+                [
+                    f32::from(u16_at(pixel, 0)),
+                    f32::from(u16_at(pixel, 1)),
+                    f32::from(u16_at(pixel, 2)),
+                    f32::from(u16_at(pixel, 3)),
+                ]
+            }),
+            Self::R32Uint => Ok(|pixel| [u32_at(pixel, 0) as f32, 0.0, 0.0, 1.0]),
+            Self::R32Sint => Ok(|pixel| [u32_at(pixel, 0) as i32 as f32, 0.0, 0.0, 1.0]),
+            Self::R32Float => Ok(|pixel| [f32_at(pixel, 0), 0.0, 0.0, 1.0]),
+            Self::Rg32Float => Ok(|pixel| [f32_at(pixel, 0), f32_at(pixel, 1), 0.0, 1.0]),
+            Self::Rgba32Float => Ok(|pixel| {
+                [
+                    f32_at(pixel, 0),
+                    f32_at(pixel, 1),
+                    f32_at(pixel, 2),
+                    f32_at(pixel, 3),
+                ]
+            }),
+            Self::Rgba32Uint => Ok(|pixel| {
+                [
+                    u32_at(pixel, 0) as f32,
+                    u32_at(pixel, 1) as f32,
+                    u32_at(pixel, 2) as f32,
+                    u32_at(pixel, 3) as f32,
+                ]
+            }),
+            Self::Rgb10a2Unorm => Ok(|pixel| {
+                let packed = u32_at(pixel, 0);
+                [
+                    unorm10_to_float(packed & 0x03ff),
+                    unorm10_to_float((packed >> 10) & 0x03ff),
+                    unorm10_to_float((packed >> 20) & 0x03ff),
+                    unorm2_to_float(packed >> 30),
+                ]
+            }),
+            Self::R11g11b10Float => Ok(|pixel| {
+                let packed = u32_at(pixel, 0);
+                [
+                    packed_ufloat(packed & 0x07ff, 6),
+                    packed_ufloat((packed >> 11) & 0x07ff, 6),
+                    packed_ufloat((packed >> 22) & 0x03ff, 5),
+                    1.0,
+                ]
+            }),
+            Self::Depth16Unorm => Ok(|pixel| {
+                let depth = unorm16_to_float(u16_at(pixel, 0));
+                [depth, depth, depth, 1.0]
+            }),
+            Self::Depth32Float => Ok(|pixel| {
+                let depth = f32_at(pixel, 0);
+                [depth, depth, depth, 1.0]
+            }),
+            Self::Depth24UnormStencil8 => Err(Error::Undecodable(self)),
+            Self::Depth32FloatStencil8 => Ok(|pixel| {
+                let depth = f32_at(pixel, 0);
+                [depth, depth, depth, 1.0]
+            }),
+            Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaSrgb
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaSrgb => Err(Error::Undecodable(self)),
+        }
+    }
+
+    fn decode_pixels<T: Copy>(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+        sampler: Sampler<T>,
+    ) -> Result<Vec<T>> {
+        let tight_pitch = self.row_pitch(width);
+        if row_pitch < tight_pitch {
+            return Err(Error::RowPitch {
+                format: self,
+                width,
+                pitch: row_pitch,
+                minimum: tight_pitch,
+            });
+        }
+
+        let needed = u64::from(row_pitch)
+            .saturating_mul(u64::from(height.saturating_sub(1)))
+            .saturating_add(u64::from(tight_pitch));
+        let available = data.len() as u64;
+        if available < needed {
+            return Err(Error::Truncated {
+                format: self,
+                width,
+                height,
+                pitch: row_pitch,
+                needed,
+                available,
+            });
+        }
+
+        let stride = row_pitch as usize;
+        let block_bytes = self.block().bytes as usize;
+        let mut rgba = Vec::with_capacity(
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+        );
+
+        for row in data.chunks(stride).take(height as usize) {
+            for pixel in row.chunks_exact(block_bytes).take(width as usize) {
+                rgba.extend_from_slice(&sampler(pixel));
+            }
+        }
+
+        Ok(rgba)
+    }
+}
+
+impl std::fmt::Display for PixelFormat {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+pub(crate) fn validate_extent(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err(Error::EmptyExtent(width, height));
+    }
+    Ok(())
+}
+
+fn mip_dimension(value: u32, mip: u32) -> u64 {
+    u64::from(value.checked_shr(mip).unwrap_or(0).max(1))
+}
+
+fn unorm8_to_float(value: u8) -> f32 {
+    f32::from(value) / 255.0
+}
+
+fn unorm16_to_float(value: u16) -> f32 {
+    f32::from(value) / 65535.0
+}
+
+fn snorm8_to_float(value: i8) -> f32 {
+    (f32::from(value) / 127.0).clamp(-1.0, 1.0)
+}
+
+fn float_to_unorm8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn snorm8_to_unorm8(value: i8) -> u8 {
+    float_to_unorm8(snorm8_to_float(value) * 0.5 + 0.5)
+}
+
+fn unorm16_to_unorm8(value: u16) -> u8 {
+    float_to_unorm8(unorm16_to_float(value))
+}
+
+fn unorm10_to_float(value: u32) -> f32 {
+    value as f32 / 1023.0
+}
+
+fn unorm2_to_float(value: u32) -> f32 {
+    value as f32 / 3.0
+}
+
+fn unorm10_to_unorm8(value: u32) -> u8 {
+    float_to_unorm8(unorm10_to_float(value))
+}
+
+fn unorm2_to_unorm8(value: u32) -> u8 {
+    float_to_unorm8(unorm2_to_float(value))
+}
+
+fn u16_at(pixel: &[u8], channel: usize) -> u16 {
+    let start = channel * 2;
+    u16::from_le_bytes(
+        pixel[start..start + 2]
+            .try_into()
+            .expect("channel bytes stay inside the pixel block"),
+    )
+}
+
+fn u32_at(pixel: &[u8], channel: usize) -> u32 {
+    let start = channel * 4;
+    u32::from_le_bytes(
+        pixel[start..start + 4]
+            .try_into()
+            .expect("channel bytes stay inside the pixel block"),
+    )
+}
+
+fn f32_at(pixel: &[u8], channel: usize) -> f32 {
+    f32::from_bits(u32_at(pixel, channel))
+}
+
+fn half_at(pixel: &[u8], channel: usize) -> f32 {
+    half_to_f32(u16_at(pixel, channel))
+}
+
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = u32::from((bits >> 10) & 0x1f);
+    let mantissa = u32::from(bits & 0x03ff);
+
+    let pattern = match exponent {
+        0 if mantissa == 0 => sign,
+        0 => {
+            let shift = mantissa.leading_zeros() - 21;
+            let normalized = mantissa << shift;
+            sign | ((113 - shift) << 23) | ((normalized & 0x03ff) << 13)
+        }
+        0x1f if mantissa == 0 => sign | 0x7f80_0000,
+        0x1f => sign | 0x7fc0_0000 | (mantissa << 13),
+        _ => sign | ((exponent + 112) << 23) | (mantissa << 13),
+    };
+
+    f32::from_bits(pattern)
+}
+
+fn packed_ufloat(bits: u32, mantissa_bits: u32) -> f32 {
+    let exponent = bits >> mantissa_bits;
+    let mantissa = bits & ((1 << mantissa_bits) - 1);
+    let fraction = mantissa as f32 / (1u32 << mantissa_bits) as f32;
+
+    match exponent {
+        0 => fraction * 2.0f32.powi(-14),
+        0x1f if mantissa == 0 => f32::INFINITY,
+        0x1f => f32::NAN,
+        _ => (1.0 + fraction) * 2.0f32.powi(exponent as i32 - 15),
+    }
+}

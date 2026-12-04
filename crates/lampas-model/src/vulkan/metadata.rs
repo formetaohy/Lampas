@@ -68,10 +68,16 @@ impl InstanceInfo {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct MemoryHeap {
     pub size: u64,
     pub device_local: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryType {
+    pub flags: u32,
+    pub heap: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +92,7 @@ pub struct PhysicalDeviceInfo {
     pub driver_name: String,
     pub driver_info: String,
     pub memory_heaps: Vec<MemoryHeap>,
+    pub memory_types: Vec<MemoryType>,
 }
 
 impl PhysicalDeviceInfo {
@@ -103,6 +110,11 @@ impl PhysicalDeviceInfo {
         for heap in &self.memory_heaps {
             writer.u64(heap.size);
             writer.bool(heap.device_local);
+        }
+        writer.count(self.memory_types.len())?;
+        for memory_type in &self.memory_types {
+            writer.u32(memory_type.flags);
+            writer.u32(memory_type.heap);
         }
         Ok(())
     }
@@ -125,6 +137,14 @@ impl PhysicalDeviceInfo {
                 device_local: reader.bool()?,
             });
         }
+        let type_count = reader.count()?;
+        let mut memory_types = Vec::with_capacity(type_count.min(64));
+        for _ in 0..type_count {
+            memory_types.push(MemoryType {
+                flags: reader.u32()?,
+                heap: reader.u32()?,
+            });
+        }
         Ok(Self {
             index,
             name,
@@ -136,15 +156,40 @@ impl PhysicalDeviceInfo {
             driver_name,
             driver_info,
             memory_heaps,
+            memory_types,
         })
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct QueueFamilyInfo {
     pub index: u32,
     pub queue_count: u32,
     pub flags: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QueueInfo {
+    pub id: u32,
+    pub family: u32,
+    pub index: u32,
+}
+
+impl QueueInfo {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.id);
+        writer.u32(self.family);
+        writer.u32(self.index);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            id: reader.u32()?,
+            family: reader.u32()?,
+            index: reader.u32()?,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

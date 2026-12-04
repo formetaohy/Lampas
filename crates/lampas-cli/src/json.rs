@@ -1,0 +1,662 @@
+use std::path::Path;
+
+use lampas_frame::{Capture, EventKind, Frame};
+use lampas_model::vulkan::names;
+use lampas_model::vulkan::{Object, SemaphoreSignal};
+use serde::Serialize;
+
+pub fn encode<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    Ok(text)
+}
+
+#[derive(Serialize)]
+pub struct NameVersion {
+    pub name: String,
+    pub version: u32,
+}
+
+#[derive(Serialize)]
+pub struct HeapJson {
+    pub size_bytes: u64,
+    pub device_local: bool,
+}
+
+#[derive(Serialize)]
+pub struct MemoryTypeJson {
+    pub flags: String,
+    pub heap: u32,
+}
+
+#[derive(Serialize)]
+pub struct DeviceJson {
+    pub index: u32,
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+    pub api_version: String,
+    pub device_type: String,
+    pub driver_name: String,
+    pub driver_info: String,
+    pub memory_heaps: Vec<HeapJson>,
+    pub memory_types: Vec<MemoryTypeJson>,
+}
+
+#[derive(Serialize)]
+pub struct QueueFamilyJson {
+    pub index: u32,
+    pub queue_count: u32,
+    pub flags: String,
+}
+
+#[derive(Serialize)]
+pub struct QueueJson {
+    pub id: u32,
+    pub family: u32,
+    pub index: u32,
+}
+
+#[derive(Serialize)]
+pub struct EventStatsJson {
+    pub events: usize,
+    pub markers: usize,
+    pub passes: usize,
+    pub draws: usize,
+    pub dispatches: usize,
+    pub copies: usize,
+    pub clears: usize,
+    pub barriers: usize,
+}
+
+#[derive(Serialize)]
+pub struct ResourceCountJson {
+    pub kind: String,
+    pub count: usize,
+}
+
+#[derive(Serialize)]
+pub struct SummaryJson {
+    pub capture: String,
+    pub api: String,
+    pub size_bytes: u64,
+    pub chunks: u64,
+    pub tool_version: Option<String>,
+    pub created_unix_seconds: Option<u64>,
+    pub application: Option<NameVersion>,
+    pub engine: Option<NameVersion>,
+    pub executable: Option<String>,
+    pub process_id: Option<u32>,
+    pub devices: Vec<DeviceJson>,
+    pub queue_families: Vec<QueueFamilyJson>,
+    pub queues: Vec<QueueJson>,
+    pub frame: Option<u32>,
+    pub events: EventStatsJson,
+    pub resources: Vec<ResourceCountJson>,
+    pub shader_modules: usize,
+    pub shader_bytes: u64,
+    pub submissions: usize,
+    pub presents: usize,
+    pub content_resources: usize,
+    pub content_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+pub fn api_version(value: u32) -> String {
+    format!(
+        "{}.{}.{}",
+        value >> 22,
+        (value >> 12) & 0x3ff,
+        value & 0xfff
+    )
+}
+
+pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
+    let frame = Frame::build(capture);
+    let stats = frame.stats();
+    let mut counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    let mut shader_modules = 0usize;
+    let mut shader_bytes = 0u64;
+    for entry in capture.objects.iter() {
+        *counts.entry(entry.object.kind().name()).or_insert(0) += 1;
+        if let Object::Shader(shader) = &entry.object {
+            shader_modules += 1;
+            shader_bytes += (shader.code.len() * 4) as u64;
+        }
+    }
+    let devices = capture
+        .physical_devices
+        .iter()
+        .map(|device| DeviceJson {
+            index: device.index,
+            name: device.name.clone(),
+            vendor_id: device.vendor_id,
+            device_id: device.device_id,
+            driver_version: device.driver_version,
+            api_version: api_version(device.api_version),
+            device_type: names::physical_device_type(device.device_type)
+                .unwrap_or("unknown")
+                .to_owned(),
+            driver_name: device.driver_name.clone(),
+            driver_info: device.driver_info.clone(),
+            memory_heaps: device
+                .memory_heaps
+                .iter()
+                .map(|heap| HeapJson {
+                    size_bytes: heap.size,
+                    device_local: heap.device_local,
+                })
+                .collect(),
+            memory_types: device
+                .memory_types
+                .iter()
+                .map(|memory_type| MemoryTypeJson {
+                    flags: names::memory_property(memory_type.flags),
+                    heap: memory_type.heap,
+                })
+                .collect(),
+        })
+        .collect();
+    let mut queue_families = Vec::new();
+    if let Some(device) = capture.devices.first() {
+        queue_families = device
+            .queue_families
+            .iter()
+            .map(|family| QueueFamilyJson {
+                index: family.index,
+                queue_count: family.queue_count,
+                flags: names::queue_flag(family.flags),
+            })
+            .collect();
+    }
+    let queues = capture
+        .queues
+        .values()
+        .map(|queue| QueueJson {
+            id: queue.id,
+            family: queue.family,
+            index: queue.index,
+        })
+        .collect();
+    let information = capture.info.as_ref();
+    SummaryJson {
+        capture: path.display().to_string(),
+        api: capture.api.name().to_owned(),
+        size_bytes: capture.stored_bytes,
+        chunks: capture.chunks,
+        tool_version: information.map(|info| info.tool_version.clone()),
+        created_unix_seconds: information.map(|info| info.started_unix_seconds),
+        application: information.map(|info| NameVersion {
+            name: info.app_name.clone(),
+            version: info.app_version,
+        }),
+        engine: information.map(|info| NameVersion {
+            name: info.engine_name.clone(),
+            version: info.engine_version,
+        }),
+        executable: information.map(|info| info.executable.clone()),
+        process_id: information.map(|info| info.process_id),
+        devices,
+        queue_families,
+        queues,
+        frame: capture.frame_index(),
+        events: EventStatsJson {
+            events: stats.events,
+            markers: stats.markers,
+            passes: stats.passes,
+            draws: stats.draws,
+            dispatches: stats.dispatches,
+            copies: stats.copies,
+            clears: stats.clears,
+            barriers: stats.barriers,
+        },
+        resources: counts
+            .into_iter()
+            .map(|(kind, count)| ResourceCountJson {
+                kind: kind.to_owned(),
+                count,
+            })
+            .collect(),
+        shader_modules,
+        shader_bytes,
+        submissions: capture.submissions().count(),
+        presents: capture.presents().count(),
+        content_resources: capture.contents.len(),
+        content_bytes: capture
+            .contents
+            .values()
+            .map(|content| content.byte_len())
+            .sum(),
+        warnings: capture.warnings.clone(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct DescriptorJson {
+    pub set: u32,
+    pub binding: u32,
+    pub array_index: u32,
+    pub resource: String,
+}
+
+#[derive(Serialize)]
+pub struct VertexBufferJson {
+    pub binding: u32,
+    pub buffer: u32,
+    pub offset: u64,
+    pub size: Option<u64>,
+    pub stride: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct IndexBufferJson {
+    pub buffer: u32,
+    pub offset: u64,
+    pub index_type: String,
+}
+
+#[derive(Serialize)]
+pub struct DrawStateJson {
+    pub pipeline: Option<u32>,
+    pub vertex_buffers: Vec<VertexBufferJson>,
+    pub index_buffer: Option<IndexBufferJson>,
+    pub viewport: Option<[f32; 6]>,
+    pub scissor: Option<[i32; 4]>,
+    pub push_constant_bytes: usize,
+    pub descriptors: Vec<DescriptorJson>,
+}
+
+#[derive(Serialize)]
+pub struct EventJson {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub depth: u32,
+    pub kind: String,
+    pub queue: u32,
+    pub submission: u64,
+    pub label: String,
+    pub pipeline: Option<u32>,
+    pub targets: Vec<u32>,
+    pub depth_target: Option<u32>,
+    pub render_area: [u32; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<DrawStateJson>,
+}
+
+#[derive(Serialize)]
+pub struct EventsJson {
+    pub truncated: bool,
+    pub events: Vec<EventJson>,
+}
+
+pub fn events(
+    capture: &Capture,
+    frame: &Frame,
+    only_draws: bool,
+    limit: Option<usize>,
+) -> EventsJson {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for event in &frame.events {
+        if only_draws && !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
+            continue;
+        }
+        if let Some(limit) = limit
+            && entries.len() >= limit
+        {
+            truncated = true;
+            break;
+        }
+        let state = event.state.as_ref().map(|state| DrawStateJson {
+            pipeline: state.pipeline.map(|pipeline| pipeline.raw()),
+            vertex_buffers: state
+                .vertex_buffers
+                .iter()
+                .map(|binding| VertexBufferJson {
+                    binding: binding.binding,
+                    buffer: binding.buffer.raw(),
+                    offset: binding.offset,
+                    size: binding.size,
+                    stride: binding.stride,
+                })
+                .collect(),
+            index_buffer: state.index_buffer.as_ref().map(|index| IndexBufferJson {
+                buffer: index.buffer.raw(),
+                offset: index.offset,
+                index_type: names::index_type(index.index_type)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+            }),
+            viewport: state.viewport,
+            scissor: state.scissor,
+            push_constant_bytes: state.push_constants.len(),
+            descriptors: state
+                .descriptors(capture)
+                .into_iter()
+                .map(|binding| DescriptorJson {
+                    set: binding.slot,
+                    binding: binding.binding,
+                    array_index: binding.array_index,
+                    resource: binding.label,
+                })
+                .collect(),
+        });
+        entries.push(EventJson {
+            id: event.id.raw(),
+            parent: event.parent.map(|parent| frame.events[parent].id.raw()),
+            depth: event.depth,
+            kind: event.kind.name().to_owned(),
+            queue: event.queue,
+            submission: event.submission,
+            label: event.label.clone(),
+            pipeline: event.pipeline.map(|pipeline| pipeline.raw()),
+            targets: event.targets.iter().map(|target| target.raw()).collect(),
+            depth_target: event.depth_target.map(|target| target.raw()),
+            render_area: event.render_area,
+            state,
+        });
+    }
+    EventsJson {
+        truncated,
+        events: entries,
+    }
+}
+
+#[derive(Serialize)]
+pub struct ResourceJson {
+    pub id: u32,
+    pub kind: String,
+    pub name: String,
+    pub destroyed: bool,
+    pub layout: Option<String>,
+    pub content_bytes: Option<u64>,
+    pub detail: String,
+}
+
+#[derive(Serialize)]
+pub struct ResourcesJson {
+    pub resources: Vec<ResourceJson>,
+}
+
+pub fn resources(capture: &Capture, kind: Option<&str>) -> ResourcesJson {
+    let mut entries = Vec::new();
+    for entry in capture.objects.iter() {
+        if let Some(filter) = kind
+            && !crate::report::kind_matches(entry, filter)
+        {
+            continue;
+        }
+        let layout = capture
+            .image_layout(entry.id)
+            .and_then(names::image_layout)
+            .map(|layout| layout.to_owned());
+        entries.push(ResourceJson {
+            id: entry.id.raw(),
+            kind: entry.object.kind().name().to_owned(),
+            name: entry.name.clone(),
+            destroyed: entry.destroyed,
+            layout,
+            content_bytes: capture.content(entry.id).map(|content| content.byte_len()),
+            detail: crate::report::detail(capture, entry),
+        });
+    }
+    ResourcesJson { resources: entries }
+}
+
+#[derive(Serialize)]
+pub struct EntryPointJson {
+    pub name: String,
+    pub stage: String,
+    pub workgroup_size: [u32; 3],
+}
+
+#[derive(Serialize)]
+pub struct BindingJson {
+    pub group: u32,
+    pub binding: u32,
+    pub kind: String,
+    pub name: String,
+    pub buffer_size: Option<u32>,
+}
+
+#[derive(Serialize)]
+pub struct ShaderJson {
+    pub id: u32,
+    pub name: String,
+    pub words: usize,
+    pub bytes: usize,
+    pub used_as: Vec<String>,
+    pub entry_points: Vec<EntryPointJson>,
+    pub bindings: Vec<BindingJson>,
+    pub push_constant_bytes: u32,
+    pub reflection_error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ShadersJson {
+    pub shaders: Vec<ShaderJson>,
+}
+
+pub fn shaders(capture: &Capture) -> ShadersJson {
+    let mut entries = Vec::new();
+    for entry in capture.objects.iter() {
+        let Object::Shader(shader) = &entry.object else {
+            continue;
+        };
+        let reflection = lampas_shader::Reflection::parse(&shader.code);
+        let (entry_points, bindings, push_constant_bytes, error) = match &reflection {
+            Ok(reflection) => (
+                reflection
+                    .entry_points
+                    .iter()
+                    .map(|point| EntryPointJson {
+                        name: point.name.clone(),
+                        stage: point.stage.name().to_owned(),
+                        workgroup_size: point.workgroup_size,
+                    })
+                    .collect(),
+                reflection
+                    .bindings
+                    .iter()
+                    .map(|binding| BindingJson {
+                        group: binding.group,
+                        binding: binding.binding,
+                        kind: binding.kind.name().to_owned(),
+                        name: binding.name.clone(),
+                        buffer_size: binding.buffer_size,
+                    })
+                    .collect(),
+                reflection.push_constant_bytes,
+                None,
+            ),
+            Err(error) => (Vec::new(), Vec::new(), 0, Some(error.to_string())),
+        };
+        entries.push(ShaderJson {
+            id: entry.id.raw(),
+            name: entry.name.clone(),
+            words: shader.code.len(),
+            bytes: shader.code.len() * 4,
+            used_as: crate::report::shader_usage(capture, entry.id),
+            entry_points,
+            bindings,
+            push_constant_bytes,
+            reflection_error: error,
+        });
+    }
+    ShadersJson { shaders: entries }
+}
+
+#[derive(Serialize)]
+pub struct StageJson {
+    pub stage: String,
+    pub entry_point: String,
+    pub module: u32,
+}
+
+#[derive(Serialize)]
+pub struct PipelineJson {
+    pub id: u32,
+    pub kind: String,
+    pub stages: Vec<StageJson>,
+    pub topology: String,
+    pub cull_mode: String,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_compare: String,
+    pub blend_attachments: u32,
+    pub samples: u32,
+    pub vertex_attributes: usize,
+    pub dynamic_states: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct PipelinesJson {
+    pub pipelines: Vec<PipelineJson>,
+}
+
+pub fn pipelines(capture: &Capture) -> PipelinesJson {
+    let mut entries = Vec::new();
+    for entry in capture.objects.iter() {
+        match &entry.object {
+            Object::GraphicsPipeline(pipeline) => entries.push(PipelineJson {
+                id: entry.id.raw(),
+                kind: "graphics".to_owned(),
+                stages: pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| StageJson {
+                        stage: names::shader_stage(stage.stage),
+                        entry_point: stage.entry_point.clone(),
+                        module: stage.module.raw(),
+                    })
+                    .collect(),
+                topology: names::primitive_topology(pipeline.topology)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                cull_mode: names::cull_mode(pipeline.cull_mode),
+                depth_test: pipeline.depth_test,
+                depth_write: pipeline.depth_write,
+                depth_compare: names::compare_op(pipeline.depth_compare)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                blend_attachments: pipeline.blend_enabled.count_ones(),
+                samples: pipeline.samples,
+                vertex_attributes: pipeline.vertex_attributes.len(),
+                dynamic_states: pipeline
+                    .dynamic_states
+                    .iter()
+                    .map(|state| names::dynamic_state(*state).unwrap_or("unknown").to_owned())
+                    .collect(),
+            }),
+            Object::ComputePipeline(pipeline) => entries.push(PipelineJson {
+                id: entry.id.raw(),
+                kind: "compute".to_owned(),
+                stages: vec![StageJson {
+                    stage: names::shader_stage(pipeline.stage.stage),
+                    entry_point: pipeline.stage.entry_point.clone(),
+                    module: pipeline.stage.module.raw(),
+                }],
+                topology: String::new(),
+                cull_mode: String::new(),
+                depth_test: false,
+                depth_write: false,
+                depth_compare: String::new(),
+                blend_attachments: 0,
+                samples: 0,
+                vertex_attributes: 0,
+                dynamic_states: Vec::new(),
+            }),
+            _ => {}
+        }
+    }
+    PipelinesJson { pipelines: entries }
+}
+
+#[derive(Serialize)]
+pub struct SemaphoreJson {
+    pub semaphore: u32,
+    pub value: u64,
+    pub stage_mask: u64,
+}
+
+#[derive(Serialize)]
+pub struct RecordingJson {
+    pub buffer: u32,
+    pub recording: u32,
+}
+
+#[derive(Serialize)]
+pub struct SubmitJson {
+    pub sequence: u64,
+    pub queue: u32,
+    pub queue_family: Option<u32>,
+    pub command_buffers: Vec<RecordingJson>,
+    pub waits: Vec<SemaphoreJson>,
+    pub signals: Vec<SemaphoreJson>,
+}
+
+#[derive(Serialize)]
+pub struct PresentJson {
+    pub sequence: u64,
+    pub swapchain: u32,
+    pub image: u32,
+    pub image_index: u32,
+    pub frame_index: u32,
+}
+
+#[derive(Serialize)]
+pub struct SubmissionsJson {
+    pub submissions: Vec<SubmitJson>,
+    pub presents: Vec<PresentJson>,
+}
+
+fn semaphore_json(signals: &[SemaphoreSignal]) -> Vec<SemaphoreJson> {
+    signals
+        .iter()
+        .map(|signal| SemaphoreJson {
+            semaphore: signal.semaphore.raw(),
+            value: signal.value,
+            stage_mask: signal.stage_mask,
+        })
+        .collect()
+}
+
+pub fn submissions(capture: &Capture) -> SubmissionsJson {
+    let submissions = capture
+        .submissions()
+        .map(|submission| SubmitJson {
+            sequence: submission.sequence,
+            queue: submission.queue,
+            queue_family: capture
+                .queues
+                .get(&submission.queue)
+                .map(|queue| queue.family),
+            command_buffers: submission
+                .command_buffers
+                .iter()
+                .map(|recording| RecordingJson {
+                    buffer: recording.buffer.raw(),
+                    recording: recording.recording,
+                })
+                .collect(),
+            waits: semaphore_json(&submission.waits),
+            signals: semaphore_json(&submission.signals),
+        })
+        .collect();
+    let presents = capture
+        .presents()
+        .map(|present| PresentJson {
+            sequence: present.sequence,
+            swapchain: present.swapchain.raw(),
+            image: present.image.raw(),
+            image_index: present.image_index,
+            frame_index: present.frame_index,
+        })
+        .collect();
+    SubmissionsJson {
+        submissions,
+        presents,
+    }
+}

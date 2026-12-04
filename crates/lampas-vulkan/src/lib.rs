@@ -2,9 +2,11 @@ mod command;
 mod dispatch;
 mod entry;
 mod ffi;
+pub mod frame;
 pub mod host;
 mod object;
 mod queue;
+mod readback;
 mod state;
 mod translate;
 
@@ -14,3 +16,5 @@ pub use host::{
     LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION, LAYER_NAME, library_file_name, manifest_text,
     resolve_library, write_manifest,
 };
+
+pub use state::{Layer, ResourceEntry, SwapchainTemplate, layer};

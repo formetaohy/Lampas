@@ -1,17 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use crate::host::CaptureRequest;
 use ash::vk::{self, Handle};
 use lampas_capture::{CaptureWriter, ChunkStream, Mark};
 use lampas_core::{GraphicsApi, ObjectAllocator, ObjectId, ObjectKind};
+use lampas_image::PixelFormat;
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    CaptureInfo, Command, DeviceInfo, InstanceInfo, MemoryHeap, Object, PhysicalDeviceInfo,
-    Present, Submission,
+    CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, MemoryBinding, MemoryHeap,
+    MemoryType, Object, PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
 };
 
 use crate::ffi::{DeviceNext, InstanceNext};
+use crate::host::CaptureRequest;
 
 #[derive(Clone, Copy)]
 pub struct InstanceData {
@@ -20,18 +21,20 @@ pub struct InstanceData {
 
 pub struct DeviceData {
     pub next: Arc<DeviceNext>,
+    pub instance: InstanceNext,
+    pub physical_device: vk::PhysicalDevice,
+}
+
+pub struct QueueData {
+    pub next: Arc<DeviceNext>,
+    pub info: QueueInfo,
+    pub device: usize,
 }
 
 pub struct CommandBufferData {
     pub id: ObjectId,
     pub next: Arc<DeviceNext>,
-    pub stream: ChunkStream,
-}
-
-#[derive(Clone, Copy)]
-pub struct SwapchainTemplate {
-    pub format: u32,
-    pub extent: [u32; 2],
+    pub recording: u32,
 }
 
 pub struct PhysicalDeviceData {
@@ -45,6 +48,8 @@ pub struct PhysicalDeviceData {
     pub driver_name: String,
     pub driver_info: String,
     pub memory_heaps: Vec<MemoryHeap>,
+    pub memory_types: Vec<MemoryType>,
+    pub queue_families: Vec<QueueFamilyInfo>,
 }
 
 impl PhysicalDeviceData {
@@ -60,6 +65,8 @@ impl PhysicalDeviceData {
             driver_name: String::new(),
             driver_info: String::new(),
             memory_heaps: Vec::new(),
+            memory_types: Vec::new(),
+            queue_families: Vec::new(),
         }
     }
 
@@ -75,28 +82,118 @@ impl PhysicalDeviceData {
             driver_name: self.driver_name.clone(),
             driver_info: self.driver_info.clone(),
             memory_heaps: self.memory_heaps.clone(),
+            memory_types: self.memory_types.clone(),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SwapchainTemplate {
+    pub format: u32,
+    pub extent: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ResourceEntry {
+    Buffer {
+        device: usize,
+        size: u64,
+    },
+    Image {
+        device: usize,
+        format: u32,
+        pixel_format: Option<PixelFormat>,
+        extent: [u32; 3],
+        mip_levels: u32,
+        array_layers: u32,
+        layout: u32,
+        swapchain: bool,
+    },
+    View {
+        image: ObjectId,
+    },
+    Other,
+}
+
+impl ResourceEntry {
+    pub fn device(&self) -> Option<usize> {
+        match self {
+            Self::Buffer { device, .. } | Self::Image { device, .. } => Some(*device),
+            Self::View { .. } | Self::Other => None,
+        }
+    }
+}
+
+pub struct PendingObject {
+    pub name: String,
+    pub object: Object,
+    pub destroyed: bool,
+}
+
+pub struct ContentBudget {
+    pub remaining: u64,
+    pub skipped: Vec<String>,
+}
+
+impl ContentBudget {
+    pub fn take(&mut self, id: ObjectId, label: &str, bytes: u64) -> bool {
+        if bytes > self.remaining {
+            self.skipped.push(format!(
+                "{label} #{id} needs {bytes} bytes and the capture content budget is exhausted"
+            ));
+            return false;
+        }
+        self.remaining -= bytes;
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PassFrame {
+    RenderPass {
+        framebuffer: ObjectId,
+        render_pass: ObjectId,
+    },
+    Rendering {
+        images: Vec<ObjectId>,
+    },
+}
+
 pub struct Layer {
-    request: Option<CaptureRequest>,
-    objects: ChunkStream,
-    frames: ChunkStream,
-    frame_mark: Mark,
-    frame_open: bool,
-    present_count: u32,
-    finished: bool,
-    instances: HashMap<usize, InstanceData>,
-    devices: HashMap<usize, DeviceData>,
-    command_buffers: HashMap<usize, CommandBufferData>,
-    queues: HashMap<usize, Arc<DeviceNext>>,
-    physical_devices: HashMap<usize, PhysicalDeviceData>,
-    physical_device_instances: HashMap<usize, vk::Instance>,
-    swapchains: HashMap<usize, SwapchainTemplate>,
-    object_ids: HashMap<(ObjectKind, usize), ObjectId>,
-    allocator: ObjectAllocator,
-    warnings: HashSet<String>,
+    pub request: Option<CaptureRequest>,
+    pub objects: ChunkStream,
+    pub contents: ChunkStream,
+    pub frames: ChunkStream,
+    pub last_frames: ChunkStream,
+    pub frame_mark: Mark,
+    pub frame_open: bool,
+    pub present_count: u32,
+    pub sequence: u64,
+    pub recording_sequence: u32,
+    pub finished: bool,
+    pub boundary_taken: bool,
+    pub instances: HashMap<usize, InstanceData>,
+    pub devices: HashMap<usize, DeviceData>,
+    pub queues: HashMap<usize, QueueData>,
+    pub command_buffers: HashMap<usize, CommandBufferData>,
+    pub recordings: BTreeMap<u32, Arc<ChunkStream>>,
+    pub last_recordings: BTreeMap<u32, Arc<ChunkStream>>,
+    pub physical_devices: HashMap<usize, PhysicalDeviceData>,
+    pub physical_device_instances: HashMap<usize, vk::Instance>,
+    pub swapchains: HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>,
+    pub framebuffer_images: HashMap<ObjectId, Vec<ObjectId>>,
+    pub render_pass_final_layouts: HashMap<ObjectId, Vec<u32>>,
+    pub render_pass_stack: Vec<PassFrame>,
+    pub resources: HashMap<ObjectId, ResourceEntry>,
+    pub pending: BTreeMap<ObjectId, PendingObject>,
+    pub descriptor_bindings: BTreeMap<ObjectId, Vec<DescriptorBindingContent>>,
+    pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
+    pub handles: HashMap<ObjectId, usize>,
+    pub referenced: HashSet<ObjectId>,
+    pub last_referenced: HashSet<ObjectId>,
+    pub allocator: ObjectAllocator,
+    pub warnings: HashSet<String>,
+    pub content: ContentBudget,
 }
 
 impl Layer {
@@ -111,21 +208,41 @@ impl Layer {
         Self {
             request,
             objects: ChunkStream::new(),
+            contents: ChunkStream::new(),
             frames: ChunkStream::new(),
+            last_frames: ChunkStream::new(),
             frame_mark: ChunkStream::new().mark(),
             frame_open: false,
             present_count: 0,
+            sequence: 0,
+            recording_sequence: 0,
             finished: false,
+            boundary_taken: false,
             instances: HashMap::new(),
             devices: HashMap::new(),
-            command_buffers: HashMap::new(),
             queues: HashMap::new(),
+            command_buffers: HashMap::new(),
+            recordings: BTreeMap::new(),
+            last_recordings: BTreeMap::new(),
             physical_devices: HashMap::new(),
             physical_device_instances: HashMap::new(),
             swapchains: HashMap::new(),
+            framebuffer_images: HashMap::new(),
+            render_pass_final_layouts: HashMap::new(),
+            render_pass_stack: Vec::new(),
+            resources: HashMap::new(),
+            pending: BTreeMap::new(),
+            descriptor_bindings: BTreeMap::new(),
             object_ids: HashMap::new(),
+            handles: HashMap::new(),
+            referenced: HashSet::new(),
+            last_referenced: HashSet::new(),
             allocator: ObjectAllocator::default(),
             warnings: HashSet::new(),
+            content: ContentBudget {
+                remaining: crate::readback::CONTENT_BUDGET,
+                skipped: Vec::new(),
+            },
         }
     }
 
@@ -170,14 +287,10 @@ impl Layer {
         {
             return Some(*instance);
         }
-        if self.instances.len() == 1 {
-            return self
-                .instances
-                .keys()
-                .next()
-                .map(|key| vk::Instance::from_raw(*key as u64));
-        }
-        None
+        self.instances
+            .keys()
+            .next()
+            .map(|key| vk::Instance::from_raw(*key as u64))
     }
 
     pub fn physical_device_index(&mut self, physical_device: vk::PhysicalDevice) -> u32 {
@@ -208,8 +321,22 @@ impl Layer {
         }
     }
 
+    pub fn physical_device_data(
+        &self,
+        physical_device: vk::PhysicalDevice,
+    ) -> Option<&PhysicalDeviceData> {
+        self.physical_devices
+            .get(&(physical_device.as_raw() as usize))
+    }
+
     pub fn register_device(&mut self, device: vk::Device, data: DeviceData) {
         self.devices.insert(device.as_raw() as usize, data);
+    }
+
+    pub fn unregister_device(&mut self, device: vk::Device) {
+        let handle = device.as_raw() as usize;
+        self.devices.remove(&handle);
+        self.queues.retain(|_, data| data.device != handle);
     }
 
     pub fn device_next(&self, device: vk::Device) -> Option<Arc<DeviceNext>> {
@@ -227,37 +354,74 @@ impl Layer {
             .map(|data| Arc::clone(&data.next))
     }
 
-    pub fn register_swapchain_template(
-        &mut self,
-        swapchain: vk::SwapchainKHR,
-        template: SwapchainTemplate,
-    ) {
+    pub fn register_swapchain(&mut self, swapchain: vk::SwapchainKHR, template: SwapchainTemplate) {
         self.swapchains
-            .insert(swapchain.as_raw() as usize, template);
+            .insert(swapchain.as_raw() as usize, (template, Vec::new()));
     }
 
     pub fn swapchain_template(&self, swapchain: vk::SwapchainKHR) -> Option<SwapchainTemplate> {
-        self.swapchains.get(&(swapchain.as_raw() as usize)).copied()
+        self.swapchains
+            .get(&(swapchain.as_raw() as usize))
+            .map(|entry| entry.0)
     }
 
-    pub fn register_queue(&mut self, queue: vk::Queue, next: Arc<DeviceNext>) {
-        self.queues.insert(queue.as_raw() as usize, next);
+    pub fn unregister_swapchain(&mut self, swapchain: vk::SwapchainKHR) -> Vec<ObjectId> {
+        self.swapchains
+            .remove(&(swapchain.as_raw() as usize))
+            .map(|entry| entry.1)
+            .unwrap_or_default()
     }
 
-    pub fn queue_next(&self, queue: vk::Queue) -> Option<Arc<DeviceNext>> {
-        self.queues.get(&(queue.as_raw() as usize)).map(Arc::clone)
+    pub fn register_swapchain_image(&mut self, swapchain: vk::SwapchainKHR, image: ObjectId) {
+        if image.raw() == 0 && !self.resources.contains_key(&image) {
+            return;
+        }
+        if let Some(entry) = self.swapchains.get_mut(&(swapchain.as_raw() as usize))
+            && !entry.1.contains(&image)
+        {
+            entry.1.push(image);
+        }
+    }
+
+    pub fn swapchain_image(
+        &self,
+        swapchain: vk::SwapchainKHR,
+        image_index: u32,
+    ) -> Option<ObjectId> {
+        self.swapchains
+            .get(&(swapchain.as_raw() as usize))
+            .and_then(|entry| entry.1.get(image_index as usize).copied())
+    }
+
+    pub fn register_queue(
+        &mut self,
+        queue: vk::Queue,
+        family: u32,
+        index: u32,
+        next: Arc<DeviceNext>,
+        device: usize,
+    ) -> QueueInfo {
+        let id = self.queues.len() as u32;
+        let info = QueueInfo { id, family, index };
+        self.queues
+            .insert(queue.as_raw() as usize, QueueData { next, info, device });
+        self.record(Record::Queue(info));
+        info
+    }
+
+    pub fn queue_data(&self, queue: vk::Queue) -> Option<&QueueData> {
+        self.queues.get(&(queue.as_raw() as usize))
+    }
+
+    pub fn queue_info(&self, queue: vk::Queue) -> Option<QueueInfo> {
+        self.queue_data(queue).map(|data| data.info)
     }
 
     pub fn record(&mut self, record: Record) {
         if !self.capturing() {
             return;
         }
-        let payload = record
-            .encode()
-            .expect("lampas capture record encoding must succeed");
-        self.objects
-            .push(record.chunk_id(), &payload)
-            .expect("lampas capture stream append must succeed");
+        self.push(record);
     }
 
     pub fn warning(&mut self, message: String) {
@@ -270,12 +434,15 @@ impl Layer {
     pub fn allocate_object(&mut self, kind: ObjectKind, handle: usize) -> ObjectId {
         let id = self.allocator.allocate();
         self.object_ids.insert((kind, handle), id);
+        self.handles.insert(id, handle);
         id
     }
 
     pub fn object_id(&mut self, kind: ObjectKind, handle: usize) -> ObjectId {
         if let Some(id) = self.object_ids.get(&(kind, handle)) {
-            return *id;
+            let id = *id;
+            self.referenced.insert(id);
+            return id;
         }
         self.warning(format!(
             "capture referenced an unknown {} handle (vk:0x{handle:x})",
@@ -292,22 +459,51 @@ impl Layer {
         &mut self,
         kind: ObjectKind,
         handle: usize,
-        name: String,
         object: Object,
+        entry: ResourceEntry,
     ) -> ObjectId {
         let id = self.allocate_object(kind, handle);
-        self.record(Record::ObjectCreated { id, name, object });
+        self.pending.insert(
+            id,
+            PendingObject {
+                name: String::new(),
+                object,
+                destroyed: false,
+            },
+        );
+        self.resources.insert(id, entry);
         id
+    }
+
+    pub fn resource(&self, id: ObjectId) -> Option<&ResourceEntry> {
+        self.resources.get(&id)
+    }
+
+    pub fn object(&mut self, id: ObjectId) -> Option<&mut Object> {
+        self.pending.get_mut(&id).map(|entry| &mut entry.object)
     }
 
     pub fn destroy_object(&mut self, kind: ObjectKind, handle: usize) {
         if let Some(id) = self.object_ids.remove(&(kind, handle)) {
+            if let Some(entry) = self.pending.get_mut(&id) {
+                entry.destroyed = true;
+            }
+            self.resources.remove(&id);
             self.record(Record::ObjectDestroyed(id));
+        }
+    }
+
+    pub fn destroy_resource(&mut self, kind: ObjectKind, id: ObjectId) {
+        if let Some(handle) = self.handles.get(&id).copied() {
+            self.destroy_object(kind, handle);
         }
     }
 
     pub fn name_object(&mut self, kind: ObjectKind, handle: usize, name: String) {
         if let Some(id) = self.object_ids.get(&(kind, handle)).copied() {
+            if let Some(entry) = self.pending.get_mut(&id) {
+                entry.name = name.clone();
+            }
             self.record(Record::ObjectNamed { id, name });
         }
     }
@@ -324,157 +520,86 @@ impl Layer {
         self.record(Record::Device(info));
     }
 
-    pub fn register_command_buffer(
-        &mut self,
-        command_buffer: vk::CommandBuffer,
-        id: ObjectId,
-        next: Arc<DeviceNext>,
-    ) {
-        self.command_buffers.insert(
-            command_buffer.as_raw() as usize,
-            CommandBufferData {
-                id,
-                next,
-                stream: ChunkStream::new(),
-            },
-        );
-    }
-
-    pub fn begin_command_buffer_record(&mut self, command_buffer: vk::CommandBuffer, name: String) {
-        if !self.capturing() {
-            return;
-        }
-        let Some(data) = self
-            .command_buffers
-            .get_mut(&(command_buffer.as_raw() as usize))
-        else {
-            self.warning("capture began an unknown command buffer".to_owned());
-            return;
-        };
-        data.stream = ChunkStream::new();
-        let record = Record::CommandBuffer { id: data.id, name };
-        let payload = record
-            .encode()
-            .expect("lampas command buffer record encoding must succeed");
-        data.stream
-            .push(record.chunk_id(), &payload)
-            .expect("lampas command buffer stream append must succeed");
-    }
-
-    pub fn free_command_buffer(&mut self, command_buffer: vk::CommandBuffer) {
-        self.command_buffers
-            .remove(&(command_buffer.as_raw() as usize));
-    }
-
-    pub fn record_command(&mut self, command_buffer: vk::CommandBuffer, command: Command) {
-        if !self.capturing() {
-            return;
-        }
-        let Some(data) = self
-            .command_buffers
-            .get_mut(&(command_buffer.as_raw() as usize))
-        else {
-            self.warning("capture recorded a command on an unknown command buffer".to_owned());
-            return;
-        };
-        let record = Record::Command {
-            command_buffer: data.id,
-            command,
-        };
-        let payload = record
-            .encode()
-            .expect("lampas command encoding must succeed");
-        data.stream
-            .push(record.chunk_id(), &payload)
-            .expect("lampas command stream append must succeed");
-    }
-
-    pub fn record_submit(&mut self, submission: Submission) {
-        if !self.capturing() {
-            return;
-        }
-        self.ensure_frame_open();
-        self.push_frame_record(Record::Submit(submission));
-    }
-
-    pub fn record_present(&mut self, swapchain: ObjectId, image_index: u32) {
-        if !self.capturing() {
-            return;
-        }
-        self.ensure_frame_open();
-        let present = Present {
-            swapchain,
-            image_index,
-            frame_index: self.present_count + 1,
-        };
-        self.push_frame_record(Record::Present(present));
-        self.present_count += 1;
-        if self.present_count
-            == self
-                .request
-                .as_ref()
-                .map(|request| request.frame)
-                .unwrap_or(1)
+    pub fn set_image_layout(&mut self, image: ObjectId, layout: u32) {
+        let referenced = &mut self.referenced;
+        if let Some(ResourceEntry::Image {
+            layout: current, ..
+        }) = self.resources.get_mut(&image)
         {
-            self.finish();
-        } else {
-            self.frames.truncate(self.frame_mark);
-            self.frame_open = false;
+            *current = layout;
+            referenced.insert(image);
         }
     }
 
-    fn ensure_frame_open(&mut self) {
-        if self.frame_open {
-            return;
+    pub fn image_layout(&self, image: ObjectId) -> Option<u32> {
+        match self.resources.get(&image) {
+            Some(ResourceEntry::Image { layout, .. }) => Some(*layout),
+            _ => None,
         }
-        self.frame_mark = self.frames.mark();
-        self.extend_frame_stream(Record::FrameBegin(self.present_count + 1));
-        self.frame_open = true;
     }
 
-    fn push_frame_record(&mut self, record: Record) {
-        self.extend_frame_stream(record);
+    pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
+        match self.resources.get(&view) {
+            Some(ResourceEntry::View { image }) => Some(*image),
+            _ => None,
+        }
     }
 
-    fn extend_frame_stream(&mut self, record: Record) {
+    pub fn bind_memory(&mut self, id: ObjectId, memory: ObjectId, offset: u64) {
+        let binding = MemoryBinding {
+            memory: Some(memory),
+            offset,
+        };
+        match self.pending.get_mut(&id).map(|entry| &mut entry.object) {
+            Some(Object::Buffer(buffer)) => buffer.memory = binding,
+            Some(Object::Image(image)) => image.memory = binding,
+            _ => {}
+        }
+    }
+
+    pub fn apply_descriptor_write(&mut self, set: ObjectId, bindings: &[DescriptorBindingContent]) {
+        let entry = self.descriptor_bindings.entry(set).or_default();
+        for binding in bindings {
+            match entry.iter_mut().find(|existing| {
+                existing.binding == binding.binding && existing.array_index == binding.array_index
+            }) {
+                Some(existing) => existing.content = binding.content.clone(),
+                None => entry.push(binding.clone()),
+            }
+        }
+    }
+
+    pub fn flush_objects(&mut self) {
+        let mut created = Vec::new();
+        let mut destroyed = Vec::new();
+        for (id, entry) in std::mem::take(&mut self.pending) {
+            if entry.destroyed {
+                destroyed.push(id);
+            }
+            created.push(Record::ObjectCreated {
+                id,
+                name: entry.name,
+                object: entry.object,
+            });
+        }
+        for record in created {
+            self.push(record);
+        }
+        for id in destroyed {
+            self.push(Record::ObjectDestroyed(id));
+        }
+        for (set, bindings) in std::mem::take(&mut self.descriptor_bindings) {
+            self.push(Record::DescriptorSetUpdated { set, bindings });
+        }
+    }
+
+    fn push(&mut self, record: Record) {
         let payload = record
             .encode()
-            .expect("lampas frame record encoding must succeed");
-        self.frames
+            .expect("lampas capture record encoding must succeed");
+        self.objects
             .push(record.chunk_id(), &payload)
-            .expect("lampas frame stream append must succeed");
-    }
-
-    fn finish(&mut self) {
-        self.finished = true;
-        let Some(path) = self.request.as_ref().map(|request| request.path.clone()) else {
-            return;
-        };
-        match self.write_capture(&path) {
-            Ok(path) => eprintln!("lampas: capture written to {}", path.display()),
-            Err(error) => eprintln!("lampas: capture failed: {error}"),
-        }
-        self.objects = ChunkStream::new();
-        self.frames = ChunkStream::new();
-    }
-
-    fn write_capture(
-        &self,
-        path: &std::path::Path,
-    ) -> Result<std::path::PathBuf, lampas_capture::Error> {
-        let mut writer = CaptureWriter::create(path, GraphicsApi::Vulkan)?;
-        writer.append(&self.objects)?;
-        let mut buffers: Vec<(u32, &ChunkStream)> = self
-            .command_buffers
-            .values()
-            .map(|data| (data.id.raw(), &data.stream))
-            .collect();
-        buffers.sort_by_key(|(id, _)| *id);
-        for (_, stream) in buffers {
-            writer.append(stream)?;
-        }
-        writer.append(&self.frames)?;
-        writer.finish()
+            .expect("lampas capture stream append must succeed");
     }
 }
 
@@ -510,7 +635,7 @@ pub fn command_buffer_next(command_buffer: vk::CommandBuffer) -> Option<Arc<Devi
 
 pub fn queue_next(queue: vk::Queue) -> Option<Arc<DeviceNext>> {
     let layer = layer();
-    let next = layer.queue_next(queue);
+    let next = layer.queue_data(queue).map(|data| Arc::clone(&data.next));
     drop(layer);
     next
 }
@@ -520,4 +645,21 @@ pub fn instance_for_physical_device(physical_device: vk::PhysicalDevice) -> Opti
     let instance = layer.instance_for_physical_device(physical_device);
     drop(layer);
     instance
+}
+
+pub fn write_capture(
+    layer: &mut Layer,
+) -> Result<Option<std::path::PathBuf>, lampas_capture::Error> {
+    let Some(path) = layer.request.as_ref().map(|request| request.path.clone()) else {
+        return Ok(None);
+    };
+    layer.flush_objects();
+    let mut writer = CaptureWriter::create(&path, GraphicsApi::Vulkan)?;
+    writer.append(&layer.objects)?;
+    writer.append(&layer.contents)?;
+    for stream in layer.recordings.values() {
+        writer.append(stream)?;
+    }
+    writer.append(&layer.frames)?;
+    writer.finish().map(Some)
 }

@@ -1,8 +1,9 @@
 use std::path::Path;
 
 use lampas_frame::{Capture, EventKind, Frame, ObjectEntry};
-use lampas_model::vulkan::Object;
 use lampas_model::vulkan::names;
+use lampas_model::vulkan::{MemoryBinding, Object};
+use lampas_shader::Reflection;
 
 use crate::table::{Table, format_bytes};
 
@@ -27,6 +28,15 @@ fn timestamp(seconds: u64) -> String {
         ),
         Err(_) => seconds.to_string(),
     }
+}
+
+pub fn api_version(value: u32) -> String {
+    format!(
+        "{}.{}.{}",
+        value >> 22,
+        (value >> 12) & 0x3ff,
+        value & 0xfff
+    )
 }
 
 pub fn summary(capture: &Capture, path: &Path) -> String {
@@ -103,12 +113,48 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         rows.push((
             "memory".to_owned(),
             format!(
-                "{} in {} heaps",
+                "{} in {} heaps, {} types",
                 format_bytes(memory),
-                device.memory_heaps.len()
+                device.memory_heaps.len(),
+                device.memory_types.len()
             ),
         ));
     }
+    if let Some(device) = capture.devices.first() {
+        let families = device
+            .queue_families
+            .iter()
+            .map(|family| {
+                format!(
+                    "family {} ({} queues, {})",
+                    family.index,
+                    family.queue_count,
+                    names::queue_flag(family.flags)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        rows.push(("queue families".to_owned(), families));
+    }
+    let queues = capture
+        .queues
+        .values()
+        .map(|queue| {
+            format!(
+                "queue {} (family {}, index {})",
+                queue.id, queue.family, queue.index
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    rows.push((
+        "queues".to_owned(),
+        if queues.is_empty() {
+            "<none>".to_owned()
+        } else {
+            queues
+        },
+    ));
     rows.push((
         "frame".to_owned(),
         capture
@@ -119,13 +165,14 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
     rows.push((
         "events".to_owned(),
         format!(
-            "{} (markers {}, passes {}, draws {}, dispatches {}, copies {}, barriers {})",
+            "{} (markers {}, passes {}, draws {}, dispatches {}, copies {}, clears {}, barriers {})",
             stats.events,
             stats.markers,
             stats.passes,
             stats.draws,
             stats.dispatches,
             stats.copies,
+            stats.clears,
             stats.barriers
         ),
     ));
@@ -139,11 +186,11 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     rows.push(("resources".to_owned(), resources));
-    let shader_words: usize = capture
+    let shader_bytes: usize = capture
         .objects
         .iter()
         .filter_map(|entry| match &entry.object {
-            Object::Shader(shader) => Some(shader.code.len()),
+            Object::Shader(shader) => Some(shader.code.len() * 4),
             _ => None,
         })
         .sum();
@@ -151,20 +198,29 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         "shaders".to_owned(),
         format!(
             "{} modules, {} bytes",
-            capture
-                .objects
-                .iter()
-                .filter(|entry| matches!(entry.object, Object::Shader(_)))
-                .count(),
-            shader_words * 4
+            capture.objects.count_of(lampas_core::ObjectKind::Shader),
+            shader_bytes
+        ),
+    ));
+    let content_bytes: u64 = capture
+        .contents
+        .values()
+        .map(|content| content.byte_len())
+        .sum();
+    rows.push((
+        "content".to_owned(),
+        format!(
+            "{} resources, {}",
+            capture.contents.len(),
+            format_bytes(content_bytes)
         ),
     ));
     rows.push((
         "submissions".to_owned(),
         format!(
             "{} submits, {} presents",
-            capture.submissions.len(),
-            capture.presents.len()
+            capture.submissions().count(),
+            capture.presents().count()
         ),
     ));
     rows.push(("warnings".to_owned(), capture.warnings.len().to_string()));
@@ -179,20 +235,11 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
     output
 }
 
-fn api_version(value: u32) -> String {
-    format!(
-        "{}.{}.{}",
-        value >> 22,
-        (value >> 12) & 0x3ff,
-        value & 0xfff
-    )
-}
-
 pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<usize>) -> String {
     let mut output = String::new();
     let mut shown = 0usize;
     for event in &frame.events {
-        if only_draws && event.kind != EventKind::Draw {
+        if only_draws && !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
             continue;
         }
         if let Some(limit) = limit
@@ -209,9 +256,15 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
             Some(pipeline) => format!("  [pipeline {}]", capture.object_label(pipeline)),
             None => String::new(),
         };
+        let queue = match capture.queues.get(&event.queue) {
+            Some(queue) => format!("q{}", queue.id),
+            None => format!("q{}", event.queue),
+        };
         output.push_str(&format!(
-            "{:>5}  {:12}  {indent}{}{pipeline}\n",
+            "{:>5}  {:9}  {:>3}  {:12}  {indent}{}{pipeline}\n",
             event.id.raw(),
+            queue,
+            event.submission,
             event.kind.name(),
             event.label
         ));
@@ -224,21 +277,31 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
 }
 
 pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
-    let mut table = Table::new(&["id", "kind", "name", "details"]);
+    let mut table = Table::new(&["id", "kind", "name", "content", "layout", "details"]);
     for entry in capture.objects.iter() {
-        let entry_kind = entry.object.kind().name();
         if let Some(filter) = kind
             && !kind_matches(entry, filter)
         {
             continue;
         }
+        let content = capture
+            .content(entry.id)
+            .map(|content| format_bytes(content.byte_len()))
+            .unwrap_or_default();
+        let layout = capture
+            .image_layout(entry.id)
+            .and_then(names::image_layout)
+            .unwrap_or("")
+            .to_owned();
         table.row([
             entry.id.to_string(),
-            entry_kind.to_owned(),
+            entry.object.kind().name().to_owned(),
             identified(
                 &entry.name,
                 if entry.destroyed { "(destroyed)" } else { "" },
             ),
+            content,
+            layout,
             detail(capture, entry),
         ]);
     }
@@ -248,7 +311,7 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
     table.render()
 }
 
-fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
+pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
     let filter = filter.to_lowercase();
     let kind = entry.object.kind().name().to_lowercase();
     if kind.contains(&filter) {
@@ -270,34 +333,58 @@ fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
         "framebuffer" => matches!(entry.object, Object::Framebuffer(_)),
         "sampler" => matches!(entry.object, Object::Sampler(_)),
         "swapchain" => matches!(entry.object, Object::Swapchain(_)),
+        "memory" => matches!(entry.object, Object::Memory(_)),
+        "semaphore" => matches!(entry.object, Object::Semaphore(_)),
         _ => false,
     }
 }
 
-fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
+fn memory_label(capture: &Capture, binding: &MemoryBinding) -> String {
+    match binding.memory {
+        Some(memory) => match capture.objects.get(memory) {
+            Some(entry) => match &entry.object {
+                Object::Memory(value) => format!(
+                    "{} type {} +{}",
+                    format_bytes(value.allocation_size),
+                    value.memory_type_index,
+                    binding.offset
+                ),
+                _ => format!("#{} +{}", entry.id, binding.offset),
+            },
+            None => format!("#{} +{}", memory, binding.offset),
+        },
+        None => "<unbound>".to_owned(),
+    }
+}
+
+pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
     match &entry.object {
         Object::Buffer(buffer) => format!(
-            "{}  usage {}",
+            "{}  usage {}  memory {}",
             format_bytes(buffer.size),
-            names::buffer_usage(buffer.usage)
+            names::buffer_usage(buffer.usage),
+            memory_label(capture, &buffer.memory)
         ),
         Object::Image(image) => format!(
-            "{}x{}x{}  {}  {} mips  {} samples  {}  {}",
+            "{}x{}x{}  {}  {} mips  {} layers  {} samples  {}  {}  memory {}",
             image.extent[0],
             image.extent[1],
             image.extent[2],
             names::format(image.format).unwrap_or("unknown"),
             image.mip_levels,
+            image.array_layers,
             image.samples,
             names::image_usage(image.usage),
-            names::image_tiling(image.tiling).unwrap_or("unknown")
+            names::image_tiling(image.tiling).unwrap_or("unknown"),
+            memory_label(capture, &image.memory)
         ),
         Object::ImageView(view) => format!(
-            "{}  {}  {} base mip {} layers {}",
+            "{}  {}  {} base mip {} levels {} layers {}",
             capture.object_label(view.image),
             names::format(view.format).unwrap_or("unknown"),
             names::image_view_type(view.view_type).unwrap_or("unknown"),
             view.base_mip_level,
+            view.level_count,
             view.layer_count
         ),
         Object::Sampler(sampler) => format!(
@@ -357,6 +444,18 @@ fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             capture.object_label(set.layout),
             entry.bindings.len()
         ),
+        Object::Memory(memory) => format!(
+            "{}  type {}",
+            format_bytes(memory.allocation_size),
+            memory.memory_type_index
+        ),
+        Object::Semaphore(semaphore) => {
+            if semaphore.timeline {
+                format!("timeline, initial {}", semaphore.initial_value)
+            } else {
+                "binary".to_owned()
+            }
+        }
         Object::Swapchain(swapchain) => format!(
             "{}x{}  {}  {} images  {}",
             swapchain.extent[0],
@@ -377,38 +476,81 @@ fn stage_summary(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> String {
         .join(" ")
 }
 
+pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String> {
+    let mut used = Vec::new();
+    for pipeline in capture.objects.iter() {
+        match &pipeline.object {
+            Object::GraphicsPipeline(graphics) => {
+                for stage in &graphics.stages {
+                    if stage.module == id {
+                        used.push(format!(
+                            "{}:{} ({})",
+                            names::shader_stage(stage.stage),
+                            stage.entry_point,
+                            pipeline.id
+                        ));
+                    }
+                }
+            }
+            Object::ComputePipeline(compute) if compute.stage.module == id => {
+                used.push(format!(
+                    "{}:{} ({})",
+                    names::shader_stage(compute.stage.stage),
+                    compute.stage.entry_point,
+                    pipeline.id
+                ));
+            }
+            _ => {}
+        }
+    }
+    used
+}
+
 pub fn shaders(capture: &Capture) -> String {
-    let mut table = Table::new(&["id", "name", "words", "bytes", "used as"]);
+    let mut table = Table::new(&[
+        "id",
+        "name",
+        "words",
+        "entry points",
+        "bindings",
+        "push constants",
+        "used as",
+    ]);
     for entry in capture.objects.iter() {
         let Object::Shader(shader) = &entry.object else {
             continue;
         };
-        let mut used = Vec::new();
-        for pipeline in capture.objects.iter() {
-            match &pipeline.object {
-                Object::GraphicsPipeline(graphics) => {
-                    for stage in &graphics.stages {
-                        if stage.module == entry.id {
-                            used.push(format!(
-                                "{}:{} ({})",
-                                names::shader_stage(stage.stage),
-                                stage.entry_point,
-                                pipeline.id
-                            ));
+        let used = shader_usage(capture, entry.id);
+        let (entry_points, bindings, push_constants) = match Reflection::parse(&shader.code) {
+            Ok(reflection) => (
+                reflection
+                    .entry_points
+                    .iter()
+                    .map(|point| match point.workgroup_size {
+                        [x, y, z] if x != 0 || y != 0 || z != 0 => {
+                            format!("{}:{}[{}x{}x{}]", point.stage.name(), point.name, x, y, z)
                         }
-                    }
-                }
-                Object::ComputePipeline(compute) if compute.stage.module == entry.id => {
-                    used.push(format!(
-                        "{}:{} ({})",
-                        names::shader_stage(compute.stage.stage),
-                        compute.stage.entry_point,
-                        pipeline.id
-                    ));
-                }
-                _ => {}
-            }
-        }
+                        _ => format!("{}:{}", point.stage.name(), point.name),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                reflection
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        format!(
+                            "{}:{} {}",
+                            binding.group,
+                            binding.binding,
+                            binding.kind.name()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                reflection.push_constant_bytes.to_string(),
+            ),
+            Err(error) => (format!("unreadable: {error}"), String::new(), String::new()),
+        };
         table.row([
             entry.id.to_string(),
             identified(
@@ -416,7 +558,9 @@ pub fn shaders(capture: &Capture) -> String {
                 if entry.destroyed { "(destroyed)" } else { "" },
             ),
             shader.code.len().to_string(),
-            (shader.code.len() * 4).to_string(),
+            entry_points,
+            bindings,
+            push_constants,
             if used.is_empty() {
                 "unused".to_owned()
             } else {
@@ -439,13 +583,14 @@ pub fn pipelines(capture: &Capture) -> String {
                 "graphics".to_owned(),
                 stage_summary(pipeline),
                 format!(
-                    "topology {}  cull {}  depth {}/{}/{}  blend {}",
+                    "topology {}  cull {}  depth {}/{}/{}  blend {}  samples {}",
                     names::primitive_topology(pipeline.topology).unwrap_or("unknown"),
                     names::cull_mode(pipeline.cull_mode),
                     pipeline.depth_test,
                     pipeline.depth_write,
                     names::compare_op(pipeline.depth_compare).unwrap_or("unknown"),
-                    pipeline.blend_enabled
+                    pipeline.blend_enabled.count_ones(),
+                    pipeline.samples
                 ),
             ]),
             Object::ComputePipeline(pipeline) => table.row([
@@ -467,6 +612,71 @@ pub fn pipelines(capture: &Capture) -> String {
     table.render()
 }
 
+pub fn submissions(capture: &Capture) -> String {
+    let mut table = Table::new(&[
+        "sequence",
+        "kind",
+        "queue",
+        "family",
+        "command buffers",
+        "waits",
+        "signals",
+    ]);
+    for submission in capture.submissions() {
+        let family = capture
+            .queues
+            .get(&submission.queue)
+            .map(|queue| queue.family.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        table.row([
+            submission.sequence.to_string(),
+            "submit".to_owned(),
+            submission.queue.to_string(),
+            family,
+            submission
+                .command_buffers
+                .iter()
+                .map(|recording| capture.recording_label(*recording))
+                .collect::<Vec<_>>()
+                .join(", "),
+            signals_summary(&submission.waits),
+            signals_summary(&submission.signals),
+        ]);
+    }
+    for present in capture.presents() {
+        table.row([
+            present.sequence.to_string(),
+            "present".to_owned(),
+            "-".to_owned(),
+            "-".to_owned(),
+            capture.object_label(present.image),
+            format!("image index {}", present.image_index),
+            format!("frame {}", present.frame_index),
+        ]);
+    }
+    if table.is_empty() {
+        return "no submissions were captured\n".to_owned();
+    }
+    table.render()
+}
+
+fn signals_summary(signals: &[lampas_model::vulkan::SemaphoreSignal]) -> String {
+    if signals.is_empty() {
+        return String::new();
+    }
+    signals
+        .iter()
+        .map(|signal| {
+            if signal.value == 0 {
+                format!("semaphore {}", signal.semaphore)
+            } else {
+                format!("semaphore {} = {}", signal.semaphore, signal.value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn dump_shaders(capture: &Capture, directory: &Path) -> std::io::Result<usize> {
     std::fs::create_dir_all(directory)?;
     let mut written = 0;
@@ -478,8 +688,7 @@ pub fn dump_shaders(capture: &Capture, directory: &Path) -> std::io::Result<usiz
         for word in &shader.code {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
-        let path = directory.join(format!("shader-{}.spv", entry.id));
-        std::fs::write(path, bytes)?;
+        std::fs::write(directory.join(format!("shader-{}.spv", entry.id)), bytes)?;
         written += 1;
     }
     Ok(written)
@@ -489,13 +698,22 @@ pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
     let capture = Capture::load(path)?;
     let mut output = String::new();
     output.push_str(&format!("capture {} is valid\n", path.display()));
+    let content_bytes: u64 = capture
+        .contents
+        .values()
+        .map(|content| content.byte_len())
+        .sum();
     output.push_str(&format!(
-        "  api         {}\n  chunks      {}\n  payload     {}\n  resources   {}\n  events      {}\n  warnings    {}\n",
+        "  api             {}\n  chunks          {}\n  payload         {}\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n",
         capture.api.name(),
         capture.chunks,
         format_bytes(capture.stored_bytes),
         capture.objects.len(),
+        format_bytes(content_bytes),
+        capture.contents.len(),
         Frame::build(&capture).events.len(),
+        capture.submissions().count(),
+        capture.presents().count(),
         capture.warnings.len()
     ));
     Ok(output)

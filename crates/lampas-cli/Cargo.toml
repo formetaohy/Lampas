@@ -11,8 +11,12 @@ clap = { workspace = true }
 lampas-capture = { workspace = true }
 lampas-core = { workspace = true }
 lampas-frame = { workspace = true }
+lampas-image = { workspace = true }
 lampas-model = { workspace = true }
+lampas-shader = { workspace = true }
 lampas-vulkan = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 
