@@ -2,10 +2,10 @@ use std::ffi::c_void;
 
 use ash::vk;
 use lampas_core::ObjectId;
-use lampas_image::PixelFormat;
+use lampas_image::ImageAspect;
 use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot};
 
-use crate::context::Context;
+use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
@@ -19,7 +19,6 @@ enum Placement {
     },
     Image {
         id: ObjectId,
-        format: PixelFormat,
         extent: [u32; 3],
         layout: vk::ImageLayout,
         layers: Vec<(ContentLayer, u64)>,
@@ -46,19 +45,14 @@ pub fn upload(
                 });
                 cursor = align(cursor + data.len() as u64);
             }
-            Content::Image {
-                format,
-                extent,
-                layers,
-                ..
-            } => {
+            Content::Image { extent, layers, .. } => {
                 let Some(layout) = snapshot.layout else {
                     warnings.push(format!(
                         "image #{id} has start content but no captured layout, so replay cannot restore it"
                     ));
                     continue;
                 };
-                let layout = vk::ImageLayout::from_raw(layout as i32);
+                let layout = image_layout(layout);
                 if layout == vk::ImageLayout::UNDEFINED {
                     continue;
                 }
@@ -75,7 +69,6 @@ pub fn upload(
                 }
                 placements.push(Placement::Image {
                     id: *id,
-                    format: *format,
                     extent: *extent,
                     layout,
                     layers: placed,
@@ -133,8 +126,8 @@ fn create_staging(context: &Context, size: u64) -> Result<Staging, Error> {
     let memory_type = context
         .find_memory_type(
             requirements.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-            vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
         .ok_or(Error::MemoryType)?;
     let allocate = vk::MemoryAllocateInfo::default()
@@ -183,6 +176,7 @@ fn write_contents(
                         .find(|source| {
                             source.mip_level == layer.mip_level
                                 && source.array_layer == layer.array_layer
+                                && source.aspect == layer.aspect
                         })
                         .expect("replay content layer")
                         .data;
@@ -222,19 +216,20 @@ fn record_uploads(
             }
             Placement::Image {
                 id,
-                format,
                 extent,
                 layout,
                 layers,
             } => {
                 let image = scene.images.get(id).copied().expect("replay image");
-                let aspect = if format.is_depth() {
-                    vk::ImageAspectFlags::DEPTH
-                } else {
-                    vk::ImageAspectFlags::COLOR
-                };
+                let mut uploaded_aspects = Vec::new();
+                for (layer, _) in layers {
+                    if !uploaded_aspects.contains(&layer.aspect) {
+                        uploaded_aspects.push(layer.aspect);
+                    }
+                }
+                let layout_aspects = layout_aspects(&uploaded_aspects);
                 let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(aspect)
+                    .aspect_mask(layout_aspects)
                     .base_mip_level(0)
                     .level_count(vk::REMAINING_MIP_LEVELS)
                     .base_array_layer(0)
@@ -257,7 +252,7 @@ fn record_uploads(
                         .buffer_image_height(0)
                         .image_subresource(
                             vk::ImageSubresourceLayers::default()
-                                .aspect_mask(aspect)
+                                .aspect_mask(aspect_flags(layer.aspect))
                                 .mip_level(layer.mip_level)
                                 .base_array_layer(layer.array_layer)
                                 .layer_count(1),
@@ -332,4 +327,23 @@ fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
 
 fn align(value: u64) -> u64 {
     value.div_ceil(ALIGNMENT) * ALIGNMENT
+}
+
+fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
+    match aspect {
+        ImageAspect::Color => vk::ImageAspectFlags::COLOR,
+        ImageAspect::Depth => vk::ImageAspectFlags::DEPTH,
+        ImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
+    }
+}
+
+fn layout_aspects(uploaded: &[ImageAspect]) -> vk::ImageAspectFlags {
+    if uploaded.contains(&ImageAspect::Depth) && uploaded.contains(&ImageAspect::Stencil) {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    } else {
+        uploaded
+            .first()
+            .map(|aspect| aspect_flags(*aspect))
+            .unwrap_or(vk::ImageAspectFlags::COLOR)
+    }
 }

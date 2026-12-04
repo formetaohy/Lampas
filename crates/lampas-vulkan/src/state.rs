@@ -23,6 +23,7 @@ pub struct DeviceData {
     pub next: Arc<DeviceNext>,
     pub instance: InstanceNext,
     pub physical_device: vk::PhysicalDevice,
+    pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
 }
 
 pub struct QueueData {
@@ -30,7 +31,6 @@ pub struct QueueData {
     pub info: QueueInfo,
     pub device: usize,
 }
-
 pub struct CommandBufferData {
     pub id: ObjectId,
     pub next: Arc<DeviceNext>,
@@ -99,6 +99,7 @@ impl PhysicalDeviceData {
 pub struct SwapchainTemplate {
     pub format: u32,
     pub extent: [u32; 2],
+    pub usage: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -176,9 +177,11 @@ pub struct Layer {
     pub last_frames: ChunkStream,
     pub frame_mark: Mark,
     pub frame_open: bool,
+    pub frame_index: u32,
     pub present_count: u32,
     pub sequence: u64,
     pub recording_sequence: u32,
+    pub queue_sequence: u32,
     pub finished: bool,
     pub boundary_taken: bool,
     pub instances: HashMap<usize, InstanceData>,
@@ -231,9 +234,11 @@ impl Layer {
             last_frames: ChunkStream::new(),
             frame_mark: ChunkStream::new().mark(),
             frame_open: false,
+            frame_index: 1,
             present_count: 0,
             sequence: 0,
             recording_sequence: 0,
+            queue_sequence: 0,
             finished: false,
             boundary_taken: false,
             instances: HashMap::new(),
@@ -428,7 +433,14 @@ impl Layer {
         next: Arc<DeviceNext>,
         device: usize,
     ) -> QueueInfo {
-        let id = self.queues.len() as u32;
+        if let Some(data) = self.queues.get(&(queue.as_raw() as usize)) {
+            return data.info;
+        }
+        let id = self.queue_sequence;
+        self.queue_sequence = self
+            .queue_sequence
+            .checked_add(1)
+            .expect("lampas queue ids exhausted");
         let info = QueueInfo { id, family, index };
         self.queues
             .insert(queue.as_raw() as usize, QueueData { next, info, device });

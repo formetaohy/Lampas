@@ -85,6 +85,7 @@ pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
         vk::Format::A2R10G10B10_UNORM_PACK32 => PixelFormat::Rgb10a2Unorm,
         vk::Format::B10G11R11_UFLOAT_PACK32 => PixelFormat::R11g11b10Float,
         vk::Format::D16_UNORM => PixelFormat::Depth16Unorm,
+        vk::Format::S8_UINT => PixelFormat::S8Uint,
         vk::Format::D32_SFLOAT => PixelFormat::Depth32Float,
         vk::Format::D24_UNORM_S8_UINT => PixelFormat::Depth24UnormStencil8,
         vk::Format::D32_SFLOAT_S8_UINT => PixelFormat::Depth32FloatStencil8,
@@ -114,6 +115,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         array_layers: info.array_layers,
         samples: info.samples.as_raw(),
         usage: info.usage.as_raw(),
+        flags: info.flags.as_raw(),
         tiling: info.tiling.as_raw() as u32,
         image_type: info.image_type.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
@@ -125,10 +127,17 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>, image: lampas_core::Object
         image,
         format: info.format.as_raw() as u32,
         view_type: info.view_type.as_raw() as u32,
+        aspects: info.subresource_range.aspect_mask.as_raw(),
         base_mip_level: info.subresource_range.base_mip_level,
         level_count: info.subresource_range.level_count,
         base_array_layer: info.subresource_range.base_array_layer,
         layer_count: info.subresource_range.layer_count,
+        components: [
+            info.components.r.as_raw() as u32,
+            info.components.g.as_raw() as u32,
+            info.components.b.as_raw() as u32,
+            info.components.a.as_raw() as u32,
+        ],
     }
 }
 
@@ -140,8 +149,15 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
         address_u: info.address_mode_u.as_raw() as u32,
         address_v: info.address_mode_v.as_raw() as u32,
         address_w: info.address_mode_w.as_raw() as u32,
+        anisotropy_enable: info.anisotropy_enable != 0,
         anisotropy: info.max_anisotropy,
+        compare_enable: info.compare_enable != 0,
         compare: info.compare_op.as_raw() as u32,
+        mip_lod_bias: info.mip_lod_bias,
+        min_lod: info.min_lod,
+        max_lod: info.max_lod,
+        border_color: info.border_color.as_raw() as u32,
+        unnormalized: info.unnormalized_coordinates != 0,
     }
 }
 
@@ -369,8 +385,8 @@ pub fn pipeline_layout(
             })
             .collect()
     };
-    let push_constant_size = if info.p_push_constant_ranges.is_null() {
-        0
+    let push_constants = if info.p_push_constant_ranges.is_null() {
+        Vec::new()
     } else {
         unsafe {
             std::slice::from_raw_parts(
@@ -379,13 +395,16 @@ pub fn pipeline_layout(
             )
         }
         .iter()
-        .map(|range| range.offset + range.size)
-        .max()
-        .unwrap_or(0)
+        .map(|range| lampas_model::vulkan::PushConstantRange {
+            stages: range.stage_flags.as_raw(),
+            offset: range.offset,
+            size: range.size,
+        })
+        .collect()
     };
     PipelineLayout {
         set_layouts,
-        push_constant_size,
+        push_constants,
     }
 }
 

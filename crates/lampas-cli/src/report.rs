@@ -319,7 +319,8 @@ fn attachment_line(capture: &Capture, attachment: &lampas_frame::EventAttachment
         .map(|resolve| format!(" resolve {}", capture.object_label(resolve)))
         .unwrap_or_default();
     format!(
-        "  {} -> {}{resolve}  layout {}  load {}  store {}  clear {}",
+        "  [{}] {} -> {}{resolve}  layout {}  load {}  store {}  clear {}",
+        attachment.index,
         capture.object_label(attachment.view),
         capture.object_label(attachment.image),
         names::image_layout(attachment.layout).unwrap_or("unknown"),
@@ -717,13 +718,21 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             view.layer_count
         ),
         Object::Sampler(sampler) => format!(
-            "{} / {}  address {}/{}/{}  anisotropy {}",
+            "{} / {}  address {}/{}/{}  anisotropy {} ({})  compare {} ({})  lod bias {} range {}..{}  border {}  unnormalized {}",
             names::filter(sampler.mag_filter).unwrap_or("unknown"),
             names::filter(sampler.min_filter).unwrap_or("unknown"),
             names::sampler_address_mode(sampler.address_u).unwrap_or("unknown"),
             names::sampler_address_mode(sampler.address_v).unwrap_or("unknown"),
             names::sampler_address_mode(sampler.address_w).unwrap_or("unknown"),
-            sampler.anisotropy
+            sampler.anisotropy,
+            sampler.anisotropy_enable,
+            names::compare_op(sampler.compare).unwrap_or("unknown"),
+            sampler.compare_enable,
+            sampler.mip_lod_bias,
+            sampler.min_lod,
+            sampler.max_lod,
+            sampler.border_color,
+            sampler.unnormalized
         ),
         Object::Shader(shader) => {
             format!(
@@ -763,11 +772,19 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
                 .join(", ")
         ),
         Object::DescriptorSetLayout(layout) => format!("{} bindings", layout.bindings.len()),
-        Object::PipelineLayout(layout) => format!(
-            "{} set layouts, {} push constant bytes",
-            layout.set_layouts.len(),
-            layout.push_constant_size
-        ),
+        Object::PipelineLayout(layout) => {
+            let push_constant_bytes = layout
+                .push_constants
+                .iter()
+                .map(|range| range.offset + range.size)
+                .max()
+                .unwrap_or(0);
+            format!(
+                "{} set layouts, {push_constant_bytes} push constant bytes in {} ranges",
+                layout.set_layouts.len(),
+                layout.push_constants.len()
+            )
+        }
         Object::DescriptorSet(set) => format!(
             "layout {}  {} written bindings",
             capture.object_label(set.layout),

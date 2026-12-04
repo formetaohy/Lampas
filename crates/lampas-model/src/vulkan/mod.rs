@@ -20,8 +20,8 @@ pub use object::{
     AttachmentReference, Buffer, CommandBuffer, CommandPool, ComputePipeline, DescriptorBinding,
     DescriptorBindingContent, DescriptorContent, DescriptorSet, DescriptorSetLayout, Framebuffer,
     GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineLayout,
-    PipelineStage, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, Semaphore, Shader,
-    Swapchain, VertexAttribute, VertexBinding,
+    PipelineStage, PushConstantRange, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
+    Semaphore, Shader, Swapchain, VertexAttribute, VertexBinding,
 };
 pub use state::{ColorBlendAttachment, DynamicKind, DynamicState, StencilOpState};
 pub use submit::{

@@ -72,16 +72,16 @@ impl Scene {
                     .ok_or(Error::MissingObject(set.raw()))
             })
             .collect::<Result<_, _>>()?;
-        let ranges = if layout.push_constant_size == 0 {
-            Vec::new()
-        } else {
-            vec![
+        let ranges: Vec<vk::PushConstantRange> = layout
+            .push_constants
+            .iter()
+            .map(|range| {
                 vk::PushConstantRange::default()
-                    .stage_flags(vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE)
-                    .offset(0)
-                    .size(layout.push_constant_size),
-            ]
-        };
+                    .stage_flags(raw_stage_flags(range.stages))
+                    .offset(range.offset)
+                    .size(range.size)
+            })
+            .collect();
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&ranges);

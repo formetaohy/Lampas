@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 
 use ash::vk::{self, Handle};
 use lampas_model::vulkan::{CaptureInfo, DeviceInfo, InstanceInfo};
@@ -88,11 +88,21 @@ fn instance_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDestroyInstance" => as_entry(destroy_instance as *const ()),
         b"vkEnumeratePhysicalDevices" => as_entry(enumerate_physical_devices as *const ()),
         b"vkGetPhysicalDeviceProperties" => as_entry(get_physical_device_properties as *const ()),
+        b"vkGetPhysicalDeviceProperties2" | b"vkGetPhysicalDeviceProperties2KHR" => {
+            as_entry(get_physical_device_properties2 as *const ())
+        }
         b"vkGetPhysicalDeviceMemoryProperties" => {
             as_entry(get_physical_device_memory_properties as *const ())
         }
+        b"vkGetPhysicalDeviceMemoryProperties2" | b"vkGetPhysicalDeviceMemoryProperties2KHR" => {
+            as_entry(get_physical_device_memory_properties2 as *const ())
+        }
         b"vkGetPhysicalDeviceQueueFamilyProperties" => {
             as_entry(get_physical_device_queue_family_properties as *const ())
+        }
+        b"vkGetPhysicalDeviceQueueFamilyProperties2"
+        | b"vkGetPhysicalDeviceQueueFamilyProperties2KHR" => {
+            as_entry(get_physical_device_queue_family_properties2 as *const ())
         }
         b"vkCreateDevice" => as_entry(create_device as *const ()),
         b"vkGetDeviceProcAddr" => as_entry(get_device_proc_addr as *const ()),
@@ -242,21 +252,10 @@ unsafe extern "system" fn enumerate_physical_devices(
     result
 }
 
-unsafe extern "system" fn get_physical_device_properties(
+fn record_properties(
     physical_device: vk::PhysicalDevice,
-    properties: *mut vk::PhysicalDeviceProperties,
+    properties: &vk::PhysicalDeviceProperties,
 ) {
-    let Some(instance) = state::instance_for_physical_device(physical_device) else {
-        return;
-    };
-    let Some(next) = state::instance_next(instance) else {
-        return;
-    };
-    unsafe { (next.get_physical_device_properties)(physical_device, properties) };
-    if properties.is_null() {
-        return;
-    }
-    let properties = unsafe { &*properties };
     let name = crate::translate::c_string(properties.device_name.as_ptr());
     let vendor_id = properties.vendor_id;
     let device_id = properties.device_id;
@@ -281,6 +280,73 @@ unsafe extern "system" fn get_physical_device_properties(
     });
 }
 
+fn record_memory_properties(
+    physical_device: vk::PhysicalDevice,
+    properties: &vk::PhysicalDeviceMemoryProperties,
+) {
+    let heaps = crate::translate::memory_heaps(properties);
+    let types = crate::translate::memory_types(properties);
+    let mut layer = state::layer();
+    layer.update_physical_device(physical_device, |data| {
+        let changed =
+            data.memory_heaps.len() != heaps.len() || data.memory_types.len() != types.len();
+        data.memory_heaps = heaps;
+        data.memory_types = types;
+        changed
+    });
+}
+
+fn record_queue_families(
+    physical_device: vk::PhysicalDevice,
+    families: &[vk::QueueFamilyProperties],
+) {
+    let families = crate::translate::queue_family_properties(families);
+    let mut layer = state::layer();
+    layer.update_physical_device(physical_device, |data| {
+        let changed = data.queue_families.len() != families.len();
+        data.queue_families = families;
+        changed
+    });
+}
+
+unsafe extern "system" fn get_physical_device_properties(
+    physical_device: vk::PhysicalDevice,
+    properties: *mut vk::PhysicalDeviceProperties,
+) {
+    let Some(instance) = state::instance_for_physical_device(physical_device) else {
+        return;
+    };
+    let Some(next) = state::instance_next(instance) else {
+        return;
+    };
+    unsafe { (next.get_physical_device_properties)(physical_device, properties) };
+    if properties.is_null() {
+        return;
+    }
+    record_properties(physical_device, unsafe { &*properties });
+}
+
+unsafe extern "system" fn get_physical_device_properties2(
+    physical_device: vk::PhysicalDevice,
+    properties: *mut c_void,
+) {
+    let Some(instance) = state::instance_for_physical_device(physical_device) else {
+        return;
+    };
+    let Some(next) = state::instance_next(instance) else {
+        return;
+    };
+    let Some(call) = next.get_physical_device_properties2 else {
+        return;
+    };
+    unsafe { call(physical_device, properties) };
+    if properties.is_null() {
+        return;
+    }
+    let info = unsafe { &*properties.cast::<vk::PhysicalDeviceProperties2<'static>>() };
+    record_properties(physical_device, &info.properties);
+}
+
 unsafe extern "system" fn get_physical_device_memory_properties(
     physical_device: vk::PhysicalDevice,
     properties: *mut vk::PhysicalDeviceMemoryProperties,
@@ -295,17 +361,28 @@ unsafe extern "system" fn get_physical_device_memory_properties(
     if properties.is_null() {
         return;
     }
-    let properties = unsafe { &*properties };
-    let heaps = crate::translate::memory_heaps(properties);
-    let types = crate::translate::memory_types(properties);
-    let mut layer = state::layer();
-    layer.update_physical_device(physical_device, |data| {
-        let changed =
-            data.memory_heaps.len() != heaps.len() || data.memory_types.len() != types.len();
-        data.memory_heaps = heaps;
-        data.memory_types = types;
-        changed
-    });
+    record_memory_properties(physical_device, unsafe { &*properties });
+}
+
+unsafe extern "system" fn get_physical_device_memory_properties2(
+    physical_device: vk::PhysicalDevice,
+    properties: *mut c_void,
+) {
+    let Some(instance) = state::instance_for_physical_device(physical_device) else {
+        return;
+    };
+    let Some(next) = state::instance_next(instance) else {
+        return;
+    };
+    let Some(call) = next.get_physical_device_memory_properties2 else {
+        return;
+    };
+    unsafe { call(physical_device, properties) };
+    if properties.is_null() {
+        return;
+    }
+    let info = unsafe { &*properties.cast::<vk::PhysicalDeviceMemoryProperties2<'static>>() };
+    record_memory_properties(physical_device, &info.memory_properties);
 }
 
 unsafe extern "system" fn get_physical_device_queue_family_properties(
@@ -325,15 +402,40 @@ unsafe extern "system" fn get_physical_device_queue_family_properties(
     if properties.is_null() || count.is_null() {
         return;
     }
-    let families = crate::translate::queue_family_properties(unsafe {
+    record_queue_families(physical_device, unsafe {
         std::slice::from_raw_parts(properties, *count as usize)
     });
-    let mut layer = state::layer();
-    layer.update_physical_device(physical_device, |data| {
-        let changed = data.queue_families.len() != families.len();
-        data.queue_families = families;
-        changed
-    });
+}
+
+unsafe extern "system" fn get_physical_device_queue_family_properties2(
+    physical_device: vk::PhysicalDevice,
+    count: *mut u32,
+    properties: *mut c_void,
+) {
+    let Some(instance) = state::instance_for_physical_device(physical_device) else {
+        return;
+    };
+    let Some(next) = state::instance_next(instance) else {
+        return;
+    };
+    let Some(call) = next.get_physical_device_queue_family_properties2 else {
+        return;
+    };
+    unsafe { call(physical_device, count, properties) };
+    if properties.is_null() || count.is_null() {
+        return;
+    }
+    let entries = unsafe {
+        std::slice::from_raw_parts(
+            properties.cast::<vk::QueueFamilyProperties2<'static>>(),
+            *count as usize,
+        )
+    };
+    let families: Vec<vk::QueueFamilyProperties> = entries
+        .iter()
+        .map(|entry| entry.queue_family_properties)
+        .collect();
+    record_queue_families(physical_device, &families);
 }
 
 unsafe extern "system" fn create_device(
@@ -380,6 +482,8 @@ unsafe extern "system" fn create_device(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let physical_device_index = layer.physical_device_index(physical_device);
+    let set_device_loader_data =
+        unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     drop(layer);
     unsafe { advance_device_link(next_pointer) };
     let result = unsafe { next_create(physical_device, create_info, allocator, device) };
@@ -395,6 +499,7 @@ unsafe extern "system" fn create_device(
             next: std::sync::Arc::new(next),
             instance,
             physical_device,
+            set_device_loader_data,
         },
     );
     layer.record_device_info(DeviceInfo {

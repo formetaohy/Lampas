@@ -205,6 +205,7 @@ pub struct Image {
     pub array_layers: u32,
     pub samples: u32,
     pub usage: u32,
+    pub flags: u32,
     pub tiling: u32,
     pub image_type: u32,
     pub memory: MemoryBinding,
@@ -220,6 +221,7 @@ impl Image {
         writer.u32(self.array_layers);
         writer.u32(self.samples);
         writer.u32(self.usage);
+        writer.u32(self.flags);
         writer.u32(self.tiling);
         writer.u32(self.image_type);
         self.memory.encode(writer);
@@ -234,6 +236,7 @@ impl Image {
             array_layers: reader.u32()?,
             samples: reader.u32()?,
             usage: reader.u32()?,
+            flags: reader.u32()?,
             tiling: reader.u32()?,
             image_type: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
@@ -246,10 +249,12 @@ pub struct ImageView {
     pub image: ObjectId,
     pub format: u32,
     pub view_type: u32,
+    pub aspects: u32,
     pub base_mip_level: u32,
     pub level_count: u32,
     pub base_array_layer: u32,
     pub layer_count: u32,
+    pub components: [u32; 4],
 }
 
 impl ImageView {
@@ -257,10 +262,14 @@ impl ImageView {
         writer.u32(self.image.raw());
         writer.u32(self.format);
         writer.u32(self.view_type);
+        writer.u32(self.aspects);
         writer.u32(self.base_mip_level);
         writer.u32(self.level_count);
         writer.u32(self.base_array_layer);
         writer.u32(self.layer_count);
+        for component in self.components {
+            writer.u32(component);
+        }
         Ok(())
     }
 
@@ -269,10 +278,12 @@ impl ImageView {
             image: ObjectId::from_raw(reader.u32()?),
             format: reader.u32()?,
             view_type: reader.u32()?,
+            aspects: reader.u32()?,
             base_mip_level: reader.u32()?,
             level_count: reader.u32()?,
             base_array_layer: reader.u32()?,
             layer_count: reader.u32()?,
+            components: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
         })
     }
 }
@@ -285,8 +296,15 @@ pub struct Sampler {
     pub address_u: u32,
     pub address_v: u32,
     pub address_w: u32,
+    pub anisotropy_enable: bool,
     pub anisotropy: f32,
+    pub compare_enable: bool,
     pub compare: u32,
+    pub mip_lod_bias: f32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub unnormalized: bool,
 }
 
 impl Sampler {
@@ -297,8 +315,15 @@ impl Sampler {
         writer.u32(self.address_u);
         writer.u32(self.address_v);
         writer.u32(self.address_w);
+        writer.bool(self.anisotropy_enable);
         writer.f32(self.anisotropy);
+        writer.bool(self.compare_enable);
         writer.u32(self.compare);
+        writer.f32(self.mip_lod_bias);
+        writer.f32(self.min_lod);
+        writer.f32(self.max_lod);
+        writer.u32(self.border_color);
+        writer.bool(self.unnormalized);
         Ok(())
     }
 
@@ -310,8 +335,15 @@ impl Sampler {
             address_u: reader.u32()?,
             address_v: reader.u32()?,
             address_w: reader.u32()?,
+            anisotropy_enable: reader.bool()?,
             anisotropy: reader.f32()?,
+            compare_enable: reader.bool()?,
             compare: reader.u32()?,
+            mip_lod_bias: reader.f32()?,
+            min_lod: reader.f32()?,
+            max_lod: reader.f32()?,
+            border_color: reader.u32()?,
+            unnormalized: reader.bool()?,
         })
     }
 }
@@ -846,10 +878,33 @@ impl DescriptorSetLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PushConstantRange {
+    pub stages: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+impl PushConstantRange {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.stages);
+        writer.u32(self.offset);
+        writer.u32(self.size);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            stages: reader.u32()?,
+            offset: reader.u32()?,
+            size: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PipelineLayout {
     pub set_layouts: Vec<ObjectId>,
-    pub push_constant_size: u32,
+    pub push_constants: Vec<PushConstantRange>,
 }
 
 impl PipelineLayout {
@@ -858,14 +913,16 @@ impl PipelineLayout {
             writer.u32(id.raw());
             Ok(())
         })?;
-        writer.u32(self.push_constant_size);
-        Ok(())
+        put_vec(writer, &self.push_constants, |writer, range| {
+            range.encode(writer);
+            Ok(())
+        })
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             set_layouts: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
-            push_constant_size: reader.u32()?,
+            push_constants: get_vec(reader, PushConstantRange::decode)?,
         })
     }
 }

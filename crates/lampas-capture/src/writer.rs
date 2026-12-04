@@ -77,6 +77,9 @@ impl CaptureWriter {
         file.flush()?;
         file.get_ref().sync_all()?;
         drop(file);
+        if self.destination.exists() {
+            return Err(Error::DestinationExists(self.destination.clone()));
+        }
         std::fs::rename(&self.temporary, &self.destination)?;
         self.finished = true;
         Ok(self.destination.clone())

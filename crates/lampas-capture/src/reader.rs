@@ -6,13 +6,11 @@ use lampas_core::GraphicsApi;
 use lampas_core::binary::Reader as PayloadReader;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::chunk::{ChunkId, ids};
+use crate::chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
 use crate::stream::{CHUNK_HEADER_LEN, FLAG_COMPRESSED};
 use crate::validate::CaptureStats;
 use crate::writer::{HEADER_LEN, MAGIC};
-
-const MAX_CHUNK_BYTES: u64 = 1 << 30;
 
 pub struct Chunk {
     pub id: ChunkId,
@@ -119,6 +117,9 @@ impl CaptureReader {
                 raw_header[23],
             ]);
             if id == ids::END {
+                if flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
+                    return Err(Error::PayloadOverflow { id });
+                }
                 return self.finish(checksum, raw_len);
             }
             if u64::from(stored_len) > MAX_CHUNK_BYTES || u64::from(raw_len) > MAX_CHUNK_BYTES {
@@ -173,7 +174,10 @@ impl CaptureReader {
     }
 
     fn finish(&mut self, checksum: u64, raw_len: u32) -> Result<Option<Chunk>, Error> {
-        let mut payload = vec![0u8; raw_len as usize];
+        let mut payload = [0u8; END_PAYLOAD_LEN as usize];
+        if raw_len as usize != payload.len() {
+            return Err(Error::PayloadOverflow { id: ids::END });
+        }
         read_exact(&mut self.file, &mut payload)?;
         if xxhash_rust::xxh3::xxh3_64(&payload) != checksum {
             return Err(Error::Checksum { id: ids::END });

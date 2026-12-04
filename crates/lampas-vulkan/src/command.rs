@@ -152,23 +152,25 @@ pub unsafe extern "system" fn allocate_command_buffers(
         return result;
     }
     let mut layer = state::layer();
-    if !layer.capturing() {
-        return result;
-    }
+    let capturing = layer.capturing();
     let info = unsafe { &*allocate_info };
     let count = info.command_buffer_count as usize;
     let level = info.level.as_raw() as u32;
     let pool = handle_of(info.command_pool);
     let created = unsafe { std::slice::from_raw_parts(command_buffers, count) };
     for command_buffer in created {
-        let id = layer.register_object(
-            ObjectKind::CommandBuffer,
-            handle_of(*command_buffer),
-            lampas_model::vulkan::Object::CommandBuffer(lampas_model::vulkan::CommandBuffer {
-                level,
-            }),
-            crate::state::ResourceEntry::Other,
-        );
+        let id = if capturing {
+            layer.register_object(
+                ObjectKind::CommandBuffer,
+                handle_of(*command_buffer),
+                lampas_model::vulkan::Object::CommandBuffer(lampas_model::vulkan::CommandBuffer {
+                    level,
+                }),
+                crate::state::ResourceEntry::Other,
+            )
+        } else {
+            lampas_core::ObjectId::NONE
+        };
         layer.register_command_buffer(
             *command_buffer,
             id,
@@ -278,6 +280,7 @@ fn record_begin_render_pass(
         command_buffer,
         Command::BeginRenderPass {
             framebuffer,
+            render_pass,
             render_area,
             subpass_contents: contents.as_raw() as u32,
             clear_values,

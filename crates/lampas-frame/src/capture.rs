@@ -5,9 +5,9 @@ use lampas_capture::CaptureReader;
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBindingContent,
-    DescriptorContent, DeviceInfo, InstanceInfo, Object, PhysicalDeviceInfo, Present, QueueInfo,
-    Recording, RecordingBegin, Submission,
+    CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBinding,
+    DescriptorBindingContent, DescriptorContent, DeviceInfo, InstanceInfo, Object,
+    PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -496,7 +496,7 @@ impl Capture {
             .map(|entry| &entry.content)
     }
 
-    pub fn dynamic_index(&self, set: ObjectId, binding: u32) -> Option<u32> {
+    pub fn dynamic_index(&self, set: ObjectId, binding: u32, array_index: u32) -> Option<u32> {
         let Some(Object::DescriptorSet(descriptor_set)) =
             self.objects.get(set).map(|entry| &entry.object)
         else {
@@ -509,12 +509,20 @@ impl Capture {
         else {
             return None;
         };
-        layout
+        let mut dynamic: Vec<&DescriptorBinding> = layout
             .bindings
             .iter()
             .filter(|candidate| is_dynamic(candidate.descriptor_type))
-            .position(|candidate| candidate.binding == binding)
-            .map(|position| position as u32)
+            .collect();
+        dynamic.sort_by_key(|candidate| candidate.binding);
+        let mut ordinal = 0u32;
+        for candidate in dynamic {
+            if candidate.binding == binding {
+                return Some(ordinal + array_index.min(candidate.count.saturating_sub(1)));
+            }
+            ordinal += candidate.count;
+        }
+        None
     }
 
     pub fn descriptor_label(

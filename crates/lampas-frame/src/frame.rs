@@ -39,6 +39,7 @@ impl EventKind {
 
 #[derive(Clone, Copy, Debug)]
 pub struct EventAttachment {
+    pub index: u32,
     pub view: ObjectId,
     pub image: ObjectId,
     pub resolve: Option<ObjectId>,
@@ -98,7 +99,9 @@ impl DrawState {
         for slot in &self.descriptor_sets {
             if let Some(inline) = &slot.inline {
                 for entry in inline {
-                    let index = capture.dynamic_index(slot.set, entry.binding).unwrap_or(0);
+                    let index = capture
+                        .dynamic_index(slot.set, entry.binding, entry.array_index)
+                        .unwrap_or(0);
                     let dynamic = slot
                         .dynamic_offsets
                         .get(index as usize)
@@ -117,7 +120,9 @@ impl DrawState {
                 continue;
             };
             for entry in entries {
-                let index = capture.dynamic_index(slot.set, entry.binding).unwrap_or(0);
+                let index = capture
+                    .dynamic_index(slot.set, entry.binding, entry.array_index)
+                    .unwrap_or(0);
                 let dynamic = slot
                     .dynamic_offsets
                     .get(index as usize)
@@ -231,6 +236,8 @@ impl Frame {
                     }
                 }
                 FrameOp::Present(present) => {
+                    walker.queue = present.queue;
+                    walker.submission = present.sequence;
                     let label = format!(
                         "Present {} image {}",
                         capture.object_label(present.swapchain),
@@ -282,6 +289,9 @@ struct Walker<'a> {
     depth_target: Option<ObjectId>,
     attachments: Vec<EventAttachment>,
     current_render_pass: Option<ObjectId>,
+    current_framebuffer: Option<ObjectId>,
+    current_subpass: u32,
+    pass_clear_values: Vec<[u8; 16]>,
     render_area: [u32; 4],
     next_event: u32,
     visiting: Vec<u32>,
@@ -303,6 +313,9 @@ impl<'a> Walker<'a> {
             depth_target: None,
             attachments: Vec::new(),
             current_render_pass: None,
+            current_framebuffer: None,
+            current_subpass: 0,
+            pass_clear_values: Vec::new(),
             render_area: [0, 0, 0, 0],
             next_event: 0,
             visiting: Vec::new(),
@@ -332,11 +345,7 @@ impl<'a> Walker<'a> {
             pipeline: self.state.pipeline,
             targets: self.targets.clone(),
             depth_target: self.depth_target,
-            attachments: if kind == EventKind::Pass {
-                self.attachments.clone()
-            } else {
-                Vec::new()
-            },
+            attachments: self.attachments.clone(),
             render_area: self.render_area,
             state: None,
         });
@@ -370,6 +379,10 @@ impl<'a> Walker<'a> {
             return;
         }
         let Some(commands) = self.capture.commands(recording) else {
+            self.push_leaf(
+                EventKind::Label,
+                format!("missing command stream for recording {recording}"),
+            );
             return;
         };
         self.visiting.push(recording);
@@ -392,6 +405,7 @@ impl<'a> Walker<'a> {
             }
             Command::BeginRenderPass {
                 framebuffer,
+                render_pass,
                 render_area,
                 clear_values,
                 ..
@@ -402,12 +416,31 @@ impl<'a> Walker<'a> {
                     render_area.extent[0],
                     render_area.extent[1],
                 ];
-                self.attachments = self.render_pass_attachments(*framebuffer, clear_values);
+                self.current_framebuffer = Some(*framebuffer);
+                self.current_subpass = 0;
+                self.pass_clear_values = clear_values.clone();
+                self.current_render_pass = Some(*render_pass);
+                self.attachments =
+                    self.render_pass_attachments(*framebuffer, *render_pass, clear_values, 0);
                 self.collect_pass_targets();
                 let label = format!("RenderPass ({})", self.target_labels());
                 self.open(EventKind::Pass, label);
             }
-            Command::NextSubpass { .. } => {}
+            Command::NextSubpass { .. } => {
+                self.current_subpass += 1;
+                if let (Some(framebuffer), Some(render_pass)) =
+                    (self.current_framebuffer, self.current_render_pass)
+                {
+                    let clear_values = self.pass_clear_values.clone();
+                    self.attachments = self.render_pass_attachments(
+                        framebuffer,
+                        render_pass,
+                        &clear_values,
+                        self.current_subpass as usize,
+                    );
+                    self.collect_pass_targets();
+                }
+            }
             Command::EndRenderPass => {
                 self.close();
                 self.clear_pass();
@@ -419,14 +452,19 @@ impl<'a> Walker<'a> {
                 stencil,
             } => {
                 self.current_render_pass = None;
+                self.current_framebuffer = None;
+                self.current_subpass = 0;
+                self.pass_clear_values.clear();
                 self.attachments = Vec::new();
-                for color in colors {
+                for (index, color) in colors.iter().enumerate() {
                     self.attachments.push(rendering_attachment(
                         self.capture,
                         color,
                         color.resolve_view,
+                        index as u32,
                     ));
                 }
+                let depth_index = colors.len() as u32;
                 self.depth_target = depth
                     .as_ref()
                     .and_then(|depth| self.capture.image_of_view(depth.view));
@@ -435,6 +473,7 @@ impl<'a> Walker<'a> {
                         self.capture,
                         depth,
                         depth.resolve_view,
+                        depth_index,
                     ));
                 }
                 if let Some(stencil) = stencil {
@@ -442,6 +481,7 @@ impl<'a> Walker<'a> {
                         self.capture,
                         stencil,
                         stencil.resolve_view,
+                        depth_index + 1,
                     ));
                 }
                 self.render_area = [
@@ -467,7 +507,9 @@ impl<'a> Walker<'a> {
             } => {
                 let mut consumed = 0usize;
                 for (index, set) in sets.iter().enumerate() {
-                    let slot = first_set + index as u32;
+                    let Some(slot) = first_set.checked_add(index as u32) else {
+                        continue;
+                    };
                     let count = self.dynamic_count(*set);
                     let end = (consumed + count as usize).min(dynamic_offsets.len());
                     let offsets = dynamic_offsets[consumed..end].to_vec();
@@ -760,12 +802,17 @@ impl<'a> Walker<'a> {
     }
 
     fn collect_pass_targets(&mut self) {
+        let subpass = self.current_subpass as usize;
         let depth = self
             .current_render_pass
             .and_then(|render_pass| self.capture.render_pass(render_pass))
-            .and_then(|pass| pass.subpasses.first())
+            .and_then(|pass| pass.subpasses.get(subpass))
             .and_then(|subpass| subpass.depth_stencil)
-            .and_then(|reference| self.attachments.get(reference.attachment as usize))
+            .and_then(|reference| {
+                self.attachments
+                    .iter()
+                    .find(|attachment| attachment.index == reference.attachment)
+            })
             .map(|attachment| attachment.image)
             .filter(|image| !image.is_none());
         self.depth_target = depth;
@@ -795,46 +842,71 @@ impl<'a> Walker<'a> {
         self.depth_target = None;
         self.attachments.clear();
         self.current_render_pass = None;
+        self.current_framebuffer = None;
+        self.current_subpass = 0;
+        self.pass_clear_values.clear();
         self.render_area = [0, 0, 0, 0];
     }
 
     fn render_pass_attachments(
         &mut self,
         framebuffer: ObjectId,
+        render_pass: ObjectId,
         clear_values: &[[u8; 16]],
+        subpass_index: usize,
     ) -> Vec<EventAttachment> {
         let Some(framebuffer) = self.capture.framebuffer(framebuffer) else {
             return Vec::new();
         };
-        let Some(pass) = self.capture.render_pass(framebuffer.render_pass) else {
+        let Some(pass) = self.capture.render_pass(render_pass) else {
             return Vec::new();
         };
-        self.current_render_pass = Some(framebuffer.render_pass);
+        self.current_render_pass = Some(render_pass);
         let subpass = pass
             .subpasses
-            .first()
+            .get(subpass_index)
             .cloned()
-            .unwrap_or_else(RenderPassSubpass::default);
+            .unwrap_or_default();
         let views = &framebuffer.attachments;
-        let mut attachments = Vec::with_capacity(views.len());
-        for (index, view) in views.iter().enumerate() {
-            let description = pass.attachments.get(index);
-            let resolve = resolve_attachment(&subpass, index as u32).and_then(|reference| {
-                views
-                    .get(reference.attachment as usize)
-                    .and_then(|view| self.capture.image_of_view(*view))
-            });
-            attachments.push(EventAttachment {
-                view: *view,
-                image: self.capture.image_of_view(*view).unwrap_or(ObjectId::NONE),
-                resolve,
-                layout: description.map(|value| value.initial_layout).unwrap_or(0),
-                load_op: description.map(|value| value.load_op).unwrap_or(0),
-                store_op: description.map(|value| value.store_op).unwrap_or(0),
-                clear: clear_values.get(index).copied().unwrap_or([0; 16]),
-            });
+        let mut indices: Vec<u32> = subpass
+            .colors
+            .iter()
+            .map(|reference| reference.attachment)
+            .collect();
+        if let Some(depth) = subpass.depth_stencil {
+            indices.push(depth.attachment);
         }
-        attachments
+        indices.extend(
+            subpass
+                .resolves
+                .iter()
+                .filter(|reference| reference.attachment != u32::MAX)
+                .map(|reference| reference.attachment),
+        );
+        indices.retain(|index| (*index as usize) < views.len());
+        indices.dedup();
+        indices
+            .into_iter()
+            .map(|index| {
+                let view = views[index as usize];
+                let description = pass.attachments.get(index as usize);
+                let resolve = resolve_attachment(&subpass, index).and_then(|reference| {
+                    views
+                        .get(reference.attachment as usize)
+                        .and_then(|view| self.capture.image_of_view(*view))
+                });
+                EventAttachment {
+                    index,
+                    view,
+                    image: self.capture.image_of_view(view).unwrap_or(ObjectId::NONE),
+                    resolve,
+                    layout: description.map(|value| value.initial_layout).unwrap_or(0),
+                    load_op: description.map(|value| value.load_op).unwrap_or(0),
+                    store_op: description.map(|value| value.store_op).unwrap_or(0),
+                    clear: clear_values.get(index as usize).copied().unwrap_or([0; 16]),
+                }
+            })
+            .collect()
     }
 
     fn target_labels(&self) -> String {
@@ -863,7 +935,8 @@ impl<'a> Walker<'a> {
             .bindings
             .iter()
             .filter(|binding| matches!(binding.descriptor_type, 8 | 9))
-            .count() as u32
+            .map(|binding| binding.count)
+            .sum()
     }
 }
 
@@ -871,8 +944,10 @@ fn rendering_attachment(
     capture: &Capture,
     attachment: &Attachment,
     resolve_view: Option<ObjectId>,
+    index: u32,
 ) -> EventAttachment {
     EventAttachment {
+        index,
         view: attachment.view,
         image: capture
             .image_of_view(attachment.view)

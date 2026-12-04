@@ -143,6 +143,7 @@ pub struct Attachment {
 pub enum Command {
     BeginRenderPass {
         framebuffer: ObjectId,
+        render_pass: ObjectId,
         render_area: Rect,
         subpass_contents: u32,
         clear_values: Vec<[u8; 16]>,
@@ -669,12 +670,14 @@ impl Command {
         match self {
             Self::BeginRenderPass {
                 framebuffer,
+                render_pass,
                 render_area,
                 subpass_contents,
                 clear_values,
             } => {
                 writer.u8(0);
                 put_object(writer, *framebuffer);
+                put_object(writer, *render_pass);
                 put_rect(writer, render_area);
                 writer.u32(*subpass_contents);
                 put_vec(writer, clear_values, |writer, value| {
@@ -1131,6 +1134,7 @@ impl Command {
         Ok(match reader.u8()? {
             0 => Self::BeginRenderPass {
                 framebuffer: get_object(reader)?,
+                render_pass: get_object(reader)?,
                 render_area: get_rect(reader)?,
                 subpass_contents: reader.u32()?,
                 clear_values: get_vec(reader, get_clear)?,

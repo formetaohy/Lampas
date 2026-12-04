@@ -3,14 +3,21 @@ use std::sync::Arc;
 
 use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
-use lampas_image::PixelFormat;
+use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::{Content, ContentLayer, ContentStage};
 
 use crate::ffi::{DeviceNext, InstanceNext};
 
-pub const CONTENT_BUDGET: u64 = 1 << 30;
+pub const CONTENT_BUDGET: u64 = lampas_capture::MAX_CHUNK_BYTES - 4096;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Execution {
+    Done,
+    Failed,
+    Unsafe,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BufferRequest {
@@ -24,6 +31,7 @@ pub struct ImageRequest {
     pub id: ObjectId,
     pub image: vk::Image,
     pub format: PixelFormat,
+    pub aspect: ImageAspect,
     pub extent: [u32; 3],
     pub mip_levels: u32,
     pub array_layers: u32,
@@ -37,6 +45,7 @@ pub struct Snapshot {
     pub physical_device: vk::PhysicalDevice,
     pub queue: vk::Queue,
     pub family: u32,
+    pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
     pub buffers: Vec<BufferRequest>,
     pub images: Vec<ImageRequest>,
 }
@@ -92,15 +101,23 @@ impl Snapshot {
         let Some(staging) = Staging::create(&device, self, total, warnings) else {
             return Vec::new();
         };
-        let executed = self.record(&device, staging.buffer, &buffers, &images);
-        let contents = if executed {
-            self.read(&device, &staging, total, &buffers, &images, warnings)
-        } else {
-            warnings.push(format!(
-                "content snapshot on vk device 0x{:x} failed to execute",
-                self.device.as_raw()
-            ));
-            Vec::new()
+        let executed = self.record(&device, staging.buffer, &buffers, &images, warnings);
+        let contents = match executed {
+            Execution::Done => self.read(&device, &staging, total, &buffers, &images, warnings),
+            Execution::Failed => {
+                warnings.push(format!(
+                    "content snapshot on vk device 0x{:x} failed to execute",
+                    self.device.as_raw()
+                ));
+                Vec::new()
+            }
+            Execution::Unsafe => {
+                warnings.push(format!(
+                    "content snapshot on vk device 0x{:x} left its staging resources allocated because the queue did not drain",
+                    self.device.as_raw()
+                ));
+                return Vec::new();
+            }
         };
         unsafe {
             device.destroy_buffer(staging.buffer, None);
@@ -132,10 +149,15 @@ impl Snapshot {
         let mut images = Vec::new();
         for request in &self.images {
             for mip_level in 0..request.mip_levels {
-                let size =
-                    request
-                        .format
-                        .size_of_extent(mip_extent(request.extent, mip_level), 1, 1);
+                let size = request
+                    .format
+                    .aspect_size_of_extent(
+                        mip_extent(request.extent, mip_level),
+                        1,
+                        1,
+                        request.aspect,
+                    )
+                    .expect("lampas image request uses a supported aspect");
                 for array_layer in 0..request.array_layers {
                     images.push(Placement {
                         request: *request,
@@ -157,13 +179,14 @@ impl Snapshot {
         staging: vk::Buffer,
         buffers: &[Placement<BufferRequest>],
         images: &[Placement<ImageRequest>],
-    ) -> bool {
+        warnings: &mut Vec<String>,
+    ) -> Execution {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(self.family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         let pool = match unsafe { device.create_command_pool(&pool_info, None) } {
             Ok(pool) => pool,
-            Err(_) => return false,
+            Err(_) => return Execution::Failed,
         };
         let allocate_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
@@ -173,14 +196,22 @@ impl Snapshot {
             Ok(command_buffers) => command_buffers,
             Err(_) => {
                 unsafe { device.destroy_command_pool(pool, None) };
-                return false;
+                return Execution::Failed;
             }
         };
         let command_buffer = command_buffers[0];
+        if !self.adopt_dispatch(command_buffer, warnings) {
+            unsafe {
+                device.free_command_buffers(pool, &command_buffers);
+                device.destroy_command_pool(pool, None);
+            }
+            return Execution::Failed;
+        }
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         let mut recorded = unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_ok();
         if recorded {
+            Self::record_availability(device, command_buffer);
             for placement in buffers {
                 let region = vk::BufferCopy::default()
                     .src_offset(0)
@@ -195,21 +226,32 @@ impl Snapshot {
                     )
                 };
             }
+            self.record_image_layouts(device, command_buffer, images, true);
             for placement in images {
-                self.record_image(device, command_buffer, staging, placement);
+                self.record_image_copy(device, command_buffer, staging, placement);
             }
+            self.record_image_layouts(device, command_buffer, images, false);
             recorded = unsafe { device.end_command_buffer(command_buffer) }.is_ok();
         }
-        let mut executed = false;
+        let mut execution = Execution::Done;
         if recorded {
             let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
             if let Ok(fence) = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             {
-                if unsafe { device.queue_submit(self.queue, &[submit], fence) }.is_ok() {
-                    executed = unsafe {
-                        device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NANOSECONDS)
-                    }
-                    .is_ok();
+                let submitted =
+                    unsafe { device.queue_submit(self.queue, &[submit], fence) }.is_ok();
+                let drained = !submitted
+                    || unsafe { device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NANOSECONDS) }
+                        .is_ok();
+                if !drained {
+                    warnings.push(
+                        "content snapshot did not reach its fence and was abandoned".to_owned(),
+                    );
+                    execution = if unsafe { device.queue_wait_idle(self.queue) }.is_ok() {
+                        Execution::Failed
+                    } else {
+                        Execution::Unsafe
+                    };
                 }
                 unsafe { device.destroy_fence(fence, None) };
             }
@@ -218,10 +260,131 @@ impl Snapshot {
             device.free_command_buffers(pool, &command_buffers);
             device.destroy_command_pool(pool, None);
         }
-        executed
+        execution
     }
 
-    fn record_image(
+    fn record_availability(device: &ash::Device, command_buffer: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            )
+        };
+    }
+
+    fn adopt_dispatch(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        warnings: &mut Vec<String>,
+    ) -> bool {
+        let object = command_buffer.as_raw() as *mut c_void;
+        match self.set_device_loader_data {
+            Some(callback) => {
+                let result = unsafe { callback(self.device, object) };
+                if result != vk::Result::SUCCESS {
+                    warnings.push(format!(
+                        "content snapshot could not attach loader dispatch to its command buffer: {result:?}"
+                    ));
+                    return false;
+                }
+                true
+            }
+            None => {
+                let dispatch = unsafe { *(self.device.as_raw() as *const usize) };
+                unsafe { *(object as *mut usize) = dispatch };
+                true
+            }
+        }
+    }
+
+    fn record_image_layouts(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        images: &[Placement<ImageRequest>],
+        forward: bool,
+    ) {
+        let mut start = 0usize;
+        while start < images.len() {
+            let request = images[start].request;
+            let mut end = start + 1;
+            while end < images.len() && images[end].request.id == request.id {
+                end += 1;
+            }
+            start = end;
+            let aspects = if request.format.aspect_bytes(ImageAspect::Depth).is_some()
+                && request.format.aspect_bytes(ImageAspect::Stencil).is_some()
+            {
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+            } else {
+                aspect_flags(request.aspect)
+            };
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(aspects)
+                .base_mip_level(0)
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .base_array_layer(0)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS);
+            let capture_layout = vk::ImageLayout::from_raw(request.layout as i32);
+            let transfer = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            let (old, new, source_access, destination_access) = if forward {
+                (
+                    capture_layout,
+                    transfer,
+                    vk::AccessFlags::MEMORY_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                )
+            } else {
+                (
+                    transfer,
+                    capture_layout,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            };
+            let barrier = vk::ImageMemoryBarrier::default()
+                .old_layout(old)
+                .new_layout(new)
+                .src_access_mask(source_access)
+                .dst_access_mask(destination_access)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(request.image)
+                .subresource_range(range);
+            let (source_scope, destination_scope) = if forward {
+                (
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                )
+            };
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    source_scope,
+                    destination_scope,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                )
+            };
+        }
+    }
+
+    fn record_image_copy(
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
@@ -229,37 +392,7 @@ impl Snapshot {
         placement: &Placement<ImageRequest>,
     ) {
         let request = placement.request;
-        let aspect = if request.format.is_depth() {
-            vk::ImageAspectFlags::DEPTH
-        } else {
-            vk::ImageAspectFlags::COLOR
-        };
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(aspect)
-            .base_mip_level(placement.mip_level)
-            .level_count(1)
-            .base_array_layer(placement.array_layer)
-            .layer_count(1);
-        let barrier = |old: vk::ImageLayout, new: vk::ImageLayout| {
-            let barrier = vk::ImageMemoryBarrier::default()
-                .old_layout(old)
-                .new_layout(new)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(request.image)
-                .subresource_range(range);
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier],
-                )
-            };
-        };
+        let aspect = aspect_flags(request.aspect);
         let extent = mip_extent(request.extent, placement.mip_level);
         let region = vk::BufferImageCopy::default()
             .buffer_offset(placement.offset)
@@ -278,19 +411,15 @@ impl Snapshot {
                 height: extent[1],
                 depth: extent[2],
             });
-        let transfer = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-        let current = vk::ImageLayout::from_raw(request.layout as i32);
-        barrier(current, transfer);
         unsafe {
             device.cmd_copy_image_to_buffer(
                 command_buffer,
                 request.image,
-                transfer,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 staging,
                 &[region],
             )
         };
-        barrier(transfer, current);
     }
 
     fn read(
@@ -453,7 +582,12 @@ fn collect(
             layers.push(ContentLayer {
                 mip_level: placement.mip_level,
                 array_layer: placement.array_layer,
-                row_pitch: request.format.row_pitch(extent[0]),
+                aspect: placement.request.aspect,
+                row_pitch: placement
+                    .request
+                    .format
+                    .aspect_row_pitch(extent[0], placement.request.aspect)
+                    .expect("lampas image request uses a supported aspect"),
                 data: data.to_vec(),
             });
         }
@@ -475,4 +609,12 @@ pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
 
 fn align(value: u64) -> u64 {
     value.div_ceil(SUBRESOURCE_ALIGNMENT) * SUBRESOURCE_ALIGNMENT
+}
+
+fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
+    match aspect {
+        ImageAspect::Color => vk::ImageAspectFlags::COLOR,
+        ImageAspect::Depth => vk::ImageAspectFlags::DEPTH,
+        ImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
+    }
 }

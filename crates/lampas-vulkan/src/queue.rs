@@ -340,6 +340,7 @@ pub unsafe extern "system" fn present(
             let sequence = layer.sequence;
             let present = Present {
                 sequence,
+                queue: layer.queue_info(queue).map(|info| info.id).unwrap_or(0),
                 swapchain: swapchain_id,
                 image,
                 image_index,
@@ -348,11 +349,10 @@ pub unsafe extern "system" fn present(
             layer.prepare_present(present, queue)
         }
     };
-    let result = unsafe { next_present(queue, present_info) };
     if let Some(job) = job {
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
         layer.complete(job.stage, &job.layouts, contents, warnings);
     }
-    result
+    unsafe { next_present(queue, present_info) }
 }

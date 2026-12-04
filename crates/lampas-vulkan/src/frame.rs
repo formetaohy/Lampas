@@ -53,6 +53,9 @@ impl Layer {
             self.warning("capture began an unknown command buffer".to_owned());
             return;
         };
+        if id.is_none() {
+            return;
+        }
         self.recording_sequence = self
             .recording_sequence
             .checked_add(1)
@@ -63,15 +66,23 @@ impl Layer {
             inheritance: (!begin.p_inheritance_info.is_null()).then(|| {
                 let inheritance = unsafe { &*begin.p_inheritance_info };
                 RecordingInheritance {
-                    render_pass: self.object_id(
-                        ObjectKind::RenderPass,
-                        inheritance.render_pass.as_raw() as usize,
-                    ),
+                    render_pass: if inheritance.render_pass.as_raw() == 0 {
+                        ObjectId::NONE
+                    } else {
+                        self.object_id(
+                            ObjectKind::RenderPass,
+                            inheritance.render_pass.as_raw() as usize,
+                        )
+                    },
                     subpass: inheritance.subpass,
-                    framebuffer: self.object_id(
-                        ObjectKind::Framebuffer,
-                        inheritance.framebuffer.as_raw() as usize,
-                    ),
+                    framebuffer: if inheritance.framebuffer.as_raw() == 0 {
+                        ObjectId::NONE
+                    } else {
+                        self.object_id(
+                            ObjectKind::Framebuffer,
+                            inheritance.framebuffer.as_raw() as usize,
+                        )
+                    },
                     occlusion_query: inheritance.occlusion_query_enable != 0,
                 }
             }),
@@ -926,16 +937,6 @@ impl Layer {
                         ));
                         continue;
                     };
-                    if matches!(
-                        format,
-                        lampas_image::PixelFormat::Depth24UnormStencil8
-                            | lampas_image::PixelFormat::Depth32FloatStencil8
-                    ) {
-                        warnings.push(format!(
-                            "image #{id} uses a combined depth stencil format that lampas cannot snapshot"
-                        ));
-                        continue;
-                    }
                     if samples != 1 {
                         warnings.push(format!(
                             "image #{id} is multisampled and lampas cannot snapshot it"
@@ -949,19 +950,30 @@ impl Layer {
                     let Some(handle) = self.handles.get(&id).copied() else {
                         continue;
                     };
-                    let bytes = format.size_of_extent(extent, mip_levels, array_layers);
+                    let aspects = image_aspects(format);
+                    let bytes: u64 = aspects
+                        .iter()
+                        .map(|aspect| {
+                            format
+                                .aspect_size_of_extent(extent, mip_levels, array_layers, *aspect)
+                                .expect("lampas image aspect size is defined")
+                        })
+                        .sum();
                     if !self.content.take(id, stage.name(), "image", bytes) {
                         continue;
                     }
-                    grouped.entry(device).or_default().1.push(ImageRequest {
-                        id,
-                        image: vk::Image::from_raw(handle as u64),
-                        format,
-                        extent,
-                        mip_levels,
-                        array_layers,
-                        layout,
-                    });
+                    for aspect in aspects {
+                        grouped.entry(device).or_default().1.push(ImageRequest {
+                            id,
+                            image: vk::Image::from_raw(handle as u64),
+                            format,
+                            aspect,
+                            extent,
+                            mip_levels,
+                            array_layers,
+                            layout,
+                        });
+                    }
                 }
                 Some(ResourceEntry::View { .. }) | Some(ResourceEntry::Other) | None => {}
             }
@@ -991,6 +1003,7 @@ impl Layer {
                 physical_device: device_data.physical_device,
                 queue,
                 family,
+                set_device_loader_data: device_data.set_device_loader_data,
                 buffers,
                 images,
             });
@@ -1127,7 +1140,8 @@ impl Layer {
             return;
         }
         self.frame_mark = self.frames.mark();
-        self.extend_frame_stream(Record::FrameBegin(self.present_count + 1));
+        self.frame_index = self.present_count + 1;
+        self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
     }
 
@@ -1141,8 +1155,7 @@ impl Layer {
 
     fn finish(&mut self) {
         if self.frame_open {
-            let index = self.present_count.max(1);
-            self.extend_frame_stream(Record::FrameEnd(index));
+            self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
         let states: Vec<ImageState> = self
             .resources
@@ -1173,4 +1186,12 @@ impl Layer {
         self.referenced.clear();
         self.last_referenced.clear();
     }
+}
+
+fn image_aspects(format: lampas_image::PixelFormat) -> Vec<lampas_image::ImageAspect> {
+    use lampas_image::ImageAspect;
+    [ImageAspect::Color, ImageAspect::Depth, ImageAspect::Stencil]
+        .into_iter()
+        .filter(|aspect| format.aspect_bytes(*aspect).is_some())
+        .collect()
 }

@@ -5,7 +5,7 @@ pub mod stream;
 pub mod validate;
 pub mod writer;
 
-pub use chunk::{ChunkId, chunk_id, ids};
+pub use chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, chunk_id, ids};
 pub use error::Error;
 pub use reader::{CaptureReader, Chunk};
 pub use stream::{ChunkStream, Mark};

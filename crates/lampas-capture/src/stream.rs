@@ -52,6 +52,12 @@ impl ChunkStream {
     }
 
     pub fn push(&mut self, id: ChunkId, payload: &[u8]) -> Result<(), Error> {
+        if payload.len() as u64 > crate::chunk::MAX_CHUNK_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id,
+                size: payload.len() as u64,
+            });
+        }
         let raw_len = u32::try_from(payload.len()).map_err(|_| Error::ChunkTooLarge {
             id,
             size: payload.len() as u64,
@@ -66,6 +72,12 @@ impl ChunkStream {
             Some(data) => (FLAG_COMPRESSED, data.as_slice()),
             None => (0, payload),
         };
+        if stored.len() as u64 > crate::chunk::MAX_CHUNK_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id,
+                size: stored.len() as u64,
+            });
+        }
         let stored_len = u32::try_from(stored.len()).map_err(|_| Error::ChunkTooLarge {
             id,
             size: stored.len() as u64,

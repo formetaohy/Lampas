@@ -5,7 +5,7 @@ use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{Content, ContentSnapshot, Object};
 
-use crate::context::Context;
+use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 
 pub struct Scene {
@@ -69,7 +69,7 @@ impl Scene {
         for entry in capture.objects.iter() {
             match &entry.object {
                 Object::ImageView(view) => {
-                    scene.create_view(context, capture, entry.id, view)?;
+                    scene.create_view(context, entry.id, view)?;
                 }
                 Object::Sampler(sampler) => {
                     scene.create_sampler(context, entry.id, sampler)?;
@@ -168,6 +168,7 @@ impl Scene {
             .mip_levels(image.mip_levels)
             .array_layers(image.array_layers)
             .samples(vk::SampleCountFlags::from_raw(image.samples))
+            .flags(vk::ImageCreateFlags::from_raw(image.flags))
             .tiling(vk::ImageTiling::from_raw(image.tiling as i32))
             .usage(
                 vk::ImageUsageFlags::from_raw(image.usage)
@@ -208,7 +209,6 @@ impl Scene {
     fn create_view(
         &mut self,
         context: &Context,
-        capture: &Capture,
         id: ObjectId,
         view: &lampas_model::vulkan::ImageView,
     ) -> Result<(), Error> {
@@ -216,24 +216,29 @@ impl Scene {
             .images
             .get(&view.image)
             .ok_or(Error::MissingObject(view.image.raw()))?;
-        let image_info = capture
-            .objects
-            .get(view.image)
-            .ok_or(Error::MissingObject(view.image.raw()))?;
-        let format = match &image_info.object {
-            Object::Image(image) => image.format,
-            _ => return Err(Error::MissingObject(view.image.raw())),
-        };
+        let format = vk::Format::from_raw(view.format as i32);
+        let aspects = vk::ImageAspectFlags::from_raw(if view.aspects == 0 {
+            aspect_for_format(format).as_raw()
+        } else {
+            view.aspects
+        });
         let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(aspect_for_format(vk::Format::from_raw(format as i32)))
+            .aspect_mask(aspects)
             .base_mip_level(view.base_mip_level)
             .level_count(view.level_count.max(1))
             .base_array_layer(view.base_array_layer)
             .layer_count(view.layer_count.max(1));
+        let components = vk::ComponentMapping {
+            r: vk::ComponentSwizzle::from_raw(view.components[0] as i32),
+            g: vk::ComponentSwizzle::from_raw(view.components[1] as i32),
+            b: vk::ComponentSwizzle::from_raw(view.components[2] as i32),
+            a: vk::ComponentSwizzle::from_raw(view.components[3] as i32),
+        };
         let info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::from_raw(view.view_type as i32))
-            .format(vk::Format::from_raw(view.format as i32))
+            .format(format)
+            .components(components)
             .subresource_range(range);
         let handle = check("vkCreateImageView", unsafe {
             context.device.create_image_view(&info, None)
@@ -256,10 +261,15 @@ impl Scene {
             .address_mode_u(vk::SamplerAddressMode::from_raw(sampler.address_u as i32))
             .address_mode_v(vk::SamplerAddressMode::from_raw(sampler.address_v as i32))
             .address_mode_w(vk::SamplerAddressMode::from_raw(sampler.address_w as i32))
-            .anisotropy_enable(sampler.anisotropy > 1.0)
+            .anisotropy_enable(sampler.anisotropy_enable)
             .max_anisotropy(sampler.anisotropy.max(1.0))
-            .compare_enable(sampler.compare != vk::CompareOp::NEVER.as_raw() as u32)
-            .compare_op(vk::CompareOp::from_raw(sampler.compare as i32));
+            .compare_enable(sampler.compare_enable)
+            .compare_op(vk::CompareOp::from_raw(sampler.compare as i32))
+            .mip_lod_bias(sampler.mip_lod_bias)
+            .min_lod(sampler.min_lod)
+            .max_lod(sampler.max_lod)
+            .border_color(vk::BorderColor::from_raw(sampler.border_color as i32))
+            .unnormalized_coordinates(sampler.unnormalized);
         let handle = check("vkCreateSampler", unsafe {
             context.device.create_sampler(&info, None)
         })?;
@@ -301,8 +311,8 @@ impl Scene {
                     .store_op(vk::AttachmentStoreOp::STORE)
                     .stencil_load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
                     .stencil_store_op(vk::AttachmentStoreOp::STORE)
-                    .initial_layout(vk::ImageLayout::from_raw(attachment.initial_layout as i32))
-                    .final_layout(vk::ImageLayout::from_raw(attachment.final_layout as i32))
+                    .initial_layout(image_layout(attachment.initial_layout))
+                    .final_layout(image_layout(attachment.final_layout))
             })
             .collect();
         struct Build {
@@ -322,7 +332,7 @@ impl Scene {
                     .map(|reference| {
                         vk::AttachmentReference::default()
                             .attachment(reference.attachment)
-                            .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                            .layout(image_layout(reference.layout))
                     })
                     .collect(),
                 colors: subpass
@@ -331,13 +341,13 @@ impl Scene {
                     .map(|reference| {
                         vk::AttachmentReference::default()
                             .attachment(reference.attachment)
-                            .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                            .layout(image_layout(reference.layout))
                     })
                     .collect(),
                 depth: subpass.depth_stencil.map(|reference| {
                     vk::AttachmentReference::default()
                         .attachment(reference.attachment)
-                        .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                        .layout(image_layout(reference.layout))
                 }),
                 resolves: subpass
                     .resolves
@@ -345,7 +355,7 @@ impl Scene {
                     .map(|reference| {
                         vk::AttachmentReference::default()
                             .attachment(reference.attachment)
-                            .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                            .layout(image_layout(reference.layout))
                     })
                     .collect(),
                 preserve: subpass.preserve.clone(),

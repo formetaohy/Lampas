@@ -5,8 +5,11 @@ use ash::vk;
 pub const STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47;
 pub const STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO: i32 = 48;
 pub const VK_LAYER_LINK_INFO: i32 = 0;
+pub const VK_LOADER_DATA_CALLBACK: i32 = 1;
 pub const LAYER_NEGOTIATE_INTERFACE_STRUCT: u32 = 1;
 pub const LOADER_LAYER_INTERFACE_VERSION: u32 = 2;
+
+pub type SetDeviceLoaderData = unsafe extern "system" fn(vk::Device, *mut c_void) -> vk::Result;
 
 pub type GetInstanceProcAddr =
     unsafe extern "system" fn(vk::Instance, *const c_char) -> vk::PFN_vkVoidFunction;
@@ -43,6 +46,31 @@ pub struct LayerDeviceCreateInfo {
     pub p_next: *const c_void,
     pub function: i32,
     pub layer_info: *mut LayerDeviceLink,
+}
+
+#[repr(C)]
+struct LayerDeviceDataCallback {
+    s_type: i32,
+    p_next: *const c_void,
+    function: i32,
+    set_device_loader_data: Option<SetDeviceLoaderData>,
+}
+
+pub unsafe fn find_device_loader_data_callback(
+    create_info: *const c_void,
+) -> Option<SetDeviceLoaderData> {
+    let mut node = create_info.cast::<ChainHeader>();
+    while !node.is_null() {
+        let header = unsafe { &*node };
+        if header.s_type == STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO {
+            let info = node.cast::<LayerDeviceDataCallback>();
+            if unsafe { (*info).function } == VK_LOADER_DATA_CALLBACK {
+                return unsafe { (*info).set_device_loader_data };
+            }
+        }
+        node = header.p_next.cast::<ChainHeader>();
+    }
+    None
 }
 
 #[repr(C)]
@@ -144,6 +172,15 @@ pub unsafe fn instance_function<F: Copy>(
     unsafe { std::mem::transmute_copy(&pointer) }
 }
 
+pub unsafe fn instance_function_optional<F: Copy>(
+    get_instance_proc_addr: GetInstanceProcAddr,
+    instance: vk::Instance,
+    name: &CStr,
+) -> Option<F> {
+    let pointer = unsafe { get_instance_proc_addr(instance, name.as_ptr()) }?;
+    Some(unsafe { std::mem::transmute_copy(&pointer) })
+}
+
 pub unsafe fn device_function<F: Copy>(
     get_device_proc_addr: GetDeviceProcAddr,
     device: vk::Device,
@@ -191,6 +228,12 @@ pub type FnGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut vk::PhysicalDeviceMemoryProperties);
 pub type FnGetPhysicalDeviceQueueFamilyProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut vk::QueueFamilyProperties);
+pub type FnGetPhysicalDeviceProperties2 =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut c_void);
+pub type FnGetPhysicalDeviceMemoryProperties2 =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut c_void);
+pub type FnGetPhysicalDeviceQueueFamilyProperties2 =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut c_void);
 
 #[derive(Clone, Copy)]
 pub struct InstanceNext {
@@ -199,6 +242,10 @@ pub struct InstanceNext {
     pub get_physical_device_properties: FnGetPhysicalDeviceProperties,
     pub get_physical_device_memory_properties: FnGetPhysicalDeviceMemoryProperties,
     pub get_physical_device_queue_family_properties: FnGetPhysicalDeviceQueueFamilyProperties,
+    pub get_physical_device_properties2: Option<FnGetPhysicalDeviceProperties2>,
+    pub get_physical_device_memory_properties2: Option<FnGetPhysicalDeviceMemoryProperties2>,
+    pub get_physical_device_queue_family_properties2:
+        Option<FnGetPhysicalDeviceQueueFamilyProperties2>,
     pub get_instance_proc_addr: GetInstanceProcAddr,
     pub get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
 }
@@ -236,6 +283,21 @@ impl InstanceNext {
                     get_instance_proc_addr,
                     instance,
                     c"vkGetPhysicalDeviceQueueFamilyProperties",
+                ),
+                get_physical_device_properties2: instance_function_optional(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceProperties2",
+                ),
+                get_physical_device_memory_properties2: instance_function_optional(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceMemoryProperties2",
+                ),
+                get_physical_device_queue_family_properties2: instance_function_optional(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceQueueFamilyProperties2",
                 ),
                 get_instance_proc_addr,
             }

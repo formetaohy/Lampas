@@ -830,6 +830,7 @@ pub unsafe extern "system" fn create_swapchain(
         crate::state::SwapchainTemplate {
             format: info.image_format.as_raw() as u32,
             extent: [info.image_extent.width, info.image_extent.height],
+            usage: info.image_usage.as_raw(),
         },
     );
     let object = Object::Swapchain(translate::swapchain(info));
@@ -1063,7 +1064,8 @@ pub unsafe extern "system" fn get_swapchain_images(
             mip_levels: 1,
             array_layers: 1,
             samples: 1,
-            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw(),
+            usage: template.usage,
+            flags: 0,
             tiling: vk::ImageTiling::OPTIMAL.as_raw() as u32,
             image_type: vk::ImageType::TYPE_2D.as_raw() as u32,
             memory: lampas_model::vulkan::MemoryBinding::default(),

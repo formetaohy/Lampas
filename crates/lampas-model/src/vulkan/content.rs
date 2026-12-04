@@ -1,6 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
-use lampas_image::PixelFormat;
+use lampas_image::{ImageAspect, PixelFormat};
 
 use crate::codec::{get_bytes, get_uints, get_vec, put_bytes, put_uints, put_vec};
 use crate::error::{Error, Result};
@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 pub struct ContentLayer {
     pub mip_level: u32,
     pub array_layer: u32,
+    pub aspect: ImageAspect,
     pub row_pitch: u32,
     pub data: Vec<u8>,
 }
@@ -17,14 +18,23 @@ impl ContentLayer {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.mip_level);
         writer.u32(self.array_layer);
+        writer.u8(self.aspect.code());
         writer.u32(self.row_pitch);
         put_bytes(writer, &self.data)
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let mip_level = reader.u32()?;
+        let array_layer = reader.u32()?;
+        let code = reader.u8()?;
+        let aspect = ImageAspect::from_code(code).ok_or(Error::UnknownTag {
+            kind: "image aspect",
+            value: u32::from(code),
+        })?;
         Ok(Self {
-            mip_level: reader.u32()?,
-            array_layer: reader.u32()?,
+            mip_level,
+            array_layer,
+            aspect,
             row_pitch: reader.u32()?,
             data: get_bytes(reader)?,
         })
@@ -150,6 +160,33 @@ impl Content {
             Self::Image { layers, .. } => layers
                 .iter()
                 .find(|layer| layer.mip_level == mip_level && layer.array_layer == array_layer),
+        }
+    }
+
+    pub fn layer_with_aspect(
+        &self,
+        mip_level: u32,
+        array_layer: u32,
+        aspect: ImageAspect,
+    ) -> Option<&ContentLayer> {
+        match self {
+            Self::Buffer { .. } => None,
+            Self::Image { layers, .. } => layers.iter().find(|layer| {
+                layer.mip_level == mip_level
+                    && layer.array_layer == array_layer
+                    && layer.aspect == aspect
+            }),
+        }
+    }
+
+    pub fn aspects(&self, mip_level: u32, array_layer: u32) -> Vec<ImageAspect> {
+        match self {
+            Self::Buffer { .. } => Vec::new(),
+            Self::Image { layers, .. } => layers
+                .iter()
+                .filter(|layer| layer.mip_level == mip_level && layer.array_layer == array_layer)
+                .map(|layer| layer.aspect)
+                .collect(),
         }
     }
 

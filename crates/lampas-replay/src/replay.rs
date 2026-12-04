@@ -6,7 +6,7 @@ use lampas_frame::Capture;
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::{Attachment, Command, Content, DynamicState, ImageBarrier};
 
-use crate::context::{Context, raw_clear};
+use crate::context::{Context, image_layout, raw_clear};
 use crate::descriptor;
 use crate::error::{Error, check};
 use crate::object::{Scene, aspect_for_format};
@@ -112,10 +112,8 @@ impl Replayer<'_> {
             return Err(Error::UnsupportedCommand("secondary submission"));
         }
         let begin = self.capture.recording_begin(recording).unwrap_or_default();
-        let begin_info = vk::CommandBufferBeginInfo::default().flags(
-            vk::CommandBufferUsageFlags::from_raw(begin.usage)
-                | vk::CommandBufferUsageFlags::SIMULTANEOUS_USE,
-        );
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::from_raw(begin.usage));
         check("vkBeginCommandBuffer", unsafe {
             self.context
                 .device
@@ -166,6 +164,7 @@ impl Replayer<'_> {
         match command {
             Command::BeginRenderPass {
                 framebuffer,
+                render_pass,
                 render_area,
                 subpass_contents,
                 clear_values,
@@ -179,10 +178,9 @@ impl Replayer<'_> {
                     .capture
                     .framebuffer(*framebuffer)
                     .ok_or(Error::MissingObject(framebuffer.raw()))?;
-                let render_pass = framebuffer_object.render_pass;
                 let render_pass_object = self
                     .capture
-                    .render_pass(render_pass)
+                    .render_pass(*render_pass)
                     .ok_or(Error::MissingObject(render_pass.raw()))?;
                 for (index, view) in framebuffer_object.attachments.iter().enumerate() {
                     if let Some(attachment) = render_pass_object.attachments.get(index)
@@ -191,7 +189,7 @@ impl Replayer<'_> {
                         self.ensure_image_layout(
                             buffer,
                             image,
-                            vk::ImageLayout::from_raw(attachment.initial_layout as i32),
+                            image_layout(attachment.initial_layout),
                         )?;
                     }
                 }
@@ -211,7 +209,7 @@ impl Replayer<'_> {
                         *self
                             .scene
                             .render_passes
-                            .get(&render_pass)
+                            .get(render_pass)
                             .ok_or(Error::MissingObject(render_pass.raw()))?,
                     )
                     .framebuffer(framebuffer_handle)
@@ -226,7 +224,7 @@ impl Replayer<'_> {
                 };
                 render_passes.push(RenderPass {
                     framebuffer: *framebuffer,
-                    render_pass,
+                    render_pass: *render_pass,
                 });
             }
             Command::NextSubpass { subpass_contents } => unsafe {
@@ -607,11 +605,7 @@ impl Replayer<'_> {
                 let source = self.scene.buffer(*source)?;
                 let image_id = *image;
                 let image = self.scene.image(image_id)?;
-                self.ensure_image_layout(
-                    buffer,
-                    image_id,
-                    vk::ImageLayout::from_raw(*layout as i32),
-                )?;
+                self.ensure_image_layout(buffer, image_id, image_layout(*layout))?;
                 let regions: Vec<vk::BufferImageCopy> = regions
                     .iter()
                     .map(|region| {
@@ -646,7 +640,7 @@ impl Replayer<'_> {
                             buffer,
                             source,
                             image,
-                            vk::ImageLayout::from_raw(*layout as i32),
+                            image_layout(*layout),
                             &regions,
                         )
                     };
@@ -655,7 +649,7 @@ impl Replayer<'_> {
                         self.context.device.cmd_copy_image_to_buffer(
                             buffer,
                             image,
-                            vk::ImageLayout::from_raw(*layout as i32),
+                            image_layout(*layout),
                             source,
                             &regions,
                         )
@@ -673,15 +667,11 @@ impl Replayer<'_> {
                 let destination_id = *destination;
                 let source = self.scene.image(source_id)?;
                 let destination = self.scene.image(destination_id)?;
-                self.ensure_image_layout(
-                    buffer,
-                    source_id,
-                    vk::ImageLayout::from_raw(*source_layout as i32),
-                )?;
+                self.ensure_image_layout(buffer, source_id, image_layout(*source_layout))?;
                 self.ensure_image_layout(
                     buffer,
                     destination_id,
-                    vk::ImageLayout::from_raw(*destination_layout as i32),
+                    image_layout(*destination_layout),
                 )?;
                 let regions: Vec<vk::ImageCopy> = regions
                     .iter()
@@ -721,9 +711,9 @@ impl Replayer<'_> {
                     self.context.device.cmd_copy_image(
                         buffer,
                         source,
-                        vk::ImageLayout::from_raw(*source_layout as i32),
+                        image_layout(*source_layout),
                         destination,
-                        vk::ImageLayout::from_raw(*destination_layout as i32),
+                        image_layout(*destination_layout),
                         &regions,
                     )
                 };
@@ -740,15 +730,11 @@ impl Replayer<'_> {
                 let destination_id = *destination;
                 let source = self.scene.image(source_id)?;
                 let destination = self.scene.image(destination_id)?;
-                self.ensure_image_layout(
-                    buffer,
-                    source_id,
-                    vk::ImageLayout::from_raw(*source_layout as i32),
-                )?;
+                self.ensure_image_layout(buffer, source_id, image_layout(*source_layout))?;
                 self.ensure_image_layout(
                     buffer,
                     destination_id,
-                    vk::ImageLayout::from_raw(*destination_layout as i32),
+                    image_layout(*destination_layout),
                 )?;
                 let regions: Vec<vk::ImageBlit> = regions
                     .iter()
@@ -797,9 +783,9 @@ impl Replayer<'_> {
                     self.context.device.cmd_blit_image(
                         buffer,
                         source,
-                        vk::ImageLayout::from_raw(*source_layout as i32),
+                        image_layout(*source_layout),
                         destination,
-                        vk::ImageLayout::from_raw(*destination_layout as i32),
+                        image_layout(*destination_layout),
                         &regions,
                         vk::Filter::from_raw(*filter as i32),
                     )
@@ -816,15 +802,11 @@ impl Replayer<'_> {
                 let destination_id = *destination;
                 let source = self.scene.image(source_id)?;
                 let destination = self.scene.image(destination_id)?;
-                self.ensure_image_layout(
-                    buffer,
-                    source_id,
-                    vk::ImageLayout::from_raw(*source_layout as i32),
-                )?;
+                self.ensure_image_layout(buffer, source_id, image_layout(*source_layout))?;
                 self.ensure_image_layout(
                     buffer,
                     destination_id,
-                    vk::ImageLayout::from_raw(*destination_layout as i32),
+                    image_layout(*destination_layout),
                 )?;
                 let regions: Vec<vk::ImageResolve> = regions
                     .iter()
@@ -864,9 +846,9 @@ impl Replayer<'_> {
                     self.context.device.cmd_resolve_image(
                         buffer,
                         source,
-                        vk::ImageLayout::from_raw(*source_layout as i32),
+                        image_layout(*source_layout),
                         destination,
-                        vk::ImageLayout::from_raw(*destination_layout as i32),
+                        image_layout(*destination_layout),
                         &regions,
                     )
                 };
@@ -878,11 +860,7 @@ impl Replayer<'_> {
                 ranges,
             } => {
                 let handle = self.scene.image(*image)?;
-                self.ensure_image_layout(
-                    buffer,
-                    *image,
-                    vk::ImageLayout::from_raw(*layout as i32),
-                )?;
+                self.ensure_image_layout(buffer, *image, image_layout(*layout))?;
                 let ranges: Vec<vk::ImageSubresourceRange> =
                     ranges.iter().map(subresource_range).collect();
                 let clear = raw_clear(value);
@@ -890,7 +868,7 @@ impl Replayer<'_> {
                     self.context.device.cmd_clear_color_image(
                         buffer,
                         handle,
-                        vk::ImageLayout::from_raw(*layout as i32),
+                        image_layout(*layout),
                         &clear.color,
                         &ranges,
                     )
@@ -904,11 +882,7 @@ impl Replayer<'_> {
                 ranges,
             } => {
                 let handle = self.scene.image(*image)?;
-                self.ensure_image_layout(
-                    buffer,
-                    *image,
-                    vk::ImageLayout::from_raw(*layout as i32),
-                )?;
+                self.ensure_image_layout(buffer, *image, image_layout(*layout))?;
                 let ranges: Vec<vk::ImageSubresourceRange> =
                     ranges.iter().map(subresource_range).collect();
                 let value = vk::ClearDepthStencilValue {
@@ -919,7 +893,7 @@ impl Replayer<'_> {
                     self.context.device.cmd_clear_depth_stencil_image(
                         buffer,
                         handle,
-                        vk::ImageLayout::from_raw(*layout as i32),
+                        image_layout(*layout),
                         &value,
                         &ranges,
                     )
@@ -963,11 +937,7 @@ impl Replayer<'_> {
                         && barrier.old_layout != vk::ImageLayout::UNDEFINED.as_raw() as u32
                         && barrier.old_layout != vk::ImageLayout::PREINITIALIZED.as_raw() as u32
                     {
-                        self.ensure_image_layout(
-                            buffer,
-                            image,
-                            vk::ImageLayout::from_raw(barrier.old_layout as i32),
-                        )?;
+                        self.ensure_image_layout(buffer, image, image_layout(barrier.old_layout))?;
                     }
                 }
                 let memories: Vec<vk::MemoryBarrier> = memory_barriers
@@ -1018,10 +988,10 @@ impl Replayer<'_> {
                                 .image
                                 .and_then(|image| self.scene.layouts.get(&image))
                                 .copied()
-                                .map(|layout| vk::ImageLayout::from_raw(layout as i32))
+                                .map(image_layout)
                                 .unwrap_or(vk::ImageLayout::GENERAL)
                         } else {
-                            vk::ImageLayout::from_raw(barrier.old_layout as i32)
+                            image_layout(barrier.old_layout)
                         };
                         self.image_barrier(barrier, old_layout)
                     })
@@ -1231,7 +1201,7 @@ impl Replayer<'_> {
             }
         }
         for (image, layout) in layouts {
-            self.ensure_image_layout(buffer, image, vk::ImageLayout::from_raw(layout as i32))?;
+            self.ensure_image_layout(buffer, image, image_layout(layout))?;
         }
         Ok(())
     }
@@ -1242,11 +1212,7 @@ impl Replayer<'_> {
         attachment: &Attachment,
     ) -> Result<(), Error> {
         if let Some(image) = self.capture.image_of_view(attachment.view) {
-            self.ensure_image_layout(
-                buffer,
-                image,
-                vk::ImageLayout::from_raw(attachment.layout as i32),
-            )?;
+            self.ensure_image_layout(buffer, image, image_layout(attachment.layout))?;
         }
         if let Some(resolve) = attachment.resolve_view
             && let Some(image) = self.capture.image_of_view(resolve)
@@ -1275,7 +1241,7 @@ impl Replayer<'_> {
         };
         Ok(vk::RenderingAttachmentInfo::default()
             .image_view(view)
-            .image_layout(vk::ImageLayout::from_raw(attachment.layout as i32))
+            .image_layout(image_layout(attachment.layout))
             .resolve_image_view(resolve)
             .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .resolve_mode(vk::ResolveModeFlags::from_raw(attachment.resolve_mode))
@@ -1298,7 +1264,7 @@ impl Replayer<'_> {
             .layouts
             .get(&image)
             .copied()
-            .map(|layout| vk::ImageLayout::from_raw(layout as i32))
+            .map(image_layout)
             .unwrap_or(vk::ImageLayout::UNDEFINED);
         if current == layout {
             return Ok(());
@@ -1368,7 +1334,7 @@ impl Replayer<'_> {
         let handle = self.scene.image(image)?;
         Ok(vk::ImageMemoryBarrier::default()
             .old_layout(old_layout)
-            .new_layout(vk::ImageLayout::from_raw(barrier.new_layout as i32))
+            .new_layout(image_layout(barrier.new_layout))
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(handle)
@@ -1489,7 +1455,7 @@ impl Replayer<'_> {
             .layouts
             .get(&image)
             .copied()
-            .map(|layout| vk::ImageLayout::from_raw(layout as i32))
+            .map(image_layout)
             .unwrap_or(vk::ImageLayout::UNDEFINED);
         if current == vk::ImageLayout::UNDEFINED {
             return Err(Error::ImageLayout(image));
@@ -1635,8 +1601,8 @@ fn create_readback_buffer(context: &Context, size: u64) -> Result<ReadbackBuffer
     let memory_type = context
         .find_memory_type(
             requirements.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-            vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::empty(),
         )
         .ok_or(Error::MemoryType)?;
     let allocate = vk::MemoryAllocateInfo::default()

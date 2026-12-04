@@ -70,6 +70,41 @@ pixel_formats! {
     38 => Bc3RgbaSrgb,
     39 => Bc7RgbaUnorm,
     40 => Bc7RgbaSrgb,
+    41 => S8Uint,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ImageAspect {
+    Color,
+    Depth,
+    Stencil,
+}
+
+impl ImageAspect {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Color => 0,
+            Self::Depth => 1,
+            Self::Stencil => 2,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Color),
+            1 => Some(Self::Depth),
+            2 => Some(Self::Stencil),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Color => "color",
+            Self::Depth => "depth",
+            Self::Stencil => "stencil",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -133,12 +168,15 @@ impl PixelFormat {
             Self::Bc3RgbaSrgb => "VK_FORMAT_BC3_SRGB_BLOCK",
             Self::Bc7RgbaUnorm => "VK_FORMAT_BC7_UNORM_BLOCK",
             Self::Bc7RgbaSrgb => "VK_FORMAT_BC7_SRGB_BLOCK",
+            Self::S8Uint => "VK_FORMAT_S8_UINT",
         }
     }
 
     pub fn block(self) -> BlockSize {
         match self {
-            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => BlockSize::new(1, 1, 1),
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint | Self::S8Uint => {
+                BlockSize::new(1, 1, 1)
+            }
             Self::Rg8Unorm
             | Self::Rg8Snorm
             | Self::Rg8Uint
@@ -382,7 +420,8 @@ impl PixelFormat {
             | Self::Bc3RgbaUnorm
             | Self::Bc3RgbaSrgb
             | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaSrgb => Err(Error::Undecodable(self)),
+            | Self::Bc7RgbaSrgb
+            | Self::S8Uint => Err(Error::Undecodable(self)),
         }
     }
 
@@ -565,7 +604,8 @@ impl PixelFormat {
             | Self::Bc3RgbaUnorm
             | Self::Bc3RgbaSrgb
             | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaSrgb => Err(Error::Undecodable(self)),
+            | Self::Bc7RgbaSrgb
+            | Self::S8Uint => Err(Error::Undecodable(self)),
         }
     }
 
@@ -577,7 +617,24 @@ impl PixelFormat {
         row_pitch: u32,
         sampler: Sampler<T>,
     ) -> Result<Vec<T>> {
-        let tight_pitch = self.row_pitch(width);
+        self.decode_blocks(data, width, height, row_pitch, self.block().bytes, sampler)
+    }
+
+    fn decode_blocks<T: Copy>(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+        block_bytes: u32,
+        sampler: Sampler<T>,
+    ) -> Result<Vec<T>> {
+        let tight_pitch = width.checked_mul(block_bytes).ok_or(Error::RowPitch {
+            format: self,
+            width,
+            pitch: row_pitch,
+            minimum: u32::MAX,
+        })?;
         if row_pitch < tight_pitch {
             return Err(Error::RowPitch {
                 format: self,
@@ -603,7 +660,7 @@ impl PixelFormat {
         }
 
         let stride = row_pitch as usize;
-        let block_bytes = self.block().bytes as usize;
+        let block_bytes = block_bytes as usize;
         let mut rgba = Vec::with_capacity(
             (width as usize)
                 .saturating_mul(height as usize)
@@ -617,6 +674,131 @@ impl PixelFormat {
         }
 
         Ok(rgba)
+    }
+
+    pub fn aspect_bytes(self, aspect: ImageAspect) -> Option<u32> {
+        match aspect {
+            ImageAspect::Color => {
+                (!self.is_depth() && self != Self::S8Uint).then(|| self.block().bytes)
+            }
+            ImageAspect::Depth => match self {
+                Self::Depth16Unorm => Some(2),
+                Self::Depth32Float | Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 => {
+                    Some(4)
+                }
+                _ => None,
+            },
+            ImageAspect::Stencil => matches!(
+                self,
+                Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 | Self::S8Uint
+            )
+            .then_some(1),
+        }
+    }
+
+    pub fn aspect_row_pitch(self, width: u32, aspect: ImageAspect) -> Option<u32> {
+        self.aspect_bytes(aspect)
+            .map(|bytes| width.saturating_mul(bytes))
+    }
+
+    pub fn aspect_size_of_extent(
+        self,
+        extent: [u32; 3],
+        mip_levels: u32,
+        array_layers: u32,
+        aspect: ImageAspect,
+    ) -> Option<u64> {
+        let bytes = u64::from(self.aspect_bytes(aspect)?);
+        let mut level_bytes: u64 = 0;
+        for mip in 0..mip_levels {
+            let width = mip_dimension(extent[0], mip);
+            let height = mip_dimension(extent[1], mip);
+            let depth = mip_dimension(extent[2], mip);
+            level_bytes = level_bytes.saturating_add(
+                width
+                    .saturating_mul(height)
+                    .saturating_mul(depth)
+                    .saturating_mul(bytes),
+            );
+        }
+        Some(level_bytes.saturating_mul(u64::from(array_layers)))
+    }
+
+    pub fn to_rgba8_aspect(
+        self,
+        aspect: ImageAspect,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+    ) -> Result<Vec<u8>> {
+        validate_extent(width, height)?;
+        let sampler = self.aspect_rgba8_sampler(aspect)?;
+        let bytes = self.aspect_bytes(aspect).ok_or(Error::Undecodable(self))?;
+        self.decode_blocks(data, width, height, row_pitch, bytes, sampler)
+    }
+
+    pub fn to_rgba32f_aspect(
+        self,
+        aspect: ImageAspect,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+    ) -> Result<Vec<f32>> {
+        validate_extent(width, height)?;
+        let sampler = self.aspect_rgba32f_sampler(aspect)?;
+        let bytes = self.aspect_bytes(aspect).ok_or(Error::Undecodable(self))?;
+        self.decode_blocks(data, width, height, row_pitch, bytes, sampler)
+    }
+
+    fn aspect_rgba8_sampler(self, aspect: ImageAspect) -> Result<Sampler<u8>> {
+        match (self, aspect) {
+            (format, ImageAspect::Color) => format.rgba8_sampler(),
+            (Self::Depth16Unorm, ImageAspect::Depth) => Ok(|pixel| {
+                let depth = unorm16_to_unorm8(u16_at(pixel, 0));
+                [depth, depth, depth, 255]
+            }),
+            (Self::Depth32Float | Self::Depth32FloatStencil8, ImageAspect::Depth) => Ok(|pixel| {
+                let depth = float_to_unorm8(f32_at(pixel, 0));
+                [depth, depth, depth, 255]
+            }),
+            (Self::Depth24UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
+                let depth = unorm24_to_unorm8(u32_at(pixel, 0));
+                [depth, depth, depth, 255]
+            }),
+            (
+                Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 | Self::S8Uint,
+                ImageAspect::Stencil,
+            ) => Ok(|pixel| [pixel[0], pixel[0], pixel[0], 255]),
+            _ => Err(Error::Undecodable(self)),
+        }
+    }
+
+    fn aspect_rgba32f_sampler(self, aspect: ImageAspect) -> Result<Sampler<f32>> {
+        match (self, aspect) {
+            (format, ImageAspect::Color) => format.rgba32f_sampler(),
+            (Self::Depth16Unorm, ImageAspect::Depth) => Ok(|pixel| {
+                let depth = unorm16_to_float(u16_at(pixel, 0));
+                [depth, depth, depth, 1.0]
+            }),
+            (Self::Depth32Float | Self::Depth32FloatStencil8, ImageAspect::Depth) => Ok(|pixel| {
+                let depth = f32_at(pixel, 0);
+                [depth, depth, depth, 1.0]
+            }),
+            (Self::Depth24UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
+                let depth = unorm24_to_float(u32_at(pixel, 0));
+                [depth, depth, depth, 1.0]
+            }),
+            (
+                Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 | Self::S8Uint,
+                ImageAspect::Stencil,
+            ) => Ok(|pixel| {
+                let value = f32::from(pixel[0]) / 255.0;
+                [value, value, value, 1.0]
+            }),
+            _ => Err(Error::Undecodable(self)),
+        }
     }
 }
 
@@ -659,6 +841,14 @@ fn snorm8_to_unorm8(value: i8) -> u8 {
 
 fn unorm16_to_unorm8(value: u16) -> u8 {
     float_to_unorm8(unorm16_to_float(value))
+}
+
+fn unorm24_to_float(value: u32) -> f32 {
+    (value & 0x00ff_ffff) as f32 / 16_777_215.0
+}
+
+fn unorm24_to_unorm8(value: u32) -> u8 {
+    float_to_unorm8(unorm24_to_float(value))
 }
 
 fn unorm10_to_float(value: u32) -> f32 {

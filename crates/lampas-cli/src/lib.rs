@@ -80,6 +80,23 @@ impl From<ContentStageArg> for ContentStage {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AspectArg {
+    Color,
+    Depth,
+    Stencil,
+}
+
+impl From<AspectArg> for lampas_image::ImageAspect {
+    fn from(value: AspectArg) -> Self {
+        match value {
+            AspectArg::Color => Self::Color,
+            AspectArg::Depth => Self::Depth,
+            AspectArg::Stencil => Self::Stencil,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "lampas",
@@ -158,6 +175,12 @@ enum Command {
         mip: u32,
         #[arg(long, default_value_t = 0, help = "Array layer to export")]
         layer: u32,
+        #[arg(
+            long,
+            value_enum,
+            help = "Image aspect to export; defaults to the first captured aspect"
+        )]
+        aspect: Option<AspectArg>,
         #[arg(long, help = "Destination file; .raw, .png and .exr are supported")]
         out: PathBuf,
     },
@@ -289,10 +312,20 @@ pub fn run() -> Result<(), Error> {
             stage,
             mip,
             layer,
+            aspect,
             out,
         } => {
             let data = Capture::load(&capture)?;
-            let exported = content::export(&data, &capture, id, stage.into(), mip, layer, &out)?;
+            let exported = content::export(
+                &data,
+                &capture,
+                id,
+                stage.into(),
+                mip,
+                layer,
+                aspect.map(Into::into),
+                &out,
+            )?;
             format!(
                 "wrote {} bytes to {} ({})\n",
                 exported.bytes,

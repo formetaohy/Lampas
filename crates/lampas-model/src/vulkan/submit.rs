@@ -147,6 +147,7 @@ impl Submission {
 #[derive(Clone, Debug)]
 pub struct Present {
     pub sequence: u64,
+    pub queue: u32,
     pub swapchain: ObjectId,
     pub image: ObjectId,
     pub image_index: u32,
@@ -156,6 +157,7 @@ pub struct Present {
 impl Present {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
+        writer.u32(self.queue);
         writer.u32(self.swapchain.raw());
         writer.u32(self.image.raw());
         writer.u32(self.image_index);
@@ -166,6 +168,7 @@ impl Present {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             sequence: reader.u64()?,
+            queue: reader.u32()?,
             swapchain: ObjectId::from_raw(reader.u32()?),
             image: ObjectId::from_raw(reader.u32()?),
             image_index: reader.u32()?,

@@ -7,7 +7,7 @@ use lampas_model::vulkan::{
     Command, DescriptorBindingContent, DescriptorContent, Object, Submission,
 };
 
-use crate::context::Context;
+use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
@@ -247,7 +247,7 @@ fn write_set(
                 let info = vk::DescriptorImageInfo::default()
                     .image_view(image_view)
                     .sampler(sampler)
-                    .image_layout(vk::ImageLayout::from_raw(*layout as i32));
+                    .image_layout(image_layout(*layout));
                 let write = vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(binding.binding)

@@ -1,5 +1,8 @@
 use std::fmt;
 
+pub const MAX_CHUNK_BYTES: u64 = 1 << 30;
+pub const END_PAYLOAD_LEN: u32 = 24;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ChunkId(u32);
 
