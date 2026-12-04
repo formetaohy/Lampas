@@ -6,7 +6,22 @@ use crate::codec::{
     put_ints, put_option_u64, put_uints, put_vec,
 };
 use crate::error::{Error, Result};
+use crate::vulkan::state::DynamicState;
 use crate::vulkan::submit::Recording;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClearAttachment {
+    pub aspect: u32,
+    pub color_attachment: u32,
+    pub value: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClearRect {
+    pub rect: Rect,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rect {
@@ -116,6 +131,8 @@ pub struct ImageBarrier {
 #[derive(Clone, Debug)]
 pub struct Attachment {
     pub view: ObjectId,
+    pub resolve_view: Option<ObjectId>,
+    pub resolve_mode: u32,
     pub layout: u32,
     pub load_op: u32,
     pub store_op: u32,
@@ -194,7 +211,7 @@ pub enum Command {
         buffer: ObjectId,
         offset: u64,
         draw_count: u32,
-        stride: Option<u32>,
+        stride: u32,
         indexed: bool,
     },
     DrawIndirectCount {
@@ -203,7 +220,7 @@ pub enum Command {
         count_buffer: ObjectId,
         count_offset: u64,
         max_draw_count: u32,
-        stride: Option<u32>,
+        stride: u32,
         indexed: bool,
     },
     Dispatch {
@@ -284,6 +301,49 @@ pub enum Command {
     },
     ExecuteCommands {
         command_buffers: Vec<Recording>,
+    },
+    SetDynamic(DynamicState),
+    ClearAttachments {
+        attachments: Vec<ClearAttachment>,
+        rects: Vec<ClearRect>,
+    },
+    DrawMeshTasks {
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    },
+    DrawMeshTasksIndirect {
+        buffer: ObjectId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    DrawMeshTasksIndirectCount {
+        buffer: ObjectId,
+        offset: u64,
+        count_buffer: ObjectId,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+    },
+    DispatchBase {
+        base_x: u32,
+        base_y: u32,
+        base_z: u32,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    },
+    TraceRays {
+        width: u32,
+        height: u32,
+        depth: u32,
+    },
+    PushDescriptorSet {
+        bind_point: u32,
+        layout: ObjectId,
+        set: u32,
+        bindings: Vec<crate::vulkan::object::DescriptorBindingContent>,
     },
 }
 
@@ -385,6 +445,8 @@ fn get_layers(reader: &mut Reader<'_>) -> Result<SubresourceLayers> {
 
 fn put_attachment(writer: &mut Writer, attachment: &Attachment) {
     put_object(writer, attachment.view);
+    put_optional_object(writer, attachment.resolve_view);
+    writer.u32(attachment.resolve_mode);
     writer.u32(attachment.layout);
     writer.u32(attachment.load_op);
     writer.u32(attachment.store_op);
@@ -394,6 +456,8 @@ fn put_attachment(writer: &mut Writer, attachment: &Attachment) {
 fn get_attachment(reader: &mut Reader<'_>) -> Result<Attachment> {
     Ok(Attachment {
         view: get_object(reader)?,
+        resolve_view: get_optional_object(reader)?,
+        resolve_mode: reader.u32()?,
         layout: reader.u32()?,
         load_op: reader.u32()?,
         store_op: reader.u32()?,
@@ -565,6 +629,34 @@ fn get_image_resolve(reader: &mut Reader<'_>) -> Result<ImageResolve> {
     })
 }
 
+fn put_clear_attachment(writer: &mut Writer, attachment: &ClearAttachment) {
+    writer.u32(attachment.aspect);
+    writer.u32(attachment.color_attachment);
+    put_clear(writer, &attachment.value);
+}
+
+fn get_clear_attachment(reader: &mut Reader<'_>) -> Result<ClearAttachment> {
+    Ok(ClearAttachment {
+        aspect: reader.u32()?,
+        color_attachment: reader.u32()?,
+        value: get_clear(reader)?,
+    })
+}
+
+fn put_clear_rect(writer: &mut Writer, clear: &ClearRect) {
+    put_rect(writer, &clear.rect);
+    writer.u32(clear.base_array_layer);
+    writer.u32(clear.layer_count);
+}
+
+fn get_clear_rect(reader: &mut Reader<'_>) -> Result<ClearRect> {
+    Ok(ClearRect {
+        rect: get_rect(reader)?,
+        base_array_layer: reader.u32()?,
+        layer_count: reader.u32()?,
+    })
+}
+
 impl Command {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -715,7 +807,7 @@ impl Command {
                 put_object(writer, *buffer);
                 writer.u64(*offset);
                 writer.u32(*draw_count);
-                put_option_u64(writer, stride.map(u64::from));
+                writer.u32(*stride);
                 writer.bool(*indexed);
             }
             Self::Dispatch { x, y, z } => {
@@ -916,8 +1008,99 @@ impl Command {
                 put_object(writer, *count_buffer);
                 writer.u64(*count_offset);
                 writer.u32(*max_draw_count);
-                put_option_u64(writer, stride.map(u64::from));
+                writer.u32(*stride);
                 writer.bool(*indexed);
+            }
+            Self::SetDynamic(state) => {
+                writer.u8(32);
+                state.encode(writer);
+            }
+            Self::ClearAttachments { attachments, rects } => {
+                writer.u8(33);
+                put_vec(writer, attachments, |writer, attachment| {
+                    put_clear_attachment(writer, attachment);
+                    Ok(())
+                })?;
+                put_vec(writer, rects, |writer, clear| {
+                    put_clear_rect(writer, clear);
+                    Ok(())
+                })?;
+            }
+            Self::DrawMeshTasks {
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => {
+                writer.u8(34);
+                writer.u32(*group_count_x);
+                writer.u32(*group_count_y);
+                writer.u32(*group_count_z);
+            }
+            Self::DrawMeshTasksIndirect {
+                buffer,
+                offset,
+                draw_count,
+                stride,
+            } => {
+                writer.u8(35);
+                put_object(writer, *buffer);
+                writer.u64(*offset);
+                writer.u32(*draw_count);
+                writer.u32(*stride);
+            }
+            Self::DrawMeshTasksIndirectCount {
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+            } => {
+                writer.u8(36);
+                put_object(writer, *buffer);
+                writer.u64(*offset);
+                put_object(writer, *count_buffer);
+                writer.u64(*count_offset);
+                writer.u32(*max_draw_count);
+                writer.u32(*stride);
+            }
+            Self::DispatchBase {
+                base_x,
+                base_y,
+                base_z,
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => {
+                writer.u8(37);
+                writer.u32(*base_x);
+                writer.u32(*base_y);
+                writer.u32(*base_z);
+                writer.u32(*group_count_x);
+                writer.u32(*group_count_y);
+                writer.u32(*group_count_z);
+            }
+            Self::TraceRays {
+                width,
+                height,
+                depth,
+            } => {
+                writer.u8(38);
+                writer.u32(*width);
+                writer.u32(*height);
+                writer.u32(*depth);
+            }
+            Self::PushDescriptorSet {
+                bind_point,
+                layout,
+                set,
+                bindings,
+            } => {
+                writer.u8(39);
+                writer.u32(*bind_point);
+                put_object(writer, *layout);
+                writer.u32(*set);
+                put_vec(writer, bindings, |writer, binding| binding.encode(writer))?;
             }
         }
         Ok(())
@@ -992,7 +1175,7 @@ impl Command {
                 buffer: get_object(reader)?,
                 offset: reader.u64()?,
                 draw_count: reader.u32()?,
-                stride: get_option_u64(reader)?.map(|value| value as u32),
+                stride: reader.u32()?,
                 indexed: reader.bool()?,
             },
             14 => Self::Dispatch {
@@ -1088,8 +1271,54 @@ impl Command {
                 count_buffer: get_object(reader)?,
                 count_offset: reader.u64()?,
                 max_draw_count: reader.u32()?,
-                stride: get_option_u64(reader)?.map(|value| value as u32),
+                stride: reader.u32()?,
                 indexed: reader.bool()?,
+            },
+            32 => Self::SetDynamic(DynamicState::decode(reader)?),
+            33 => Self::ClearAttachments {
+                attachments: get_vec(reader, get_clear_attachment)?,
+                rects: get_vec(reader, get_clear_rect)?,
+            },
+            34 => Self::DrawMeshTasks {
+                group_count_x: reader.u32()?,
+                group_count_y: reader.u32()?,
+                group_count_z: reader.u32()?,
+            },
+            35 => Self::DrawMeshTasksIndirect {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                draw_count: reader.u32()?,
+                stride: reader.u32()?,
+            },
+            36 => Self::DrawMeshTasksIndirectCount {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                count_buffer: get_object(reader)?,
+                count_offset: reader.u64()?,
+                max_draw_count: reader.u32()?,
+                stride: reader.u32()?,
+            },
+            37 => Self::DispatchBase {
+                base_x: reader.u32()?,
+                base_y: reader.u32()?,
+                base_z: reader.u32()?,
+                group_count_x: reader.u32()?,
+                group_count_y: reader.u32()?,
+                group_count_z: reader.u32()?,
+            },
+            38 => Self::TraceRays {
+                width: reader.u32()?,
+                height: reader.u32()?,
+                depth: reader.u32()?,
+            },
+            39 => Self::PushDescriptorSet {
+                bind_point: reader.u32()?,
+                layout: get_object(reader)?,
+                set: reader.u32()?,
+                bindings: get_vec(
+                    reader,
+                    crate::vulkan::object::DescriptorBindingContent::decode,
+                )?,
             },
             value => {
                 return Err(Error::UnknownTag {

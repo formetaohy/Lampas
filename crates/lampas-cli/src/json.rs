@@ -223,12 +223,8 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
         shader_bytes,
         submissions: capture.submissions().count(),
         presents: capture.presents().count(),
-        content_resources: capture.contents.len(),
-        content_bytes: capture
-            .contents
-            .values()
-            .map(|content| content.byte_len())
-            .sum(),
+        content_resources: capture.content_count(),
+        content_bytes: capture.content_bytes(),
         warnings: capture.warnings.clone(),
     }
 }
@@ -262,8 +258,9 @@ pub struct DrawStateJson {
     pub pipeline: Option<u32>,
     pub vertex_buffers: Vec<VertexBufferJson>,
     pub index_buffer: Option<IndexBufferJson>,
-    pub viewport: Option<[f32; 6]>,
-    pub scissor: Option<[i32; 4]>,
+    pub viewports: Vec<[f32; 6]>,
+    pub scissors: Vec<[i32; 4]>,
+    pub dynamic_states: Vec<String>,
     pub push_constant_bytes: usize,
     pub descriptors: Vec<DescriptorJson>,
 }
@@ -329,10 +326,39 @@ pub fn events(
                     .unwrap_or("unknown")
                     .to_owned(),
             }),
-            viewport: state.viewport,
-            scissor: state.scissor,
+            viewports: state
+                .viewports
+                .iter()
+                .map(|viewport| {
+                    [
+                        viewport.x,
+                        viewport.y,
+                        viewport.width,
+                        viewport.height,
+                        viewport.min_depth,
+                        viewport.max_depth,
+                    ]
+                })
+                .collect(),
+            scissors: state
+                .scissors
+                .iter()
+                .map(|rect| {
+                    [
+                        rect.offset[0],
+                        rect.offset[1],
+                        rect.extent[0] as i32,
+                        rect.extent[1] as i32,
+                    ]
+                })
+                .collect(),
+            dynamic_states: state
+                .sorted_dynamic()
+                .into_iter()
+                .map(crate::report::dynamic_label)
+                .collect(),
             push_constant_bytes: state.push_constants.len(),
-            descriptors: state
+            descriptors: event
                 .descriptors(capture)
                 .into_iter()
                 .map(|binding| DescriptorJson {
@@ -398,7 +424,7 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> ResourcesJson {
             name: entry.name.clone(),
             destroyed: entry.destroyed,
             layout,
-            content_bytes: capture.content(entry.id).map(|content| content.byte_len()),
+            content_bytes: capture.content_size(entry.id),
             detail: crate::report::detail(capture, entry),
         });
     }
@@ -541,7 +567,7 @@ pub fn pipelines(capture: &Capture) -> PipelinesJson {
                 depth_compare: names::compare_op(pipeline.depth_compare)
                     .unwrap_or("unknown")
                     .to_owned(),
-                blend_attachments: pipeline.blend_enabled.count_ones(),
+                blend_attachments: pipeline.blend_attachment_mask().count_ones(),
                 samples: pipeline.samples,
                 vertex_attributes: pipeline.vertex_attributes.len(),
                 dynamic_states: pipeline

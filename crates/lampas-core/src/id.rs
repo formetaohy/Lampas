@@ -4,6 +4,8 @@ use std::fmt;
 pub struct ObjectId(u32);
 
 impl ObjectId {
+    pub const NONE: Self = Self(0);
+
     pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
     }
@@ -14,6 +16,10 @@ impl ObjectId {
 
     pub const fn index(self) -> usize {
         self.0 as usize
+    }
+
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -93,17 +99,23 @@ impl ObjectKind {
     }
 }
 
-#[derive(Default)]
 pub struct ObjectAllocator {
     next: u32,
 }
 
+impl Default for ObjectAllocator {
+    fn default() -> Self {
+        Self { next: 1 }
+    }
+}
+
 impl ObjectAllocator {
     pub fn allocate(&mut self) -> ObjectId {
-        let id = ObjectId(self.next);
+        let id = ObjectId::from_raw(self.next);
         self.next = self
             .next
             .checked_add(1)
+            .filter(|next| *next != 0)
             .expect("lampas object ids exhausted");
         id
     }

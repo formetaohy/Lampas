@@ -475,6 +475,28 @@ pub fn border_color(value: u32) -> Option<&'static str> {
     }
 }
 
+pub fn logic_op(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("CLEAR"),
+        1 => Some("AND"),
+        2 => Some("AND_REVERSE"),
+        3 => Some("COPY"),
+        4 => Some("AND_INVERTED"),
+        5 => Some("NO_OP"),
+        6 => Some("XOR"),
+        7 => Some("OR"),
+        8 => Some("NOR"),
+        9 => Some("EQUIVALENT"),
+        10 => Some("INVERT"),
+        11 => Some("OR_REVERSE"),
+        12 => Some("COPY_INVERTED"),
+        13 => Some("OR_INVERTED"),
+        14 => Some("NAND"),
+        15 => Some("SET"),
+        _ => None,
+    }
+}
+
 pub fn blend_factor(value: u32) -> Option<&'static str> {
     match value {
         0 => Some("ZERO"),

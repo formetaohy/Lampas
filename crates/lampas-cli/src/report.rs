@@ -2,7 +2,7 @@ use std::path::Path;
 
 use lampas_frame::{Capture, EventKind, Frame, ObjectEntry};
 use lampas_model::vulkan::names;
-use lampas_model::vulkan::{MemoryBinding, Object};
+use lampas_model::vulkan::{DynamicState, MemoryBinding, Object, StencilOpState};
 use lampas_shader::Reflection;
 
 use crate::table::{Table, format_bytes};
@@ -99,7 +99,6 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         ));
     }
     for device in &capture.physical_devices {
-        let memory: u64 = device.memory_heaps.iter().map(|heap| heap.size).sum();
         rows.push((
             "device".to_owned(),
             format!(
@@ -110,15 +109,18 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
                 device.driver_version
             ),
         ));
-        rows.push((
-            "memory".to_owned(),
-            format!(
-                "{} in {} heaps, {} types",
-                format_bytes(memory),
-                device.memory_heaps.len(),
-                device.memory_types.len()
-            ),
-        ));
+        if !device.memory_heaps.is_empty() {
+            let memory: u64 = device.memory_heaps.iter().map(|heap| heap.size).sum();
+            rows.push((
+                "memory".to_owned(),
+                format!(
+                    "{} in {} heaps, {} types",
+                    format_bytes(memory),
+                    device.memory_heaps.len(),
+                    device.memory_types.len()
+                ),
+            ));
+        }
     }
     if let Some(device) = capture.devices.first() {
         let families = device
@@ -202,17 +204,12 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
             shader_bytes
         ),
     ));
-    let content_bytes: u64 = capture
-        .contents
-        .values()
-        .map(|content| content.byte_len())
-        .sum();
     rows.push((
         "content".to_owned(),
         format!(
             "{} resources, {}",
-            capture.contents.len(),
-            format_bytes(content_bytes)
+            capture.content_count(),
+            format_bytes(capture.content_bytes())
         ),
     ));
     rows.push((
@@ -233,6 +230,336 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         output.push_str(&format!("warning: {warning}\n"));
     }
     output
+}
+
+pub fn dynamic_label(state: DynamicState) -> String {
+    match state {
+        DynamicState::CullMode(value) => format!("cull mode {}", names::cull_mode(value)),
+        DynamicState::FrontFace(value) => format!(
+            "front face {}",
+            names::front_face(value).unwrap_or("unknown")
+        ),
+        DynamicState::PrimitiveTopology(value) => format!(
+            "topology {}",
+            names::primitive_topology(value).unwrap_or("unknown")
+        ),
+        DynamicState::PrimitiveRestartEnable(value) => format!("primitive restart {value}"),
+        DynamicState::DepthTestEnable(value) => format!("depth test {value}"),
+        DynamicState::DepthWriteEnable(value) => format!("depth write {value}"),
+        DynamicState::DepthCompareOp(value) => format!(
+            "depth compare {}",
+            names::compare_op(value).unwrap_or("unknown")
+        ),
+        DynamicState::DepthBoundsTestEnable(value) => format!("depth bounds test {value}"),
+        DynamicState::DepthBias {
+            constant,
+            clamp,
+            slope,
+        } => format!("depth bias constant {constant} clamp {clamp} slope {slope}"),
+        DynamicState::DepthBiasEnable(value) => format!("depth bias enable {value}"),
+        DynamicState::StencilTestEnable(value) => format!("stencil test {value}"),
+        DynamicState::StencilOp {
+            faces,
+            fail_op,
+            pass_op,
+            depth_fail_op,
+            compare_op,
+        } => format!(
+            "stencil op faces {faces}: fail {} pass {} depth fail {} compare {}",
+            names::stencil_op(fail_op).unwrap_or("unknown"),
+            names::stencil_op(pass_op).unwrap_or("unknown"),
+            names::stencil_op(depth_fail_op).unwrap_or("unknown"),
+            names::compare_op(compare_op).unwrap_or("unknown")
+        ),
+        DynamicState::StencilCompareMask { faces, mask } => {
+            format!("stencil compare mask faces {faces} {mask:#x}")
+        }
+        DynamicState::StencilWriteMask { faces, mask } => {
+            format!("stencil write mask faces {faces} {mask:#x}")
+        }
+        DynamicState::StencilReference { faces, reference } => {
+            format!("stencil reference faces {faces} {reference}")
+        }
+        DynamicState::RasterizerDiscardEnable(value) => format!("rasterizer discard {value}"),
+        DynamicState::BlendConstants(values) => format!(
+            "blend constants {} {} {} {}",
+            values[0], values[1], values[2], values[3]
+        ),
+        DynamicState::LogicOp(value) => {
+            format!("logic op {}", names::logic_op(value).unwrap_or("unknown"))
+        }
+        DynamicState::LineWidth(value) => format!("line width {value}"),
+        DynamicState::ColorWriteEnable(mask) => format!("color write mask {mask:#010x}"),
+    }
+}
+
+fn stencil_line(label: &str, state: &StencilOpState) -> String {
+    format!(
+        "  {label:<10} fail {} pass {} depth fail {} compare {} mask {:#x}/{:#x} reference {}",
+        names::stencil_op(state.fail_op).unwrap_or("unknown"),
+        names::stencil_op(state.pass_op).unwrap_or("unknown"),
+        names::stencil_op(state.depth_fail_op).unwrap_or("unknown"),
+        names::compare_op(state.compare_op).unwrap_or("unknown"),
+        state.compare_mask,
+        state.write_mask,
+        state.reference
+    )
+}
+
+fn attachment_line(capture: &Capture, attachment: &lampas_frame::EventAttachment) -> String {
+    let clear = attachment
+        .clear
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let resolve = attachment
+        .resolve
+        .map(|resolve| format!(" resolve {}", capture.object_label(resolve)))
+        .unwrap_or_default();
+    format!(
+        "  {} -> {}{resolve}  layout {}  load {}  store {}  clear {}",
+        capture.object_label(attachment.view),
+        capture.object_label(attachment.image),
+        names::image_layout(attachment.layout).unwrap_or("unknown"),
+        names::attachment_load_op(attachment.load_op).unwrap_or("unknown"),
+        names::attachment_store_op(attachment.store_op).unwrap_or("unknown"),
+        clear
+    )
+}
+
+pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
+    let event = frame
+        .events
+        .iter()
+        .find(|event| event.id.raw() == event_id)?;
+    let state = event.state.as_ref()?;
+    let mut output = String::new();
+    let queue = capture
+        .queues
+        .get(&event.queue)
+        .map(|queue| format!("q{}", queue.id))
+        .unwrap_or_else(|| format!("q{}", event.queue));
+    output.push_str(&format!(
+        "event {}  {}  {queue}  submission {}\n",
+        event.id.raw(),
+        event.kind.name(),
+        event.submission
+    ));
+    output.push_str(&format!("  label      {}\n", event.label));
+    output.push_str(&format!(
+        "  pipeline   {}\n",
+        event
+            .pipeline
+            .map(|pipeline| capture.object_label(pipeline))
+            .unwrap_or_else(|| "<none>".to_owned())
+    ));
+    output.push_str(&format!(
+        "  render     {}x{} at {}, {}\n",
+        event.render_area[2], event.render_area[3], event.render_area[0], event.render_area[1]
+    ));
+    if let Some(depth) = event.depth_target {
+        output.push_str(&format!("  depth      {}\n", capture.object_label(depth)));
+    }
+    if !event.targets.is_empty() {
+        output.push_str(&format!(
+            "  targets    {}\n",
+            event
+                .targets
+                .iter()
+                .map(|target| capture.object_label(*target))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    output.push('\n');
+    match state
+        .pipeline
+        .and_then(|pipeline| capture.objects.get(pipeline))
+        .map(|entry| &entry.object)
+    {
+        Some(Object::GraphicsPipeline(pipeline)) => {
+            output.push_str("pipeline state\n");
+            output.push_str(&format!(
+                "  stages     {}\n",
+                pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| format!(
+                        "{}:{} ({})",
+                        names::shader_stage(stage.stage),
+                        stage.entry_point,
+                        capture.object_label(stage.module)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            ));
+            output.push_str(&format!(
+                "  input      {}  restart {}  patch control points {}\n",
+                names::primitive_topology(pipeline.topology).unwrap_or("unknown"),
+                pipeline.primitive_restart,
+                pipeline.patch_control_points
+            ));
+            output.push_str(&format!(
+                "  raster     {}  cull {}  front {}  line width {}  depth bias {} {} {} ({})\n",
+                names::polygon_mode(pipeline.polygon_mode).unwrap_or("unknown"),
+                names::cull_mode(pipeline.cull_mode),
+                names::front_face(pipeline.front_face).unwrap_or("unknown"),
+                pipeline.line_width,
+                pipeline.depth_bias[0],
+                pipeline.depth_bias[1],
+                pipeline.depth_bias[2],
+                pipeline.depth_bias_enable
+            ));
+            output.push_str(&format!(
+                "  multisample {} samples  sample shading {}  alpha to coverage {}  alpha to one {}\n",
+                pipeline.samples,
+                pipeline.sample_shading,
+                pipeline.alpha_to_coverage,
+                pipeline.alpha_to_one
+            ));
+            output.push_str(&format!(
+                "  depth      test {}  write {}  compare {}  bounds test {}\n",
+                pipeline.depth_test,
+                pipeline.depth_write,
+                names::compare_op(pipeline.depth_compare).unwrap_or("unknown"),
+                pipeline.depth_bounds_test
+            ));
+            output.push_str(&format!("  stencil    test {}\n", pipeline.stencil_test));
+            output.push_str(&stencil_line("front", &pipeline.stencil_front));
+            output.push('\n');
+            output.push_str(&stencil_line("back", &pipeline.stencil_back));
+            output.push('\n');
+            output.push_str(&format!(
+                "  color      {} attachments  blended {:#x}  logic op {} ({})\n",
+                pipeline.color_attachments.len(),
+                pipeline.blend_attachment_mask(),
+                names::logic_op(pipeline.logic_op).unwrap_or("unknown"),
+                pipeline.logic_op_enable
+            ));
+            output.push_str(&format!(
+                "  dynamic    {}\n",
+                if pipeline.dynamic_states.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    pipeline
+                        .dynamic_states
+                        .iter()
+                        .map(|state| names::dynamic_state(*state).unwrap_or("unknown"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+            ));
+        }
+        Some(Object::ComputePipeline(pipeline)) => {
+            output.push_str(&format!(
+                "compute pipeline  {}:{} ({})\n",
+                names::shader_stage(pipeline.stage.stage),
+                pipeline.stage.entry_point,
+                capture.object_label(pipeline.stage.module)
+            ));
+        }
+        _ => output.push_str("pipeline   <none>\n"),
+    }
+    output.push('\n');
+    if !state.dynamic.is_empty() {
+        output.push_str("dynamic overrides\n");
+        for dynamic in state.sorted_dynamic() {
+            output.push_str(&format!("  {}\n", dynamic_label(dynamic)));
+        }
+        output.push('\n');
+    }
+    output.push_str("input assembly\n");
+    let pipeline_bindings = match state
+        .pipeline
+        .and_then(|pipeline| capture.objects.get(pipeline))
+        .map(|entry| &entry.object)
+    {
+        Some(Object::GraphicsPipeline(pipeline)) => pipeline.vertex_bindings.as_slice(),
+        _ => &[],
+    };
+    for binding in &state.vertex_buffers {
+        let stride = binding.stride.or_else(|| {
+            pipeline_bindings
+                .iter()
+                .find(|candidate| candidate.binding == binding.binding)
+                .map(|candidate| u64::from(candidate.stride))
+        });
+        output.push_str(&format!(
+            "  vertex {}   {} +{}  stride {}  size {}\n",
+            binding.binding,
+            capture.object_label(binding.buffer),
+            binding.offset,
+            stride
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "<unknown>".to_owned()),
+            binding
+                .size
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "<rest>".to_owned())
+        ));
+    }
+    if let Some(index) = &state.index_buffer {
+        output.push_str(&format!(
+            "  index      {} +{}  {}\n",
+            capture.object_label(index.buffer),
+            index.offset,
+            names::index_type(index.index_type).unwrap_or("unknown")
+        ));
+    }
+    for (index, viewport) in state.viewports.iter().enumerate() {
+        output.push_str(&format!(
+            "  viewport {index}  {} {} {} {}  depth {}..{}\n",
+            viewport.x,
+            viewport.y,
+            viewport.width,
+            viewport.height,
+            viewport.min_depth,
+            viewport.max_depth
+        ));
+    }
+    for (index, scissor) in state.scissors.iter().enumerate() {
+        output.push_str(&format!(
+            "  scissor {index}   {} {} {} {}\n",
+            scissor.offset[0], scissor.offset[1], scissor.extent[0], scissor.extent[1]
+        ));
+    }
+    output.push_str(&format!(
+        "  push constants  {} bytes{}\n",
+        state.push_constants.len(),
+        if state.push_constants.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                state
+                    .push_constants
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            )
+        }
+    ));
+    output.push('\n');
+    output.push_str("descriptors\n");
+    let bindings = event.descriptors(capture);
+    if bindings.is_empty() {
+        output.push_str("  <none bound>\n");
+    }
+    for binding in bindings {
+        output.push_str(&format!(
+            "  set {} binding {} [{}]  {}\n",
+            binding.slot, binding.binding, binding.array_index, binding.label
+        ));
+    }
+    if !event.attachments.is_empty() {
+        output.push('\n');
+        output.push_str("pass attachments\n");
+        for attachment in &event.attachments {
+            output.push_str(&attachment_line(capture, attachment));
+            output.push('\n');
+        }
+    }
+    Some(output)
 }
 
 pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<usize>) -> String {
@@ -285,8 +612,8 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
             continue;
         }
         let content = capture
-            .content(entry.id)
-            .map(|content| format_bytes(content.byte_len()))
+            .content_size(entry.id)
+            .map(format_bytes)
             .unwrap_or_default();
         let layout = capture
             .image_layout(entry.id)
@@ -420,7 +747,7 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
         Object::RenderPass(pass) => format!(
             "{} attachments, {} subpasses",
             pass.attachments.len(),
-            pass.subpass_count
+            pass.subpasses.len()
         ),
         Object::Framebuffer(framebuffer) => format!(
             "{}x{}  {}",
@@ -463,6 +790,13 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             names::format(swapchain.format).unwrap_or("unknown"),
             swapchain.image_count,
             names::present_mode(swapchain.present_mode).unwrap_or("unknown")
+        ),
+        Object::CommandBuffer(command_buffer) => {
+            format!("level {}", command_buffer.level)
+        }
+        Object::CommandPool(command_pool) => format!(
+            "queue family {}  flags {:#x}",
+            command_pool.queue_family, command_pool.flags
         ),
     }
 }
@@ -589,7 +923,7 @@ pub fn pipelines(capture: &Capture) -> String {
                     pipeline.depth_test,
                     pipeline.depth_write,
                     names::compare_op(pipeline.depth_compare).unwrap_or("unknown"),
-                    pipeline.blend_enabled.count_ones(),
+                    pipeline.blend_attachment_mask().count_ones(),
                     pipeline.samples
                 ),
             ]),
@@ -698,11 +1032,7 @@ pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
     let capture = Capture::load(path)?;
     let mut output = String::new();
     output.push_str(&format!("capture {} is valid\n", path.display()));
-    let content_bytes: u64 = capture
-        .contents
-        .values()
-        .map(|content| content.byte_len())
-        .sum();
+    let content_bytes = capture.content_bytes();
     output.push_str(&format!(
         "  api             {}\n  chunks          {}\n  payload         {}\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n",
         capture.api.name(),
@@ -710,7 +1040,7 @@ pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
         format_bytes(capture.stored_bytes),
         capture.objects.len(),
         format_bytes(content_bytes),
-        capture.contents.len(),
+        capture.content_count(),
         Frame::build(&capture).events.len(),
         capture.submissions().count(),
         capture.presents().count(),

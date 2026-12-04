@@ -21,22 +21,28 @@ pub enum Record {
     ObjectCreated {
         id: ObjectId,
         name: String,
-        object: Object,
+        object: Box<Object>,
     },
     ObjectDestroyed(ObjectId),
     ObjectNamed {
         id: ObjectId,
         name: String,
     },
-    DescriptorSetUpdated {
+    DescriptorSetSnapshot {
         set: ObjectId,
+        sequence: u64,
         bindings: Vec<DescriptorBindingContent>,
     },
     ImageState(ImageState),
     Content(Content),
+    ContentSummary {
+        resource: ObjectId,
+        bytes: u64,
+    },
     CommandBuffer {
         id: ObjectId,
         recording: u32,
+        level: u32,
     },
     Command {
         recording: u32,
@@ -60,9 +66,10 @@ impl Record {
             Self::ObjectCreated { .. } => ids::OBJECT_CREATED,
             Self::ObjectDestroyed(_) => ids::OBJECT_DESTROYED,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
-            Self::DescriptorSetUpdated { .. } => ids::DESCRIPTOR_WRITE,
+            Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::ImageState(_) => ids::IMAGE_STATE,
             Self::Content(_) => ids::CONTENT,
+            Self::ContentSummary { .. } => ids::CONTENT_SUMMARY,
             Self::CommandBuffer { .. } => ids::COMMAND_BUFFER,
             Self::Command { .. } => ids::COMMAND,
             Self::Submit(_) => ids::SUBMIT,
@@ -91,17 +98,31 @@ impl Record {
                 writer.u32(id.raw());
                 writer.string(name)?;
             }
-            Self::DescriptorSetUpdated { set, bindings } => {
+            Self::DescriptorSetSnapshot {
+                set,
+                sequence,
+                bindings,
+            } => {
                 writer.u32(set.raw());
+                writer.u64(*sequence);
                 put_vec(&mut writer, bindings, |writer, binding| {
                     binding.encode(writer)
                 })?;
             }
             Self::ImageState(state) => state.encode(&mut writer)?,
             Self::Content(content) => content.encode(&mut writer)?,
-            Self::CommandBuffer { id, recording } => {
+            Self::ContentSummary { resource, bytes } => {
+                writer.u32(resource.raw());
+                writer.u64(*bytes);
+            }
+            Self::CommandBuffer {
+                id,
+                recording,
+                level,
+            } => {
                 writer.u32(id.raw());
                 writer.u32(*recording);
+                writer.u32(*level);
             }
             Self::Command { recording, command } => {
                 writer.u32(*recording);
@@ -131,7 +152,7 @@ impl Record {
             Self::ObjectCreated {
                 id: ObjectId::from_raw(reader.u32()?),
                 name: reader.string()?,
-                object: Object::decode(&mut reader)?,
+                object: Box::new(Object::decode(&mut reader)?),
             }
         } else if id == ids::OBJECT_DESTROYED {
             Self::ObjectDestroyed(ObjectId::from_raw(reader.u32()?))
@@ -141,18 +162,25 @@ impl Record {
                 name: reader.string()?,
             }
         } else if id == ids::DESCRIPTOR_WRITE {
-            Self::DescriptorSetUpdated {
+            Self::DescriptorSetSnapshot {
                 set: ObjectId::from_raw(reader.u32()?),
+                sequence: reader.u64()?,
                 bindings: get_vec(&mut reader, DescriptorBindingContent::decode)?,
             }
         } else if id == ids::IMAGE_STATE {
             Self::ImageState(ImageState::decode(&mut reader)?)
         } else if id == ids::CONTENT {
             Self::Content(Content::decode(&mut reader)?)
+        } else if id == ids::CONTENT_SUMMARY {
+            Self::ContentSummary {
+                resource: ObjectId::from_raw(reader.u32()?),
+                bytes: reader.u64()?,
+            }
         } else if id == ids::COMMAND_BUFFER {
             Self::CommandBuffer {
                 id: ObjectId::from_raw(reader.u32()?),
                 recording: reader.u32()?,
+                level: reader.u32()?,
             }
         } else if id == ids::COMMAND {
             Self::Command {

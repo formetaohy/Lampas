@@ -63,8 +63,17 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkBeginCommandBuffer" => entry(crate::command::begin_command_buffer as *const ()),
         b"vkEndCommandBuffer" => entry(crate::command::end_command_buffer as *const ()),
         b"vkCmdBeginRenderPass" => entry(crate::command::begin_render_pass as *const ()),
+        b"vkCmdBeginRenderPass2" | b"vkCmdBeginRenderPass2KHR" => {
+            entry(crate::command::begin_render_pass2 as *const ())
+        }
         b"vkCmdNextSubpass" => entry(crate::command::next_subpass as *const ()),
+        b"vkCmdNextSubpass2" | b"vkCmdNextSubpass2KHR" => {
+            entry(crate::command::next_subpass2 as *const ())
+        }
         b"vkCmdEndRenderPass" => entry(crate::command::end_render_pass as *const ()),
+        b"vkCmdEndRenderPass2" | b"vkCmdEndRenderPass2KHR" => {
+            entry(crate::command::end_render_pass2 as *const ())
+        }
         b"vkCmdBeginRendering" | b"vkCmdBeginRenderingKHR" => {
             entry(crate::command::begin_rendering as *const ())
         }
@@ -100,9 +109,22 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdDispatch" => entry(crate::command::dispatch as *const ()),
         b"vkCmdDispatchIndirect" => entry(crate::command::dispatch_indirect as *const ()),
         b"vkCmdCopyBuffer" => entry(crate::command::copy_buffer as *const ()),
+        b"vkCmdCopyBuffer2" | b"vkCmdCopyBuffer2KHR" => {
+            entry(crate::command::copy_buffer2 as *const ())
+        }
         b"vkCmdCopyImage" => entry(crate::command::copy_image as *const ()),
+        b"vkCmdCopyImage2" | b"vkCmdCopyImage2KHR" => {
+            entry(crate::command::copy_image2 as *const ())
+        }
         b"vkCmdBlitImage" => entry(crate::command::blit_image as *const ()),
+        b"vkCmdBlitImage2" | b"vkCmdBlitImage2KHR" => {
+            entry(crate::command::blit_image2 as *const ())
+        }
         b"vkCmdResolveImage" => entry(crate::command::resolve_image as *const ()),
+        b"vkCmdResolveImage2" | b"vkCmdResolveImage2KHR" => {
+            entry(crate::command::resolve_image2 as *const ())
+        }
+        b"vkCmdClearAttachments" => entry(crate::command::clear_attachments as *const ()),
         b"vkCmdClearColorImage" => entry(crate::command::clear_color_image as *const ()),
         b"vkCmdClearDepthStencilImage" => {
             entry(crate::command::clear_depth_stencil_image as *const ())
@@ -110,7 +132,13 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdFillBuffer" => entry(crate::command::fill_buffer as *const ()),
         b"vkCmdUpdateBuffer" => entry(crate::command::update_buffer as *const ()),
         b"vkCmdCopyBufferToImage" => entry(crate::command::copy_buffer_to_image as *const ()),
+        b"vkCmdCopyBufferToImage2" | b"vkCmdCopyBufferToImage2KHR" => {
+            entry(crate::command::copy_buffer_to_image2 as *const ())
+        }
         b"vkCmdCopyImageToBuffer" => entry(crate::command::copy_image_to_buffer as *const ()),
+        b"vkCmdCopyImageToBuffer2" | b"vkCmdCopyImageToBuffer2KHR" => {
+            entry(crate::command::copy_image_to_buffer2 as *const ())
+        }
         b"vkCmdPipelineBarrier" => entry(crate::command::pipeline_barrier as *const ()),
         b"vkCmdPipelineBarrier2" | b"vkCmdPipelineBarrier2KHR" => {
             entry(crate::command::pipeline_barrier2 as *const ())
@@ -126,6 +154,78 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdDebugMarkerEndEXT" => entry(crate::command::debug_marker_end as *const ()),
         b"vkCmdDebugMarkerInsertEXT" => entry(crate::command::debug_marker_insert as *const ()),
         b"vkCmdExecuteCommands" => entry(crate::command::execute_commands as *const ()),
+        b"vkCmdSetCullMode" | b"vkCmdSetCullModeEXT" => {
+            entry(crate::command::set_cull_mode as *const ())
+        }
+        b"vkCmdSetFrontFace" | b"vkCmdSetFrontFaceEXT" => {
+            entry(crate::command::set_front_face as *const ())
+        }
+        b"vkCmdSetPrimitiveTopology" | b"vkCmdSetPrimitiveTopologyEXT" => {
+            entry(crate::command::set_primitive_topology as *const ())
+        }
+        b"vkCmdSetPrimitiveRestartEnable" | b"vkCmdSetPrimitiveRestartEnableEXT" => {
+            entry(crate::command::set_primitive_restart_enable as *const ())
+        }
+        b"vkCmdSetDepthTestEnable" | b"vkCmdSetDepthTestEnableEXT" => {
+            entry(crate::command::set_depth_test_enable as *const ())
+        }
+        b"vkCmdSetDepthWriteEnable" | b"vkCmdSetDepthWriteEnableEXT" => {
+            entry(crate::command::set_depth_write_enable as *const ())
+        }
+        b"vkCmdSetDepthCompareOp" | b"vkCmdSetDepthCompareOpEXT" => {
+            entry(crate::command::set_depth_compare_op as *const ())
+        }
+        b"vkCmdSetDepthBoundsTestEnable" | b"vkCmdSetDepthBoundsTestEnableEXT" => {
+            entry(crate::command::set_depth_bounds_test_enable as *const ())
+        }
+        b"vkCmdSetDepthBias" => entry(crate::command::set_depth_bias as *const ()),
+        b"vkCmdSetDepthBiasEnable" | b"vkCmdSetDepthBiasEnableEXT" => {
+            entry(crate::command::set_depth_bias_enable as *const ())
+        }
+        b"vkCmdSetStencilTestEnable" | b"vkCmdSetStencilTestEnableEXT" => {
+            entry(crate::command::set_stencil_test_enable as *const ())
+        }
+        b"vkCmdSetStencilOp" | b"vkCmdSetStencilOpEXT" => {
+            entry(crate::command::set_stencil_op as *const ())
+        }
+        b"vkCmdSetStencilCompareMask" | b"vkCmdSetStencilCompareMaskEXT" => {
+            entry(crate::command::set_stencil_compare_mask as *const ())
+        }
+        b"vkCmdSetStencilWriteMask" | b"vkCmdSetStencilWriteMaskEXT" => {
+            entry(crate::command::set_stencil_write_mask as *const ())
+        }
+        b"vkCmdSetStencilReference" | b"vkCmdSetStencilReferenceEXT" => {
+            entry(crate::command::set_stencil_reference as *const ())
+        }
+        b"vkCmdSetRasterizerDiscardEnable" | b"vkCmdSetRasterizerDiscardEnableEXT" => {
+            entry(crate::command::set_rasterizer_discard_enable as *const ())
+        }
+        b"vkCmdSetBlendConstants" => entry(crate::command::set_blend_constants as *const ()),
+        b"vkCmdSetLogicOp" | b"vkCmdSetLogicOpEXT" => {
+            entry(crate::command::set_logic_op as *const ())
+        }
+        b"vkCmdSetLineWidth" => entry(crate::command::set_line_width as *const ()),
+        b"vkCmdSetColorWriteEnableEXT" => {
+            entry(crate::command::set_color_write_enable as *const ())
+        }
+        b"vkCmdDispatchBase" | b"vkCmdDispatchBaseKHR" => {
+            entry(crate::command::dispatch_base as *const ())
+        }
+        b"vkCmdDrawMeshTasksEXT" | b"vkCmdDrawMeshTasksNV" => {
+            entry(crate::command::draw_mesh_tasks as *const ())
+        }
+        b"vkCmdDrawMeshTasksIndirectEXT" | b"vkCmdDrawMeshTasksIndirectNV" => {
+            entry(crate::command::draw_mesh_tasks_indirect as *const ())
+        }
+        b"vkCmdDrawMeshTasksIndirectCountEXT" | b"vkCmdDrawMeshTasksIndirectCountNV" => {
+            entry(crate::command::draw_mesh_tasks_indirect_count as *const ())
+        }
+        b"vkCmdPushDescriptorSetKHR" => entry(crate::command::push_descriptor_set as *const ()),
+        b"vkCmdTraceRaysKHR" | b"vkCmdTraceRaysNV" => {
+            entry(crate::command::trace_rays as *const ())
+        }
+        b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),
+        b"vkDestroyCommandPool" => entry(crate::object::destroy_command_pool as *const ()),
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),

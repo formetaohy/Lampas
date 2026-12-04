@@ -1,5 +1,8 @@
 use lampas_core::{EventId, ObjectId};
-use lampas_model::vulkan::{Command, Object};
+use lampas_model::vulkan::{
+    Attachment, AttachmentReference, Command, DescriptorBindingContent, DynamicKind, DynamicState,
+    Object, Rect, RenderPassSubpass, Viewport,
+};
 
 use crate::capture::{Capture, FrameOp};
 
@@ -34,6 +37,17 @@ impl EventKind {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct EventAttachment {
+    pub view: ObjectId,
+    pub image: ObjectId,
+    pub resolve: Option<ObjectId>,
+    pub layout: u32,
+    pub load_op: u32,
+    pub store_op: u32,
+    pub clear: [u8; 16],
+}
+
 #[derive(Clone, Debug)]
 pub struct VertexBindingState {
     pub binding: u32,
@@ -54,6 +68,7 @@ pub struct IndexBindingState {
 pub struct DescriptorSlotState {
     pub slot: u32,
     pub set: ObjectId,
+    pub inline: Option<Vec<DescriptorBindingContent>>,
     pub dynamic_offsets: Vec<u32>,
 }
 
@@ -63,9 +78,10 @@ pub struct DrawState {
     pub descriptor_sets: Vec<DescriptorSlotState>,
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
-    pub viewport: Option<[f32; 6]>,
-    pub scissor: Option<[i32; 4]>,
+    pub viewports: Vec<Viewport>,
+    pub scissors: Vec<Rect>,
     pub push_constants: Vec<u8>,
+    pub dynamic: Vec<DynamicState>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,10 +93,27 @@ pub struct ResolvedBinding {
 }
 
 impl DrawState {
-    pub fn descriptors(&self, capture: &Capture) -> Vec<ResolvedBinding> {
+    pub fn descriptors(&self, capture: &Capture, sequence: u64) -> Vec<ResolvedBinding> {
         let mut resolved = Vec::new();
         for slot in &self.descriptor_sets {
-            let Some(entries) = capture.objects.descriptor_content(slot.set) else {
+            if let Some(inline) = &slot.inline {
+                for entry in inline {
+                    let index = capture.dynamic_index(slot.set, entry.binding).unwrap_or(0);
+                    let dynamic = slot
+                        .dynamic_offsets
+                        .get(index as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    resolved.push(ResolvedBinding {
+                        slot: slot.slot,
+                        binding: entry.binding,
+                        array_index: entry.array_index,
+                        label: capture.descriptor_content_label(&entry.content, dynamic),
+                    });
+                }
+                continue;
+            }
+            let Some(entries) = capture.descriptor_bindings(slot.set, sequence) else {
                 continue;
             };
             for entry in entries {
@@ -96,6 +129,7 @@ impl DrawState {
                     array_index: entry.array_index,
                     label: capture.descriptor_label(
                         slot.set,
+                        sequence,
                         entry.binding,
                         entry.array_index,
                         dynamic,
@@ -112,6 +146,31 @@ impl DrawState {
             .iter()
             .find(|candidate| candidate.binding == binding)
     }
+
+    pub fn apply_dynamic(&mut self, state: DynamicState) {
+        let kind = state.kind();
+        match self
+            .dynamic
+            .iter_mut()
+            .find(|existing| existing.kind() == kind)
+        {
+            Some(existing) => *existing = state,
+            None => self.dynamic.push(state),
+        }
+    }
+
+    pub fn dynamic(&self, kind: DynamicKind) -> Option<DynamicState> {
+        self.dynamic
+            .iter()
+            .find(|existing| existing.kind() == kind)
+            .copied()
+    }
+
+    pub fn sorted_dynamic(&self) -> Vec<DynamicState> {
+        let mut states = self.dynamic.clone();
+        states.sort_by_key(|state| state.kind().tag());
+        states
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -126,8 +185,18 @@ pub struct Event {
     pub pipeline: Option<ObjectId>,
     pub targets: Vec<ObjectId>,
     pub depth_target: Option<ObjectId>,
+    pub attachments: Vec<EventAttachment>,
     pub render_area: [u32; 4],
     pub state: Option<DrawState>,
+}
+
+impl Event {
+    pub fn descriptors(&self, capture: &Capture) -> Vec<ResolvedBinding> {
+        let Some(state) = self.state.as_ref() else {
+            return Vec::new();
+        };
+        state.descriptors(capture, capture.descriptor_sequence(self.submission))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -157,6 +226,7 @@ impl Frame {
                     walker.queue = submission.queue;
                     walker.submission = submission.sequence;
                     for recording in &submission.command_buffers {
+                        walker.begin_command_buffer();
                         walker.walk_recording(recording.recording);
                     }
                 }
@@ -207,8 +277,11 @@ struct Walker<'a> {
     draws: Vec<usize>,
     stack: Vec<usize>,
     state: DrawState,
+    saved: Vec<DrawState>,
     targets: Vec<ObjectId>,
     depth_target: Option<ObjectId>,
+    attachments: Vec<EventAttachment>,
+    current_render_pass: Option<ObjectId>,
     render_area: [u32; 4],
     next_event: u32,
     visiting: Vec<u32>,
@@ -225,14 +298,23 @@ impl<'a> Walker<'a> {
             draws: Vec::new(),
             stack: Vec::new(),
             state: DrawState::default(),
+            saved: Vec::new(),
             targets: Vec::new(),
             depth_target: None,
+            attachments: Vec::new(),
+            current_render_pass: None,
             render_area: [0, 0, 0, 0],
             next_event: 0,
             visiting: Vec::new(),
             queue: 0,
             submission: 0,
         }
+    }
+
+    fn begin_command_buffer(&mut self) {
+        self.state = DrawState::default();
+        self.saved.clear();
+        self.clear_pass();
     }
 
     fn push_event(&mut self, kind: EventKind, label: String) -> usize {
@@ -250,6 +332,11 @@ impl<'a> Walker<'a> {
             pipeline: self.state.pipeline,
             targets: self.targets.clone(),
             depth_target: self.depth_target,
+            attachments: if kind == EventKind::Pass {
+                self.attachments.clone()
+            } else {
+                Vec::new()
+            },
             render_area: self.render_area,
             state: None,
         });
@@ -309,23 +396,21 @@ impl<'a> Walker<'a> {
                 clear_values,
                 ..
             } => {
-                self.targets = self.framebuffer_images(*framebuffer);
-                self.depth_target = None;
                 self.render_area = [
                     render_area.offset[0].max(0) as u32,
                     render_area.offset[1].max(0) as u32,
                     render_area.extent[0],
                     render_area.extent[1],
                 ];
+                self.attachments = self.render_pass_attachments(*framebuffer, clear_values);
+                self.collect_pass_targets();
                 let label = format!("RenderPass ({})", self.target_labels());
-                let _ = clear_values;
                 self.open(EventKind::Pass, label);
             }
             Command::NextSubpass { .. } => {}
             Command::EndRenderPass => {
                 self.close();
-                self.targets.clear();
-                self.render_area = [0, 0, 0, 0];
+                self.clear_pass();
             }
             Command::BeginRendering {
                 area,
@@ -333,22 +418,45 @@ impl<'a> Walker<'a> {
                 depth,
                 stencil,
             } => {
-                self.targets = colors.iter().map(|attachment| attachment.view).collect();
-                self.depth_target = depth.as_ref().map(|attachment| attachment.view);
-                let _ = stencil;
+                self.current_render_pass = None;
+                self.attachments = Vec::new();
+                for color in colors {
+                    self.attachments.push(rendering_attachment(
+                        self.capture,
+                        color,
+                        color.resolve_view,
+                    ));
+                }
+                self.depth_target = depth
+                    .as_ref()
+                    .and_then(|depth| self.capture.image_of_view(depth.view));
+                if let Some(depth) = depth {
+                    self.attachments.push(rendering_attachment(
+                        self.capture,
+                        depth,
+                        depth.resolve_view,
+                    ));
+                }
+                if let Some(stencil) = stencil {
+                    self.attachments.push(rendering_attachment(
+                        self.capture,
+                        stencil,
+                        stencil.resolve_view,
+                    ));
+                }
                 self.render_area = [
                     area.offset[0].max(0) as u32,
                     area.offset[1].max(0) as u32,
                     area.extent[0],
                     area.extent[1],
                 ];
+                self.collect_targets();
                 let label = format!("RenderPass ({})", self.target_labels());
                 self.open(EventKind::Pass, label);
             }
             Command::EndRendering => {
                 self.close();
-                self.targets.clear();
-                self.render_area = [0, 0, 0, 0];
+                self.clear_pass();
             }
             Command::BindPipeline { pipeline, .. } => self.state.pipeline = Some(*pipeline),
             Command::BindDescriptorSets {
@@ -376,10 +484,30 @@ impl<'a> Walker<'a> {
                         DescriptorSlotState {
                             slot,
                             set: *set,
+                            inline: None,
                             dynamic_offsets: offsets,
                         },
                     );
                 }
+            }
+            Command::PushDescriptorSet { set, bindings, .. } => {
+                let slot = *set;
+                self.state
+                    .descriptor_sets
+                    .retain(|existing| existing.slot != slot);
+                let position = self
+                    .state
+                    .descriptor_sets
+                    .partition_point(|existing| existing.slot < slot);
+                self.state.descriptor_sets.insert(
+                    position,
+                    DescriptorSlotState {
+                        slot,
+                        set: ObjectId::NONE,
+                        inline: Some(bindings.clone()),
+                        dynamic_offsets: Vec::new(),
+                    },
+                );
             }
             Command::BindVertexBuffer {
                 binding,
@@ -425,30 +553,27 @@ impl<'a> Walker<'a> {
                 self.state.push_constants[*offset as usize..end].copy_from_slice(data);
             }
             Command::SetViewport { first, viewports } => {
-                if let Some(viewport) = viewports.first()
-                    && *first == 0
-                {
-                    self.state.viewport = Some([
-                        viewport.x,
-                        viewport.y,
-                        viewport.width,
-                        viewport.height,
-                        viewport.min_depth,
-                        viewport.max_depth,
-                    ]);
+                let first = *first as usize;
+                if self.state.viewports.len() < first + viewports.len() {
+                    self.state
+                        .viewports
+                        .resize(first + viewports.len(), Viewport::default());
                 }
+                self.state.viewports[first..first + viewports.len()].copy_from_slice(viewports);
             }
             Command::SetScissor { first, scissors } => {
-                if let Some(scissor) = scissors.first()
-                    && *first == 0
-                {
-                    self.state.scissor = Some([
-                        scissor.offset[0],
-                        scissor.offset[1],
-                        scissor.extent[0] as i32,
-                        scissor.extent[1] as i32,
-                    ]);
+                let first = *first as usize;
+                if self.state.scissors.len() < first + scissors.len() {
+                    self.state
+                        .scissors
+                        .resize(first + scissors.len(), Rect::default());
                 }
+                self.state.scissors[first..first + scissors.len()].copy_from_slice(scissors);
+            }
+            Command::SetDynamic(state) => self.state.apply_dynamic(*state),
+            Command::ClearAttachments { attachments, .. } => {
+                let label = format!("ClearAttachments({} attachments)", attachments.len());
+                self.push_leaf(EventKind::Clear, label);
             }
             Command::Draw {
                 vertex_count,
@@ -499,12 +624,56 @@ impl<'a> Walker<'a> {
                 let label = format!("{kind}(up to {max_draw_count} draws)");
                 self.push_leaf(EventKind::Draw, label);
             }
+            Command::DrawMeshTasks {
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => {
+                let label =
+                    format!("DrawMeshTasks({group_count_x} x {group_count_y} x {group_count_z})");
+                self.push_leaf(EventKind::Draw, label);
+            }
+            Command::DrawMeshTasksIndirect { draw_count, .. } => {
+                self.push_leaf(
+                    EventKind::Draw,
+                    format!("DrawMeshTasksIndirect({draw_count} draws)"),
+                );
+            }
+            Command::DrawMeshTasksIndirectCount { max_draw_count, .. } => {
+                self.push_leaf(
+                    EventKind::Draw,
+                    format!("DrawMeshTasksIndirectCount(up to {max_draw_count} draws)"),
+                );
+            }
             Command::Dispatch { x, y, z } => {
                 let label = format!("Dispatch({x} x {y} x {z})");
                 self.push_leaf(EventKind::Dispatch, label);
             }
+            Command::DispatchBase {
+                base_x,
+                base_y,
+                base_z,
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => {
+                let label = format!(
+                    "DispatchBase({group_count_x} x {group_count_y} x {group_count_z} from {base_x}, {base_y}, {base_z})"
+                );
+                self.push_leaf(EventKind::Dispatch, label);
+            }
             Command::DispatchIndirect { .. } => {
                 self.push_leaf(EventKind::Dispatch, "DispatchIndirect".to_owned());
+            }
+            Command::TraceRays {
+                width,
+                height,
+                depth,
+            } => {
+                self.push_leaf(
+                    EventKind::Dispatch,
+                    format!("TraceRays({width} x {height} x {depth})"),
+                );
             }
             Command::CopyBuffer { regions, .. } => {
                 let label = format!("CopyBuffer({} regions)", regions.len());
@@ -581,15 +750,99 @@ impl<'a> Walker<'a> {
             Command::ExecuteCommands { command_buffers } => {
                 let label = format!("ExecuteCommands({})", command_buffers.len());
                 self.push_leaf(EventKind::Execute, label);
-                let recordings: Vec<u32> = command_buffers
-                    .iter()
-                    .map(|recording| recording.recording)
-                    .collect();
-                for recording in recordings {
-                    self.walk_recording(recording);
+                for recording in command_buffers {
+                    self.saved.push(self.state.clone());
+                    self.walk_recording(recording.recording);
+                    self.state = self.saved.pop().expect("lampas saved state is balanced");
                 }
             }
         }
+    }
+
+    fn collect_pass_targets(&mut self) {
+        let depth = self
+            .current_render_pass
+            .and_then(|render_pass| self.capture.render_pass(render_pass))
+            .and_then(|pass| pass.subpasses.first())
+            .and_then(|subpass| subpass.depth_stencil)
+            .and_then(|reference| self.attachments.get(reference.attachment as usize))
+            .map(|attachment| attachment.image)
+            .filter(|image| !image.is_none());
+        self.depth_target = depth;
+        self.collect_targets();
+    }
+
+    fn collect_targets(&mut self) {
+        self.targets.clear();
+        for attachment in &self.attachments {
+            if !attachment.image.is_none()
+                && Some(attachment.image) != self.depth_target
+                && !self.targets.contains(&attachment.image)
+            {
+                self.targets.push(attachment.image);
+            }
+            if let Some(resolve) = attachment.resolve
+                && !resolve.is_none()
+                && !self.targets.contains(&resolve)
+            {
+                self.targets.push(resolve);
+            }
+        }
+    }
+
+    fn clear_pass(&mut self) {
+        self.targets.clear();
+        self.depth_target = None;
+        self.attachments.clear();
+        self.current_render_pass = None;
+        self.render_area = [0, 0, 0, 0];
+    }
+
+    fn render_pass_attachments(
+        &mut self,
+        framebuffer: ObjectId,
+        clear_values: &[[u8; 16]],
+    ) -> Vec<EventAttachment> {
+        let Some(framebuffer) = self.capture.framebuffer(framebuffer) else {
+            return Vec::new();
+        };
+        let Some(pass) = self.capture.render_pass(framebuffer.render_pass) else {
+            return Vec::new();
+        };
+        self.current_render_pass = Some(framebuffer.render_pass);
+        let subpass = pass
+            .subpasses
+            .first()
+            .cloned()
+            .unwrap_or_else(RenderPassSubpass::default);
+        let views = &framebuffer.attachments;
+        let mut attachments = Vec::with_capacity(views.len());
+        for (index, view) in views.iter().enumerate() {
+            let description = pass.attachments.get(index);
+            let resolve = resolve_attachment(&subpass, index as u32).and_then(|reference| {
+                views
+                    .get(reference.attachment as usize)
+                    .and_then(|view| self.capture.image_of_view(*view))
+            });
+            attachments.push(EventAttachment {
+                view: *view,
+                image: self.capture.image_of_view(*view).unwrap_or(ObjectId::NONE),
+                resolve,
+                layout: description.map(|value| value.initial_layout).unwrap_or(0),
+                load_op: description.map(|value| value.load_op).unwrap_or(0),
+                store_op: description.map(|value| value.store_op).unwrap_or(0),
+                clear: clear_values.get(index).copied().unwrap_or([0; 16]),
+            });
+        }
+        attachments
+    }
+
+    fn target_labels(&self) -> String {
+        self.attachments
+            .iter()
+            .map(|attachment| self.capture.object_label(attachment.image))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn dynamic_count(&self, set: ObjectId) -> u32 {
@@ -612,22 +865,34 @@ impl<'a> Walker<'a> {
             .filter(|binding| matches!(binding.descriptor_type, 8 | 9))
             .count() as u32
     }
+}
 
-    fn framebuffer_images(&self, framebuffer: ObjectId) -> Vec<ObjectId> {
-        match self.capture.objects.get(framebuffer) {
-            Some(entry) => match &entry.object {
-                Object::Framebuffer(framebuffer) => framebuffer.attachments.clone(),
-                _ => Vec::new(),
-            },
-            None => Vec::new(),
-        }
+fn rendering_attachment(
+    capture: &Capture,
+    attachment: &Attachment,
+    resolve_view: Option<ObjectId>,
+) -> EventAttachment {
+    EventAttachment {
+        view: attachment.view,
+        image: capture
+            .image_of_view(attachment.view)
+            .unwrap_or(ObjectId::NONE),
+        resolve: resolve_view.and_then(|view| capture.image_of_view(view)),
+        layout: attachment.layout,
+        load_op: attachment.load_op,
+        store_op: attachment.store_op,
+        clear: attachment.clear,
     }
+}
 
-    fn target_labels(&self) -> String {
-        self.targets
-            .iter()
-            .map(|target| self.capture.object_label(*target))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
+fn resolve_attachment(subpass: &RenderPassSubpass, attachment: u32) -> Option<AttachmentReference> {
+    let position = subpass
+        .colors
+        .iter()
+        .position(|reference| reference.attachment == attachment)?;
+    subpass
+        .resolves
+        .get(position)
+        .copied()
+        .filter(|reference| reference.attachment != u32::MAX)
 }

@@ -1,7 +1,8 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_model::vulkan::{
-    DescriptorBindingContent, DescriptorContent, DescriptorSet, Memory, Object, Semaphore,
+    CommandPool, DescriptorBindingContent, DescriptorContent, DescriptorSet, Memory, Object,
+    Semaphore,
 };
 
 use crate::state::{self, Layer, ResourceEntry};
@@ -525,7 +526,8 @@ pub unsafe extern "system" fn create_graphics_pipelines(
     let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
     let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };
     for (info, pipeline) in infos.iter().zip(created.iter()) {
-        let object = Object::GraphicsPipeline(translate::graphics_pipeline(&mut layer, info));
+        let object =
+            Object::GraphicsPipeline(Box::new(translate::graphics_pipeline(&mut layer, info)));
         layer.register_object(
             ObjectKind::GraphicsPipeline,
             handle_of(*pipeline),
@@ -620,12 +622,13 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
         unsafe { std::slice::from_raw_parts(descriptor_sets, info.descriptor_set_count as usize) };
     for (layout, set) in layouts.iter().zip(created.iter()) {
         let layout = layer.object_id(ObjectKind::DescriptorSetLayout, handle_of(*layout));
-        layer.register_object(
+        let id = layer.register_object(
             ObjectKind::DescriptorSet,
             handle_of(*set),
             Object::DescriptorSet(DescriptorSet { layout }),
             ResourceEntry::Other,
         );
+        layer.register_descriptor_set(id);
     }
     result
 }
@@ -645,19 +648,54 @@ pub unsafe extern "system" fn update_descriptor_sets(
     if !layer.capturing() {
         return;
     }
-    if copy_count > 0 {
-        layer.warning("descriptor set copies are not captured".to_owned());
-    }
-    if writes.is_null() {
-        return;
-    }
-    let writes = unsafe { std::slice::from_raw_parts(writes, write_count as usize) };
-    for write in writes {
-        if write.dst_set.is_null() {
-            continue;
+    let mut updates: std::collections::BTreeMap<
+        lampas_core::ObjectId,
+        Vec<DescriptorBindingContent>,
+    > = std::collections::BTreeMap::new();
+    if !writes.is_null() {
+        let writes = unsafe { std::slice::from_raw_parts(writes, write_count as usize) };
+        for write in writes {
+            if write.dst_set.is_null() {
+                continue;
+            }
+            let set = layer.object_id(ObjectKind::DescriptorSet, handle_of(write.dst_set));
+            let bindings = descriptor_writes(&mut layer, write);
+            updates.entry(set).or_default().extend(bindings);
         }
-        let set = layer.object_id(ObjectKind::DescriptorSet, handle_of(write.dst_set));
-        let bindings = descriptor_writes(&mut layer, write);
+    }
+    if !copies.is_null() {
+        let copies = unsafe { std::slice::from_raw_parts(copies, copy_count as usize) };
+        for copy in copies {
+            if copy.src_set.is_null() || copy.dst_set.is_null() {
+                continue;
+            }
+            let source = layer.object_id(ObjectKind::DescriptorSet, handle_of(copy.src_set));
+            let destination = layer.object_id(ObjectKind::DescriptorSet, handle_of(copy.dst_set));
+            let Some(bindings) = layer
+                .descriptor_bindings(source)
+                .map(<[DescriptorBindingContent]>::to_vec)
+            else {
+                continue;
+            };
+            let copied: Vec<DescriptorBindingContent> = bindings
+                .iter()
+                .filter(|binding| {
+                    binding.binding == copy.src_binding
+                        && binding.array_index >= copy.src_array_element
+                        && binding.array_index
+                            < copy.src_array_element.saturating_add(copy.descriptor_count)
+                })
+                .map(|binding| DescriptorBindingContent {
+                    binding: copy.dst_binding,
+                    array_index: copy.dst_array_element
+                        + (binding.array_index - copy.src_array_element),
+                    content: binding.content.clone(),
+                })
+                .collect();
+            updates.entry(destination).or_default().extend(copied);
+        }
+    }
+    for (set, bindings) in updates {
         if bindings.is_empty() {
             continue;
         }
@@ -665,7 +703,7 @@ pub unsafe extern "system" fn update_descriptor_sets(
     }
 }
 
-fn descriptor_writes(
+pub(crate) fn descriptor_writes(
     layer: &mut Layer,
     write: &vk::WriteDescriptorSet<'_>,
 ) -> Vec<DescriptorBindingContent> {
@@ -1261,4 +1299,48 @@ pub unsafe extern "system" fn destroy_semaphore(
     unsafe { (next.destroy_semaphore)(device, semaphore, allocator) };
     let mut layer = state::layer();
     layer.destroy_object(ObjectKind::Semaphore, handle_of(semaphore));
+}
+
+pub unsafe extern "system" fn create_command_pool(
+    device: vk::Device,
+    create_info: *const vk::CommandPoolCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    command_pool: *mut vk::CommandPool,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result =
+        unsafe { (next.create_command_pool)(device, create_info, allocator, command_pool) };
+    if result != vk::Result::SUCCESS || command_pool.is_null() || create_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let info = unsafe { &*create_info };
+    layer.register_object(
+        ObjectKind::CommandPool,
+        handle_of(unsafe { *command_pool }),
+        Object::CommandPool(CommandPool {
+            flags: info.flags.as_raw(),
+            queue_family: info.queue_family_index,
+        }),
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_command_pool(
+    device: vk::Device,
+    command_pool: vk::CommandPool,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.destroy_command_pool)(device, command_pool, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_command_pool(handle_of(command_pool));
 }

@@ -33,7 +33,14 @@ pub struct ObjectEntry {
     pub name: String,
     pub object: Object,
     pub bindings: Vec<DescriptorBindingContent>,
+    pub binding_sequence: u64,
     pub destroyed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecordingInfo {
+    pub buffer: ObjectId,
+    pub level: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -61,6 +68,7 @@ impl ObjectTable {
                 name,
                 object,
                 bindings: Vec::new(),
+                binding_sequence: 0,
                 destroyed: false,
             },
         );
@@ -78,18 +86,20 @@ impl ObjectTable {
         }
     }
 
-    pub fn apply_descriptor_write(&mut self, id: ObjectId, bindings: &[DescriptorBindingContent]) {
+    pub fn apply_descriptor_snapshot(
+        &mut self,
+        id: ObjectId,
+        sequence: u64,
+        bindings: &[DescriptorBindingContent],
+    ) {
         let Some(entry) = self.entries.get_mut(&id) else {
             return;
         };
-        for binding in bindings {
-            match entry.bindings.iter_mut().find(|existing| {
-                existing.binding == binding.binding && existing.array_index == binding.array_index
-            }) {
-                Some(existing) => existing.content = binding.content.clone(),
-                None => entry.bindings.push(binding.clone()),
-            }
+        if entry.binding_sequence > sequence {
+            return;
         }
+        entry.binding_sequence = sequence;
+        entry.bindings = bindings.to_vec();
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ObjectEntry> {
@@ -131,9 +141,12 @@ pub struct Capture {
     pub devices: Vec<DeviceInfo>,
     pub queues: BTreeMap<u32, QueueInfo>,
     pub objects: ObjectTable,
-    pub recordings: BTreeMap<u32, ObjectId>,
+    pub recordings: BTreeMap<u32, RecordingInfo>,
+    pub descriptor_snapshots: BTreeMap<(ObjectId, u64), Vec<DescriptorBindingContent>>,
+    pub descriptor_sequences: BTreeMap<u64, u64>,
     pub commands: BTreeMap<u32, Vec<Command>>,
     pub contents: BTreeMap<ObjectId, Content>,
+    pub content_sizes: BTreeMap<ObjectId, u64>,
     pub image_layouts: BTreeMap<ObjectId, u32>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
@@ -145,6 +158,14 @@ pub struct Capture {
 
 impl Capture {
     pub fn load(path: &Path) -> Result<Self, Error> {
+        Self::load_with(path, false)
+    }
+
+    pub fn load_metadata(path: &Path) -> Result<Self, Error> {
+        Self::load_with(path, true)
+    }
+
+    fn load_with(path: &Path, metadata: bool) -> Result<Self, Error> {
         let mut reader = CaptureReader::open(path)?;
         let api = reader.api();
         let mut capture = Self {
@@ -156,8 +177,11 @@ impl Capture {
             queues: BTreeMap::new(),
             objects: ObjectTable::default(),
             recordings: BTreeMap::new(),
+            descriptor_snapshots: BTreeMap::new(),
+            descriptor_sequences: BTreeMap::new(),
             commands: BTreeMap::new(),
             contents: BTreeMap::new(),
+            content_sizes: BTreeMap::new(),
             image_layouts: BTreeMap::new(),
             frame_ops: Vec::new(),
             warnings: Vec::new(),
@@ -167,7 +191,11 @@ impl Capture {
             chunks: 0,
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
-        while let Some(chunk) = reader.next_chunk()? {
+        while let Some(chunk) = if metadata {
+            reader.next_chunk_metadata()?
+        } else {
+            reader.next_chunk()?
+        } {
             let record = Record::decode(chunk.id, &chunk.data).map_err(|source| Error::Record {
                 chunk: chunk.id,
                 source,
@@ -189,27 +217,48 @@ impl Capture {
                     capture.queues.insert(info.id, info);
                 }
                 Record::ObjectCreated { id, name, object } => {
-                    capture.objects.insert(id, name, object);
+                    capture.objects.insert(id, name, *object);
                 }
                 Record::ObjectDestroyed(id) => capture.objects.mark_destroyed(id),
                 Record::ObjectNamed { id, name } => capture.objects.rename(id, name),
-                Record::DescriptorSetUpdated { set, bindings } => {
-                    capture.objects.apply_descriptor_write(set, &bindings);
+                Record::DescriptorSetSnapshot {
+                    set,
+                    sequence,
+                    bindings,
+                } => {
+                    capture
+                        .descriptor_snapshots
+                        .insert((set, sequence), bindings);
                 }
                 Record::ImageState(state) => {
                     capture.image_layouts.insert(state.image, state.layout);
                 }
                 Record::Content(content) => {
+                    capture
+                        .content_sizes
+                        .insert(content.resource(), content.byte_len());
                     capture.contents.insert(content.resource(), content);
                 }
-                Record::CommandBuffer { id, recording } => {
-                    capture.recordings.insert(recording, id);
+                Record::ContentSummary { resource, bytes } => {
+                    capture.content_sizes.entry(resource).or_insert(bytes);
+                }
+                Record::CommandBuffer {
+                    id,
+                    recording,
+                    level,
+                } => {
+                    capture
+                        .recordings
+                        .insert(recording, RecordingInfo { buffer: id, level });
                     capture.commands.entry(recording).or_default();
                 }
                 Record::Command { recording, command } => {
                     capture.commands.entry(recording).or_default().push(command);
                 }
                 Record::Submit(submission) => {
+                    capture
+                        .descriptor_sequences
+                        .insert(submission.sequence, submission.descriptor_sequence);
                     capture.frame_ops.push(FrameOp::Submit(submission));
                 }
                 Record::Present(present) => {
@@ -223,6 +272,16 @@ impl Capture {
         let stats = reader.stats();
         capture.stored_bytes = stats.stored_bytes;
         capture.chunks = stats.chunks;
+        let snapshots: Vec<(ObjectId, u64, Vec<DescriptorBindingContent>)> = capture
+            .descriptor_snapshots
+            .iter()
+            .map(|((set, sequence), bindings)| (*set, *sequence, bindings.clone()))
+            .collect();
+        for (set, sequence, bindings) in snapshots {
+            capture
+                .objects
+                .apply_descriptor_snapshot(set, sequence, &bindings);
+        }
         if capture.frame_ops.is_empty() {
             return Err(Error::NoFrame);
         }
@@ -262,11 +321,27 @@ impl Capture {
     }
 
     pub fn recording_buffer(&self, recording: u32) -> Option<ObjectId> {
-        self.recordings.get(&recording).copied()
+        self.recordings.get(&recording).map(|info| info.buffer)
+    }
+
+    pub fn recording_level(&self, recording: u32) -> Option<u32> {
+        self.recordings.get(&recording).map(|info| info.level)
     }
 
     pub fn content(&self, id: ObjectId) -> Option<&Content> {
         self.contents.get(&id)
+    }
+
+    pub fn content_size(&self, id: ObjectId) -> Option<u64> {
+        self.content_sizes.get(&id).copied()
+    }
+
+    pub fn content_bytes(&self) -> u64 {
+        self.content_sizes.values().sum()
+    }
+
+    pub fn content_count(&self) -> usize {
+        self.content_sizes.len()
     }
 
     pub fn image_layout(&self, id: ObjectId) -> Option<u32> {
@@ -274,10 +349,36 @@ impl Capture {
     }
 
     pub fn object_label(&self, id: ObjectId) -> String {
+        if id.is_none() {
+            return "<unknown>".to_owned();
+        }
         match self.objects.get(id) {
             Some(entry) if !entry.name.is_empty() => entry.name.clone(),
             Some(entry) => format!("#{} {}", entry.id, entry.object.kind().name()),
             None => format!("#{id}"),
+        }
+    }
+
+    pub fn render_pass(&self, id: ObjectId) -> Option<&lampas_model::vulkan::RenderPass> {
+        match self.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::RenderPass(render_pass)) => Some(render_pass),
+            _ => None,
+        }
+    }
+
+    pub fn framebuffer(&self, id: ObjectId) -> Option<&lampas_model::vulkan::Framebuffer> {
+        match self.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::Framebuffer(framebuffer)) => Some(framebuffer),
+            _ => None,
+        }
+    }
+
+    pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
+        match self.objects.get(view).map(|entry| &entry.object) {
+            Some(Object::ImageView(image_view)) if !image_view.image.is_none() => {
+                Some(image_view.image)
+            }
+            _ => None,
         }
     }
 
@@ -288,14 +389,32 @@ impl Capture {
         }
     }
 
+    pub fn descriptor_bindings(
+        &self,
+        set: ObjectId,
+        sequence: u64,
+    ) -> Option<&[DescriptorBindingContent]> {
+        self.descriptor_snapshots
+            .range((set, 0)..=(set, sequence))
+            .next_back()
+            .map(|(_, bindings)| bindings.as_slice())
+    }
+
+    pub fn descriptor_sequence(&self, submission: u64) -> u64 {
+        self.descriptor_sequences
+            .get(&submission)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn descriptor_content(
         &self,
         set: ObjectId,
+        sequence: u64,
         binding: u32,
         array_index: u32,
     ) -> Option<&DescriptorContent> {
-        self.objects
-            .descriptor_content(set)?
+        self.descriptor_bindings(set, sequence)?
             .iter()
             .find(|entry| entry.binding == binding && entry.array_index == array_index)
             .map(|entry| &entry.content)
@@ -325,13 +444,17 @@ impl Capture {
     pub fn descriptor_label(
         &self,
         set: ObjectId,
+        sequence: u64,
         binding: u32,
         array_index: u32,
         dynamic: u32,
     ) -> String {
-        let Some(content) = self.descriptor_content(set, binding, array_index) else {
-            return String::new();
-        };
+        self.descriptor_content(set, sequence, binding, array_index)
+            .map(|content| self.descriptor_content_label(content, dynamic))
+            .unwrap_or_default()
+    }
+
+    pub fn descriptor_content_label(&self, content: &DescriptorContent, dynamic: u32) -> String {
         match content {
             DescriptorContent::Unused => String::new(),
             DescriptorContent::Buffer {

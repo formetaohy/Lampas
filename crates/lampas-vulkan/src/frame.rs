@@ -19,6 +19,8 @@ impl Layer {
         &mut self,
         command_buffer: vk::CommandBuffer,
         id: ObjectId,
+        level: u32,
+        pool: usize,
         next: Arc<crate::ffi::DeviceNext>,
     ) {
         self.command_buffers.insert(
@@ -27,6 +29,8 @@ impl Layer {
                 id,
                 next,
                 recording: 0,
+                level,
+                pool,
             },
         );
     }
@@ -36,7 +40,11 @@ impl Layer {
             return;
         }
         let handle = command_buffer.as_raw() as usize;
-        let Some(id) = self.command_buffers.get(&handle).map(|data| data.id) else {
+        let Some((id, level)) = self
+            .command_buffers
+            .get(&handle)
+            .map(|data| (data.id, data.level))
+        else {
             self.warning("capture began an unknown command buffer".to_owned());
             return;
         };
@@ -48,7 +56,11 @@ impl Layer {
         let mut stream = ChunkStream::new();
         Self::push_into(
             &mut stream,
-            Record::CommandBuffer { id, recording },
+            Record::CommandBuffer {
+                id,
+                recording,
+                level,
+            },
             "lampas command buffer record encoding must succeed",
         );
         self.recordings.insert(recording, Arc::new(stream));
@@ -85,6 +97,7 @@ impl Layer {
             self.warning("capture recorded a command on an unrecorded command buffer".to_owned());
             return;
         };
+        self.track_descriptors(recording, &command);
         let Some(stream) = self.recordings.get_mut(&recording).and_then(Arc::get_mut) else {
             self.warning(
                 "capture recorded a command on a command buffer that was already submitted"
@@ -97,6 +110,23 @@ impl Layer {
             Record::Command { recording, command },
             "lampas command encoding must succeed",
         );
+    }
+
+    fn track_descriptors(&mut self, recording: u32, command: &Command) {
+        match command {
+            Command::BindDescriptorSets { sets, .. } => {
+                let referenced = self
+                    .referenced_descriptor_sets
+                    .entry(recording)
+                    .or_default();
+                referenced.extend(sets.iter().copied().filter(|set| !set.is_none()));
+            }
+            Command::ExecuteCommands { command_buffers } => {
+                let children = self.recording_children.entry(recording).or_default();
+                children.extend(command_buffers.iter().map(|child| child.recording));
+            }
+            _ => {}
+        }
     }
 
     fn push_into(stream: &mut ChunkStream, record: Record, failure: &str) {
@@ -123,10 +153,20 @@ impl Layer {
         }
         let queue = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
         self.ensure_frame_open();
+        let mut descriptor_sets = std::collections::BTreeSet::new();
+        for recording in &command_buffers {
+            for reachable in self.reachable_recordings(recording.recording) {
+                if let Some(sets) = self.referenced_descriptor_sets.get(&reachable) {
+                    descriptor_sets.extend(sets.iter().copied());
+                }
+            }
+        }
+        let descriptor_sequence = self.snapshot_descriptor_sets(&descriptor_sets);
         let sequence = self.next_sequence();
         self.extend_frame_stream(Record::Submit(Submission {
             sequence,
             queue,
+            descriptor_sequence,
             command_buffers,
             waits,
             signals,
@@ -158,12 +198,11 @@ impl Layer {
         if !self.capturing() || self.boundary_taken {
             return None;
         }
-        if self.recordings.is_empty() {
-            if self.last_recordings.is_empty() {
+        if !self.frame_open {
+            if self.last_frames.is_empty() {
                 return None;
             }
             self.frames = std::mem::take(&mut self.last_frames);
-            self.recordings = std::mem::take(&mut self.last_recordings);
             self.referenced = std::mem::take(&mut self.last_referenced);
             self.frame_open = true;
         }
@@ -173,7 +212,6 @@ impl Layer {
 
     fn rotate_frame(&mut self) {
         self.last_frames = std::mem::replace(&mut self.frames, ChunkStream::new());
-        self.last_recordings = std::mem::take(&mut self.recordings);
         self.last_referenced = std::mem::take(&mut self.referenced);
         self.frame_mark = self.frames.mark();
         self.frame_open = false;
@@ -192,7 +230,7 @@ impl Layer {
             if let Some(image) = self.image_of_view(*id) {
                 targets.insert(image);
             }
-            if let Some(bindings) = self.descriptor_bindings.get(id) {
+            if let Some(bindings) = self.descriptor_bindings(*id) {
                 for binding in bindings {
                     match &binding.content {
                         lampas_model::vulkan::DescriptorContent::Buffer { buffer, .. } => {
@@ -356,6 +394,16 @@ impl Layer {
             self.warning(message);
         }
         for content in contents {
+            let summary = Record::ContentSummary {
+                resource: content.resource(),
+                bytes: content.byte_len(),
+            };
+            let payload = summary
+                .encode()
+                .expect("lampas content summary encoding must succeed");
+            self.contents
+                .push(summary.chunk_id(), &payload)
+                .expect("lampas content summary append must succeed");
             let record = Record::Content(content);
             let payload = record
                 .encode()
@@ -414,7 +462,6 @@ impl Layer {
         self.frames = ChunkStream::new();
         self.last_frames = ChunkStream::new();
         self.recordings.clear();
-        self.last_recordings.clear();
         self.referenced.clear();
         self.last_referenced.clear();
     }

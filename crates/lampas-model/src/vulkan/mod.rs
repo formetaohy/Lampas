@@ -3,11 +3,13 @@ pub mod content;
 pub mod metadata;
 pub mod names;
 pub mod object;
+pub mod state;
 pub mod submit;
 
 pub use command::{
-    Attachment, BufferBarrier, BufferCopy, BufferImageCopy, Command, ImageBarrier, ImageBlit,
-    ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers, SubresourceRange, Viewport,
+    Attachment, BufferBarrier, BufferCopy, BufferImageCopy, ClearAttachment, ClearRect, Command,
+    ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers,
+    SubresourceRange, Viewport,
 };
 pub use content::{Content, ContentLayer, ImageState};
 pub use metadata::{
@@ -15,9 +17,11 @@ pub use metadata::{
     QueueFamilyInfo, QueueInfo,
 };
 pub use object::{
-    Buffer, ComputePipeline, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
-    DescriptorSet, DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView, Memory,
-    MemoryBinding, Object, PipelineLayout, PipelineStage, RenderPass, RenderPassAttachment,
-    Sampler, Semaphore, Shader, Swapchain, VertexAttribute, VertexBinding,
+    AttachmentReference, Buffer, CommandBuffer, CommandPool, ComputePipeline, DescriptorBinding,
+    DescriptorBindingContent, DescriptorContent, DescriptorSet, DescriptorSetLayout, Framebuffer,
+    GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineLayout,
+    PipelineStage, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, Semaphore, Shader,
+    Swapchain, VertexAttribute, VertexBinding,
 };
+pub use state::{ColorBlendAttachment, DynamicKind, DynamicState, StencilOpState};
 pub use submit::{Present, Recording, SemaphoreSignal, Submission};

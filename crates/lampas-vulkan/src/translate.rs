@@ -4,9 +4,11 @@ use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
-    Buffer, ComputePipeline, DescriptorBinding, DescriptorSetLayout, Framebuffer, GraphicsPipeline,
-    Image, ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo,
-    RenderPass, RenderPassAttachment, Sampler, Shader, Swapchain, VertexAttribute, VertexBinding,
+    AttachmentReference, Buffer, ColorBlendAttachment, ComputePipeline, DescriptorBinding,
+    DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType,
+    PipelineLayout, PipelineStage, QueueFamilyInfo, Rect, RenderPass, RenderPassAttachment,
+    RenderPassSubpass, Sampler, Shader, StencilOpState, Swapchain, VertexAttribute, VertexBinding,
+    Viewport,
 };
 
 use crate::state::Layer;
@@ -162,9 +164,36 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
             .map(render_pass_attachment)
             .collect()
     };
+    let subpasses = if info.p_subpasses.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_subpasses, info.subpass_count as usize) }
+            .iter()
+            .map(|subpass| RenderPassSubpass {
+                input: attachment_references(
+                    subpass.p_input_attachments,
+                    subpass.input_attachment_count,
+                ),
+                colors: attachment_references(
+                    subpass.p_color_attachments,
+                    subpass.color_attachment_count,
+                ),
+                depth_stencil: optional_attachment_reference(subpass.p_depth_stencil_attachment),
+                resolves: attachment_references(
+                    subpass.p_resolve_attachments,
+                    subpass.color_attachment_count,
+                ),
+                preserve: u32_list(
+                    subpass.p_preserve_attachments,
+                    subpass.preserve_attachment_count,
+                ),
+            })
+            .collect()
+    };
     RenderPass {
         attachments,
-        subpass_count: info.subpass_count,
+        subpasses,
+        dependencies: info.dependency_count,
     }
 }
 
@@ -184,9 +213,36 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
             })
             .collect()
     };
+    let subpasses = if info.p_subpasses.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_subpasses, info.subpass_count as usize) }
+            .iter()
+            .map(|subpass| RenderPassSubpass {
+                input: attachment_references2(
+                    subpass.p_input_attachments,
+                    subpass.input_attachment_count,
+                ),
+                colors: attachment_references2(
+                    subpass.p_color_attachments,
+                    subpass.color_attachment_count,
+                ),
+                depth_stencil: optional_attachment_reference2(subpass.p_depth_stencil_attachment),
+                resolves: attachment_references2(
+                    subpass.p_resolve_attachments,
+                    subpass.color_attachment_count,
+                ),
+                preserve: u32_list(
+                    subpass.p_preserve_attachments,
+                    subpass.preserve_attachment_count,
+                ),
+            })
+            .collect()
+    };
     RenderPass {
         attachments,
-        subpass_count: info.subpass_count,
+        subpasses,
+        dependencies: info.dependency_count,
     }
 }
 
@@ -199,6 +255,71 @@ fn render_pass_attachment(attachment: &vk::AttachmentDescription) -> RenderPassA
         initial_layout: attachment.initial_layout.as_raw() as u32,
         final_layout: attachment.final_layout.as_raw() as u32,
     }
+}
+
+fn attachment_references2(
+    references: *const vk::AttachmentReference2<'_>,
+    count: u32,
+) -> Vec<AttachmentReference> {
+    if references.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(references, count as usize) }
+        .iter()
+        .map(|reference| AttachmentReference {
+            attachment: reference.attachment,
+            layout: reference.layout.as_raw() as u32,
+        })
+        .collect()
+}
+
+fn optional_attachment_reference2(
+    reference: *const vk::AttachmentReference2<'_>,
+) -> Option<AttachmentReference> {
+    if reference.is_null() {
+        return None;
+    }
+    let reference = unsafe { &*reference };
+    Some(AttachmentReference {
+        attachment: reference.attachment,
+        layout: reference.layout.as_raw() as u32,
+    })
+}
+
+fn attachment_references(
+    references: *const vk::AttachmentReference,
+    count: u32,
+) -> Vec<AttachmentReference> {
+    if references.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(references, count as usize) }
+        .iter()
+        .map(|reference| AttachmentReference {
+            attachment: reference.attachment,
+            layout: reference.layout.as_raw() as u32,
+        })
+        .collect()
+}
+
+fn optional_attachment_reference(
+    reference: *const vk::AttachmentReference,
+) -> Option<AttachmentReference> {
+    if reference.is_null() {
+        return None;
+    }
+    let reference = unsafe { &*reference };
+    Some(AttachmentReference {
+        attachment: reference.attachment,
+        layout: reference.layout.as_raw() as u32,
+    })
+}
+
+fn u32_list(values: *const u32, count: u32) -> Vec<u32> {
+    if values.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(values, count as usize) }.to_vec()
 }
 
 pub fn framebuffer(layer: &mut Layer, info: &vk::FramebufferCreateInfo<'_>) -> Framebuffer {
@@ -284,122 +405,18 @@ pub fn graphics_pipeline(
             })
             .collect()
     };
-    let vertex_bindings = if info.p_vertex_input_state.is_null() {
-        Vec::new()
-    } else {
-        let state = unsafe { &*info.p_vertex_input_state };
-        if state.p_vertex_binding_descriptions.is_null() {
-            Vec::new()
-        } else {
-            unsafe {
-                std::slice::from_raw_parts(
-                    state.p_vertex_binding_descriptions,
-                    state.vertex_binding_description_count as usize,
-                )
-            }
-            .iter()
-            .map(|binding| VertexBinding {
-                binding: binding.binding,
-                stride: binding.stride,
-                input_rate: binding.input_rate.as_raw() as u32,
-            })
-            .collect()
-        }
-    };
-    let vertex_attributes = if info.p_vertex_input_state.is_null() {
-        Vec::new()
-    } else {
-        let state = unsafe { &*info.p_vertex_input_state };
-        if state.p_vertex_attribute_descriptions.is_null() {
-            Vec::new()
-        } else {
-            unsafe {
-                std::slice::from_raw_parts(
-                    state.p_vertex_attribute_descriptions,
-                    state.vertex_attribute_description_count as usize,
-                )
-            }
-            .iter()
-            .map(|attribute| VertexAttribute {
-                location: attribute.location,
-                binding: attribute.binding,
-                format: attribute.format.as_raw() as u32,
-                offset: attribute.offset,
-            })
-            .collect()
-        }
-    };
-    let topology = if info.p_input_assembly_state.is_null() {
-        vk::PrimitiveTopology::TRIANGLE_LIST.as_raw() as u32
-    } else {
-        unsafe { &*info.p_input_assembly_state }.topology.as_raw() as u32
-    };
-    let (polygon_mode, cull_mode, front_face) = if info.p_rasterization_state.is_null() {
-        (
-            vk::PolygonMode::FILL.as_raw() as u32,
-            0,
-            vk::FrontFace::COUNTER_CLOCKWISE.as_raw() as u32,
-        )
-    } else {
-        let state = unsafe { &*info.p_rasterization_state };
-        (
-            state.polygon_mode.as_raw() as u32,
-            state.cull_mode.as_raw(),
-            state.front_face.as_raw() as u32,
-        )
-    };
-    let (depth_test, depth_write, depth_compare) = if info.p_depth_stencil_state.is_null() {
-        (false, false, vk::CompareOp::ALWAYS.as_raw() as u32)
-    } else {
-        let state = unsafe { &*info.p_depth_stencil_state };
-        (
-            state.depth_test_enable != 0,
-            state.depth_write_enable != 0,
-            state.depth_compare_op.as_raw() as u32,
-        )
-    };
-    let samples = if info.p_multisample_state.is_null() {
-        vk::SampleCountFlags::TYPE_1.as_raw()
-    } else {
-        unsafe { &*info.p_multisample_state }
-            .rasterization_samples
-            .as_raw()
-    };
-    let dynamic_states = if info.p_dynamic_state.is_null() {
-        Vec::new()
-    } else {
-        let state = unsafe { &*info.p_dynamic_state };
-        if state.p_dynamic_states.is_null() {
-            Vec::new()
-        } else {
-            unsafe {
-                std::slice::from_raw_parts(
-                    state.p_dynamic_states,
-                    state.dynamic_state_count as usize,
-                )
-            }
-            .iter()
-            .map(|value| value.as_raw() as u32)
-            .collect()
-        }
-    };
-    let (color_attachment_count, blend_enabled) = if info.p_color_blend_state.is_null() {
-        (0, 0)
-    } else {
-        let state = unsafe { &*info.p_color_blend_state };
-        let mut mask = 0u32;
-        if !state.p_attachments.is_null() {
-            let attachments = unsafe {
-                std::slice::from_raw_parts(state.p_attachments, state.attachment_count as usize)
-            };
-            for (index, attachment) in attachments.iter().enumerate() {
-                if attachment.blend_enable != 0 && index < 32 {
-                    mask |= 1 << index;
-                }
-            }
-        }
-        (state.attachment_count, mask)
-    };
+    let (vertex_bindings, vertex_attributes) = vertex_input(info);
+    let (topology, primitive_restart) = input_assembly(info);
+    let patch_control_points = tessellation_patch_control_points(info);
+    let viewports = viewport_state(info);
+    let scissors = scissor_state(info);
+    let rasterization = rasterization_state(info);
+    let multisample = multisample_state(info);
+    let depth_stencil = depth_stencil_state(info);
+    let color_blend = color_blend_state(info);
+    let dynamic_states = dynamic_states(info);
+    let (rendering_color_formats, rendering_depth_format, rendering_stencil_format) =
+        rendering_formats(info);
     let render_pass = if info.render_pass.as_raw() == 0 {
         None
     } else {
@@ -410,20 +427,334 @@ pub fn graphics_pipeline(
         stages,
         render_pass,
         subpass: info.subpass,
+        rendering_color_formats,
+        rendering_depth_format,
+        rendering_stencil_format,
         topology,
-        polygon_mode,
-        cull_mode,
-        front_face,
-        depth_test,
-        depth_write,
-        depth_compare,
-        samples,
+        primitive_restart,
+        patch_control_points,
+        viewports,
+        scissors,
+        polygon_mode: rasterization.polygon_mode,
+        cull_mode: rasterization.cull_mode,
+        front_face: rasterization.front_face,
+        line_width: rasterization.line_width,
+        depth_bias: rasterization.depth_bias,
+        depth_bias_enable: rasterization.depth_bias_enable,
+        rasterizer_discard: rasterization.rasterizer_discard,
+        depth_clamp: rasterization.depth_clamp,
+        samples: multisample.samples,
+        sample_shading: multisample.sample_shading,
+        alpha_to_coverage: multisample.alpha_to_coverage,
+        alpha_to_one: multisample.alpha_to_one,
+        depth_test: depth_stencil.depth_test,
+        depth_write: depth_stencil.depth_write,
+        depth_compare: depth_stencil.depth_compare,
+        depth_bounds_test: depth_stencil.depth_bounds_test,
+        stencil_test: depth_stencil.stencil_test,
+        stencil_front: depth_stencil.front,
+        stencil_back: depth_stencil.back,
+        logic_op: color_blend.logic_op,
+        logic_op_enable: color_blend.logic_op_enable,
+        blend_constants: color_blend.blend_constants,
+        color_attachments: color_blend.attachments,
         dynamic_states,
         vertex_bindings,
         vertex_attributes,
-        color_attachment_count,
-        blend_enabled,
     }
+}
+
+fn vertex_input(
+    info: &vk::GraphicsPipelineCreateInfo<'_>,
+) -> (Vec<VertexBinding>, Vec<VertexAttribute>) {
+    let Some(state) = (unsafe { info.p_vertex_input_state.as_ref() }) else {
+        return (Vec::new(), Vec::new());
+    };
+    let bindings = if state.p_vertex_binding_descriptions.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                state.p_vertex_binding_descriptions,
+                state.vertex_binding_description_count as usize,
+            )
+        }
+        .iter()
+        .map(|binding| VertexBinding {
+            binding: binding.binding,
+            stride: binding.stride,
+            input_rate: binding.input_rate.as_raw() as u32,
+        })
+        .collect()
+    };
+    let attributes = if state.p_vertex_attribute_descriptions.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                state.p_vertex_attribute_descriptions,
+                state.vertex_attribute_description_count as usize,
+            )
+        }
+        .iter()
+        .map(|attribute| VertexAttribute {
+            location: attribute.location,
+            binding: attribute.binding,
+            format: attribute.format.as_raw() as u32,
+            offset: attribute.offset,
+        })
+        .collect()
+    };
+    (bindings, attributes)
+}
+
+fn input_assembly(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (u32, bool) {
+    let Some(state) = (unsafe { info.p_input_assembly_state.as_ref() }) else {
+        return (vk::PrimitiveTopology::TRIANGLE_LIST.as_raw() as u32, false);
+    };
+    (
+        state.topology.as_raw() as u32,
+        state.primitive_restart_enable != 0,
+    )
+}
+
+fn tessellation_patch_control_points(info: &vk::GraphicsPipelineCreateInfo<'_>) -> u32 {
+    let Some(state) = (unsafe { info.p_tessellation_state.as_ref() }) else {
+        return 0;
+    };
+    state.patch_control_points
+}
+
+fn viewport_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Vec<Viewport> {
+    let Some(state) = (unsafe { info.p_viewport_state.as_ref() }) else {
+        return Vec::new();
+    };
+    if state.p_viewports.is_null() || state.viewport_count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(state.p_viewports, state.viewport_count as usize) }
+        .iter()
+        .map(|viewport| Viewport {
+            x: viewport.x,
+            y: viewport.y,
+            width: viewport.width,
+            height: viewport.height,
+            min_depth: viewport.min_depth,
+            max_depth: viewport.max_depth,
+        })
+        .collect()
+}
+
+fn scissor_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Vec<Rect> {
+    let Some(state) = (unsafe { info.p_viewport_state.as_ref() }) else {
+        return Vec::new();
+    };
+    if state.p_scissors.is_null() || state.scissor_count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(state.p_scissors, state.scissor_count as usize) }
+        .iter()
+        .map(|scissor| Rect {
+            offset: [scissor.offset.x, scissor.offset.y],
+            extent: [scissor.extent.width, scissor.extent.height],
+        })
+        .collect()
+}
+
+struct RasterizationState {
+    polygon_mode: u32,
+    cull_mode: u32,
+    front_face: u32,
+    line_width: f32,
+    depth_bias: [f32; 3],
+    depth_bias_enable: bool,
+    rasterizer_discard: bool,
+    depth_clamp: bool,
+}
+
+fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> RasterizationState {
+    let Some(state) = (unsafe { info.p_rasterization_state.as_ref() }) else {
+        return RasterizationState {
+            polygon_mode: vk::PolygonMode::FILL.as_raw() as u32,
+            cull_mode: 0,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE.as_raw() as u32,
+            line_width: 1.0,
+            depth_bias: [0.0; 3],
+            depth_bias_enable: false,
+            rasterizer_discard: false,
+            depth_clamp: false,
+        };
+    };
+    RasterizationState {
+        polygon_mode: state.polygon_mode.as_raw() as u32,
+        cull_mode: state.cull_mode.as_raw(),
+        front_face: state.front_face.as_raw() as u32,
+        line_width: state.line_width,
+        depth_bias: [
+            state.depth_bias_constant_factor,
+            state.depth_bias_clamp,
+            state.depth_bias_slope_factor,
+        ],
+        depth_bias_enable: state.depth_bias_enable != 0,
+        rasterizer_discard: state.rasterizer_discard_enable != 0,
+        depth_clamp: state.depth_clamp_enable != 0,
+    }
+}
+
+struct MultisampleState {
+    samples: u32,
+    sample_shading: bool,
+    alpha_to_coverage: bool,
+    alpha_to_one: bool,
+}
+
+fn multisample_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> MultisampleState {
+    let Some(state) = (unsafe { info.p_multisample_state.as_ref() }) else {
+        return MultisampleState {
+            samples: vk::SampleCountFlags::TYPE_1.as_raw(),
+            sample_shading: false,
+            alpha_to_coverage: false,
+            alpha_to_one: false,
+        };
+    };
+    MultisampleState {
+        samples: state.rasterization_samples.as_raw(),
+        sample_shading: state.sample_shading_enable != 0,
+        alpha_to_coverage: state.alpha_to_coverage_enable != 0,
+        alpha_to_one: state.alpha_to_one_enable != 0,
+    }
+}
+
+struct DepthStencilState {
+    depth_test: bool,
+    depth_write: bool,
+    depth_compare: u32,
+    depth_bounds_test: bool,
+    stencil_test: bool,
+    front: StencilOpState,
+    back: StencilOpState,
+}
+
+fn depth_stencil_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> DepthStencilState {
+    let Some(state) = (unsafe { info.p_depth_stencil_state.as_ref() }) else {
+        return DepthStencilState {
+            depth_test: false,
+            depth_write: false,
+            depth_compare: vk::CompareOp::ALWAYS.as_raw() as u32,
+            depth_bounds_test: false,
+            stencil_test: false,
+            front: StencilOpState::default(),
+            back: StencilOpState::default(),
+        };
+    };
+    DepthStencilState {
+        depth_test: state.depth_test_enable != 0,
+        depth_write: state.depth_write_enable != 0,
+        depth_compare: state.depth_compare_op.as_raw() as u32,
+        depth_bounds_test: state.depth_bounds_test_enable != 0,
+        stencil_test: state.stencil_test_enable != 0,
+        front: stencil_op_state(&state.front),
+        back: stencil_op_state(&state.back),
+    }
+}
+
+fn stencil_op_state(state: &vk::StencilOpState) -> StencilOpState {
+    StencilOpState {
+        fail_op: state.fail_op.as_raw() as u32,
+        pass_op: state.pass_op.as_raw() as u32,
+        depth_fail_op: state.depth_fail_op.as_raw() as u32,
+        compare_op: state.compare_op.as_raw() as u32,
+        compare_mask: state.compare_mask,
+        write_mask: state.write_mask,
+        reference: state.reference,
+    }
+}
+
+struct ColorBlendState {
+    logic_op: u32,
+    logic_op_enable: bool,
+    blend_constants: [f32; 4],
+    attachments: Vec<ColorBlendAttachment>,
+}
+
+fn color_blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> ColorBlendState {
+    let Some(state) = (unsafe { info.p_color_blend_state.as_ref() }) else {
+        return ColorBlendState {
+            logic_op: vk::LogicOp::CLEAR.as_raw() as u32,
+            logic_op_enable: false,
+            blend_constants: [0.0; 4],
+            attachments: Vec::new(),
+        };
+    };
+    let attachments = if state.p_attachments.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(state.p_attachments, state.attachment_count as usize) }
+            .iter()
+            .map(|attachment| ColorBlendAttachment {
+                blend_enable: attachment.blend_enable != 0,
+                source_color: attachment.src_color_blend_factor.as_raw() as u32,
+                destination_color: attachment.dst_color_blend_factor.as_raw() as u32,
+                color_op: attachment.color_blend_op.as_raw() as u32,
+                source_alpha: attachment.src_alpha_blend_factor.as_raw() as u32,
+                destination_alpha: attachment.dst_alpha_blend_factor.as_raw() as u32,
+                alpha_op: attachment.alpha_blend_op.as_raw() as u32,
+                write_mask: attachment.color_write_mask.as_raw(),
+            })
+            .collect()
+    };
+    ColorBlendState {
+        logic_op: state.logic_op.as_raw() as u32,
+        logic_op_enable: state.logic_op_enable != 0,
+        blend_constants: state.blend_constants,
+        attachments,
+    }
+}
+
+fn dynamic_states(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Vec<u32> {
+    let Some(state) = (unsafe { info.p_dynamic_state.as_ref() }) else {
+        return Vec::new();
+    };
+    if state.p_dynamic_states.is_null() {
+        return Vec::new();
+    }
+    unsafe {
+        std::slice::from_raw_parts(state.p_dynamic_states, state.dynamic_state_count as usize)
+    }
+    .iter()
+    .map(|value| value.as_raw() as u32)
+    .collect()
+}
+
+fn rendering_formats(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (Vec<u32>, u32, u32) {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRenderingCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::PIPELINE_RENDERING_CREATE_INFO.as_raw(),
+        )
+    };
+    let Some(pointer) = pointer else {
+        return (Vec::new(), 0, 0);
+    };
+    let state = unsafe { &*pointer };
+    let formats = if state.p_color_attachment_formats.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                state.p_color_attachment_formats,
+                state.color_attachment_count as usize,
+            )
+        }
+        .iter()
+        .map(|format| format.as_raw() as u32)
+        .collect()
+    };
+    (
+        formats,
+        state.depth_attachment_format.as_raw() as u32,
+        state.stencil_attachment_format.as_raw() as u32,
+    )
 }
 
 pub fn compute_pipeline(

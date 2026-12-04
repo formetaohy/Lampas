@@ -652,6 +652,102 @@ pub type FnDebugMarkerSetObjectName = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::DebugMarkerObjectNameInfoEXT<'a>,
 ) -> vk::Result;
+pub type FnCmdBeginRenderPass2 = for<'a, 'b> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::RenderPassBeginInfo<'a>,
+    *const vk::SubpassBeginInfo<'b>,
+);
+pub type FnCmdNextSubpass2 = for<'a, 'b> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::SubpassBeginInfo<'a>,
+    *const vk::SubpassEndInfo<'b>,
+);
+pub type FnCmdEndRenderPass2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::SubpassEndInfo<'a>);
+pub type FnCmdCopyBuffer2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::CopyBufferInfo2<'a>);
+pub type FnCmdCopyImage2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::CopyImageInfo2<'a>);
+pub type FnCmdCopyBufferToImage2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::CopyBufferToImageInfo2<'a>);
+pub type FnCmdCopyImageToBuffer2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::CopyImageToBufferInfo2<'a>);
+pub type FnCmdBlitImage2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::BlitImageInfo2<'a>);
+pub type FnCmdResolveImage2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::ResolveImageInfo2<'a>);
+pub type FnCmdClearAttachments = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::ClearAttachment,
+    u32,
+    *const vk::ClearRect,
+);
+pub type FnCmdSetCullMode = unsafe extern "system" fn(vk::CommandBuffer, vk::CullModeFlags);
+pub type FnCmdSetFrontFace = unsafe extern "system" fn(vk::CommandBuffer, vk::FrontFace);
+pub type FnCmdSetPrimitiveTopology =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PrimitiveTopology);
+pub type FnCmdSetBool = unsafe extern "system" fn(vk::CommandBuffer, vk::Bool32);
+pub type FnCmdSetDepthCompareOp = unsafe extern "system" fn(vk::CommandBuffer, vk::CompareOp);
+pub type FnCmdSetDepthBias = unsafe extern "system" fn(vk::CommandBuffer, f32, f32, f32);
+pub type FnCmdSetStencilOp = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::StencilFaceFlags,
+    vk::StencilOp,
+    vk::StencilOp,
+    vk::StencilOp,
+    vk::CompareOp,
+);
+pub type FnCmdSetStencilMask =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::StencilFaceFlags, u32);
+pub type FnCmdSetBlendConstants = unsafe extern "system" fn(vk::CommandBuffer, *const [f32; 4]);
+pub type FnCmdSetLogicOp = unsafe extern "system" fn(vk::CommandBuffer, vk::LogicOp);
+pub type FnCmdSetLineWidth = unsafe extern "system" fn(vk::CommandBuffer, f32);
+pub type FnCmdSetColorWriteEnableEXT =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Bool32);
+pub type FnCmdDispatchBase =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32, u32, u32, u32);
+pub type FnCmdDrawMeshTasks = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
+pub type FnCmdDrawMeshTasksIndirect =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, u32, u32);
+pub type FnCmdDrawMeshTasksIndirectCount = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::Buffer,
+    vk::DeviceSize,
+    u32,
+    u32,
+);
+pub type FnCmdPushDescriptorSet = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::PipelineBindPoint,
+    vk::PipelineLayout,
+    u32,
+    u32,
+    *const vk::WriteDescriptorSet<'a>,
+);
+pub type FnCmdTraceRays = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::StridedDeviceAddressRegionKHR,
+    *const vk::StridedDeviceAddressRegionKHR,
+    *const vk::StridedDeviceAddressRegionKHR,
+    *const vk::StridedDeviceAddressRegionKHR,
+    u32,
+    u32,
+    u32,
+);
+pub type FnCreateCommandPool = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::CommandPoolCreateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::CommandPool,
+) -> vk::Result;
+pub type FnDestroyCommandPool = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::CommandPool,
+    *const vk::AllocationCallbacks<'a>,
+);
 
 pub struct DeviceNext {
     pub destroy_device: FnDestroyDevice,
@@ -746,6 +842,44 @@ pub struct DeviceNext {
     pub queue_present: Option<FnQueuePresent>,
     pub set_debug_utils_object_name: Option<FnSetDebugUtilsObjectName>,
     pub debug_marker_set_object_name: Option<FnDebugMarkerSetObjectName>,
+    pub cmd_begin_render_pass2: Option<FnCmdBeginRenderPass2>,
+    pub cmd_next_subpass2: Option<FnCmdNextSubpass2>,
+    pub cmd_end_render_pass2: Option<FnCmdEndRenderPass2>,
+    pub cmd_copy_buffer2: Option<FnCmdCopyBuffer2>,
+    pub cmd_copy_image2: Option<FnCmdCopyImage2>,
+    pub cmd_copy_buffer_to_image2: Option<FnCmdCopyBufferToImage2>,
+    pub cmd_copy_image_to_buffer2: Option<FnCmdCopyImageToBuffer2>,
+    pub cmd_blit_image2: Option<FnCmdBlitImage2>,
+    pub cmd_resolve_image2: Option<FnCmdResolveImage2>,
+    pub cmd_clear_attachments: Option<FnCmdClearAttachments>,
+    pub cmd_set_cull_mode: Option<FnCmdSetCullMode>,
+    pub cmd_set_front_face: Option<FnCmdSetFrontFace>,
+    pub cmd_set_primitive_topology: Option<FnCmdSetPrimitiveTopology>,
+    pub cmd_set_primitive_restart_enable: Option<FnCmdSetBool>,
+    pub cmd_set_depth_test_enable: Option<FnCmdSetBool>,
+    pub cmd_set_depth_write_enable: Option<FnCmdSetBool>,
+    pub cmd_set_depth_compare_op: Option<FnCmdSetDepthCompareOp>,
+    pub cmd_set_depth_bounds_test_enable: Option<FnCmdSetBool>,
+    pub cmd_set_depth_bias: Option<FnCmdSetDepthBias>,
+    pub cmd_set_depth_bias_enable: Option<FnCmdSetBool>,
+    pub cmd_set_stencil_test_enable: Option<FnCmdSetBool>,
+    pub cmd_set_stencil_op: Option<FnCmdSetStencilOp>,
+    pub cmd_set_stencil_compare_mask: Option<FnCmdSetStencilMask>,
+    pub cmd_set_stencil_write_mask: Option<FnCmdSetStencilMask>,
+    pub cmd_set_stencil_reference: Option<FnCmdSetStencilMask>,
+    pub cmd_set_rasterizer_discard_enable: Option<FnCmdSetBool>,
+    pub cmd_set_blend_constants: Option<FnCmdSetBlendConstants>,
+    pub cmd_set_logic_op: Option<FnCmdSetLogicOp>,
+    pub cmd_set_line_width: Option<FnCmdSetLineWidth>,
+    pub cmd_set_color_write_enable: Option<FnCmdSetColorWriteEnableEXT>,
+    pub cmd_dispatch_base: Option<FnCmdDispatchBase>,
+    pub cmd_draw_mesh_tasks: Option<FnCmdDrawMeshTasks>,
+    pub cmd_draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
+    pub cmd_draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
+    pub cmd_push_descriptor_set: Option<FnCmdPushDescriptorSet>,
+    pub cmd_trace_rays: Option<FnCmdTraceRays>,
+    pub create_command_pool: FnCreateCommandPool,
+    pub destroy_command_pool: FnDestroyCommandPool,
     pub get_device_proc_addr: GetDeviceProcAddr,
 }
 
@@ -855,6 +989,48 @@ impl DeviceNext {
                 queue_present: load_optional!(c"vkQueuePresentKHR"),
                 set_debug_utils_object_name: load_optional!(c"vkSetDebugUtilsObjectNameEXT"),
                 debug_marker_set_object_name: load_optional!(c"vkDebugMarkerSetObjectNameEXT"),
+                cmd_begin_render_pass2: load_optional!(c"vkCmdBeginRenderPass2"),
+                cmd_next_subpass2: load_optional!(c"vkCmdNextSubpass2"),
+                cmd_end_render_pass2: load_optional!(c"vkCmdEndRenderPass2"),
+                cmd_copy_buffer2: load_optional!(c"vkCmdCopyBuffer2"),
+                cmd_copy_image2: load_optional!(c"vkCmdCopyImage2"),
+                cmd_copy_buffer_to_image2: load_optional!(c"vkCmdCopyBufferToImage2"),
+                cmd_copy_image_to_buffer2: load_optional!(c"vkCmdCopyImageToBuffer2"),
+                cmd_blit_image2: load_optional!(c"vkCmdBlitImage2"),
+                cmd_resolve_image2: load_optional!(c"vkCmdResolveImage2"),
+                cmd_clear_attachments: load_optional!(c"vkCmdClearAttachments"),
+                cmd_set_cull_mode: load_optional!(c"vkCmdSetCullMode"),
+                cmd_set_front_face: load_optional!(c"vkCmdSetFrontFace"),
+                cmd_set_primitive_topology: load_optional!(c"vkCmdSetPrimitiveTopology"),
+                cmd_set_primitive_restart_enable: load_optional!(c"vkCmdSetPrimitiveRestartEnable"),
+                cmd_set_depth_test_enable: load_optional!(c"vkCmdSetDepthTestEnable"),
+                cmd_set_depth_write_enable: load_optional!(c"vkCmdSetDepthWriteEnable"),
+                cmd_set_depth_compare_op: load_optional!(c"vkCmdSetDepthCompareOp"),
+                cmd_set_depth_bounds_test_enable: load_optional!(c"vkCmdSetDepthBoundsTestEnable"),
+                cmd_set_depth_bias: load_optional!(c"vkCmdSetDepthBias"),
+                cmd_set_depth_bias_enable: load_optional!(c"vkCmdSetDepthBiasEnable"),
+                cmd_set_stencil_test_enable: load_optional!(c"vkCmdSetStencilTestEnable"),
+                cmd_set_stencil_op: load_optional!(c"vkCmdSetStencilOp"),
+                cmd_set_stencil_compare_mask: load_optional!(c"vkCmdSetStencilCompareMask"),
+                cmd_set_stencil_write_mask: load_optional!(c"vkCmdSetStencilWriteMask"),
+                cmd_set_stencil_reference: load_optional!(c"vkCmdSetStencilReference"),
+                cmd_set_rasterizer_discard_enable: load_optional!(
+                    c"vkCmdSetRasterizerDiscardEnable"
+                ),
+                cmd_set_blend_constants: load_optional!(c"vkCmdSetBlendConstants"),
+                cmd_set_logic_op: load_optional!(c"vkCmdSetLogicOp"),
+                cmd_set_line_width: load_optional!(c"vkCmdSetLineWidth"),
+                cmd_set_color_write_enable: load_optional!(c"vkCmdSetColorWriteEnableEXT"),
+                cmd_dispatch_base: load_optional!(c"vkCmdDispatchBase"),
+                cmd_draw_mesh_tasks: load_optional!(c"vkCmdDrawMeshTasksEXT"),
+                cmd_draw_mesh_tasks_indirect: load_optional!(c"vkCmdDrawMeshTasksIndirectEXT"),
+                cmd_draw_mesh_tasks_indirect_count: {
+                    load_optional!(c"vkCmdDrawMeshTasksIndirectCountEXT")
+                },
+                cmd_push_descriptor_set: { load_optional!(c"vkCmdPushDescriptorSetKHR") },
+                cmd_trace_rays: load_optional!(c"vkCmdTraceRaysKHR"),
+                create_command_pool: load!(c"vkCreateCommandPool"),
+                destroy_command_pool: load!(c"vkDestroyCommandPool"),
                 get_device_proc_addr,
             }
         }

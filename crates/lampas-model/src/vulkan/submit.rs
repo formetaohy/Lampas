@@ -51,6 +51,7 @@ impl SemaphoreSignal {
 pub struct Submission {
     pub sequence: u64,
     pub queue: u32,
+    pub descriptor_sequence: u64,
     pub command_buffers: Vec<Recording>,
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
@@ -60,6 +61,7 @@ impl Submission {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
         writer.u32(self.queue);
+        writer.u64(self.descriptor_sequence);
         put_vec(writer, &self.command_buffers, |writer, recording| {
             recording.encode(writer);
             Ok(())
@@ -78,6 +80,7 @@ impl Submission {
         Ok(Self {
             sequence: reader.u64()?,
             queue: reader.u32()?,
+            descriptor_sequence: reader.u64()?,
             command_buffers: get_vec(reader, Recording::decode)?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,
             signals: get_vec(reader, SemaphoreSignal::decode)?,

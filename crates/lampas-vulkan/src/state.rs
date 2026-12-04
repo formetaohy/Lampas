@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use ash::vk::{self, Handle};
@@ -35,6 +35,14 @@ pub struct CommandBufferData {
     pub id: ObjectId,
     pub next: Arc<DeviceNext>,
     pub recording: u32,
+    pub level: u32,
+    pub pool: usize,
+}
+
+#[derive(Default)]
+pub struct DescriptorSetState {
+    pub bindings: Vec<DescriptorBindingContent>,
+    pub generation: u32,
 }
 
 pub struct PhysicalDeviceData {
@@ -177,7 +185,7 @@ pub struct Layer {
     pub queues: HashMap<usize, QueueData>,
     pub command_buffers: HashMap<usize, CommandBufferData>,
     pub recordings: BTreeMap<u32, Arc<ChunkStream>>,
-    pub last_recordings: BTreeMap<u32, Arc<ChunkStream>>,
+    pub recording_children: BTreeMap<u32, BTreeSet<u32>>,
     pub physical_devices: HashMap<usize, PhysicalDeviceData>,
     pub physical_device_instances: HashMap<usize, vk::Instance>,
     pub swapchains: HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>,
@@ -186,7 +194,10 @@ pub struct Layer {
     pub render_pass_stack: Vec<PassFrame>,
     pub resources: HashMap<ObjectId, ResourceEntry>,
     pub pending: BTreeMap<ObjectId, PendingObject>,
-    pub descriptor_bindings: BTreeMap<ObjectId, Vec<DescriptorBindingContent>>,
+    pub descriptor_sets: BTreeMap<ObjectId, DescriptorSetState>,
+    pub descriptor_snapshot_sequences: HashMap<(ObjectId, u32), u64>,
+    pub descriptor_sequence: u64,
+    pub referenced_descriptor_sets: BTreeMap<u32, BTreeSet<ObjectId>>,
     pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
     pub handles: HashMap<ObjectId, usize>,
     pub referenced: HashSet<ObjectId>,
@@ -223,7 +234,7 @@ impl Layer {
             queues: HashMap::new(),
             command_buffers: HashMap::new(),
             recordings: BTreeMap::new(),
-            last_recordings: BTreeMap::new(),
+            recording_children: BTreeMap::new(),
             physical_devices: HashMap::new(),
             physical_device_instances: HashMap::new(),
             swapchains: HashMap::new(),
@@ -232,7 +243,10 @@ impl Layer {
             render_pass_stack: Vec::new(),
             resources: HashMap::new(),
             pending: BTreeMap::new(),
-            descriptor_bindings: BTreeMap::new(),
+            descriptor_sets: BTreeMap::new(),
+            descriptor_snapshot_sequences: HashMap::new(),
+            descriptor_sequence: 0,
+            referenced_descriptor_sets: BTreeMap::new(),
             object_ids: HashMap::new(),
             handles: HashMap::new(),
             referenced: HashSet::new(),
@@ -448,7 +462,7 @@ impl Layer {
             "capture referenced an unknown {} handle (vk:0x{handle:x})",
             kind.name()
         ));
-        self.allocate_object(kind, handle)
+        ObjectId::NONE
     }
 
     pub fn object_known(&self, kind: ObjectKind, handle: usize) -> bool {
@@ -497,6 +511,20 @@ impl Layer {
         if let Some(handle) = self.handles.get(&id).copied() {
             self.destroy_object(kind, handle);
         }
+    }
+
+    pub fn destroy_command_pool(&mut self, pool: usize) {
+        let command_buffers: Vec<usize> = self
+            .command_buffers
+            .iter()
+            .filter(|(_, data)| data.pool == pool)
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in command_buffers {
+            self.command_buffers.remove(&handle);
+            self.destroy_object(ObjectKind::CommandBuffer, handle);
+        }
+        self.destroy_object(ObjectKind::CommandPool, pool);
     }
 
     pub fn name_object(&mut self, kind: ObjectKind, handle: usize, name: String) {
@@ -557,16 +585,83 @@ impl Layer {
         }
     }
 
+    pub fn register_descriptor_set(&mut self, set: ObjectId) {
+        self.descriptor_sets.entry(set).or_default();
+    }
+
     pub fn apply_descriptor_write(&mut self, set: ObjectId, bindings: &[DescriptorBindingContent]) {
-        let entry = self.descriptor_bindings.entry(set).or_default();
+        let state = self.descriptor_sets.entry(set).or_default();
         for binding in bindings {
-            match entry.iter_mut().find(|existing| {
+            match state.bindings.iter_mut().find(|existing| {
                 existing.binding == binding.binding && existing.array_index == binding.array_index
             }) {
                 Some(existing) => existing.content = binding.content.clone(),
-                None => entry.push(binding.clone()),
+                None => state.bindings.push(binding.clone()),
             }
         }
+        state.generation = state.generation.saturating_add(1);
+    }
+
+    pub fn descriptor_generation(&self, set: ObjectId) -> u32 {
+        self.descriptor_sets
+            .get(&set)
+            .map(|state| state.generation)
+            .unwrap_or(0)
+    }
+
+    pub fn descriptor_bindings(&self, set: ObjectId) -> Option<&[DescriptorBindingContent]> {
+        self.descriptor_sets
+            .get(&set)
+            .map(|state| state.bindings.as_slice())
+    }
+
+    pub fn snapshot_descriptor_sets(&mut self, sets: &BTreeSet<ObjectId>) -> u64 {
+        if !self.capturing() {
+            return self.descriptor_sequence;
+        }
+        for set in sets {
+            if set.is_none() {
+                continue;
+            }
+            let Some(state) = self.descriptor_sets.get(set) else {
+                continue;
+            };
+            let generation = state.generation;
+            if self
+                .descriptor_snapshot_sequences
+                .contains_key(&(*set, generation))
+            {
+                continue;
+            }
+            self.descriptor_sequence = self
+                .descriptor_sequence
+                .checked_add(1)
+                .expect("lampas descriptor snapshot ids exhausted");
+            let sequence = self.descriptor_sequence;
+            self.descriptor_snapshot_sequences
+                .insert((*set, generation), sequence);
+            let bindings = state.bindings.clone();
+            self.record(Record::DescriptorSetSnapshot {
+                set: *set,
+                sequence,
+                bindings,
+            });
+        }
+        self.descriptor_sequence
+    }
+
+    pub fn reachable_recordings(&self, root: u32) -> BTreeSet<u32> {
+        let mut reachable = BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(recording) = pending.pop() {
+            if !reachable.insert(recording) {
+                continue;
+            }
+            if let Some(children) = self.recording_children.get(&recording) {
+                pending.extend(children.iter().copied());
+            }
+        }
+        reachable
     }
 
     pub fn flush_objects(&mut self) {
@@ -579,7 +674,7 @@ impl Layer {
             created.push(Record::ObjectCreated {
                 id,
                 name: entry.name,
-                object: entry.object,
+                object: Box::new(entry.object),
             });
         }
         for record in created {
@@ -587,9 +682,6 @@ impl Layer {
         }
         for id in destroyed {
             self.push(Record::ObjectDestroyed(id));
-        }
-        for (set, bindings) in std::mem::take(&mut self.descriptor_bindings) {
-            self.push(Record::DescriptorSetUpdated { set, bindings });
         }
     }
 

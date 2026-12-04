@@ -56,6 +56,8 @@ pub enum Error {
         id: u32,
         source: lampas_shader::Error,
     },
+    #[error("capture {path} has no draw or dispatch event {event}")]
+    MissingEvent { path: PathBuf, event: u32 },
 }
 
 #[derive(Parser)]
@@ -105,6 +107,12 @@ enum Command {
         limit: Option<usize>,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
+    },
+    #[command(about = "Show the full state of one draw or dispatch event")]
+    Draw {
+        capture: PathBuf,
+        #[arg(help = "Event id from the events listing")]
+        event: u32,
     },
     #[command(about = "List captured resources")]
     Resources {
@@ -194,7 +202,7 @@ pub fn run() -> Result<(), Error> {
             format!("capture written to {}\n", outcome.path.display())
         }
         Command::Summary { capture, json } => {
-            let data = Capture::load(&capture)?;
+            let data = Capture::load_metadata(&capture)?;
             if json {
                 json::encode(&json::summary(&data, &capture))?
             } else {
@@ -207,7 +215,7 @@ pub fn run() -> Result<(), Error> {
             limit,
             json,
         } => {
-            let data = Capture::load(&capture)?;
+            let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data);
             if json {
                 json::encode(&json::events(&data, &frame, draws, limit))?
@@ -215,12 +223,20 @@ pub fn run() -> Result<(), Error> {
                 report::events(&data, &frame, draws, limit)
             }
         }
+        Command::Draw { capture, event } => {
+            let data = Capture::load_metadata(&capture)?;
+            let frame = Frame::build(&data);
+            report::draw(&data, &frame, event).ok_or(Error::MissingEvent {
+                path: capture,
+                event,
+            })?
+        }
         Command::Resources {
             capture,
             kind,
             json,
         } => {
-            let data = Capture::load(&capture)?;
+            let data = Capture::load_metadata(&capture)?;
             if json {
                 json::encode(&json::resources(&data, kind.as_deref()))?
             } else {
@@ -259,7 +275,7 @@ pub fn run() -> Result<(), Error> {
             disassemble,
             json,
         } => {
-            let data = Capture::load(&capture)?;
+            let data = Capture::load_metadata(&capture)?;
             let mut text = String::new();
             if json {
                 text.push_str(&json::encode(&json::shaders(&data))?);
@@ -283,7 +299,7 @@ pub fn run() -> Result<(), Error> {
             text
         }
         Command::Pipelines { capture, json } => {
-            let data = Capture::load(&capture)?;
+            let data = Capture::load_metadata(&capture)?;
             if json {
                 json::encode(&json::pipelines(&data))?
             } else {
@@ -291,7 +307,7 @@ pub fn run() -> Result<(), Error> {
             }
         }
         Command::Submissions { capture, json } => {
-            let data = Capture::load(&capture)?;
+            let data = Capture::load_metadata(&capture)?;
             if json {
                 json::encode(&json::submissions(&data))?
             } else {

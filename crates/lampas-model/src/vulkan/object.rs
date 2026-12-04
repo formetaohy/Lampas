@@ -4,6 +4,8 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
 use crate::error::{Error, Result};
+use crate::vulkan::command::{Rect, Viewport};
+use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryBinding {
@@ -32,7 +34,7 @@ pub enum Object {
     ImageView(ImageView),
     Sampler(Sampler),
     Shader(Shader),
-    GraphicsPipeline(GraphicsPipeline),
+    GraphicsPipeline(Box<GraphicsPipeline>),
     ComputePipeline(ComputePipeline),
     RenderPass(RenderPass),
     Framebuffer(Framebuffer),
@@ -42,6 +44,8 @@ pub enum Object {
     Memory(Memory),
     Semaphore(Semaphore),
     Swapchain(Swapchain),
+    CommandBuffer(CommandBuffer),
+    CommandPool(CommandPool),
 }
 
 impl Object {
@@ -62,6 +66,8 @@ impl Object {
             Self::Memory(_) => ObjectKind::Memory,
             Self::Semaphore(_) => ObjectKind::Semaphore,
             Self::Swapchain(_) => ObjectKind::Swapchain,
+            Self::CommandBuffer(_) => ObjectKind::CommandBuffer,
+            Self::CommandPool(_) => ObjectKind::CommandPool,
         }
     }
 
@@ -127,6 +133,14 @@ impl Object {
                 writer.u8(14);
                 value.encode(writer)
             }
+            Self::CommandBuffer(value) => {
+                writer.u8(15);
+                value.encode(writer)
+            }
+            Self::CommandPool(value) => {
+                writer.u8(16);
+                value.encode(writer)
+            }
         }
     }
 
@@ -137,7 +151,7 @@ impl Object {
             2 => Self::ImageView(ImageView::decode(reader)?),
             3 => Self::Sampler(Sampler::decode(reader)?),
             4 => Self::Shader(Shader::decode(reader)?),
-            5 => Self::GraphicsPipeline(GraphicsPipeline::decode(reader)?),
+            5 => Self::GraphicsPipeline(Box::new(GraphicsPipeline::decode(reader)?)),
             6 => Self::ComputePipeline(ComputePipeline::decode(reader)?),
             7 => Self::RenderPass(RenderPass::decode(reader)?),
             8 => Self::Framebuffer(Framebuffer::decode(reader)?),
@@ -147,6 +161,8 @@ impl Object {
             12 => Self::Swapchain(Swapchain::decode(reader)?),
             13 => Self::Memory(Memory::decode(reader)?),
             14 => Self::Semaphore(Semaphore::decode(reader)?),
+            15 => Self::CommandBuffer(CommandBuffer::decode(reader)?),
+            16 => Self::CommandPool(CommandPool::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -352,22 +368,53 @@ pub struct GraphicsPipeline {
     pub stages: Vec<PipelineStage>,
     pub render_pass: Option<ObjectId>,
     pub subpass: u32,
+    pub rendering_color_formats: Vec<u32>,
+    pub rendering_depth_format: u32,
+    pub rendering_stencil_format: u32,
     pub topology: u32,
+    pub primitive_restart: bool,
+    pub patch_control_points: u32,
+    pub viewports: Vec<Viewport>,
+    pub scissors: Vec<Rect>,
     pub polygon_mode: u32,
     pub cull_mode: u32,
     pub front_face: u32,
+    pub line_width: f32,
+    pub depth_bias: [f32; 3],
+    pub depth_bias_enable: bool,
+    pub rasterizer_discard: bool,
+    pub depth_clamp: bool,
+    pub samples: u32,
+    pub sample_shading: bool,
+    pub alpha_to_coverage: bool,
+    pub alpha_to_one: bool,
     pub depth_test: bool,
     pub depth_write: bool,
     pub depth_compare: u32,
-    pub samples: u32,
+    pub depth_bounds_test: bool,
+    pub stencil_test: bool,
+    pub stencil_front: StencilOpState,
+    pub stencil_back: StencilOpState,
+    pub logic_op: u32,
+    pub logic_op_enable: bool,
+    pub blend_constants: [f32; 4],
+    pub color_attachments: Vec<ColorBlendAttachment>,
     pub dynamic_states: Vec<u32>,
     pub vertex_bindings: Vec<VertexBinding>,
     pub vertex_attributes: Vec<VertexAttribute>,
-    pub color_attachment_count: u32,
-    pub blend_enabled: u32,
 }
 
 impl GraphicsPipeline {
+    pub fn blend_attachment_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (index, attachment) in self.color_attachments.iter().enumerate() {
+            if attachment.blend_enable && index < 32 {
+                mask |= 1 << index;
+            }
+        }
+        mask
+    }
+
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.layout.raw());
         put_vec(writer, &self.stages, |writer, stage| {
@@ -378,14 +425,65 @@ impl GraphicsPipeline {
         })?;
         put_option_u32(writer, self.render_pass.map(|id| id.raw()));
         writer.u32(self.subpass);
+        put_vec(writer, &self.rendering_color_formats, |writer, value| {
+            writer.u32(*value);
+            Ok(())
+        })?;
+        writer.u32(self.rendering_depth_format);
+        writer.u32(self.rendering_stencil_format);
         writer.u32(self.topology);
+        writer.bool(self.primitive_restart);
+        writer.u32(self.patch_control_points);
+        put_vec(writer, &self.viewports, |writer, viewport| {
+            for value in [
+                viewport.x,
+                viewport.y,
+                viewport.width,
+                viewport.height,
+                viewport.min_depth,
+                viewport.max_depth,
+            ] {
+                writer.f32(value);
+            }
+            Ok(())
+        })?;
+        put_vec(writer, &self.scissors, |writer, rect| {
+            writer.i32(rect.offset[0]);
+            writer.i32(rect.offset[1]);
+            writer.u32(rect.extent[0]);
+            writer.u32(rect.extent[1]);
+            Ok(())
+        })?;
         writer.u32(self.polygon_mode);
         writer.u32(self.cull_mode);
         writer.u32(self.front_face);
+        writer.f32(self.line_width);
+        for value in self.depth_bias {
+            writer.f32(value);
+        }
+        writer.bool(self.depth_bias_enable);
+        writer.bool(self.rasterizer_discard);
+        writer.bool(self.depth_clamp);
+        writer.u32(self.samples);
+        writer.bool(self.sample_shading);
+        writer.bool(self.alpha_to_coverage);
+        writer.bool(self.alpha_to_one);
         writer.bool(self.depth_test);
         writer.bool(self.depth_write);
         writer.u32(self.depth_compare);
-        writer.u32(self.samples);
+        writer.bool(self.depth_bounds_test);
+        writer.bool(self.stencil_test);
+        self.stencil_front.encode(writer);
+        self.stencil_back.encode(writer);
+        writer.u32(self.logic_op);
+        writer.bool(self.logic_op_enable);
+        for value in self.blend_constants {
+            writer.f32(value);
+        }
+        put_vec(writer, &self.color_attachments, |writer, attachment| {
+            attachment.encode(writer);
+            Ok(())
+        })?;
         put_vec(writer, &self.dynamic_states, |writer, value| {
             writer.u32(*value);
             Ok(())
@@ -402,50 +500,131 @@ impl GraphicsPipeline {
             writer.u32(attribute.format);
             writer.u32(attribute.offset);
             Ok(())
-        })?;
-        writer.u32(self.color_attachment_count);
-        writer.u32(self.blend_enabled);
-        Ok(())
+        })
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let layout = ObjectId::from_raw(reader.u32()?);
+        let stages = get_vec(reader, |reader| {
+            Ok(PipelineStage {
+                stage: reader.u32()?,
+                module: ObjectId::from_raw(reader.u32()?),
+                entry_point: reader.string()?,
+            })
+        })?;
+        let render_pass = get_option_u32(reader)?.map(ObjectId::from_raw);
+        let subpass = reader.u32()?;
+        let rendering_color_formats = get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let rendering_depth_format = reader.u32()?;
+        let rendering_stencil_format = reader.u32()?;
+        let topology = reader.u32()?;
+        let primitive_restart = reader.bool()?;
+        let patch_control_points = reader.u32()?;
+        let viewports = get_vec(reader, |reader| {
+            Ok(Viewport {
+                x: reader.f32()?,
+                y: reader.f32()?,
+                width: reader.f32()?,
+                height: reader.f32()?,
+                min_depth: reader.f32()?,
+                max_depth: reader.f32()?,
+            })
+        })?;
+        let scissors = get_vec(reader, |reader| {
+            Ok(Rect {
+                offset: [reader.i32()?, reader.i32()?],
+                extent: [reader.u32()?, reader.u32()?],
+            })
+        })?;
+        let polygon_mode = reader.u32()?;
+        let cull_mode = reader.u32()?;
+        let front_face = reader.u32()?;
+        let line_width = reader.f32()?;
+        let depth_bias = [reader.f32()?, reader.f32()?, reader.f32()?];
+        let depth_bias_enable = reader.bool()?;
+        let rasterizer_discard = reader.bool()?;
+        let depth_clamp = reader.bool()?;
+        let samples = reader.u32()?;
+        let sample_shading = reader.bool()?;
+        let alpha_to_coverage = reader.bool()?;
+        let alpha_to_one = reader.bool()?;
+        let depth_test = reader.bool()?;
+        let depth_write = reader.bool()?;
+        let depth_compare = reader.u32()?;
+        let depth_bounds_test = reader.bool()?;
+        let stencil_test = reader.bool()?;
+        let stencil_front = StencilOpState::decode(reader)?;
+        let stencil_back = StencilOpState::decode(reader)?;
+        let logic_op = reader.u32()?;
+        let logic_op_enable = reader.bool()?;
+        let blend_constants = [reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?];
+        let color_attachments = get_vec(reader, |reader| {
+            Ok(ColorBlendAttachment {
+                blend_enable: reader.bool()?,
+                source_color: reader.u32()?,
+                destination_color: reader.u32()?,
+                color_op: reader.u32()?,
+                source_alpha: reader.u32()?,
+                destination_alpha: reader.u32()?,
+                alpha_op: reader.u32()?,
+                write_mask: reader.u32()?,
+            })
+        })?;
+        let dynamic_states = get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let vertex_bindings = get_vec(reader, |reader| {
+            Ok(VertexBinding {
+                binding: reader.u32()?,
+                stride: reader.u32()?,
+                input_rate: reader.u32()?,
+            })
+        })?;
+        let vertex_attributes = get_vec(reader, |reader| {
+            Ok(VertexAttribute {
+                location: reader.u32()?,
+                binding: reader.u32()?,
+                format: reader.u32()?,
+                offset: reader.u32()?,
+            })
+        })?;
         Ok(Self {
-            layout: ObjectId::from_raw(reader.u32()?),
-            stages: get_vec(reader, |reader| {
-                Ok(PipelineStage {
-                    stage: reader.u32()?,
-                    module: ObjectId::from_raw(reader.u32()?),
-                    entry_point: reader.string()?,
-                })
-            })?,
-            render_pass: get_option_u32(reader)?.map(ObjectId::from_raw),
-            subpass: reader.u32()?,
-            topology: reader.u32()?,
-            polygon_mode: reader.u32()?,
-            cull_mode: reader.u32()?,
-            front_face: reader.u32()?,
-            depth_test: reader.bool()?,
-            depth_write: reader.bool()?,
-            depth_compare: reader.u32()?,
-            samples: reader.u32()?,
-            dynamic_states: get_vec(reader, |reader| Ok(reader.u32()?))?,
-            vertex_bindings: get_vec(reader, |reader| {
-                Ok(VertexBinding {
-                    binding: reader.u32()?,
-                    stride: reader.u32()?,
-                    input_rate: reader.u32()?,
-                })
-            })?,
-            vertex_attributes: get_vec(reader, |reader| {
-                Ok(VertexAttribute {
-                    location: reader.u32()?,
-                    binding: reader.u32()?,
-                    format: reader.u32()?,
-                    offset: reader.u32()?,
-                })
-            })?,
-            color_attachment_count: reader.u32()?,
-            blend_enabled: reader.u32()?,
+            layout,
+            stages,
+            render_pass,
+            subpass,
+            rendering_color_formats,
+            rendering_depth_format,
+            rendering_stencil_format,
+            topology,
+            primitive_restart,
+            patch_control_points,
+            viewports,
+            scissors,
+            polygon_mode,
+            cull_mode,
+            front_face,
+            line_width,
+            depth_bias,
+            depth_bias_enable,
+            rasterizer_discard,
+            depth_clamp,
+            samples,
+            sample_shading,
+            alpha_to_coverage,
+            alpha_to_one,
+            depth_test,
+            depth_write,
+            depth_compare,
+            depth_bounds_test,
+            stencil_test,
+            stencil_front,
+            stencil_back,
+            logic_op,
+            logic_op_enable,
+            blend_constants,
+            color_attachments,
+            dynamic_states,
+            vertex_bindings,
+            vertex_attributes,
         })
     }
 }
@@ -487,10 +666,26 @@ pub struct RenderPassAttachment {
     pub final_layout: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttachmentReference {
+    pub attachment: u32,
+    pub layout: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderPassSubpass {
+    pub input: Vec<AttachmentReference>,
+    pub colors: Vec<AttachmentReference>,
+    pub depth_stencil: Option<AttachmentReference>,
+    pub resolves: Vec<AttachmentReference>,
+    pub preserve: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RenderPass {
     pub attachments: Vec<RenderPassAttachment>,
-    pub subpass_count: u32,
+    pub subpasses: Vec<RenderPassSubpass>,
+    pub dependencies: u32,
 }
 
 impl RenderPass {
@@ -504,7 +699,17 @@ impl RenderPass {
             writer.u32(attachment.final_layout);
             Ok(())
         })?;
-        writer.u32(self.subpass_count);
+        put_vec(writer, &self.subpasses, |writer, subpass| {
+            put_references(writer, &subpass.input)?;
+            put_references(writer, &subpass.colors)?;
+            put_optional_reference(writer, subpass.depth_stencil);
+            put_references(writer, &subpass.resolves)?;
+            put_vec(writer, &subpass.preserve, |writer, value| {
+                writer.u32(*value);
+                Ok(())
+            })
+        })?;
+        writer.u32(self.dependencies);
         Ok(())
     }
 
@@ -520,8 +725,58 @@ impl RenderPass {
                     final_layout: reader.u32()?,
                 })
             })?,
-            subpass_count: reader.u32()?,
+            subpasses: get_vec(reader, |reader| {
+                Ok(RenderPassSubpass {
+                    input: get_references(reader)?,
+                    colors: get_references(reader)?,
+                    depth_stencil: get_optional_reference(reader)?,
+                    resolves: get_references(reader)?,
+                    preserve: get_vec(reader, |reader| Ok(reader.u32()?))?,
+                })
+            })?,
+            dependencies: reader.u32()?,
         })
+    }
+}
+
+fn put_reference(writer: &mut Writer, reference: &AttachmentReference) {
+    writer.u32(reference.attachment);
+    writer.u32(reference.layout);
+}
+
+fn get_reference(reader: &mut Reader<'_>) -> Result<AttachmentReference> {
+    Ok(AttachmentReference {
+        attachment: reader.u32()?,
+        layout: reader.u32()?,
+    })
+}
+
+fn put_references(writer: &mut Writer, references: &[AttachmentReference]) -> Result<()> {
+    put_vec(writer, references, |writer, reference| {
+        put_reference(writer, reference);
+        Ok(())
+    })
+}
+
+fn get_references(reader: &mut Reader<'_>) -> Result<Vec<AttachmentReference>> {
+    get_vec(reader, get_reference)
+}
+
+fn put_optional_reference(writer: &mut Writer, reference: Option<AttachmentReference>) {
+    match reference {
+        Some(reference) => {
+            writer.bool(true);
+            put_reference(writer, &reference);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_reference(reader: &mut Reader<'_>) -> Result<Option<AttachmentReference>> {
+    if reader.bool()? {
+        Ok(Some(get_reference(reader)?))
+    } else {
+        Ok(None)
     }
 }
 
@@ -791,6 +1046,45 @@ impl Swapchain {
             extent: [reader.u32()?, reader.u32()?],
             image_count: reader.u32()?,
             present_mode: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CommandBuffer {
+    pub level: u32,
+}
+
+impl CommandBuffer {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.level);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            level: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CommandPool {
+    pub flags: u32,
+    pub queue_family: u32,
+}
+
+impl CommandPool {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
+        writer.u32(self.queue_family);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u32()?,
+            queue_family: reader.u32()?,
         })
     }
 }
