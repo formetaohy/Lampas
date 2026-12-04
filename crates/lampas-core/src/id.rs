@@ -1,0 +1,104 @@
+use std::fmt;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ObjectId(u32);
+
+impl ObjectId {
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for ObjectId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct EventId(u32);
+
+impl EventId {
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for EventId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ObjectKind {
+    Buffer,
+    Image,
+    ImageView,
+    Sampler,
+    Shader,
+    GraphicsPipeline,
+    ComputePipeline,
+    RenderPass,
+    Framebuffer,
+    DescriptorSetLayout,
+    PipelineLayout,
+    DescriptorSet,
+    CommandPool,
+    CommandBuffer,
+    Swapchain,
+}
+
+impl ObjectKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Buffer => "buffer",
+            Self::Image => "image",
+            Self::ImageView => "image view",
+            Self::Sampler => "sampler",
+            Self::Shader => "shader",
+            Self::GraphicsPipeline => "graphics pipeline",
+            Self::ComputePipeline => "compute pipeline",
+            Self::RenderPass => "render pass",
+            Self::Framebuffer => "framebuffer",
+            Self::DescriptorSetLayout => "descriptor set layout",
+            Self::PipelineLayout => "pipeline layout",
+            Self::DescriptorSet => "descriptor set",
+            Self::CommandPool => "command pool",
+            Self::CommandBuffer => "command buffer",
+            Self::Swapchain => "swapchain",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ObjectAllocator {
+    next: u32,
+}
+
+impl ObjectAllocator {
+    pub fn allocate(&mut self) -> ObjectId {
+        let id = ObjectId(self.next);
+        self.next = self
+            .next
+            .checked_add(1)
+            .expect("lampas object ids exhausted");
+        id
+    }
+}

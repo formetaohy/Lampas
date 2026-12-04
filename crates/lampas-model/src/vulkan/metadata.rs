@@ -1,0 +1,188 @@
+use lampas_core::binary::{Reader, Writer};
+
+use crate::codec::{get_strings, put_strings};
+use crate::error::Result;
+
+#[derive(Clone, Debug)]
+pub struct CaptureInfo {
+    pub tool_version: String,
+    pub api_version: u32,
+    pub app_name: String,
+    pub app_version: u32,
+    pub engine_name: String,
+    pub engine_version: u32,
+    pub started_unix_seconds: u64,
+    pub process_id: u32,
+    pub executable: String,
+}
+
+impl CaptureInfo {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.tool_version)?;
+        writer.u32(self.api_version);
+        writer.string(&self.app_name)?;
+        writer.u32(self.app_version);
+        writer.string(&self.engine_name)?;
+        writer.u32(self.engine_version);
+        writer.u64(self.started_unix_seconds);
+        writer.u32(self.process_id);
+        writer.string(&self.executable)?;
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            tool_version: reader.string()?,
+            api_version: reader.u32()?,
+            app_name: reader.string()?,
+            app_version: reader.u32()?,
+            engine_name: reader.string()?,
+            engine_version: reader.u32()?,
+            started_unix_seconds: reader.u64()?,
+            process_id: reader.u32()?,
+            executable: reader.string()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InstanceInfo {
+    pub api_version: u32,
+    pub enabled_layers: Vec<String>,
+    pub enabled_extensions: Vec<String>,
+}
+
+impl InstanceInfo {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.api_version);
+        put_strings(writer, &self.enabled_layers)?;
+        put_strings(writer, &self.enabled_extensions)
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            api_version: reader.u32()?,
+            enabled_layers: get_strings(reader)?,
+            enabled_extensions: get_strings(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryHeap {
+    pub size: u64,
+    pub device_local: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhysicalDeviceInfo {
+    pub index: u32,
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub driver_name: String,
+    pub driver_info: String,
+    pub memory_heaps: Vec<MemoryHeap>,
+}
+
+impl PhysicalDeviceInfo {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.index);
+        writer.string(&self.name)?;
+        writer.u32(self.vendor_id);
+        writer.u32(self.device_id);
+        writer.u32(self.driver_version);
+        writer.u32(self.device_type);
+        writer.u32(self.api_version);
+        writer.string(&self.driver_name)?;
+        writer.string(&self.driver_info)?;
+        writer.count(self.memory_heaps.len())?;
+        for heap in &self.memory_heaps {
+            writer.u64(heap.size);
+            writer.bool(heap.device_local);
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let index = reader.u32()?;
+        let name = reader.string()?;
+        let vendor_id = reader.u32()?;
+        let device_id = reader.u32()?;
+        let driver_version = reader.u32()?;
+        let device_type = reader.u32()?;
+        let api_version = reader.u32()?;
+        let driver_name = reader.string()?;
+        let driver_info = reader.string()?;
+        let heap_count = reader.count()?;
+        let mut memory_heaps = Vec::with_capacity(heap_count.min(64));
+        for _ in 0..heap_count {
+            memory_heaps.push(MemoryHeap {
+                size: reader.u64()?,
+                device_local: reader.bool()?,
+            });
+        }
+        Ok(Self {
+            index,
+            name,
+            vendor_id,
+            device_id,
+            driver_version,
+            device_type,
+            api_version,
+            driver_name,
+            driver_info,
+            memory_heaps,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueFamilyInfo {
+    pub index: u32,
+    pub queue_count: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub physical_device: u32,
+    pub enabled_extensions: Vec<String>,
+    pub queue_families: Vec<QueueFamilyInfo>,
+}
+
+impl DeviceInfo {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.physical_device);
+        put_strings(writer, &self.enabled_extensions)?;
+        writer.count(self.queue_families.len())?;
+        for family in &self.queue_families {
+            writer.u32(family.index);
+            writer.u32(family.queue_count);
+            writer.u32(family.flags);
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let physical_device = reader.u32()?;
+        let enabled_extensions = get_strings(reader)?;
+        let family_count = reader.count()?;
+        let mut queue_families = Vec::with_capacity(family_count.min(64));
+        for _ in 0..family_count {
+            queue_families.push(QueueFamilyInfo {
+                index: reader.u32()?,
+                queue_count: reader.u32()?,
+                flags: reader.u32()?,
+            });
+        }
+        Ok(Self {
+            physical_device,
+            enabled_extensions,
+            queue_families,
+        })
+    }
+}

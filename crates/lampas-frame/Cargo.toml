@@ -1,0 +1,16 @@
+[package]
+name = "lampas-frame"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lampas-capture = { workspace = true }
+lampas-core = { workspace = true }
+lampas-model = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

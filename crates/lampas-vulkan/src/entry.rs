@@ -1,0 +1,378 @@
+use std::ffi::{CStr, c_char};
+
+use crate::host::LAYER_NAME;
+use ash::vk::{self, Handle};
+use lampas_model::vulkan::{CaptureInfo, DeviceInfo, InstanceInfo};
+
+use crate::ffi::{
+    LAYER_NEGOTIATE_INTERFACE_STRUCT, LOADER_LAYER_INTERFACE_VERSION, NegotiateLayerInterface,
+    advance_device_link, advance_instance_link, find_device_link, find_instance_link,
+    instance_function,
+};
+use crate::state::{self, DeviceData};
+
+pub fn initialize() {
+    drop(state::layer());
+}
+
+fn as_entry(pointer: *const ()) -> vk::PFN_vkVoidFunction {
+    Some(unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn()>(pointer) })
+}
+
+#[unsafe(export_name = "vkNegotiateLoaderLayerInterfaceVersion")]
+pub unsafe extern "system" fn negotiate_loader_layer_interface_version(
+    negotiate: *mut NegotiateLayerInterface,
+) -> vk::Result {
+    if negotiate.is_null() {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    initialize();
+    let interface = unsafe { &mut *negotiate };
+    if interface.s_type != LAYER_NEGOTIATE_INTERFACE_STRUCT {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    interface.loader_layer_interface_version = LOADER_LAYER_INTERFACE_VERSION;
+    interface.get_instance_proc_addr = Some(get_instance_proc_addr);
+    interface.get_device_proc_addr = Some(get_device_proc_addr);
+    interface.get_physical_device_proc_addr = Some(layer_get_physical_device_proc_addr);
+    vk::Result::SUCCESS
+}
+
+unsafe extern "system" fn layer_get_physical_device_proc_addr(
+    instance: vk::Instance,
+    name: *const c_char,
+) -> vk::PFN_vkVoidFunction {
+    if instance.is_null() || name.is_null() {
+        return None;
+    }
+    let next = state::instance_next(instance)?;
+    let next_physical_device = next.get_physical_device_proc_addr?;
+    unsafe { next_physical_device(instance, name) }
+}
+
+#[unsafe(export_name = "vkGetInstanceProcAddr")]
+pub unsafe extern "system" fn get_instance_proc_addr(
+    instance: vk::Instance,
+    name: *const c_char,
+) -> vk::PFN_vkVoidFunction {
+    if name.is_null() {
+        return None;
+    }
+    initialize();
+    if let Some(entry) = pre_instance_entry(name) {
+        return Some(entry);
+    }
+    if instance.as_raw() == 0 {
+        return None;
+    }
+    let next = state::instance_next(instance)?;
+    let next_pointer = unsafe { (next.get_instance_proc_addr)(instance, name) };
+    next_pointer?;
+    instance_entry(name).or(next_pointer)
+}
+
+fn pre_instance_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
+    let name = unsafe { CStr::from_ptr(name) };
+    match name.to_bytes() {
+        b"vkCreateInstance" => as_entry(create_instance as *const ()),
+        b"vkEnumerateInstanceExtensionProperties" => {
+            as_entry(enumerate_instance_extension_properties as *const ())
+        }
+        b"vkGetInstanceProcAddr" => as_entry(get_instance_proc_addr as *const ()),
+        _ => None,
+    }
+}
+
+fn instance_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
+    let name = unsafe { CStr::from_ptr(name) };
+    match name.to_bytes() {
+        b"vkDestroyInstance" => as_entry(destroy_instance as *const ()),
+        b"vkEnumeratePhysicalDevices" => as_entry(enumerate_physical_devices as *const ()),
+        b"vkGetPhysicalDeviceProperties" => as_entry(get_physical_device_properties as *const ()),
+        b"vkGetPhysicalDeviceMemoryProperties" => {
+            as_entry(get_physical_device_memory_properties as *const ())
+        }
+        b"vkCreateDevice" => as_entry(create_device as *const ()),
+        b"vkGetDeviceProcAddr" => as_entry(get_device_proc_addr as *const ()),
+        b"vkGetInstanceProcAddr" => as_entry(get_instance_proc_addr as *const ()),
+        _ => None,
+    }
+}
+
+#[unsafe(export_name = "vkGetDeviceProcAddr")]
+pub unsafe extern "system" fn get_device_proc_addr(
+    device: vk::Device,
+    name: *const c_char,
+) -> vk::PFN_vkVoidFunction {
+    if name.is_null() {
+        return None;
+    }
+    initialize();
+    let next = state::device_next(device)?;
+    let next_pointer = unsafe { (next.get_device_proc_addr)(device, name) };
+    next_pointer?;
+    crate::dispatch::device_entry(name).or(next_pointer)
+}
+
+#[unsafe(export_name = "vkCreateInstance")]
+unsafe extern "system" fn create_instance(
+    create_info: *const vk::InstanceCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    instance: *mut vk::Instance,
+) -> vk::Result {
+    if create_info.is_null() || instance.is_null() {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    let next_pointer = unsafe { (*create_info).p_next };
+    let Some(link) = (unsafe { find_instance_link(next_pointer) }) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let link = unsafe { &*link };
+    let Some(next_get_instance_proc_addr) = link.next_get_instance_proc_addr else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let next_get_physical_device_proc_addr = link.next_get_physical_device_proc_addr;
+    let next_create: unsafe extern "system" fn(
+        *const vk::InstanceCreateInfo<'_>,
+        *const vk::AllocationCallbacks<'_>,
+        *mut vk::Instance,
+    ) -> vk::Result = unsafe {
+        instance_function(
+            next_get_instance_proc_addr,
+            vk::Instance::null(),
+            c"vkCreateInstance",
+        )
+    };
+    unsafe { advance_instance_link(next_pointer) };
+    let result = unsafe { next_create(create_info, allocator, instance) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let created = unsafe { *instance };
+    let next = unsafe {
+        crate::ffi::InstanceNext::load(
+            next_get_instance_proc_addr,
+            next_get_physical_device_proc_addr,
+            created,
+        )
+    };
+    let info = unsafe { &*create_info };
+    let mut layer = state::layer();
+    layer.register_instance(created, next);
+    layer.record_instance_info(InstanceInfo {
+        api_version: application_api_version(info),
+        enabled_layers: crate::translate::instance_layers(info),
+        enabled_extensions: crate::translate::instance_extensions(info),
+    });
+    layer.record_capture_info(capture_info(info));
+    drop(layer);
+    result
+}
+
+fn application_api_version(info: &vk::InstanceCreateInfo<'_>) -> u32 {
+    if info.p_application_info.is_null() {
+        0
+    } else {
+        unsafe { (*info.p_application_info).api_version }
+    }
+}
+
+fn capture_info(info: &vk::InstanceCreateInfo<'_>) -> CaptureInfo {
+    let application = if info.p_application_info.is_null() {
+        None
+    } else {
+        Some(unsafe { &*info.p_application_info })
+    };
+    let (app_name, app_version, engine_name, engine_version) = match application {
+        Some(application) => (
+            crate::translate::c_string(application.p_application_name),
+            application.application_version,
+            crate::translate::c_string(application.p_engine_name),
+            application.engine_version,
+        ),
+        None => (String::new(), 0, String::new(), 0),
+    };
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    CaptureInfo {
+        tool_version: lampas_core::VERSION.to_owned(),
+        api_version: application_api_version(info),
+        app_name,
+        app_version,
+        engine_name,
+        engine_version,
+        started_unix_seconds: started,
+        process_id: std::process::id(),
+        executable: std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+unsafe extern "system" fn destroy_instance(
+    instance: vk::Instance,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let next = state::instance_next(instance);
+    if let Some(next) = next {
+        unsafe { (next.destroy_instance)(instance, allocator) };
+    }
+    let mut layer = state::layer();
+    layer.unregister_instance(instance);
+}
+
+unsafe extern "system" fn enumerate_physical_devices(
+    instance: vk::Instance,
+    count: *mut u32,
+    devices: *mut vk::PhysicalDevice,
+) -> vk::Result {
+    let Some(next) = state::instance_next(instance) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.enumerate_physical_devices)(instance, count, devices) };
+    if result == vk::Result::SUCCESS && !count.is_null() && !devices.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts(devices, *count as usize) };
+        let mut layer = state::layer();
+        layer.register_physical_devices(instance, slice.iter().copied());
+    }
+    result
+}
+
+unsafe extern "system" fn get_physical_device_properties(
+    physical_device: vk::PhysicalDevice,
+    properties: *mut vk::PhysicalDeviceProperties,
+) {
+    let instance = state::instance_for_physical_device(physical_device)
+        .expect("lampas: physical device queried before enumeration");
+    let Some(next) = state::instance_next(instance) else {
+        return;
+    };
+    unsafe { (next.get_physical_device_properties)(physical_device, properties) };
+    if properties.is_null() {
+        return;
+    }
+    let properties = unsafe { &*properties };
+    let name = crate::translate::c_string(properties.device_name.as_ptr());
+    let vendor_id = properties.vendor_id;
+    let device_id = properties.device_id;
+    let driver_version = properties.driver_version;
+    let device_type = properties.device_type.as_raw() as u32;
+    let api_version = properties.api_version;
+    let mut layer = state::layer();
+    layer.update_physical_device(physical_device, |data| {
+        let changed = data.name != name
+            || data.vendor_id != vendor_id
+            || data.device_id != device_id
+            || data.driver_version != driver_version
+            || data.device_type != device_type
+            || data.api_version != api_version;
+        data.name = name;
+        data.vendor_id = vendor_id;
+        data.device_id = device_id;
+        data.driver_version = driver_version;
+        data.device_type = device_type;
+        data.api_version = api_version;
+        changed
+    });
+}
+
+unsafe extern "system" fn get_physical_device_memory_properties(
+    physical_device: vk::PhysicalDevice,
+    properties: *mut vk::PhysicalDeviceMemoryProperties,
+) {
+    let instance = state::instance_for_physical_device(physical_device)
+        .expect("lampas: physical device queried before enumeration");
+    let Some(next) = state::instance_next(instance) else {
+        return;
+    };
+    unsafe { (next.get_physical_device_memory_properties)(physical_device, properties) };
+    if properties.is_null() {
+        return;
+    }
+    let heaps = crate::translate::memory_heaps(unsafe { &*properties });
+    let mut layer = state::layer();
+    layer.update_physical_device(physical_device, |data| {
+        let changed = data.memory_heaps.len() != heaps.len();
+        data.memory_heaps = heaps;
+        changed
+    });
+}
+
+unsafe extern "system" fn create_device(
+    physical_device: vk::PhysicalDevice,
+    create_info: *const vk::DeviceCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    device: *mut vk::Device,
+) -> vk::Result {
+    if create_info.is_null() || device.is_null() {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    let next_pointer = unsafe { (*create_info).p_next };
+    let Some(link) = (unsafe { find_device_link(next_pointer) }) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let link = unsafe { &*link };
+    let Some(next_get_instance_proc_addr) = link.next_get_instance_proc_addr else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(next_get_device_proc_addr) = link.next_get_device_proc_addr else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let next_create: unsafe extern "system" fn(
+        vk::PhysicalDevice,
+        *const vk::DeviceCreateInfo<'_>,
+        *const vk::AllocationCallbacks<'_>,
+        *mut vk::Device,
+    ) -> vk::Result = unsafe {
+        instance_function(
+            next_get_instance_proc_addr,
+            vk::Instance::null(),
+            c"vkCreateDevice",
+        )
+    };
+    unsafe { advance_device_link(next_pointer) };
+    let result = unsafe { next_create(physical_device, create_info, allocator, device) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let created = unsafe { *device };
+    let next = unsafe { crate::ffi::DeviceNext::load(next_get_device_proc_addr, created) };
+    let info = unsafe { &*create_info };
+    let mut layer = state::layer();
+    let physical_device_index = layer.physical_device_index(physical_device);
+    layer.register_device(
+        created,
+        DeviceData {
+            next: std::sync::Arc::new(next),
+        },
+    );
+    layer.record_device_info(DeviceInfo {
+        physical_device: physical_device_index,
+        enabled_extensions: crate::translate::device_extensions(info),
+        queue_families: crate::translate::queue_families(info),
+    });
+    drop(layer);
+    result
+}
+
+#[unsafe(export_name = "vkEnumerateInstanceExtensionProperties")]
+unsafe extern "system" fn enumerate_instance_extension_properties(
+    layer_name: *const c_char,
+    count: *mut u32,
+    properties: *mut vk::ExtensionProperties,
+) -> vk::Result {
+    let _ = properties;
+    if layer_name.is_null() {
+        return vk::Result::ERROR_LAYER_NOT_PRESENT;
+    }
+    let name = unsafe { CStr::from_ptr(layer_name) };
+    if name.to_bytes() == LAYER_NAME.as_bytes() {
+        if !count.is_null() {
+            unsafe { *count = 0 };
+        }
+        return vk::Result::SUCCESS;
+    }
+    vk::Result::ERROR_LAYER_NOT_PRESENT
+}

@@ -1,0 +1,57 @@
+use std::fmt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ChunkId(u32);
+
+pub const fn chunk_id(name: &[u8; 4]) -> ChunkId {
+    ChunkId(u32::from_le_bytes([name[0], name[1], name[2], name[3]]))
+}
+
+impl ChunkId {
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub const fn bytes(self) -> [u8; 4] {
+        self.0.to_le_bytes()
+    }
+}
+
+impl fmt::Display for ChunkId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = self.bytes();
+        for byte in bytes {
+            if byte.is_ascii_graphic() {
+                formatter.write_str(&(byte as char).to_string())?;
+            } else {
+                write!(formatter, "\\x{byte:02x}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub mod ids {
+    use super::{ChunkId, chunk_id};
+
+    pub const CAPTURE_INFO: ChunkId = chunk_id(b"CINF");
+    pub const INSTANCE: ChunkId = chunk_id(b"INST");
+    pub const PHYSICAL_DEVICE: ChunkId = chunk_id(b"PHYS");
+    pub const DEVICE: ChunkId = chunk_id(b"DEVI");
+    pub const OBJECT_CREATED: ChunkId = chunk_id(b"OBJC");
+    pub const OBJECT_DESTROYED: ChunkId = chunk_id(b"OBJD");
+    pub const OBJECT_NAMED: ChunkId = chunk_id(b"OBJN");
+    pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
+    pub const WARNING: ChunkId = chunk_id(b"WARN");
+    pub const COMMAND_BUFFER: ChunkId = chunk_id(b"CMDB");
+    pub const COMMAND: ChunkId = chunk_id(b"COMD");
+    pub const SUBMIT: ChunkId = chunk_id(b"SUBM");
+    pub const PRESENT: ChunkId = chunk_id(b"PRES");
+    pub const FRAME_BEGIN: ChunkId = chunk_id(b"FRMB");
+    pub const FRAME_END: ChunkId = chunk_id(b"FRME");
+    pub const END: ChunkId = chunk_id(b"END ");
+}

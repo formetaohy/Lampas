@@ -1,0 +1,16 @@
+[package]
+name = "lampas-capture"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lampas-core = { workspace = true }
+thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
+zstd = { workspace = true }
+
+[lints]
+workspace = true

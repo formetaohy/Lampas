@@ -1,0 +1,105 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use lampas_vulkan::CaptureRequest;
+
+use crate::Error;
+
+pub struct CaptureArgs {
+    pub out: Option<PathBuf>,
+    pub frame: u32,
+    pub timeout: Option<u64>,
+    pub exit_after_capture: bool,
+    pub program: Vec<OsString>,
+}
+
+pub struct CaptureOutcome {
+    pub path: PathBuf,
+    pub exit_code: Option<i32>,
+}
+
+pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
+    let program = args.program.split_first().ok_or(Error::MissingProgram)?;
+    let executable = PathBuf::from(program.0);
+    let layer_library = lampas_vulkan::resolve_library(&executable_directory()?)?;
+    let layer_directory = std::env::temp_dir().join(format!("lampas-layer-{}", std::process::id()));
+    lampas_vulkan::write_manifest(&layer_directory, &layer_library)?;
+    let output = args
+        .out
+        .unwrap_or_else(|| PathBuf::from(format!("capture-{}.lcap", unix_seconds())));
+    let output = absolute(&output)?;
+    let request = CaptureRequest::new(output.clone(), args.frame)?;
+
+    let mut command = Command::new(&executable);
+    command.args(program.1);
+    command.stdin(Stdio::inherit());
+    for (key, value) in request.environment(&layer_directory) {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().map_err(|error| Error::Spawn {
+        program: executable.display().to_string(),
+        source: error,
+    })?;
+    let deadline = args
+        .timeout
+        .map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    let mut killed = false;
+    let status = loop {
+        if args.exit_after_capture && output.is_file() {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = child.kill();
+            killed = true;
+            break child.wait()?;
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            child.kill()?;
+            killed = true;
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_dir_all(&layer_directory);
+    if killed {
+        eprintln!("lampas: program was terminated");
+    }
+    if !output.is_file() {
+        return Err(Error::NoCapture {
+            path: output,
+            exit_code: status.code(),
+            frame: args.frame,
+        });
+    }
+    Ok(CaptureOutcome {
+        path: output,
+        exit_code: status.code(),
+    })
+}
+
+fn executable_directory() -> Result<PathBuf, Error> {
+    let executable = std::env::current_exe()?;
+    executable
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or(Error::MissingExecutableDirectory)
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, Error> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}

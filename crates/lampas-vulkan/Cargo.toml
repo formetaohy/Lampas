@@ -1,0 +1,21 @@
+[package]
+name = "lampas-vulkan"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "lampas_vulkan"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ash = { workspace = true }
+lampas-capture = { workspace = true }
+lampas-core = { workspace = true }
+lampas-model = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
