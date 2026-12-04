@@ -6,7 +6,7 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBinding,
-    DescriptorBindingContent, DescriptorContent, DeviceInfo, InstanceInfo, Object,
+    DescriptorBindingContent, DescriptorContent, DeviceInfo, InstanceInfo, LayoutRange, Object,
     PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
@@ -176,7 +176,7 @@ pub struct Capture {
     pub contents: BTreeMap<ObjectId, ResourceContent>,
     pub content_sizes: BTreeMap<(ObjectId, ContentStage), u64>,
     pub content_resources: std::collections::BTreeSet<ObjectId>,
-    pub image_layouts: BTreeMap<ObjectId, u32>,
+    pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
@@ -260,8 +260,8 @@ impl Capture {
                         .descriptor_snapshots
                         .insert((set, sequence), bindings);
                 }
-                Record::ImageState(state) => {
-                    capture.image_layouts.insert(state.image, state.layout);
+                Record::ImageLayout(layout) => {
+                    capture.image_layouts.insert(layout.image, layout.ranges);
                 }
                 Record::Content(content) => {
                     capture
@@ -420,8 +420,11 @@ impl Capture {
             .count()
     }
 
-    pub fn image_layout(&self, id: ObjectId) -> Option<u32> {
-        self.image_layouts.get(&id).copied()
+    pub fn image_layouts(&self, id: ObjectId) -> &[LayoutRange] {
+        self.image_layouts
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn object_label(&self, id: ObjectId) -> String {

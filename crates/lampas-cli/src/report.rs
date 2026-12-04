@@ -618,11 +618,7 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
             .preferred_content_size(entry.id)
             .map(format_bytes)
             .unwrap_or_default();
-        let layout = capture
-            .image_layout(entry.id)
-            .and_then(names::image_layout)
-            .unwrap_or("")
-            .to_owned();
+        let layout = layout_summary(capture, entry.id);
         table.row([
             entry.id.to_string(),
             entry.object.kind().name().to_owned(),
@@ -641,6 +637,27 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
     table.render()
 }
 
+pub fn layout_summary(capture: &Capture, id: lampas_core::ObjectId) -> String {
+    let ranges = capture.image_layouts(id);
+    let Some(first) = ranges.first() else {
+        return String::new();
+    };
+    let mut layouts: Vec<&str> = ranges
+        .iter()
+        .filter_map(|range| names::image_layout(range.layout))
+        .collect();
+    layouts.sort_unstable();
+    layouts.dedup();
+    match layouts.as_slice() {
+        [] => String::new(),
+        [layout] if ranges.len() == 1 => (*layout).to_owned(),
+        [layout] => format!("{layout} ({} ranges)", ranges.len()),
+        _ => {
+            let base = names::image_layout(first.layout).unwrap_or("unknown");
+            format!("{base} ({} ranges)", ranges.len())
+        }
+    }
+}
 pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
     let filter = filter.to_lowercase();
     let kind = entry.object.kind().name().to_lowercase();

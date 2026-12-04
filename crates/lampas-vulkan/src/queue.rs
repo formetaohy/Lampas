@@ -172,7 +172,7 @@ pub unsafe extern "system" fn submit(
     if let Some(job) = job {
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
-        layer.complete_start(job.stage, &job.layouts, contents, warnings);
+        layer.complete_start(job.stage, contents, warnings);
     }
     let result = unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
@@ -266,7 +266,7 @@ pub unsafe extern "system" fn submit2(
     if let Some(job) = job {
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
-        layer.complete_start(job.stage, &job.layouts, contents, warnings);
+        layer.complete_start(job.stage, contents, warnings);
     }
     let result = unsafe { next_submit(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
@@ -327,7 +327,17 @@ pub unsafe extern "system" fn present(
             let swapchain_id = layer.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
             let image = match layer.swapchain_image(swapchain, image_index) {
                 Some(image) => {
-                    layer.set_image_layout(image, vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32);
+                    layer.set_image_layouts(
+                        image,
+                        &lampas_model::vulkan::SubresourceRange {
+                            aspect: vk::ImageAspectFlags::COLOR.as_raw(),
+                            base_mip_level: 0,
+                            level_count: lampas_model::vulkan::layout::REMAINING_MIP_LEVELS,
+                            base_array_layer: 0,
+                            layer_count: lampas_model::vulkan::layout::REMAINING_ARRAY_LAYERS,
+                        },
+                        vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
+                    );
                     image
                 }
                 None => {
@@ -352,7 +362,7 @@ pub unsafe extern "system" fn present(
     if let Some(job) = job {
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
-        layer.complete(job.stage, &job.layouts, contents, warnings);
+        layer.complete(job.stage, contents, warnings);
     }
     unsafe { next_present(queue, present_info) }
 }

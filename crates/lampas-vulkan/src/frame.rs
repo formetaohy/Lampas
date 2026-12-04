@@ -5,15 +5,16 @@ use ash::vk::{self, Handle};
 use lampas_capture::ChunkStream;
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::Record;
+use lampas_model::vulkan::layout::{
+    REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT, aspect_flag,
+};
 use lampas_model::vulkan::{
-    Command, Content, ContentSnapshot, ContentStage, ImageState, Object, Present, Recording,
-    RecordingBegin, RecordingInheritance, SemaphoreSignal, Submission,
+    Command, ContentSnapshot, ContentStage, ImageLayout, Object, Present, Recording,
+    RecordingBegin, RecordingInheritance, SemaphoreSignal, Submission, SubresourceRange,
 };
 
-use crate::readback::{BufferRequest, CaptureJob, ImageRequest, Snapshot};
+use crate::readback::{BufferRequest, CaptureJob, Captured, ImageRequest, Snapshot};
 use crate::state::{CommandBufferData, Layer, ResourceEntry};
-
-const UNDEFINED_LAYOUT: u32 = 0;
 
 impl Layer {
     pub fn register_command_buffer(
@@ -231,7 +232,6 @@ impl Layer {
         self.referenced.insert(present.image);
         self.extend_frame_stream(Record::Present(present));
         self.present_count += 1;
-        self.remember_frame_boundary();
         let target = self
             .request
             .as_ref()
@@ -265,35 +265,20 @@ impl Layer {
             self.open_frame_start();
         }
         let mut targets = BTreeSet::new();
-        let inferred_layouts = self.submit_layouts(recordings);
         for id in self.submit_resources(recordings) {
-            if !self.frame_used.insert(id) {
-                continue;
+            if self.frame_used.insert(id) {
+                targets.insert(id);
             }
-            if !self.frame_start_resources.contains(&id) {
-                continue;
-            }
-            if matches!(self.resources.get(&id), Some(ResourceEntry::Image { .. })) {
-                let layout = self.frame_layouts.get(&id).copied().unwrap_or(0);
-                if layout == UNDEFINED_LAYOUT
-                    && let Some(inferred) = inferred_layouts.get(&id)
-                {
-                    self.frame_layouts.insert(id, *inferred);
-                } else {
-                    self.frame_layouts.entry(id).or_insert(UNDEFINED_LAYOUT);
-                }
-            }
-            targets.insert(id);
         }
         if targets.is_empty() {
             return None;
         }
-        let layouts = self.frame_layouts.clone();
+        let expected = self.expected_layouts(recordings);
         Some(self.snapshot_job(
             targets,
             Some(queue),
             ContentStage::Start,
-            layouts,
+            expected,
             Vec::new(),
             false,
         ))
@@ -304,68 +289,118 @@ impl Layer {
             return;
         }
         let mut visited = BTreeSet::new();
-        let mut render_passes = Vec::new();
         for recording in recordings {
-            self.apply_recording_layouts(recording.recording, &mut visited, &mut render_passes);
+            self.commit_recording_layouts(recording.recording, &mut visited);
         }
+    }
+
+    fn commit_recording_layouts(&mut self, recording: u32, visited: &mut BTreeSet<u32>) {
+        if !visited.insert(recording) {
+            return;
+        }
+        let Some(commands) = self.recorded_commands.get(&recording).cloned() else {
+            return;
+        };
+        let mut render_passes = Vec::new();
+        for command in commands {
+            match command {
+                Command::PipelineBarrier { image_barriers, .. } => {
+                    for barrier in image_barriers {
+                        if let Some(image) = barrier.image {
+                            self.set_image_layouts(image, &barrier.range, barrier.new_layout);
+                        }
+                    }
+                }
+                Command::BeginRenderPass {
+                    framebuffer,
+                    render_pass,
+                    ..
+                } => render_passes.push((framebuffer, render_pass)),
+                Command::EndRenderPass => {
+                    if let Some((framebuffer, render_pass)) = render_passes.pop() {
+                        let attachments = self.framebuffer_view_ranges(framebuffer);
+                        let layouts = self
+                            .render_pass_final_layouts
+                            .get(&render_pass)
+                            .cloned()
+                            .unwrap_or_default();
+                        for ((image, range), layout) in attachments.iter().zip(layouts.iter()) {
+                            self.set_image_layouts(*image, range, *layout);
+                        }
+                    }
+                }
+                Command::ExecuteCommands { command_buffers } => {
+                    for child in command_buffers {
+                        self.commit_recording_layouts(child.recording, visited);
+                    }
+                }
+                Command::NextSubpass { .. }
+                | Command::EndRendering
+                | Command::BeginRendering { .. }
+                | Command::BindPipeline { .. }
+                | Command::BindDescriptorSets { .. }
+                | Command::BindVertexBuffer { .. }
+                | Command::BindIndexBuffer { .. }
+                | Command::PushConstants { .. }
+                | Command::SetViewport { .. }
+                | Command::SetScissor { .. }
+                | Command::Draw { .. }
+                | Command::DrawIndexed { .. }
+                | Command::DrawIndirect { .. }
+                | Command::DrawIndirectCount { .. }
+                | Command::Dispatch { .. }
+                | Command::DispatchIndirect { .. }
+                | Command::CopyBuffer { .. }
+                | Command::CopyBufferImage { .. }
+                | Command::CopyImage { .. }
+                | Command::BlitImage { .. }
+                | Command::ResolveImage { .. }
+                | Command::ClearColorImage { .. }
+                | Command::ClearDepthStencilImage { .. }
+                | Command::FillBuffer { .. }
+                | Command::UpdateBuffer { .. }
+                | Command::MarkerBegin { .. }
+                | Command::MarkerEnd
+                | Command::InsertLabel { .. }
+                | Command::SetDynamic(_)
+                | Command::ClearAttachments { .. }
+                | Command::DrawMeshTasks { .. }
+                | Command::DrawMeshTasksIndirect { .. }
+                | Command::DrawMeshTasksIndirectCount { .. }
+                | Command::DispatchBase { .. }
+                | Command::TraceRays { .. }
+                | Command::PushDescriptorSet { .. } => {}
+            }
+        }
+    }
+
+    fn framebuffer_view_ranges(&self, framebuffer: ObjectId) -> Vec<(ObjectId, SubresourceRange)> {
+        let Some(Object::Framebuffer(framebuffer)) =
+            self.pending.get(&framebuffer).map(|entry| &entry.object)
+        else {
+            return Vec::new();
+        };
+        framebuffer
+            .attachments
+            .iter()
+            .filter_map(|view| self.view_range(*view))
+            .collect()
     }
 
     fn open_frame_start(&mut self) {
         self.ensure_frame_open();
         self.frame_used.clear();
-        if self.present_count == 0 {
-            self.frame_start_resources = self
-                .resources
-                .iter()
-                .filter(|(_, entry)| {
-                    matches!(
-                        entry,
-                        ResourceEntry::Buffer { .. } | ResourceEntry::Image { .. }
-                    )
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            self.frame_layouts.clear();
-        } else {
-            self.frame_start_resources = self.next_frame_resources.clone();
-            self.frame_layouts = self.next_frame_layouts.clone();
-        }
     }
-
-    fn remember_frame_boundary(&mut self) {
-        self.next_frame_resources = self
-            .resources
-            .iter()
-            .filter(|(_, entry)| {
-                matches!(
-                    entry,
-                    ResourceEntry::Buffer { .. } | ResourceEntry::Image { .. }
-                )
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        self.next_frame_layouts = self.resource_layouts();
-    }
-
-    fn submit_resources(&self, recordings: &[Recording]) -> BTreeSet<ObjectId> {
-        let mut used = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        for recording in recordings {
-            self.collect_recording_resources(recording.recording, &mut used, &mut visited);
-        }
-        used
-    }
-
-    fn submit_layouts(&self, recordings: &[Recording]) -> BTreeMap<ObjectId, u32> {
+    fn expected_layouts(&self, recordings: &[Recording]) -> BTreeMap<ObjectId, u32> {
         let mut layouts = BTreeMap::new();
         let mut visited = BTreeSet::new();
         for recording in recordings {
-            self.collect_recording_layouts(recording.recording, &mut layouts, &mut visited);
+            self.collect_expected_layouts(recording.recording, &mut layouts, &mut visited);
         }
         layouts
     }
 
-    fn collect_recording_layouts(
+    fn collect_expected_layouts(
         &self,
         recording: u32,
         layouts: &mut BTreeMap<ObjectId, u32>,
@@ -378,154 +413,128 @@ impl Layer {
             return;
         };
         for command in commands {
-            self.collect_command_layouts(command, layouts, visited);
-        }
-    }
-
-    fn collect_command_layouts(
-        &self,
-        command: &Command,
-        layouts: &mut BTreeMap<ObjectId, u32>,
-        visited: &mut BTreeSet<u32>,
-    ) {
-        let mut insert = |image: ObjectId, layout: u32| {
-            if layout != UNDEFINED_LAYOUT && !image.is_none() {
-                layouts.entry(image).or_insert(layout);
-            }
-        };
-        match command {
-            Command::BeginRenderPass { framebuffer, .. } => {
-                let Some(framebuffer) = self.framebuffer(*framebuffer) else {
-                    return;
-                };
-                let Some(render_pass) = self.render_pass(framebuffer.render_pass) else {
-                    return;
-                };
-                for (index, view) in framebuffer.attachments.iter().enumerate() {
-                    if let Some(attachment) = render_pass.attachments.get(index)
-                        && let Some(image) = self.image_of_view(*view)
-                    {
-                        insert(image, attachment.initial_layout);
-                    }
+            fn insert(layouts: &mut BTreeMap<ObjectId, u32>, image: ObjectId, layout: u32) {
+                if layout != 0 && !image.is_none() {
+                    layouts.entry(image).or_insert(layout);
                 }
             }
-            Command::BeginRendering {
-                colors,
-                depth,
-                stencil,
-                ..
-            } => {
-                for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                    if let Some(image) = self.image_of_view(attachment.view) {
-                        insert(image, attachment.layout);
-                    }
-                    if let Some(resolve) = attachment.resolve_view
-                        && let Some(image) = self.image_of_view(resolve)
-                    {
-                        insert(
-                            image,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
-                        );
+            match command {
+                Command::BeginRenderPass { framebuffer, .. } => {
+                    let Some(framebuffer) = self.framebuffer(*framebuffer) else {
+                        continue;
+                    };
+                    let Some(render_pass) = self.render_pass(framebuffer.render_pass) else {
+                        continue;
+                    };
+                    for (index, view) in framebuffer.attachments.iter().enumerate() {
+                        if let Some(attachment) = render_pass.attachments.get(index)
+                            && let Some(image) = self.image_of_view(*view)
+                        {
+                            insert(layouts, image, attachment.initial_layout);
+                        }
                     }
                 }
-            }
-            Command::PipelineBarrier { image_barriers, .. } => {
-                for barrier in image_barriers {
-                    if let Some(image) = barrier.image {
-                        insert(image, barrier.old_layout);
+                Command::BeginRendering {
+                    colors,
+                    depth,
+                    stencil,
+                    ..
+                } => {
+                    for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
+                        if let Some(image) = self.image_of_view(attachment.view) {
+                            insert(layouts, image, attachment.layout);
+                        }
+                        if let Some(resolve) = attachment.resolve_view
+                            && let Some(image) = self.image_of_view(resolve)
+                        {
+                            insert(
+                                layouts,
+                                image,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
+                            );
+                        }
                     }
                 }
-            }
-            Command::CopyBufferImage { image, layout, .. } => insert(*image, *layout),
-            Command::CopyImage {
-                source,
-                destination,
-                source_layout,
-                destination_layout,
-                ..
-            }
-            | Command::BlitImage {
-                source,
-                destination,
-                source_layout,
-                destination_layout,
-                ..
-            }
-            | Command::ResolveImage {
-                source,
-                destination,
-                source_layout,
-                destination_layout,
-                ..
-            } => {
-                insert(*source, *source_layout);
-                insert(*destination, *destination_layout);
-            }
-            Command::ClearColorImage { image, layout, .. }
-            | Command::ClearDepthStencilImage { image, layout, .. } => {
-                insert(*image, *layout);
-            }
-            Command::BindDescriptorSets { sets, .. } => {
-                for set in sets {
-                    if let Some(bindings) = self.descriptor_bindings(*set) {
-                        for binding in bindings {
-                            if let lampas_model::vulkan::DescriptorContent::Image {
-                                view,
-                                layout,
-                                ..
-                            } = &binding.content
-                                && let Some(image) = self.image_of_view(*view)
-                            {
-                                insert(image, *layout);
+                Command::PipelineBarrier { image_barriers, .. } => {
+                    for barrier in image_barriers {
+                        if let Some(image) = barrier.image {
+                            insert(layouts, image, barrier.new_layout);
+                        }
+                    }
+                }
+                Command::CopyBufferImage { image, layout, .. } => insert(layouts, *image, *layout),
+                Command::CopyImage {
+                    source,
+                    destination,
+                    source_layout,
+                    destination_layout,
+                    ..
+                }
+                | Command::BlitImage {
+                    source,
+                    destination,
+                    source_layout,
+                    destination_layout,
+                    ..
+                }
+                | Command::ResolveImage {
+                    source,
+                    destination,
+                    source_layout,
+                    destination_layout,
+                    ..
+                } => {
+                    insert(layouts, *source, *source_layout);
+                    insert(layouts, *destination, *destination_layout);
+                }
+                Command::ClearColorImage { image, layout, .. }
+                | Command::ClearDepthStencilImage { image, layout, .. } => {
+                    insert(layouts, *image, *layout);
+                }
+                Command::BindDescriptorSets { sets, .. } => {
+                    for set in sets {
+                        if let Some(bindings) = self.descriptor_bindings(*set) {
+                            for binding in bindings {
+                                if let lampas_model::vulkan::DescriptorContent::Image {
+                                    view,
+                                    layout,
+                                    ..
+                                } = &binding.content
+                                    && let Some(image) = self.image_of_view(*view)
+                                {
+                                    insert(layouts, image, *layout);
+                                }
                             }
                         }
                     }
                 }
-            }
-            Command::PushDescriptorSet { bindings, .. } => {
-                for binding in bindings {
-                    if let lampas_model::vulkan::DescriptorContent::Image { view, layout, .. } =
-                        &binding.content
-                        && let Some(image) = self.image_of_view(*view)
-                    {
-                        insert(image, *layout);
+                Command::PushDescriptorSet { bindings, .. } => {
+                    for binding in bindings {
+                        if let lampas_model::vulkan::DescriptorContent::Image {
+                            view, layout, ..
+                        } = &binding.content
+                            && let Some(image) = self.image_of_view(*view)
+                        {
+                            insert(layouts, image, *layout);
+                        }
                     }
                 }
-            }
-            Command::ExecuteCommands { command_buffers } => {
-                for child in command_buffers {
-                    self.collect_recording_layouts(child.recording, layouts, visited);
+                Command::ExecuteCommands { command_buffers } => {
+                    for child in command_buffers {
+                        self.collect_expected_layouts(child.recording, layouts, visited);
+                    }
                 }
+                _ => {}
             }
-            Command::NextSubpass { .. }
-            | Command::EndRenderPass
-            | Command::EndRendering
-            | Command::BindPipeline { .. }
-            | Command::BindVertexBuffer { .. }
-            | Command::BindIndexBuffer { .. }
-            | Command::PushConstants { .. }
-            | Command::SetViewport { .. }
-            | Command::SetScissor { .. }
-            | Command::Draw { .. }
-            | Command::DrawIndexed { .. }
-            | Command::DrawIndirect { .. }
-            | Command::DrawIndirectCount { .. }
-            | Command::Dispatch { .. }
-            | Command::DispatchIndirect { .. }
-            | Command::CopyBuffer { .. }
-            | Command::FillBuffer { .. }
-            | Command::UpdateBuffer { .. }
-            | Command::MarkerBegin { .. }
-            | Command::MarkerEnd
-            | Command::InsertLabel { .. }
-            | Command::SetDynamic(_)
-            | Command::ClearAttachments { .. }
-            | Command::DrawMeshTasks { .. }
-            | Command::DrawMeshTasksIndirect { .. }
-            | Command::DrawMeshTasksIndirectCount { .. }
-            | Command::DispatchBase { .. }
-            | Command::TraceRays { .. } => {}
         }
+    }
+    fn submit_resources(&self, recordings: &[Recording]) -> BTreeSet<ObjectId> {
+        let mut used = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        for recording in recordings {
+            self.collect_recording_resources(recording.recording, &mut used, &mut visited);
+        }
+        used
     }
 
     fn collect_recording_resources(
@@ -715,119 +724,6 @@ impl Layer {
         }
     }
 
-    fn apply_recording_layouts(
-        &mut self,
-        recording: u32,
-        visited: &mut BTreeSet<u32>,
-        render_passes: &mut Vec<(ObjectId, ObjectId)>,
-    ) {
-        if !visited.insert(recording) {
-            return;
-        }
-        let Some(commands) = self.recorded_commands.get(&recording).cloned() else {
-            return;
-        };
-        for command in commands {
-            match command {
-                Command::BeginRenderPass { framebuffer, .. } => {
-                    let render_pass = self
-                        .pending
-                        .get(&framebuffer)
-                        .and_then(|entry| match &entry.object {
-                            Object::Framebuffer(framebuffer) => Some(framebuffer.render_pass),
-                            _ => None,
-                        })
-                        .unwrap_or(ObjectId::NONE);
-                    render_passes.push((framebuffer, render_pass));
-                }
-                Command::EndRenderPass => {
-                    if let Some((framebuffer, render_pass)) = render_passes.pop() {
-                        let images = self
-                            .framebuffer_images
-                            .get(&framebuffer)
-                            .cloned()
-                            .unwrap_or_default();
-                        let layouts = self
-                            .render_pass_final_layouts
-                            .get(&render_pass)
-                            .cloned()
-                            .unwrap_or_default();
-                        for (image, layout) in images.iter().zip(layouts.iter()) {
-                            self.frame_layouts.insert(*image, *layout);
-                        }
-                    }
-                }
-                Command::BeginRendering {
-                    colors,
-                    depth,
-                    stencil,
-                    ..
-                } => {
-                    for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                        if let Some(image) = self.image_of_view(attachment.view) {
-                            self.frame_layouts.insert(image, attachment.layout);
-                        }
-                        if let Some(resolve) = attachment.resolve_view
-                            && let Some(image) = self.image_of_view(resolve)
-                        {
-                            self.frame_layouts.insert(
-                                image,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
-                            );
-                        }
-                    }
-                }
-                Command::PipelineBarrier { image_barriers, .. } => {
-                    for barrier in image_barriers {
-                        if let Some(image) = barrier.image {
-                            self.frame_layouts.insert(image, barrier.new_layout);
-                        }
-                    }
-                }
-                Command::ExecuteCommands { command_buffers } => {
-                    for child in command_buffers {
-                        self.apply_recording_layouts(child.recording, visited, render_passes);
-                    }
-                }
-                Command::NextSubpass { .. }
-                | Command::EndRendering
-                | Command::BindPipeline { .. }
-                | Command::BindDescriptorSets { .. }
-                | Command::BindVertexBuffer { .. }
-                | Command::BindIndexBuffer { .. }
-                | Command::PushConstants { .. }
-                | Command::SetViewport { .. }
-                | Command::SetScissor { .. }
-                | Command::Draw { .. }
-                | Command::DrawIndexed { .. }
-                | Command::DrawIndirect { .. }
-                | Command::DrawIndirectCount { .. }
-                | Command::Dispatch { .. }
-                | Command::DispatchIndirect { .. }
-                | Command::CopyBuffer { .. }
-                | Command::CopyBufferImage { .. }
-                | Command::CopyImage { .. }
-                | Command::BlitImage { .. }
-                | Command::ResolveImage { .. }
-                | Command::ClearColorImage { .. }
-                | Command::ClearDepthStencilImage { .. }
-                | Command::FillBuffer { .. }
-                | Command::UpdateBuffer { .. }
-                | Command::MarkerBegin { .. }
-                | Command::MarkerEnd
-                | Command::InsertLabel { .. }
-                | Command::SetDynamic(_)
-                | Command::ClearAttachments { .. }
-                | Command::DrawMeshTasks { .. }
-                | Command::DrawMeshTasksIndirect { .. }
-                | Command::DrawMeshTasksIndirectCount { .. }
-                | Command::DispatchBase { .. }
-                | Command::TraceRays { .. }
-                | Command::PushDescriptorSet { .. } => {}
-            }
-        }
-    }
-
     pub fn prepare_flush(&mut self, queue: Option<vk::Queue>) -> Option<CaptureJob> {
         if !self.capturing() || self.boundary_taken {
             return None;
@@ -881,12 +777,11 @@ impl Layer {
                 }
             }
         }
-        let layouts = self.resource_layouts();
         self.snapshot_job(
             targets,
             trigger,
             ContentStage::End,
-            layouts,
+            BTreeMap::new(),
             warnings,
             flush,
         )
@@ -897,13 +792,13 @@ impl Layer {
         targets: BTreeSet<ObjectId>,
         trigger: Option<vk::Queue>,
         stage: ContentStage,
-        layouts: BTreeMap<ObjectId, u32>,
+        expected: BTreeMap<ObjectId, u32>,
         mut warnings: Vec<String>,
         flush: bool,
     ) -> CaptureJob {
         let mut grouped: BTreeMap<usize, (Vec<BufferRequest>, Vec<ImageRequest>)> = BTreeMap::new();
         for id in targets {
-            match self.resources.get(&id).copied() {
+            match self.resources.get(&id).cloned() {
                 Some(ResourceEntry::Buffer { device, size }) => {
                     if size == 0 || !self.buffer_is_bound(id) {
                         continue;
@@ -922,12 +817,13 @@ impl Layer {
                 }
                 Some(ResourceEntry::Image {
                     device,
+                    format: vk_format,
                     pixel_format,
                     extent,
                     mip_levels,
                     array_layers,
                     samples,
-                    layout,
+                    layouts,
                     swapchain,
                     ..
                 }) => {
@@ -937,14 +833,8 @@ impl Layer {
                         ));
                         continue;
                     };
-                    if samples != 1 {
-                        warnings.push(format!(
-                            "image #{id} is multisampled and lampas cannot snapshot it"
-                        ));
-                        continue;
-                    }
-                    let layout = layouts.get(&id).copied().unwrap_or(layout);
-                    if layout == UNDEFINED_LAYOUT || (!swapchain && !self.image_is_bound(id)) {
+
+                    if !swapchain && !self.image_is_bound(id) {
                         continue;
                     }
                     let Some(handle) = self.handles.get(&id).copied() else {
@@ -959,19 +849,48 @@ impl Layer {
                                 .expect("lampas image aspect size is defined")
                         })
                         .sum();
+                    let expected_layout = expected.get(&id).copied();
+                    let mut requests = Vec::new();
+                    for aspect in aspects {
+                        let mut ranges = layouts.runs(
+                            aspect_flag(aspect),
+                            0,
+                            REMAINING_MIP_LEVELS,
+                            0,
+                            REMAINING_ARRAY_LAYERS,
+                        );
+                        for range in &mut ranges {
+                            if range.layout == UNDEFINED_LAYOUT
+                                && let Some(expected) = expected_layout
+                            {
+                                range.layout = expected;
+                            }
+                        }
+                        ranges.retain(|range| range.layout != UNDEFINED_LAYOUT);
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        requests.push((aspect, ranges));
+                    }
+                    if requests.is_empty() {
+                        continue;
+                    }
+
                     if !self.content.take(id, stage.name(), "image", bytes) {
                         continue;
                     }
-                    for aspect in aspects {
+                    for (aspect, ranges) in requests {
                         grouped.entry(device).or_default().1.push(ImageRequest {
                             id,
                             image: vk::Image::from_raw(handle as u64),
+                            vk_format: vk::Format::from_raw(vk_format as i32),
                             format,
                             aspect,
                             extent,
                             mip_levels,
                             array_layers,
-                            layout,
+                            samples,
+                            layouts: ranges,
                         });
                     }
                 }
@@ -1004,6 +923,7 @@ impl Layer {
                 queue,
                 family,
                 set_device_loader_data: device_data.set_device_loader_data,
+                features: device_data.features,
                 buffers,
                 images,
             });
@@ -1027,18 +947,7 @@ impl Layer {
             snapshots,
             warnings,
             stage,
-            layouts,
         }
-    }
-
-    fn resource_layouts(&self) -> BTreeMap<ObjectId, u32> {
-        self.resources
-            .iter()
-            .filter_map(|(id, entry)| match entry {
-                ResourceEntry::Image { layout, .. } => Some((*id, *layout)),
-                _ => None,
-            })
-            .collect()
     }
 
     pub fn queue_for_device(
@@ -1075,44 +984,37 @@ impl Layer {
     pub fn complete(
         &mut self,
         stage: ContentStage,
-        layouts: &BTreeMap<ObjectId, u32>,
-        contents: Vec<Content>,
+        captured: Vec<Captured>,
         warnings: Vec<String>,
     ) {
-        self.record_contents(stage, layouts, contents, warnings);
+        self.record_contents(stage, captured, warnings);
         self.finish();
     }
 
     pub fn complete_start(
         &mut self,
         stage: ContentStage,
-        layouts: &BTreeMap<ObjectId, u32>,
-        contents: Vec<Content>,
+        captured: Vec<Captured>,
         warnings: Vec<String>,
     ) {
-        self.record_contents(stage, layouts, contents, warnings);
+        self.record_contents(stage, captured, warnings);
     }
 
     fn record_contents(
         &mut self,
         stage: ContentStage,
-        layouts: &BTreeMap<ObjectId, u32>,
-        contents: Vec<Content>,
+        captured: Vec<Captured>,
         warnings: Vec<String>,
     ) {
         for message in warnings {
             self.warning(message);
         }
-        for content in contents {
-            let resource = content.resource();
-            let layout = match &content {
-                Content::Image { .. } => layouts.get(&resource).copied(),
-                Content::Buffer { .. } => None,
-            };
+        for captured in captured {
+            let resource = captured.content.resource();
             let snapshot = ContentSnapshot {
                 stage,
-                layout,
-                content,
+                layouts: captured.layouts,
+                content: captured.content,
             };
             let summary = Record::ContentSummary {
                 resource,
@@ -1157,19 +1059,19 @@ impl Layer {
         if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
-        let states: Vec<ImageState> = self
+        let layouts: Vec<ImageLayout> = self
             .resources
             .iter()
             .filter_map(|(id, entry)| match entry {
-                ResourceEntry::Image { layout, .. } => Some(ImageState {
-                    image: *id,
-                    layout: *layout,
-                }),
+                ResourceEntry::Image { layouts, .. } => {
+                    let ranges = layouts.ranges();
+                    (!ranges.is_empty()).then_some(ImageLayout { image: *id, ranges })
+                }
                 _ => None,
             })
             .collect();
-        for state in states {
-            self.record(Record::ImageState(state));
+        for layout in layouts {
+            self.record(Record::ImageLayout(layout));
         }
         self.finished = true;
         match crate::state::write_capture(self) {

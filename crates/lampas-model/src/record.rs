@@ -5,7 +5,8 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
-use crate::vulkan::content::{ContentSnapshot, ContentStage, ImageState};
+use crate::vulkan::content::{ContentSnapshot, ContentStage};
+use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
     CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, InstanceInfo, Object,
     PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin, Submission,
@@ -33,7 +34,7 @@ pub enum Record {
         sequence: u64,
         bindings: Vec<DescriptorBindingContent>,
     },
-    ImageState(ImageState),
+    ImageLayout(ImageLayout),
     Content(ContentSnapshot),
     ContentSummary {
         resource: ObjectId,
@@ -69,7 +70,7 @@ impl Record {
             Self::ObjectDestroyed(_) => ids::OBJECT_DESTROYED,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
-            Self::ImageState(_) => ids::IMAGE_STATE,
+            Self::ImageLayout(_) => ids::IMAGE_STATE,
             Self::Content(_) => ids::CONTENT,
             Self::ContentSummary { .. } => ids::CONTENT_SUMMARY,
             Self::CommandBuffer { .. } => ids::COMMAND_BUFFER,
@@ -111,7 +112,7 @@ impl Record {
                     binding.encode(writer)
                 })?;
             }
-            Self::ImageState(state) => state.encode(&mut writer)?,
+            Self::ImageLayout(layout) => layout.encode(&mut writer)?,
             Self::Content(content) => content.encode(&mut writer)?,
             Self::ContentSummary {
                 resource,
@@ -177,7 +178,7 @@ impl Record {
                 bindings: get_vec(&mut reader, DescriptorBindingContent::decode)?,
             }
         } else if id == ids::IMAGE_STATE {
-            Self::ImageState(ImageState::decode(&mut reader)?)
+            Self::ImageLayout(ImageLayout::decode(&mut reader)?)
         } else if id == ids::CONTENT {
             Self::Content(ContentSnapshot::decode(&mut reader)?)
         } else if id == ids::CONTENT_SUMMARY {

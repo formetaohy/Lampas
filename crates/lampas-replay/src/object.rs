@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_model::vulkan::{Content, ContentSnapshot, Object};
+use lampas_model::vulkan::{
+    Content, ContentSnapshot, Object, SubresourceLayouts, SubresourceRange,
+};
 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
@@ -14,6 +16,7 @@ pub struct Scene {
     pub image_formats: HashMap<ObjectId, vk::Format>,
     pub views: HashMap<ObjectId, vk::ImageView>,
     pub view_images: HashMap<ObjectId, ObjectId>,
+    pub view_ranges: HashMap<ObjectId, SubresourceRange>,
     pub samplers: HashMap<ObjectId, vk::Sampler>,
     pub shaders: HashMap<ObjectId, vk::ShaderModule>,
     pub render_passes: HashMap<ObjectId, vk::RenderPass>,
@@ -27,7 +30,7 @@ pub struct Scene {
     pub push_sets: HashMap<(u32, usize), vk::DescriptorSet>,
     pub push_layouts: HashMap<(u32, usize), ObjectId>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
-    pub layouts: HashMap<ObjectId, u32>,
+    pub layouts: HashMap<ObjectId, SubresourceLayouts>,
     memory: HashMap<ObjectId, vk::DeviceMemory>,
 }
 
@@ -39,6 +42,7 @@ impl Scene {
             image_formats: HashMap::new(),
             views: HashMap::new(),
             view_images: HashMap::new(),
+            view_ranges: HashMap::new(),
             samplers: HashMap::new(),
             shaders: HashMap::new(),
             render_passes: HashMap::new(),
@@ -108,6 +112,7 @@ impl Scene {
                 scene.start_contents.insert(id, start.clone());
             }
         }
+
         Ok(scene)
     }
 
@@ -197,12 +202,15 @@ impl Scene {
         check("vkBindImageMemory", unsafe {
             context.device.bind_image_memory(handle, memory, 0)
         })?;
+
         self.images.insert(id, handle);
         self.memory.insert(id, memory);
         self.image_formats
             .insert(id, vk::Format::from_raw(image.format as i32));
-        self.layouts
-            .insert(id, vk::ImageLayout::UNDEFINED.as_raw() as u32);
+        self.layouts.insert(
+            id,
+            SubresourceLayouts::new(image.mip_levels, image.array_layers),
+        );
         Ok(())
     }
 
@@ -245,6 +253,16 @@ impl Scene {
         })?;
         self.views.insert(id, handle);
         self.view_images.insert(id, view.image);
+        self.view_ranges.insert(
+            id,
+            SubresourceRange {
+                aspect: aspects.as_raw(),
+                base_mip_level: view.base_mip_level,
+                level_count: view.level_count.max(1),
+                base_array_layer: view.base_array_layer,
+                layer_count: view.layer_count.max(1),
+            },
+        );
         Ok(())
     }
 
@@ -433,6 +451,63 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn ensure_layout(
+        &mut self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        image: ObjectId,
+        range: &SubresourceRange,
+        layout: vk::ImageLayout,
+    ) -> Result<(), Error> {
+        if layout == vk::ImageLayout::UNDEFINED || layout == vk::ImageLayout::PREINITIALIZED {
+            return Ok(());
+        }
+        let handle = self.image(image)?;
+        let Some(layouts) = self.layouts.get(&image) else {
+            return Err(Error::MissingObject(image.raw()));
+        };
+        let runs = layouts.runs(
+            range.aspect,
+            range.base_mip_level,
+            range.level_count,
+            range.base_array_layer,
+            range.layer_count,
+        );
+        let mut barriers = Vec::new();
+        for run in &runs {
+            let current = image_layout(run.layout);
+            if current != layout {
+                barriers.push((run.range, current));
+            }
+        }
+        for (barrier_range, current) in barriers {
+            barrier(
+                device,
+                command_buffer,
+                handle,
+                current,
+                layout,
+                &barrier_range,
+            );
+        }
+        if let Some(layouts) = self.layouts.get_mut(&image) {
+            layouts.set(range, layout.as_raw() as u32);
+        }
+        Ok(())
+    }
+
+    pub fn set_layout(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
+        if let Some(layouts) = self.layouts.get_mut(&image) {
+            layouts.set(range, image_layout(layout).as_raw() as u32);
+        }
+    }
+
+    pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
+        let image = self.view_images.get(&view).copied()?;
+        let range = self.view_ranges.get(&view).copied()?;
+        Some((image, range))
+    }
+
     pub fn buffer(&self, id: ObjectId) -> Result<vk::Buffer, Error> {
         self.buffers
             .get(&id)
@@ -505,5 +580,42 @@ pub fn aspect_for_format(format: vk::Format) -> vk::ImageAspectFlags {
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
         }
         _ => vk::ImageAspectFlags::COLOR,
+    }
+}
+
+fn barrier(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    range: &SubresourceRange,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::from_raw(range.aspect))
+                .base_mip_level(range.base_mip_level)
+                .level_count(range.level_count)
+                .base_array_layer(range.base_array_layer)
+                .layer_count(range.layer_count),
+        )
+        .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
     }
 }

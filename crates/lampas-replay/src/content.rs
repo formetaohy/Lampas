@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_image::ImageAspect;
-use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot};
+use lampas_model::vulkan::layout::{REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, aspect_flag};
+use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, SubresourceRange};
 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
@@ -20,7 +22,6 @@ enum Placement {
     Image {
         id: ObjectId,
         extent: [u32; 3],
-        layout: vk::ImageLayout,
         layers: Vec<(ContentLayer, u64)>,
     },
 }
@@ -45,22 +46,18 @@ pub fn upload(
                 });
                 cursor = align(cursor + data.len() as u64);
             }
-            Content::Image { extent, layers, .. } => {
-                let Some(layout) = snapshot.layout else {
+            Content::Image {
+                extent,
+                samples,
+                layers,
+                ..
+            } => {
+                if *samples > 1 {
                     warnings.push(format!(
-                        "image #{id} has start content but no captured layout, so replay cannot restore it"
+                        "image #{id} is multisampled and its captured resolved content cannot be restored"
                     ));
                     continue;
-                };
-                let layout = image_layout(layout);
-                if layout == vk::ImageLayout::UNDEFINED {
-                    continue;
                 }
-                let layout = if layout == vk::ImageLayout::PREINITIALIZED {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    layout
-                };
                 let mut offset = cursor;
                 let mut placed = Vec::with_capacity(layers.len());
                 for layer in layers {
@@ -70,7 +67,6 @@ pub fn upload(
                 placements.push(Placement::Image {
                     id: *id,
                     extent: *extent,
-                    layout,
                     layers: placed,
                 });
                 cursor = offset;
@@ -80,13 +76,14 @@ pub fn upload(
     if cursor == 0 {
         return Ok(());
     }
+    let contents = std::mem::take(&mut scene.start_contents);
     let staging = create_staging(context, cursor)?;
     let pointer = check("vkMapMemory", unsafe {
         context
             .device
             .map_memory(staging.memory, 0, cursor, vk::MemoryMapFlags::empty())
     })?;
-    write_contents(pointer, &placements, &scene.start_contents);
+    write_contents(pointer, &placements, &contents);
     unsafe { context.device.unmap_memory(staging.memory) };
     unsafe {
         context.one_shot(|command_buffer| {
@@ -95,17 +92,14 @@ pub fn upload(
                 command_buffer,
                 staging.buffer,
                 &placements,
+                &contents,
                 scene,
             );
         })?;
         context.device.destroy_buffer(staging.buffer, None);
         context.device.free_memory(staging.memory, None);
     }
-    for placement in &placements {
-        if let Placement::Image { id, layout, .. } = placement {
-            scene.layouts.insert(*id, layout.as_raw() as u32);
-        }
-    }
+    scene.start_contents = contents;
     Ok(())
 }
 
@@ -145,22 +139,23 @@ fn create_staging(context: &Context, size: u64) -> Result<Staging, Error> {
 fn write_contents(
     pointer: *mut c_void,
     placements: &[Placement],
-    contents: &std::collections::BTreeMap<ObjectId, ContentSnapshot>,
+    contents: &BTreeMap<ObjectId, ContentSnapshot>,
 ) {
     let base = pointer.cast::<u8>();
     for placement in placements {
         match placement {
-            Placement::Buffer { id, offset, .. } => {
+            Placement::Buffer { id, size, offset } => {
                 let Content::Buffer { data, .. } =
                     &contents.get(id).expect("replay start content").content
                 else {
                     continue;
                 };
+                let length = (*size as usize).min(data.len());
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         data.as_ptr(),
                         base.add(*offset as usize),
-                        data.len(),
+                        length,
                     );
                 }
             }
@@ -180,11 +175,12 @@ fn write_contents(
                         })
                         .expect("replay content layer")
                         .data;
+                    let length = data.len().min(layer.data.len());
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             data.as_ptr(),
                             base.add(*offset as usize),
-                            data.len(),
+                            length,
                         );
                     }
                 }
@@ -198,7 +194,8 @@ fn record_uploads(
     command_buffer: vk::CommandBuffer,
     staging: vk::Buffer,
     placements: &[Placement],
-    scene: &Scene,
+    contents: &BTreeMap<ObjectId, ContentSnapshot>,
+    scene: &mut Scene,
 ) {
     for placement in placements {
         match placement {
@@ -214,12 +211,7 @@ fn record_uploads(
                     device.cmd_copy_buffer(command_buffer, staging, buffer, &[region]);
                 }
             }
-            Placement::Image {
-                id,
-                extent,
-                layout,
-                layers,
-            } => {
+            Placement::Image { id, extent, layers } => {
                 let image = scene.images.get(id).copied().expect("replay image");
                 let mut uploaded_aspects = Vec::new();
                 for (layer, _) in layers {
@@ -227,23 +219,24 @@ fn record_uploads(
                         uploaded_aspects.push(layer.aspect);
                     }
                 }
-                let layout_aspects = layout_aspects(&uploaded_aspects);
-                let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(layout_aspects)
-                    .base_mip_level(0)
-                    .level_count(vk::REMAINING_MIP_LEVELS)
-                    .base_array_layer(0)
-                    .layer_count(vk::REMAINING_ARRAY_LAYERS);
-                barrier(
-                    device,
-                    command_buffer,
-                    image,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    range,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                );
+                for aspect in &uploaded_aspects {
+                    let range = SubresourceRange {
+                        aspect: aspect_flag(*aspect),
+                        base_mip_level: 0,
+                        level_count: REMAINING_MIP_LEVELS,
+                        base_array_layer: 0,
+                        layer_count: REMAINING_ARRAY_LAYERS,
+                    };
+                    scene
+                        .ensure_layout(
+                            device,
+                            command_buffer,
+                            *id,
+                            &range,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        )
+                        .expect("replay content layout");
+                }
                 for (layer, offset) in layers {
                     let image_extent = mip_extent(*extent, layer.mip_level);
                     let region = vk::BufferImageCopy::default()
@@ -273,50 +266,38 @@ fn record_uploads(
                         );
                     }
                 }
-                barrier(
-                    device,
-                    command_buffer,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    *layout,
-                    range,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::empty(),
-                );
+                let snapshot = contents.get(id).expect("replay start content");
+                if snapshot.layouts.is_empty() {
+                    continue;
+                }
+                for aspect in &uploaded_aspects {
+                    let range = SubresourceRange {
+                        aspect: aspect_flag(*aspect),
+                        base_mip_level: 0,
+                        level_count: REMAINING_MIP_LEVELS,
+                        base_array_layer: 0,
+                        layer_count: REMAINING_ARRAY_LAYERS,
+                    };
+                    if let Some(layouts) = scene.layouts.get_mut(id) {
+                        layouts.set(
+                            &range,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32,
+                        );
+                    }
+                }
+                for layout in &snapshot.layouts {
+                    scene
+                        .ensure_layout(
+                            device,
+                            command_buffer,
+                            *id,
+                            &layout.range,
+                            image_layout(layout.layout),
+                        )
+                        .expect("replay content layout");
+                }
             }
         }
-    }
-}
-
-fn barrier(
-    device: &ash::Device,
-    command_buffer: vk::CommandBuffer,
-    image: vk::Image,
-    old_layout: vk::ImageLayout,
-    new_layout: vk::ImageLayout,
-    range: vk::ImageSubresourceRange,
-    source_access: vk::AccessFlags,
-    destination_access: vk::AccessFlags,
-) {
-    let barrier = vk::ImageMemoryBarrier::default()
-        .old_layout(old_layout)
-        .new_layout(new_layout)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(range)
-        .src_access_mask(source_access)
-        .dst_access_mask(destination_access);
-    unsafe {
-        device.cmd_pipeline_barrier(
-            command_buffer,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[barrier],
-        );
     }
 }
 
@@ -334,16 +315,5 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
         ImageAspect::Color => vk::ImageAspectFlags::COLOR,
         ImageAspect::Depth => vk::ImageAspectFlags::DEPTH,
         ImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
-    }
-}
-
-fn layout_aspects(uploaded: &[ImageAspect]) -> vk::ImageAspectFlags {
-    if uploaded.contains(&ImageAspect::Depth) && uploaded.contains(&ImageAspect::Stencil) {
-        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-    } else {
-        uploaded
-            .first()
-            .map(|aspect| aspect_flags(*aspect))
-            .unwrap_or(vk::ImageAspectFlags::COLOR)
     }
 }

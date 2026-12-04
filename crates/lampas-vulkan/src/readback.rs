@@ -1,16 +1,21 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
+use lampas_model::vulkan::layout::{LayoutRange, UNDEFINED_LAYOUT};
 use lampas_model::vulkan::{Content, ContentLayer, ContentStage};
 
 use crate::ffi::{DeviceNext, InstanceNext};
+use crate::state::DeviceFeatures;
 
 pub const CONTENT_BUDGET: u64 = lampas_capture::MAX_CHUNK_BYTES - 4096;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
+const RESOLVE_AVERAGE: u32 = 2;
+const RESOLVE_SAMPLE_ZERO: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Execution {
@@ -26,16 +31,18 @@ pub struct BufferRequest {
     pub size: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct ImageRequest {
     pub id: ObjectId,
     pub image: vk::Image,
+    pub vk_format: vk::Format,
     pub format: PixelFormat,
     pub aspect: ImageAspect,
     pub extent: [u32; 3],
     pub mip_levels: u32,
     pub array_layers: u32,
-    pub layout: u32,
+    pub samples: u32,
+    pub layouts: Vec<LayoutRange>,
 }
 
 pub struct Snapshot {
@@ -46,25 +53,30 @@ pub struct Snapshot {
     pub queue: vk::Queue,
     pub family: u32,
     pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
+    pub features: DeviceFeatures,
     pub buffers: Vec<BufferRequest>,
     pub images: Vec<ImageRequest>,
+}
+
+pub struct Captured {
+    pub content: Content,
+    pub layouts: Vec<LayoutRange>,
 }
 
 pub struct CaptureJob {
     pub snapshots: Vec<Snapshot>,
     pub warnings: Vec<String>,
     pub stage: ContentStage,
-    pub layouts: std::collections::BTreeMap<ObjectId, u32>,
 }
 
 impl CaptureJob {
-    pub fn execute(&self) -> (Vec<Content>, Vec<String>) {
+    pub fn execute(&self) -> (Vec<Captured>, Vec<String>) {
         let mut warnings = self.warnings.clone();
-        let mut contents = Vec::new();
+        let mut captured = Vec::new();
         for snapshot in &self.snapshots {
-            contents.extend(snapshot.execute(&mut warnings));
+            captured.extend(snapshot.execute(&mut warnings));
         }
-        (contents, warnings)
+        (captured, warnings)
     }
 }
 
@@ -77,14 +89,27 @@ struct Placement<T> {
     size: u64,
 }
 
+struct ImageGroup<'a> {
+    request: &'a ImageRequest,
+    placements: Vec<&'a Placement<ImageRequest>>,
+    aspects: Vec<ImageAspect>,
+}
+
 struct Staging {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     host_coherent: bool,
 }
 
+struct ResolveTarget {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    views: Vec<(vk::ImageView, vk::ImageView)>,
+    depth: bool,
+}
+
 impl Snapshot {
-    fn execute(&self, warnings: &mut Vec<String>) -> Vec<Content> {
+    fn execute(&self, warnings: &mut Vec<String>) -> Vec<Captured> {
         let (buffers, images, total) = self.plan();
         if total == 0 {
             return Vec::new();
@@ -101,9 +126,35 @@ impl Snapshot {
         let Some(staging) = Staging::create(&device, self, total, warnings) else {
             return Vec::new();
         };
-        let executed = self.record(&device, staging.buffer, &buffers, &images, warnings);
-        let contents = match executed {
-            Execution::Done => self.read(&device, &staging, total, &buffers, &images, warnings),
+        let groups = group_images(&images);
+        let mut targets = BTreeMap::new();
+        for (id, group) in &groups {
+            if group.request.samples <= 1 {
+                continue;
+            }
+            match self.create_resolve_target(&device, group, warnings) {
+                Some(target) => {
+                    targets.insert(*id, target);
+                }
+                None => {
+                    warnings.push(format!(
+                        "image #{id} is multisampled and lampas could not create a resolve target for it"
+                    ));
+                }
+            }
+        }
+        let executed = self.record(
+            &device,
+            staging.buffer,
+            &buffers,
+            &groups,
+            &targets,
+            warnings,
+        );
+        let captured = match executed {
+            Execution::Done => self.read(
+                &device, &staging, total, &buffers, &groups, &targets, warnings,
+            ),
             Execution::Failed => {
                 warnings.push(format!(
                     "content snapshot on vk device 0x{:x} failed to execute",
@@ -119,11 +170,14 @@ impl Snapshot {
                 return Vec::new();
             }
         };
+        for target in targets.into_values() {
+            self.destroy_resolve_target(&device, target);
+        }
         unsafe {
             device.destroy_buffer(staging.buffer, None);
             device.free_memory(staging.memory, None);
         }
-        contents
+        captured
     }
 
     fn plan(
@@ -160,7 +214,7 @@ impl Snapshot {
                     .expect("lampas image request uses a supported aspect");
                 for array_layer in 0..request.array_layers {
                     images.push(Placement {
-                        request: *request,
+                        request: request.clone(),
                         mip_level,
                         array_layer,
                         offset,
@@ -178,7 +232,8 @@ impl Snapshot {
         device: &ash::Device,
         staging: vk::Buffer,
         buffers: &[Placement<BufferRequest>],
-        images: &[Placement<ImageRequest>],
+        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
+        targets: &BTreeMap<ObjectId, ResolveTarget>,
         warnings: &mut Vec<String>,
     ) -> Execution {
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -226,34 +281,50 @@ impl Snapshot {
                     )
                 };
             }
-            self.record_image_layouts(device, command_buffer, images, true);
-            for placement in images {
-                self.record_image_copy(device, command_buffer, staging, placement);
+            for (id, group) in groups {
+                if group.request.samples <= 1 {
+                    self.record_single_sample(device, command_buffer, staging, group);
+                } else if let Some(target) = targets.get(id) {
+                    self.record_resolve(device, command_buffer, staging, group, target);
+                }
             }
-            self.record_image_layouts(device, command_buffer, images, false);
             recorded = unsafe { device.end_command_buffer(command_buffer) }.is_ok();
         }
         let mut execution = Execution::Done;
         if recorded {
             let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
-            if let Ok(fence) = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-            {
-                let submitted =
-                    unsafe { device.queue_submit(self.queue, &[submit], fence) }.is_ok();
-                let drained = !submitted
-                    || unsafe { device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NANOSECONDS) }
-                        .is_ok();
-                if !drained {
-                    warnings.push(
-                        "content snapshot did not reach its fence and was abandoned".to_owned(),
-                    );
+            let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) };
+            match fence {
+                Ok(fence) => {
+                    let submitted =
+                        unsafe { device.queue_submit(self.queue, &[submit], fence) }.is_ok();
+                    if !submitted {
+                        warnings.push("content snapshot could not be submitted".to_owned());
+                        execution = Execution::Failed;
+                    } else if unsafe {
+                        device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NANOSECONDS)
+                    }
+                    .is_err()
+                    {
+                        warnings.push(
+                            "content snapshot did not reach its fence and was abandoned".to_owned(),
+                        );
+                        execution = if unsafe { device.queue_wait_idle(self.queue) }.is_ok() {
+                            Execution::Failed
+                        } else {
+                            Execution::Unsafe
+                        };
+                    }
+                    unsafe { device.destroy_fence(fence, None) };
+                }
+                Err(error) => {
+                    warnings.push(format!("content snapshot fence failed: {error}"));
                     execution = if unsafe { device.queue_wait_idle(self.queue) }.is_ok() {
                         Execution::Failed
                     } else {
                         Execution::Unsafe
                     };
                 }
-                unsafe { device.destroy_fence(fence, None) };
             }
         }
         unsafe {
@@ -261,6 +332,418 @@ impl Snapshot {
             device.destroy_command_pool(pool, None);
         }
         execution
+    }
+
+    fn record_single_sample(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        staging: vk::Buffer,
+        group: &ImageGroup<'_>,
+    ) {
+        self.record_source_layouts(device, command_buffer, group, true);
+        for placement in &group.placements {
+            self.record_image_copy(device, command_buffer, staging, placement);
+        }
+        self.record_source_layouts(device, command_buffer, group, false);
+    }
+
+    fn record_resolve(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        staging: vk::Buffer,
+        group: &ImageGroup<'_>,
+        target: &ResolveTarget,
+    ) {
+        let request = group.request;
+        let source_layout = if target.depth {
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        };
+        self.record_group_layouts(device, command_buffer, group, source_layout, true);
+        barrier(
+            device,
+            command_buffer,
+            target.image,
+            vk::ImageLayout::UNDEFINED,
+            if target.depth {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            } else {
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            },
+            full_range(
+                aspect_bits(&group.aspects),
+                request.mip_levels,
+                request.array_layers,
+            ),
+            vk::AccessFlags::empty(),
+            vk::AccessFlags::MEMORY_WRITE,
+        );
+        if target.depth {
+            self.record_depth_resolve(device, command_buffer, group, target);
+        } else {
+            for mip_level in 0..request.mip_levels {
+                let extent = mip_extent(request.extent, mip_level);
+                let region = vk::ImageResolve::default()
+                    .src_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(mip_level)
+                            .base_array_layer(0)
+                            .layer_count(request.array_layers),
+                    )
+                    .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .dst_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(mip_level)
+                            .base_array_layer(0)
+                            .layer_count(request.array_layers),
+                    )
+                    .dst_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .extent(vk::Extent3D {
+                        width: extent[0],
+                        height: extent[1],
+                        depth: extent[2],
+                    });
+                unsafe {
+                    device.cmd_resolve_image(
+                        command_buffer,
+                        request.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        target.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
+            }
+        }
+        barrier(
+            device,
+            command_buffer,
+            target.image,
+            if target.depth {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            } else {
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            },
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            full_range(
+                aspect_bits(&group.aspects),
+                request.mip_levels,
+                request.array_layers,
+            ),
+            vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        for placement in &group.placements {
+            let mut resolved = (*placement).clone();
+            resolved.request.image = target.image;
+            self.record_image_copy(device, command_buffer, staging, &resolved);
+        }
+        self.record_group_layouts(device, command_buffer, group, source_layout, false);
+    }
+
+    fn record_depth_resolve(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        group: &ImageGroup<'_>,
+        target: &ResolveTarget,
+    ) {
+        let request = group.request;
+        let aspect_mask = vk::ImageAspectFlags::from_raw(aspect_bits(&group.aspects));
+        for mip_level in 0..request.mip_levels {
+            let extent = mip_extent(request.extent, mip_level);
+            let (source_view, target_view) = target.views[mip_level as usize];
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(source_view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .resolve_image_view(target_view)
+                .resolve_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .resolve_mode(vk::ResolveModeFlags::SAMPLE_ZERO)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE);
+            let mut info = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: extent[0],
+                        height: extent[1],
+                    },
+                })
+                .layer_count(request.array_layers)
+                .depth_attachment(&attachment);
+            if aspect_mask.contains(vk::ImageAspectFlags::STENCIL) {
+                info = info.stencil_attachment(&attachment);
+            }
+            unsafe {
+                device.cmd_begin_rendering(command_buffer, &info);
+                device.cmd_end_rendering(command_buffer);
+            }
+        }
+    }
+
+    fn record_source_layouts(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        group: &ImageGroup<'_>,
+        forward: bool,
+    ) {
+        self.record_group_layouts(
+            device,
+            command_buffer,
+            group,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            forward,
+        );
+    }
+
+    fn record_group_layouts(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        group: &ImageGroup<'_>,
+        target: vk::ImageLayout,
+        forward: bool,
+    ) {
+        let request = group.request;
+        let aspects = aspect_bits(&group.aspects);
+        let combined = !self.features.separate_depth_stencil_layouts
+            && aspects == aspect_flag(ImageAspect::Depth) | aspect_flag(ImageAspect::Stencil);
+        for layout in &request.layouts {
+            let mut range = layout.range;
+            if combined {
+                if range.aspect != aspect_flag(ImageAspect::Depth) {
+                    continue;
+                }
+                range.aspect = aspects;
+            }
+            let (old, new, source_access, destination_access) = if forward {
+                (
+                    image_layout(layout.layout),
+                    target,
+                    vk::AccessFlags::MEMORY_WRITE,
+                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            } else {
+                (
+                    target,
+                    image_layout(layout.layout),
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            };
+            barrier(
+                device,
+                command_buffer,
+                request.image,
+                old,
+                new,
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::from_raw(range.aspect))
+                    .base_mip_level(range.base_mip_level)
+                    .level_count(range.level_count)
+                    .base_array_layer(range.base_array_layer)
+                    .layer_count(range.layer_count),
+                source_access,
+                destination_access,
+            );
+        }
+    }
+
+    fn record_image_copy(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        staging: vk::Buffer,
+        placement: &Placement<ImageRequest>,
+    ) {
+        let request = placement.request.clone();
+        let extent = mip_extent(request.extent, placement.mip_level);
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(placement.offset)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect_flags(request.aspect))
+                    .mip_level(placement.mip_level)
+                    .base_array_layer(placement.array_layer)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+            .image_extent(vk::Extent3D {
+                width: extent[0],
+                height: extent[1],
+                depth: extent[2],
+            });
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                command_buffer,
+                request.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                staging,
+                &[region],
+            )
+        };
+    }
+
+    fn create_resolve_target(
+        &self,
+        device: &ash::Device,
+        group: &ImageGroup<'_>,
+        warnings: &mut Vec<String>,
+    ) -> Option<ResolveTarget> {
+        let request = group.request;
+        let depth = group
+            .aspects
+            .iter()
+            .any(|aspect| *aspect != ImageAspect::Color);
+        if depth && !(self.features.dynamic_rendering && self.features.depth_stencil_resolve) {
+            warnings.push(format!(
+                "image #{} is a multisampled depth or stencil attachment and the device did not enable dynamic rendering depth and stencil resolve",
+                request.id
+            ));
+            return None;
+        }
+        let usage = if depth {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+        } else {
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
+        };
+        let create = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(request.vk_format)
+            .extent(vk::Extent3D {
+                width: request.extent[0],
+                height: request.extent[1],
+                depth: request.extent[2],
+            })
+            .mip_levels(request.mip_levels)
+            .array_layers(request.array_layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = match unsafe { device.create_image(&create, None) } {
+            Ok(image) => image,
+            Err(error) => {
+                warnings.push(format!(
+                    "image #{} resolve target creation failed: {error}",
+                    request.id
+                ));
+                return None;
+            }
+        };
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let properties = self.memory_properties();
+        let memory_type = properties.memory_types[..properties.memory_type_count as usize]
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| requirements.memory_type_bits & (1 << index) != 0)
+            .find(|(_, memory_type)| {
+                memory_type
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .map(|(index, _)| index as u32);
+        let Some(memory_type) = memory_type else {
+            warnings.push(format!(
+                "image #{} resolve target found no device local memory",
+                request.id
+            ));
+            unsafe { device.destroy_image(image, None) };
+            return None;
+        };
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size.max(1))
+            .memory_type_index(memory_type);
+        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                warnings.push(format!(
+                    "image #{} resolve target memory failed: {error}",
+                    request.id
+                ));
+                unsafe { device.destroy_image(image, None) };
+                return None;
+            }
+        };
+        if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            warnings.push(format!(
+                "image #{} resolve target bind failed: {error}",
+                request.id
+            ));
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return None;
+        }
+        let mut views = Vec::new();
+        if depth {
+            let aspect_mask = vk::ImageAspectFlags::from_raw(aspect_bits(&group.aspects));
+            for mip_level in 0..request.mip_levels {
+                let source = create_view(
+                    device,
+                    request.image,
+                    request.vk_format,
+                    aspect_mask,
+                    mip_level,
+                    request.array_layers,
+                );
+                let target = create_view(
+                    device,
+                    image,
+                    request.vk_format,
+                    aspect_mask,
+                    mip_level,
+                    request.array_layers,
+                );
+                match (source, target) {
+                    (Ok(source), Ok(target)) => views.push((source, target)),
+                    _ => {
+                        warnings.push(format!(
+                            "image #{} resolve views could not be created",
+                            request.id
+                        ));
+                        for (source, target) in views {
+                            unsafe {
+                                device.destroy_image_view(source, None);
+                                device.destroy_image_view(target, None);
+                            }
+                        }
+                        unsafe {
+                            device.free_memory(memory, None);
+                            device.destroy_image(image, None);
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(ResolveTarget {
+            image,
+            memory,
+            views,
+            depth,
+        })
+    }
+
+    fn destroy_resolve_target(&self, device: &ash::Device, target: ResolveTarget) {
+        unsafe {
+            for (source, resolved) in target.views {
+                device.destroy_image_view(source, None);
+                device.destroy_image_view(resolved, None);
+            }
+            device.destroy_image(target.image, None);
+            device.free_memory(target.memory, None);
+        }
     }
 
     fn record_availability(device: &ash::Device, command_buffer: vk::CommandBuffer) {
@@ -305,137 +788,17 @@ impl Snapshot {
         }
     }
 
-    fn record_image_layouts(
-        &self,
-        device: &ash::Device,
-        command_buffer: vk::CommandBuffer,
-        images: &[Placement<ImageRequest>],
-        forward: bool,
-    ) {
-        let mut start = 0usize;
-        while start < images.len() {
-            let request = images[start].request;
-            let mut end = start + 1;
-            while end < images.len() && images[end].request.id == request.id {
-                end += 1;
-            }
-            start = end;
-            let aspects = if request.format.aspect_bytes(ImageAspect::Depth).is_some()
-                && request.format.aspect_bytes(ImageAspect::Stencil).is_some()
-            {
-                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-            } else {
-                aspect_flags(request.aspect)
-            };
-            let range = vk::ImageSubresourceRange::default()
-                .aspect_mask(aspects)
-                .base_mip_level(0)
-                .level_count(vk::REMAINING_MIP_LEVELS)
-                .base_array_layer(0)
-                .layer_count(vk::REMAINING_ARRAY_LAYERS);
-            let capture_layout = vk::ImageLayout::from_raw(request.layout as i32);
-            let transfer = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-            let (old, new, source_access, destination_access) = if forward {
-                (
-                    capture_layout,
-                    transfer,
-                    vk::AccessFlags::MEMORY_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                )
-            } else {
-                (
-                    transfer,
-                    capture_layout,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                )
-            };
-            let barrier = vk::ImageMemoryBarrier::default()
-                .old_layout(old)
-                .new_layout(new)
-                .src_access_mask(source_access)
-                .dst_access_mask(destination_access)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(request.image)
-                .subresource_range(range);
-            let (source_scope, destination_scope) = if forward {
-                (
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                )
-            } else {
-                (
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                )
-            };
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    command_buffer,
-                    source_scope,
-                    destination_scope,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier],
-                )
-            };
-        }
-    }
-
-    fn record_image_copy(
-        &self,
-        device: &ash::Device,
-        command_buffer: vk::CommandBuffer,
-        staging: vk::Buffer,
-        placement: &Placement<ImageRequest>,
-    ) {
-        let request = placement.request;
-        let aspect = aspect_flags(request.aspect);
-        let extent = mip_extent(request.extent, placement.mip_level);
-        let region = vk::BufferImageCopy::default()
-            .buffer_offset(placement.offset)
-            .buffer_row_length(0)
-            .buffer_image_height(0)
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(aspect)
-                    .mip_level(placement.mip_level)
-                    .base_array_layer(placement.array_layer)
-                    .layer_count(1),
-            )
-            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-            .image_extent(vk::Extent3D {
-                width: extent[0],
-                height: extent[1],
-                depth: extent[2],
-            });
-        unsafe {
-            device.cmd_copy_image_to_buffer(
-                command_buffer,
-                request.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                staging,
-                &[region],
-            )
-        };
-    }
-
     fn read(
         &self,
         device: &ash::Device,
         staging: &Staging,
         total: u64,
         buffers: &[Placement<BufferRequest>],
-        images: &[Placement<ImageRequest>],
+        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
+        targets: &BTreeMap<ObjectId, ResolveTarget>,
         warnings: &mut Vec<String>,
-    ) -> Vec<Content> {
+    ) -> Vec<Captured> {
         let memory = staging.memory;
-        if let Err(error) = unsafe { device.queue_wait_idle(self.queue) } {
-            warnings.push(format!("content snapshot queue wait failed: {error}"));
-            return Vec::new();
-        }
         let pointer =
             match unsafe { device.map_memory(memory, 0, total, vk::MemoryMapFlags::empty()) } {
                 Ok(pointer) => pointer,
@@ -455,9 +818,36 @@ impl Snapshot {
                 ));
             }
         }
-        let contents = collect(pointer, buffers, images);
+        let captured = collect(pointer, buffers, groups, targets);
         unsafe { device.unmap_memory(memory) };
-        contents
+        captured
+    }
+}
+
+fn create_view(
+    device: &ash::Device,
+    image: vk::Image,
+    format: vk::Format,
+    aspects: vk::ImageAspectFlags,
+    mip_level: u32,
+    array_layers: u32,
+) -> Result<vk::ImageView, vk::Result> {
+    unsafe {
+        device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(aspects)
+                        .base_mip_level(mip_level)
+                        .level_count(1)
+                        .base_array_layer(0)
+                        .layer_count(array_layers),
+                ),
+            None,
+        )
     }
 }
 
@@ -547,31 +937,50 @@ impl Snapshot {
     }
 }
 
+fn group_images<'a>(
+    placements: &'a [Placement<ImageRequest>],
+) -> BTreeMap<ObjectId, ImageGroup<'a>> {
+    let mut groups: BTreeMap<ObjectId, ImageGroup<'a>> = BTreeMap::new();
+    for placement in placements {
+        let group = groups
+            .entry(placement.request.id)
+            .or_insert_with(|| ImageGroup {
+                request: &placement.request,
+                placements: Vec::new(),
+                aspects: Vec::new(),
+            });
+        if !group.aspects.contains(&placement.request.aspect) {
+            group.aspects.push(placement.request.aspect);
+        }
+        group.placements.push(placement);
+    }
+    groups
+}
+
 fn collect(
     pointer: *mut c_void,
     buffers: &[Placement<BufferRequest>],
-    images: &[Placement<ImageRequest>],
-) -> Vec<Content> {
+    groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
+    targets: &BTreeMap<ObjectId, ResolveTarget>,
+) -> Vec<Captured> {
     let base = pointer.cast::<u8>();
-    let mut contents = Vec::with_capacity(buffers.len() + images.len());
+    let mut captured = Vec::with_capacity(buffers.len() + groups.len());
     for placement in buffers {
         let data = unsafe {
             std::slice::from_raw_parts(base.add(placement.offset as usize), placement.size as usize)
         };
-        contents.push(Content::Buffer {
-            buffer: placement.request.id,
-            data: data.to_vec(),
+        captured.push(Captured {
+            content: Content::Buffer {
+                buffer: placement.request.id,
+                data: data.to_vec(),
+            },
+            layouts: Vec::new(),
         });
     }
-    let mut start = 0usize;
-    while start < images.len() {
-        let request = images[start].request;
-        let mut end = start + 1;
-        while end < images.len() && images[end].request.id == request.id {
-            end += 1;
-        }
-        let mut layers = Vec::with_capacity(end - start);
-        for placement in &images[start..end] {
+    for (id, group) in groups {
+        let request = group.request;
+        let mut layers = Vec::with_capacity(group.placements.len());
+        for placement in &group.placements {
             let data = unsafe {
                 std::slice::from_raw_parts(
                     base.add(placement.offset as usize),
@@ -591,15 +1000,32 @@ fn collect(
                 data: data.to_vec(),
             });
         }
-        contents.push(Content::Image {
-            image: request.id,
-            format: request.format,
-            extent: request.extent,
-            layers,
+        let resolved = targets.contains_key(id);
+        let mut layouts = Vec::new();
+        for layout in &request.layouts {
+            if !layouts.contains(layout) {
+                layouts.push(*layout);
+            }
+        }
+        captured.push(Captured {
+            content: Content::Image {
+                image: *id,
+                format: request.format,
+                extent: request.extent,
+                samples: request.samples,
+                resolve: if !resolved {
+                    0
+                } else if request.aspect == ImageAspect::Color {
+                    RESOLVE_AVERAGE
+                } else {
+                    RESOLVE_SAMPLE_ZERO
+                },
+                layers,
+            },
+            layouts,
         });
-        start = end;
     }
-    contents
+    captured
 }
 
 pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
@@ -617,4 +1043,61 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
         ImageAspect::Depth => vk::ImageAspectFlags::DEPTH,
         ImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
     }
+}
+
+fn aspect_flag(aspect: ImageAspect) -> u32 {
+    lampas_model::vulkan::layout::aspect_flag(aspect)
+}
+
+fn aspect_bits(aspects: &[ImageAspect]) -> u32 {
+    aspects.iter().map(|aspect| aspect_flag(*aspect)).sum()
+}
+
+fn image_layout(layout: u32) -> vk::ImageLayout {
+    if layout == UNDEFINED_LAYOUT {
+        vk::ImageLayout::UNDEFINED
+    } else {
+        vk::ImageLayout::from_raw(layout as i32)
+    }
+}
+
+fn full_range(aspects: u32, mip_levels: u32, array_layers: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::from_raw(aspects))
+        .base_mip_level(0)
+        .level_count(mip_levels)
+        .base_array_layer(0)
+        .layer_count(array_layers)
+}
+
+fn barrier(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    range: vk::ImageSubresourceRange,
+    source_access: vk::AccessFlags,
+    destination_access: vk::AccessFlags,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_access_mask(source_access)
+        .dst_access_mask(destination_access)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        )
+    };
 }

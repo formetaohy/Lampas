@@ -484,6 +484,8 @@ unsafe extern "system" fn create_device(
     let physical_device_index = layer.physical_device_index(physical_device);
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
+    let features = crate::translate::device_features(unsafe { &*create_info });
+
     drop(layer);
     unsafe { advance_device_link(next_pointer) };
     let result = unsafe { next_create(physical_device, create_info, allocator, device) };
@@ -500,6 +502,7 @@ unsafe extern "system" fn create_device(
             instance,
             physical_device,
             set_device_loader_data,
+            features,
         },
     );
     layer.record_device_info(DeviceInfo {
@@ -528,7 +531,7 @@ pub unsafe extern "system" fn destroy_device(
     if let Some(job) = job {
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
-        layer.complete(job.stage, &job.layouts, contents, warnings);
+        layer.complete(job.stage, contents, warnings);
     }
     unsafe { (next.destroy_device)(device, allocator) };
     let mut layer = state::layer();

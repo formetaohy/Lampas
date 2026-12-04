@@ -4,12 +4,15 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_image::PixelFormat;
-use lampas_model::vulkan::{Attachment, Command, Content, DynamicState, ImageBarrier};
+use lampas_model::vulkan::layout::{REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, aspect_flag};
+use lampas_model::vulkan::{
+    Attachment, Command, Content, DynamicState, ImageBarrier, SubresourceRange,
+};
 
 use crate::context::{Context, image_layout, raw_clear};
 use crate::descriptor;
 use crate::error::{Error, check};
-use crate::object::{Scene, aspect_for_format};
+use crate::object::Scene;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -184,11 +187,12 @@ impl Replayer<'_> {
                     .ok_or(Error::MissingObject(render_pass.raw()))?;
                 for (index, view) in framebuffer_object.attachments.iter().enumerate() {
                     if let Some(attachment) = render_pass_object.attachments.get(index)
-                        && let Some(image) = self.capture.image_of_view(*view)
+                        && let Some((image, range)) = self.view_layout(*view)
                     {
                         self.ensure_image_layout(
                             buffer,
                             image,
+                            &range,
                             image_layout(attachment.initial_layout),
                         )?;
                     }
@@ -605,7 +609,14 @@ impl Replayer<'_> {
                 let source = self.scene.buffer(*source)?;
                 let image_id = *image;
                 let image = self.scene.image(image_id)?;
-                self.ensure_image_layout(buffer, image_id, image_layout(*layout))?;
+                for region in regions {
+                    self.ensure_image_layout(
+                        buffer,
+                        image_id,
+                        &Self::subresource_layout_range(&region.image_subresource),
+                        image_layout(*layout),
+                    )?;
+                }
                 let regions: Vec<vk::BufferImageCopy> = regions
                     .iter()
                     .map(|region| {
@@ -667,12 +678,20 @@ impl Replayer<'_> {
                 let destination_id = *destination;
                 let source = self.scene.image(source_id)?;
                 let destination = self.scene.image(destination_id)?;
-                self.ensure_image_layout(buffer, source_id, image_layout(*source_layout))?;
-                self.ensure_image_layout(
-                    buffer,
-                    destination_id,
-                    image_layout(*destination_layout),
-                )?;
+                for region in regions {
+                    self.ensure_image_layout(
+                        buffer,
+                        source_id,
+                        &Self::subresource_layout_range(&region.source_subresource),
+                        image_layout(*source_layout),
+                    )?;
+                    self.ensure_image_layout(
+                        buffer,
+                        destination_id,
+                        &Self::subresource_layout_range(&region.destination_subresource),
+                        image_layout(*destination_layout),
+                    )?;
+                }
                 let regions: Vec<vk::ImageCopy> = regions
                     .iter()
                     .map(|region| vk::ImageCopy {
@@ -730,12 +749,20 @@ impl Replayer<'_> {
                 let destination_id = *destination;
                 let source = self.scene.image(source_id)?;
                 let destination = self.scene.image(destination_id)?;
-                self.ensure_image_layout(buffer, source_id, image_layout(*source_layout))?;
-                self.ensure_image_layout(
-                    buffer,
-                    destination_id,
-                    image_layout(*destination_layout),
-                )?;
+                for region in regions {
+                    self.ensure_image_layout(
+                        buffer,
+                        source_id,
+                        &Self::subresource_layout_range(&region.source_subresource),
+                        image_layout(*source_layout),
+                    )?;
+                    self.ensure_image_layout(
+                        buffer,
+                        destination_id,
+                        &Self::subresource_layout_range(&region.destination_subresource),
+                        image_layout(*destination_layout),
+                    )?;
+                }
                 let regions: Vec<vk::ImageBlit> = regions
                     .iter()
                     .map(|region| vk::ImageBlit {
@@ -802,12 +829,20 @@ impl Replayer<'_> {
                 let destination_id = *destination;
                 let source = self.scene.image(source_id)?;
                 let destination = self.scene.image(destination_id)?;
-                self.ensure_image_layout(buffer, source_id, image_layout(*source_layout))?;
-                self.ensure_image_layout(
-                    buffer,
-                    destination_id,
-                    image_layout(*destination_layout),
-                )?;
+                for region in regions {
+                    self.ensure_image_layout(
+                        buffer,
+                        source_id,
+                        &Self::subresource_layout_range(&region.source_subresource),
+                        image_layout(*source_layout),
+                    )?;
+                    self.ensure_image_layout(
+                        buffer,
+                        destination_id,
+                        &Self::subresource_layout_range(&region.destination_subresource),
+                        image_layout(*destination_layout),
+                    )?;
+                }
                 let regions: Vec<vk::ImageResolve> = regions
                     .iter()
                     .map(|region| vk::ImageResolve {
@@ -860,7 +895,9 @@ impl Replayer<'_> {
                 ranges,
             } => {
                 let handle = self.scene.image(*image)?;
-                self.ensure_image_layout(buffer, *image, image_layout(*layout))?;
+                for range in ranges {
+                    self.ensure_image_layout(buffer, *image, range, image_layout(*layout))?;
+                }
                 let ranges: Vec<vk::ImageSubresourceRange> =
                     ranges.iter().map(subresource_range).collect();
                 let clear = raw_clear(value);
@@ -882,7 +919,9 @@ impl Replayer<'_> {
                 ranges,
             } => {
                 let handle = self.scene.image(*image)?;
-                self.ensure_image_layout(buffer, *image, image_layout(*layout))?;
+                for range in ranges {
+                    self.ensure_image_layout(buffer, *image, range, image_layout(*layout))?;
+                }
                 let ranges: Vec<vk::ImageSubresourceRange> =
                     ranges.iter().map(subresource_range).collect();
                 let value = vk::ClearDepthStencilValue {
@@ -932,14 +971,6 @@ impl Replayer<'_> {
                 buffer_barriers,
                 image_barriers,
             } => {
-                for barrier in image_barriers {
-                    if let Some(image) = barrier.image
-                        && barrier.old_layout != vk::ImageLayout::UNDEFINED.as_raw() as u32
-                        && barrier.old_layout != vk::ImageLayout::PREINITIALIZED.as_raw() as u32
-                    {
-                        self.ensure_image_layout(buffer, image, image_layout(barrier.old_layout))?;
-                    }
-                }
                 let memories: Vec<vk::MemoryBarrier> = memory_barriers
                     .iter()
                     .map(|barrier| {
@@ -978,24 +1009,47 @@ impl Replayer<'_> {
                             }))
                     })
                     .collect::<Result<_, Error>>()?;
-                let images: Vec<vk::ImageMemoryBarrier> = image_barriers
-                    .iter()
-                    .map(|barrier| {
-                        let old_layout = if barrier.old_layout
-                            == vk::ImageLayout::PREINITIALIZED.as_raw() as u32
-                        {
-                            barrier
-                                .image
-                                .and_then(|image| self.scene.layouts.get(&image))
-                                .copied()
-                                .map(image_layout)
-                                .unwrap_or(vk::ImageLayout::GENERAL)
-                        } else {
-                            image_layout(barrier.old_layout)
-                        };
-                        self.image_barrier(barrier, old_layout)
-                    })
-                    .collect::<Result<_, _>>()?;
+                let mut images = Vec::new();
+                let mut updates = Vec::new();
+                for barrier in image_barriers {
+                    let Some(image) = barrier.image else {
+                        continue;
+                    };
+                    let runs = self
+                        .scene
+                        .layouts
+                        .get(&image)
+                        .map(|layouts| {
+                            layouts.runs(
+                                barrier.range.aspect,
+                                barrier.range.base_mip_level,
+                                barrier.range.level_count,
+                                barrier.range.base_array_layer,
+                                barrier.range.layer_count,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let recorded_old = image_layout(barrier.old_layout);
+                    if runs.is_empty() {
+                        images.push(self.image_barrier(barrier, &barrier.range, recorded_old)?);
+                    } else {
+                        for run in runs {
+                            let old = if run.layout == 0 {
+                                recorded_old
+                            } else {
+                                image_layout(run.layout)
+                            };
+
+                            images.push(self.image_barrier(barrier, &run.range, old)?);
+                        }
+                    }
+
+                    updates.push((
+                        image,
+                        barrier.range,
+                        image_layout(barrier.new_layout).as_raw() as u32,
+                    ));
+                }
                 unsafe {
                     self.context.device.cmd_pipeline_barrier(
                         buffer,
@@ -1009,10 +1063,8 @@ impl Replayer<'_> {
                         &images,
                     )
                 };
-                for barrier in image_barriers {
-                    if let Some(image) = barrier.image {
-                        self.scene.layouts.insert(image, barrier.new_layout);
-                    }
+                for (image, range, layout) in updates {
+                    self.scene.set_layout(image, &range, layout);
                 }
             }
             Command::MarkerBegin { .. } | Command::MarkerEnd | Command::InsertLabel { .. } => {}
@@ -1194,14 +1246,14 @@ impl Replayer<'_> {
             for binding in bindings {
                 if let lampas_model::vulkan::DescriptorContent::Image { view, layout, .. } =
                     &binding.content
-                    && let Some(image) = self.capture.image_of_view(*view)
+                    && let Some((image, range)) = self.view_layout(*view)
                 {
-                    layouts.push((image, *layout));
+                    layouts.push((image, range, *layout));
                 }
             }
         }
-        for (image, layout) in layouts {
-            self.ensure_image_layout(buffer, image, image_layout(layout))?;
+        for (image, range, layout) in layouts {
+            self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
         }
         Ok(())
     }
@@ -1211,13 +1263,18 @@ impl Replayer<'_> {
         buffer: vk::CommandBuffer,
         attachment: &Attachment,
     ) -> Result<(), Error> {
-        if let Some(image) = self.capture.image_of_view(attachment.view) {
-            self.ensure_image_layout(buffer, image, image_layout(attachment.layout))?;
+        if let Some((image, range)) = self.view_layout(attachment.view) {
+            self.ensure_image_layout(buffer, image, &range, image_layout(attachment.layout))?;
         }
         if let Some(resolve) = attachment.resolve_view
-            && let Some(image) = self.capture.image_of_view(resolve)
+            && let Some((image, range)) = self.view_layout(resolve)
         {
-            self.ensure_image_layout(buffer, image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+            self.ensure_image_layout(
+                buffer,
+                image,
+                &range,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            )?;
         }
         Ok(())
     }
@@ -1250,61 +1307,44 @@ impl Replayer<'_> {
             .clear_value(raw_clear(&attachment.clear)))
     }
 
+    fn view_layout(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
+        let entry = self.capture.objects.get(view)?;
+        let lampas_model::vulkan::Object::ImageView(image_view) = &entry.object else {
+            return None;
+        };
+        Some((
+            image_view.image,
+            SubresourceRange {
+                aspect: image_view.aspects,
+                base_mip_level: image_view.base_mip_level,
+                level_count: image_view.level_count.max(1),
+                base_array_layer: image_view.base_array_layer,
+                layer_count: image_view.layer_count.max(1),
+            },
+        ))
+    }
+
+    fn subresource_layout_range(
+        layers: &lampas_model::vulkan::SubresourceLayers,
+    ) -> SubresourceRange {
+        SubresourceRange {
+            aspect: layers.aspect,
+            base_mip_level: layers.mip_level,
+            level_count: 1,
+            base_array_layer: layers.base_array_layer,
+            layer_count: layers.layer_count,
+        }
+    }
+
     fn ensure_image_layout(
         &mut self,
         buffer: vk::CommandBuffer,
         image: ObjectId,
+        range: &SubresourceRange,
         layout: vk::ImageLayout,
     ) -> Result<(), Error> {
-        if layout == vk::ImageLayout::UNDEFINED || layout == vk::ImageLayout::PREINITIALIZED {
-            return Ok(());
-        }
-        let current = self
-            .scene
-            .layouts
-            .get(&image)
-            .copied()
-            .map(image_layout)
-            .unwrap_or(vk::ImageLayout::UNDEFINED);
-        if current == layout {
-            return Ok(());
-        }
-        let handle = self.scene.image(image)?;
-        let format = self
-            .scene
-            .image_formats
-            .get(&image)
-            .copied()
-            .unwrap_or(vk::Format::UNDEFINED);
-        let barrier = vk::ImageMemoryBarrier::default()
-            .old_layout(current)
-            .new_layout(layout)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(handle)
-            .subresource_range(
-                vk::ImageSubresourceRange::default()
-                    .aspect_mask(aspect_for_format(format))
-                    .base_mip_level(0)
-                    .level_count(vk::REMAINING_MIP_LEVELS)
-                    .base_array_layer(0)
-                    .layer_count(vk::REMAINING_ARRAY_LAYERS),
-            )
-            .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        unsafe {
-            self.context.device.cmd_pipeline_barrier(
-                buffer,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        }
-        self.scene.layouts.insert(image, layout.as_raw() as u32);
-        Ok(())
+        self.scene
+            .ensure_layout(&self.context.device, buffer, image, range, layout)
     }
 
     fn finish_render_pass_layouts(&mut self, pass: RenderPass) {
@@ -1318,16 +1358,18 @@ impl Replayer<'_> {
             let Some(attachment) = render_pass.attachments.get(index) else {
                 continue;
             };
-            let Some(image) = self.capture.image_of_view(*view) else {
+            let Some((image, range)) = self.scene.view_range(*view) else {
                 continue;
             };
-            self.scene.layouts.insert(image, attachment.final_layout);
+            self.scene
+                .set_layout(image, &range, attachment.final_layout);
         }
     }
 
     fn image_barrier(
         &self,
         barrier: &ImageBarrier,
+        range: &SubresourceRange,
         old_layout: vk::ImageLayout,
     ) -> Result<vk::ImageMemoryBarrier<'_>, Error> {
         let image = barrier.image.ok_or(Error::MissingObject(0))?;
@@ -1338,7 +1380,7 @@ impl Replayer<'_> {
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(handle)
-            .subresource_range(subresource_range(&barrier.range))
+            .subresource_range(subresource_range(range))
             .src_access_mask(vk::AccessFlags::from_raw(barrier.source_access as u32))
             .dst_access_mask(vk::AccessFlags::from_raw(barrier.destination_access as u32)))
     }
@@ -1450,39 +1492,42 @@ impl Replayer<'_> {
         }
         let buffer = create_readback_buffer(&self.context, total.max(1))?;
         let handle = self.scene.image(image)?;
-        let current = self
-            .scene
-            .layouts
-            .get(&image)
-            .copied()
-            .map(image_layout)
-            .unwrap_or(vk::ImageLayout::UNDEFINED);
-        if current == vk::ImageLayout::UNDEFINED {
-            return Err(Error::ImageLayout(image));
+        let mut transitions = Vec::new();
+        let mut aspects: Vec<u32> = Vec::new();
+        for layer in layers {
+            let aspect = aspect_flag(layer.aspect);
+            if !aspects.contains(&aspect) {
+                aspects.push(aspect);
+            }
         }
-        let aspect = if format.is_depth() {
-            vk::ImageAspectFlags::DEPTH
-        } else {
-            vk::ImageAspectFlags::COLOR
-        };
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(aspect)
-            .base_mip_level(0)
-            .level_count(vk::REMAINING_MIP_LEVELS)
-            .base_array_layer(0)
-            .layer_count(vk::REMAINING_ARRAY_LAYERS);
+        for aspect in &aspects {
+            let Some(layouts) = self.scene.layouts.get(&image) else {
+                return Err(Error::ImageLayout(image));
+            };
+            for run in layouts.runs(*aspect, 0, REMAINING_MIP_LEVELS, 0, REMAINING_ARRAY_LAYERS) {
+                let current = image_layout(run.layout);
+                if current == vk::ImageLayout::UNDEFINED {
+                    return Err(Error::ImageLayout(image));
+                }
+                if current != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+                    transitions.push((run.range, current));
+                }
+            }
+        }
         unsafe {
             self.context.one_shot(|command_buffer| {
-                barrier(
-                    &self.context.device,
-                    command_buffer,
-                    handle,
-                    current,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    range,
-                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                );
+                for (range, current) in &transitions {
+                    barrier(
+                        &self.context.device,
+                        command_buffer,
+                        handle,
+                        *current,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        subresource_range(range),
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                }
                 for (layer, offset) in layers.iter().zip(offsets.iter()) {
                     let copy = vk::BufferImageCopy::default()
                         .buffer_offset(*offset)
@@ -1490,7 +1535,9 @@ impl Replayer<'_> {
                         .buffer_image_height(0)
                         .image_subresource(
                             vk::ImageSubresourceLayers::default()
-                                .aspect_mask(aspect)
+                                .aspect_mask(vk::ImageAspectFlags::from_raw(aspect_flag(
+                                    layer.aspect,
+                                )))
                                 .mip_level(layer.mip_level)
                                 .base_array_layer(layer.array_layer)
                                 .layer_count(1),
@@ -1509,16 +1556,18 @@ impl Replayer<'_> {
                         &[copy],
                     );
                 }
-                barrier(
-                    &self.context.device,
-                    command_buffer,
-                    handle,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    current,
-                    range,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                );
+                for (range, current) in transitions.iter().rev() {
+                    barrier(
+                        &self.context.device,
+                        command_buffer,
+                        handle,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        *current,
+                        subresource_range(range),
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                    );
+                }
             })?;
         }
         let pointer = check("vkMapMemory", unsafe {

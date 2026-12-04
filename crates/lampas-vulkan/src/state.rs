@@ -7,8 +7,9 @@ use lampas_core::{GraphicsApi, ObjectAllocator, ObjectId, ObjectKind};
 use lampas_image::PixelFormat;
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, MemoryBinding, MemoryHeap,
-    MemoryType, Object, PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
+    CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, LayoutRange, MemoryBinding,
+    MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
+    SubresourceLayouts, SubresourceRange,
 };
 
 use crate::ffi::{DeviceNext, InstanceNext};
@@ -19,11 +20,19 @@ pub struct InstanceData {
     pub next: InstanceNext,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeviceFeatures {
+    pub dynamic_rendering: bool,
+    pub depth_stencil_resolve: bool,
+    pub separate_depth_stencil_layouts: bool,
+}
+
 pub struct DeviceData {
     pub next: Arc<DeviceNext>,
     pub instance: InstanceNext,
     pub physical_device: vk::PhysicalDevice,
     pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
+    pub features: DeviceFeatures,
 }
 
 pub struct QueueData {
@@ -102,7 +111,7 @@ pub struct SwapchainTemplate {
     pub usage: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum ResourceEntry {
     Buffer {
         device: usize,
@@ -116,7 +125,7 @@ pub enum ResourceEntry {
         mip_levels: u32,
         array_layers: u32,
         samples: u32,
-        layout: u32,
+        layouts: SubresourceLayouts,
         swapchain: bool,
     },
     View {
@@ -158,17 +167,6 @@ impl ContentBudget {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum PassFrame {
-    RenderPass {
-        framebuffer: ObjectId,
-        render_pass: ObjectId,
-    },
-    Rendering {
-        images: Vec<ObjectId>,
-    },
-}
-
 pub struct Layer {
     pub request: Option<CaptureRequest>,
     pub objects: ChunkStream,
@@ -196,7 +194,6 @@ pub struct Layer {
     pub swapchains: HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>,
     pub framebuffer_images: HashMap<ObjectId, Vec<ObjectId>>,
     pub render_pass_final_layouts: HashMap<ObjectId, Vec<u32>>,
-    pub render_pass_stack: Vec<PassFrame>,
     pub resources: HashMap<ObjectId, ResourceEntry>,
     pub pending: BTreeMap<ObjectId, PendingObject>,
     pub descriptor_sets: BTreeMap<ObjectId, DescriptorSetState>,
@@ -207,11 +204,7 @@ pub struct Layer {
     pub handles: HashMap<ObjectId, usize>,
     pub referenced: HashSet<ObjectId>,
     pub last_referenced: HashSet<ObjectId>,
-    pub frame_start_resources: BTreeSet<ObjectId>,
     pub frame_used: BTreeSet<ObjectId>,
-    pub frame_layouts: BTreeMap<ObjectId, u32>,
-    pub next_frame_resources: BTreeSet<ObjectId>,
-    pub next_frame_layouts: BTreeMap<ObjectId, u32>,
     pub allocator: ObjectAllocator,
     pub warnings: HashSet<String>,
     pub content: ContentBudget,
@@ -253,7 +246,6 @@ impl Layer {
             swapchains: HashMap::new(),
             framebuffer_images: HashMap::new(),
             render_pass_final_layouts: HashMap::new(),
-            render_pass_stack: Vec::new(),
             resources: HashMap::new(),
             pending: BTreeMap::new(),
             descriptor_sets: BTreeMap::new(),
@@ -264,11 +256,7 @@ impl Layer {
             handles: HashMap::new(),
             referenced: HashSet::new(),
             last_referenced: HashSet::new(),
-            frame_start_resources: BTreeSet::new(),
             frame_used: BTreeSet::new(),
-            frame_layouts: BTreeMap::new(),
-            next_frame_resources: BTreeSet::new(),
-            next_frame_layouts: BTreeMap::new(),
             allocator: ObjectAllocator::default(),
             warnings: HashSet::new(),
             content: ContentBudget {
@@ -573,27 +561,46 @@ impl Layer {
         self.record(Record::Device(info));
     }
 
-    pub fn set_image_layout(&mut self, image: ObjectId, layout: u32) {
+    pub fn set_image_layouts(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
         let referenced = &mut self.referenced;
-        if let Some(ResourceEntry::Image {
-            layout: current, ..
-        }) = self.resources.get_mut(&image)
-        {
-            *current = layout;
+        if let Some(ResourceEntry::Image { layouts, .. }) = self.resources.get_mut(&image) {
+            layouts.set(range, layout);
             referenced.insert(image);
         }
     }
 
-    pub fn image_layout(&self, image: ObjectId) -> Option<u32> {
+    pub fn image_layouts(&self, image: ObjectId) -> Option<&SubresourceLayouts> {
         match self.resources.get(&image) {
-            Some(ResourceEntry::Image { layout, .. }) => Some(*layout),
+            Some(ResourceEntry::Image { layouts, .. }) => Some(layouts),
             _ => None,
         }
+    }
+
+    pub fn image_layout_ranges(&self, image: ObjectId) -> Vec<LayoutRange> {
+        self.image_layouts(image)
+            .map(SubresourceLayouts::ranges)
+            .unwrap_or_default()
     }
 
     pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
         match self.resources.get(&view) {
             Some(ResourceEntry::View { image }) => Some(*image),
+            _ => None,
+        }
+    }
+
+    pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
+        match self.pending.get(&view).map(|entry| &entry.object) {
+            Some(Object::ImageView(image_view)) => Some((
+                image_view.image,
+                SubresourceRange {
+                    aspect: image_view.aspects,
+                    base_mip_level: image_view.base_mip_level,
+                    level_count: image_view.level_count,
+                    base_array_layer: image_view.base_array_layer,
+                    layer_count: image_view.layer_count,
+                },
+            )),
             _ => None,
         }
     }

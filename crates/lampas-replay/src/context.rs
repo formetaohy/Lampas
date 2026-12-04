@@ -97,19 +97,26 @@ impl Context {
         let extension_names: [*const std::ffi::c_char; 1] = [c"VK_KHR_swapchain".as_ptr()];
         let supported = unsafe { instance.get_physical_device_features(physical) };
         let mut features11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut query = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut features11)
+            .push_next(&mut features12)
             .push_next(&mut features13);
         unsafe { instance.get_physical_device_features2(physical, &mut query) };
         features11.p_next = std::ptr::null_mut();
+        features12.p_next = std::ptr::null_mut();
         features13.p_next = std::ptr::null_mut();
+        let separate_depth_stencil_layouts = features12.separate_depth_stencil_layouts;
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+            .separate_depth_stencil_layouts(separate_depth_stencil_layouts == vk::TRUE);
         trace("features queried");
         let create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
             .enabled_extension_names(&extension_names)
             .enabled_features(&supported)
             .push_next(&mut features11)
+            .push_next(&mut features12)
             .push_next(&mut features13);
         trace("creating device");
         let device =

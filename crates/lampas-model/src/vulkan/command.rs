@@ -39,7 +39,7 @@ pub struct Viewport {
     pub max_depth: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubresourceRange {
     pub aspect: u32,
     pub base_mip_level: u32,

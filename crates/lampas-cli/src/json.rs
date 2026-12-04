@@ -391,12 +391,23 @@ pub fn events(
 }
 
 #[derive(Serialize)]
+pub struct LayoutRangeJson {
+    pub aspect: u32,
+    pub base_mip_level: u32,
+    pub level_count: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+    pub layout: String,
+}
+
+#[derive(Serialize)]
 pub struct ResourceJson {
     pub id: u32,
     pub kind: String,
     pub name: String,
     pub destroyed: bool,
     pub layout: Option<String>,
+    pub layout_ranges: Vec<LayoutRangeJson>,
     pub content_bytes: Option<u64>,
     pub detail: String,
 }
@@ -467,16 +478,29 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> ResourcesJson {
         {
             continue;
         }
-        let layout = capture
-            .image_layout(entry.id)
-            .and_then(names::image_layout)
-            .map(|layout| layout.to_owned());
+        let layout = crate::report::layout_summary(capture, entry.id);
+        let layout = (!layout.is_empty()).then_some(layout);
+        let layout_ranges: Vec<LayoutRangeJson> = capture
+            .image_layouts(entry.id)
+            .iter()
+            .map(|range| LayoutRangeJson {
+                aspect: range.range.aspect,
+                base_mip_level: range.range.base_mip_level,
+                level_count: range.range.level_count,
+                base_array_layer: range.range.base_array_layer,
+                layer_count: range.range.layer_count,
+                layout: names::image_layout(range.layout)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+            })
+            .collect();
         entries.push(ResourceJson {
             id: entry.id.raw(),
             kind: entry.object.kind().name().to_owned(),
             name: entry.name.clone(),
             destroyed: entry.destroyed,
             layout,
+            layout_ranges,
             content_bytes: capture.preferred_content_size(entry.id),
             detail: crate::report::detail(capture, entry),
         });

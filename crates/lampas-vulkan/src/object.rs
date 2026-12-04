@@ -119,7 +119,10 @@ pub unsafe extern "system" fn create_image(
         mip_levels: patches.mip_levels,
         array_layers: patches.array_layers,
         samples: patches.samples.as_raw(),
-        layout: 0,
+        layouts: lampas_model::vulkan::SubresourceLayouts::new(
+            patches.mip_levels,
+            patches.array_layers,
+        ),
         swapchain: false,
     };
     layer.register_object(
@@ -1078,7 +1081,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             mip_levels: 1,
             array_layers: 1,
             samples: 1,
-            layout: 0,
+            layouts: lampas_model::vulkan::SubresourceLayouts::new(1, 1),
             swapchain: true,
         };
         let id = layer.register_object(ObjectKind::Image, handle, object, entry);

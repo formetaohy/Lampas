@@ -5,7 +5,7 @@ use lampas_model::vulkan::{
     ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers, SubresourceRange, Viewport,
 };
 
-use crate::state::{self, Layer, PassFrame};
+use crate::state::{self, Layer};
 
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
@@ -79,14 +79,6 @@ fn image_barrier_two(layer: &mut Layer, barrier: &vk::ImageMemoryBarrier2<'_>) -
         destination_access: barrier.dst_access_mask.as_raw(),
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
-    }
-}
-
-fn apply_barrier_layouts(layer: &mut Layer, barriers: &[ImageBarrier]) {
-    for barrier in barriers {
-        if let Some(image) = barrier.image {
-            layer.set_image_layout(image, barrier.new_layout);
-        }
     }
 }
 
@@ -272,10 +264,6 @@ fn record_begin_render_pass(
             .map(|index| raw_clear(unsafe { &*begin_info.p_clear_values.add(index) }))
             .collect()
     };
-    layer.render_pass_stack.push(PassFrame::RenderPass {
-        framebuffer,
-        render_pass,
-    });
     layer.record_command(
         command_buffer,
         Command::BeginRenderPass {
@@ -302,28 +290,8 @@ fn record_next_subpass(
 }
 
 fn record_end_render_pass(layer: &mut Layer, command_buffer: vk::CommandBuffer) {
-    if let Some(PassFrame::RenderPass {
-        framebuffer,
-        render_pass,
-    }) = layer.render_pass_stack.pop()
-    {
-        let images = layer
-            .framebuffer_images
-            .get(&framebuffer)
-            .cloned()
-            .unwrap_or_default();
-        let layouts = layer
-            .render_pass_final_layouts
-            .get(&render_pass)
-            .cloned()
-            .unwrap_or_default();
-        for (image, layout) in images.iter().zip(layouts.iter()) {
-            layer.set_image_layout(*image, *layout);
-        }
-    }
     layer.record_command(command_buffer, Command::EndRenderPass);
 }
-
 pub unsafe extern "system" fn begin_render_pass(
     command_buffer: vk::CommandBuffer,
     begin_info: *const vk::RenderPassBeginInfo<'_>,
@@ -498,25 +466,6 @@ pub unsafe extern "system" fn begin_rendering(
             info.render_area.extent.height,
         ],
     );
-    let mut images = Vec::new();
-    for color in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-        if let Some(image) = layer.image_of_view(color.view) {
-            layer.set_image_layout(image, color.layout);
-            images.push(image);
-        }
-        if let Some(resolve) = color.resolve_view
-            && let Some(image) = layer.image_of_view(resolve)
-        {
-            layer.set_image_layout(
-                image,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
-            );
-            images.push(image);
-        }
-    }
-    layer
-        .render_pass_stack
-        .push(PassFrame::Rendering { images });
     layer.record_command(
         command_buffer,
         Command::BeginRendering {
@@ -542,7 +491,6 @@ pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
     if !layer.capturing() {
         return;
     }
-    if let Some(PassFrame::Rendering { .. }) = layer.render_pass_stack.pop() {}
     layer.record_command(command_buffer, Command::EndRendering);
 }
 
@@ -1548,8 +1496,6 @@ fn record_copy_image(
 ) {
     let source = layer.object_id(ObjectKind::Image, handle_of(source));
     let destination = layer.object_id(ObjectKind::Image, handle_of(destination));
-    layer.set_image_layout(source, source_layout.as_raw() as u32);
-    layer.set_image_layout(destination, destination_layout.as_raw() as u32);
     layer.record_command(
         command_buffer,
         Command::CopyImage {
@@ -1574,8 +1520,6 @@ fn record_blit_image(
 ) {
     let source = layer.object_id(ObjectKind::Image, handle_of(source));
     let destination = layer.object_id(ObjectKind::Image, handle_of(destination));
-    layer.set_image_layout(source, source_layout.as_raw() as u32);
-    layer.set_image_layout(destination, destination_layout.as_raw() as u32);
     layer.record_command(
         command_buffer,
         Command::BlitImage {
@@ -1600,8 +1544,6 @@ fn record_resolve_image(
 ) {
     let source = layer.object_id(ObjectKind::Image, handle_of(source));
     let destination = layer.object_id(ObjectKind::Image, handle_of(destination));
-    layer.set_image_layout(source, source_layout.as_raw() as u32);
-    layer.set_image_layout(destination, destination_layout.as_raw() as u32);
     layer.record_command(
         command_buffer,
         Command::ResolveImage {
@@ -1625,7 +1567,6 @@ fn record_copy_buffer_image(
 ) {
     let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
     let image = layer.object_id(ObjectKind::Image, handle_of(image));
-    layer.set_image_layout(image, layout.as_raw() as u32);
     layer.record_command(
         command_buffer,
         Command::CopyBufferImage {
@@ -1917,7 +1858,6 @@ pub unsafe extern "system" fn clear_color_image(
         return;
     }
     let id = layer.object_id(ObjectKind::Image, handle_of(image));
-    layer.set_image_layout(id, layout.as_raw() as u32);
     let clear = if value.is_null() {
         [0u8; 16]
     } else {
@@ -1973,7 +1913,6 @@ pub unsafe extern "system" fn clear_depth_stencil_image(
         return;
     }
     let id = layer.object_id(ObjectKind::Image, handle_of(image));
-    layer.set_image_layout(id, layout.as_raw() as u32);
     let (depth, stencil) = if value.is_null() {
         (0.0, 0)
     } else {
@@ -2884,7 +2823,6 @@ pub unsafe extern "system" fn pipeline_barrier(
             .map(|barrier| image_barrier_one(&mut layer, barrier))
             .collect()
     };
-    apply_barrier_layouts(&mut layer, &images);
     layer.record_command(
         command_buffer,
         Command::PipelineBarrier {
@@ -2956,7 +2894,6 @@ pub unsafe extern "system" fn pipeline_barrier2(
         .map(|barrier| image_barrier_two(&mut layer, barrier))
         .collect()
     };
-    apply_barrier_layouts(&mut layer, &images);
     layer.record_command(
         command_buffer,
         Command::PipelineBarrier {

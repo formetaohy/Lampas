@@ -1,5 +1,6 @@
 pub mod command;
 pub mod content;
+pub mod layout;
 pub mod metadata;
 pub mod names;
 pub mod object;
@@ -11,7 +12,8 @@ pub use command::{
     ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers,
     SubresourceRange, Viewport,
 };
-pub use content::{Content, ContentLayer, ContentSnapshot, ContentStage, ImageState};
+pub use content::{Content, ContentLayer, ContentSnapshot, ContentStage};
+pub use layout::{ImageLayout, LayoutRange, SubresourceLayouts};
 pub use metadata::{
     CaptureInfo, DeviceInfo, InstanceInfo, MemoryHeap, MemoryType, PhysicalDeviceInfo,
     QueueFamilyInfo, QueueInfo,

@@ -1,0 +1,305 @@
+use lampas_core::ObjectId;
+use lampas_core::binary::{Reader, Writer};
+use lampas_image::ImageAspect;
+
+use crate::codec::{get_vec, put_vec};
+use crate::error::Result;
+use crate::vulkan::command::SubresourceRange;
+
+pub const UNDEFINED_LAYOUT: u32 = 0;
+pub const REMAINING_MIP_LEVELS: u32 = u32::MAX;
+pub const REMAINING_ARRAY_LAYERS: u32 = u32::MAX;
+
+const ASPECT_COLOR: u32 = 1;
+const ASPECT_DEPTH: u32 = 2;
+const ASPECT_STENCIL: u32 = 4;
+const ASPECTS: [u32; 3] = [ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL];
+
+pub const fn aspect_flag(aspect: ImageAspect) -> u32 {
+    match aspect {
+        ImageAspect::Color => ASPECT_COLOR,
+        ImageAspect::Depth => ASPECT_DEPTH,
+        ImageAspect::Stencil => ASPECT_STENCIL,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutRange {
+    pub range: SubresourceRange,
+    pub layout: u32,
+}
+
+impl LayoutRange {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.range.aspect);
+        writer.u32(self.range.base_mip_level);
+        writer.u32(self.range.level_count);
+        writer.u32(self.range.base_array_layer);
+        writer.u32(self.range.layer_count);
+        writer.u32(self.layout);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            range: SubresourceRange {
+                aspect: reader.u32()?,
+                base_mip_level: reader.u32()?,
+                level_count: reader.u32()?,
+                base_array_layer: reader.u32()?,
+                layer_count: reader.u32()?,
+            },
+            layout: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageLayout {
+    pub image: ObjectId,
+    pub ranges: Vec<LayoutRange>,
+}
+
+impl ImageLayout {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.image.raw());
+        put_vec(writer, &self.ranges, |writer, range| {
+            range.encode(writer);
+            Ok(())
+        })
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            image: ObjectId::from_raw(reader.u32()?),
+            ranges: get_vec(reader, LayoutRange::decode)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SubresourceLayouts {
+    mip_levels: u32,
+    array_layers: u32,
+    slots: Vec<u32>,
+}
+
+impl SubresourceLayouts {
+    pub fn new(mip_levels: u32, array_layers: u32) -> Self {
+        let mip_levels = mip_levels.max(1);
+        let array_layers = array_layers.max(1);
+        let slots = vec![UNDEFINED_LAYOUT; 3 * mip_levels as usize * array_layers as usize];
+        Self {
+            mip_levels,
+            array_layers,
+            slots,
+        }
+    }
+
+    fn layout(&self, aspect: u32, mip_level: u32, array_layer: u32) -> u32 {
+        let Some(aspect) = aspect_index(aspect) else {
+            return UNDEFINED_LAYOUT;
+        };
+        if mip_level >= self.mip_levels || array_layer >= self.array_layers {
+            return UNDEFINED_LAYOUT;
+        }
+        self.slots[self.slot(aspect, mip_level, array_layer)]
+    }
+
+    pub fn set(&mut self, range: &SubresourceRange, layout: u32) {
+        let aspects = range.aspect & (ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL);
+        if aspects == 0 {
+            return;
+        }
+        let mip_end = resolve_end(
+            range.base_mip_level,
+            range.level_count,
+            self.mip_levels,
+            REMAINING_MIP_LEVELS,
+        );
+        let layer_end = resolve_end(
+            range.base_array_layer,
+            range.layer_count,
+            self.array_layers,
+            REMAINING_ARRAY_LAYERS,
+        );
+        for aspect in ASPECTS {
+            if aspects & aspect == 0 {
+                continue;
+            }
+            let index = aspect_index(aspect).expect("layout aspect is known");
+            for mip_level in range.base_mip_level..mip_end {
+                for array_layer in range.base_array_layer..layer_end {
+                    let slot = self.slot(index, mip_level, array_layer);
+                    self.slots[slot] = layout;
+                }
+            }
+        }
+    }
+
+    pub fn ranges(&self) -> Vec<LayoutRange> {
+        self.ranges_in(
+            ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL,
+            0,
+            REMAINING_MIP_LEVELS,
+            0,
+            REMAINING_ARRAY_LAYERS,
+            true,
+        )
+    }
+
+    pub fn runs(
+        &self,
+        aspects: u32,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+    ) -> Vec<LayoutRange> {
+        self.ranges_in(
+            aspects,
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
+            false,
+        )
+    }
+
+    fn ranges_in(
+        &self,
+        aspects: u32,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+        populated: bool,
+    ) -> Vec<LayoutRange> {
+        let mip_end = resolve_end(
+            base_mip_level,
+            level_count,
+            self.mip_levels,
+            REMAINING_MIP_LEVELS,
+        );
+        let layer_end = resolve_end(
+            base_array_layer,
+            layer_count,
+            self.array_layers,
+            REMAINING_ARRAY_LAYERS,
+        );
+        let mut ranges = Vec::new();
+        if base_mip_level >= mip_end || base_array_layer >= layer_end {
+            return ranges;
+        }
+        for aspect in ASPECTS {
+            if aspects & aspect == 0 {
+                continue;
+            }
+            match self.uniform_in(aspect, base_mip_level, mip_end, base_array_layer, layer_end) {
+                Some(uniform) => {
+                    if uniform != UNDEFINED_LAYOUT || !populated {
+                        ranges.push(LayoutRange {
+                            range: SubresourceRange {
+                                aspect,
+                                base_mip_level,
+                                level_count: mip_end - base_mip_level,
+                                base_array_layer,
+                                layer_count: layer_end - base_array_layer,
+                            },
+                            layout: uniform,
+                        });
+                    }
+                }
+                None => self.push_runs(
+                    aspect,
+                    base_mip_level,
+                    mip_end,
+                    base_array_layer,
+                    layer_end,
+                    populated,
+                    &mut ranges,
+                ),
+            }
+        }
+        ranges
+    }
+
+    fn uniform_in(
+        &self,
+        aspect: u32,
+        base_mip_level: u32,
+        mip_end: u32,
+        base_array_layer: u32,
+        layer_end: u32,
+    ) -> Option<u32> {
+        let mut value = None;
+        for mip_level in base_mip_level..mip_end {
+            for array_layer in base_array_layer..layer_end {
+                let layout = self.layout(aspect, mip_level, array_layer);
+                match value {
+                    Some(existing) if existing != layout => return None,
+                    Some(_) => {}
+                    None => value = Some(layout),
+                }
+            }
+        }
+        value
+    }
+
+    fn push_runs(
+        &self,
+        aspect: u32,
+        base_mip_level: u32,
+        mip_end: u32,
+        base_array_layer: u32,
+        layer_end: u32,
+        populated: bool,
+        ranges: &mut Vec<LayoutRange>,
+    ) {
+        for mip_level in base_mip_level..mip_end {
+            let mut array_layer = base_array_layer;
+            while array_layer < layer_end {
+                let layout = self.layout(aspect, mip_level, array_layer);
+                let mut next = array_layer + 1;
+                while next < layer_end && self.layout(aspect, mip_level, next) == layout {
+                    next += 1;
+                }
+                if layout != UNDEFINED_LAYOUT || !populated {
+                    ranges.push(LayoutRange {
+                        range: SubresourceRange {
+                            aspect,
+                            base_mip_level: mip_level,
+                            level_count: 1,
+                            base_array_layer: array_layer,
+                            layer_count: next - array_layer,
+                        },
+                        layout,
+                    });
+                }
+                array_layer = next;
+            }
+        }
+    }
+
+    fn slot(&self, aspect: usize, mip_level: u32, array_layer: u32) -> usize {
+        aspect * self.mip_levels as usize * self.array_layers as usize
+            + mip_level as usize * self.array_layers as usize
+            + array_layer as usize
+    }
+}
+
+fn resolve_end(base: u32, count: u32, limit: u32, remaining: u32) -> u32 {
+    if count == remaining {
+        limit
+    } else {
+        base.saturating_add(count).min(limit)
+    }
+}
+
+fn aspect_index(aspect: u32) -> Option<usize> {
+    match aspect {
+        ASPECT_COLOR => Some(0),
+        ASPECT_DEPTH => Some(1),
+        ASPECT_STENCIL => Some(2),
+        _ => None,
+    }
+}

@@ -4,6 +4,7 @@ use lampas_image::{ImageAspect, PixelFormat};
 
 use crate::codec::{get_bytes, get_uints, get_vec, put_bytes, put_uints, put_vec};
 use crate::error::{Error, Result};
+use crate::vulkan::layout::LayoutRange;
 
 #[derive(Clone, Debug)]
 pub struct ContentLayer {
@@ -85,7 +86,7 @@ impl std::fmt::Display for ContentStage {
 #[derive(Clone, Debug)]
 pub struct ContentSnapshot {
     pub stage: ContentStage,
-    pub layout: Option<u32>,
+    pub layouts: Vec<LayoutRange>,
     pub content: Content,
 }
 
@@ -100,26 +101,19 @@ impl ContentSnapshot {
 
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         self.stage.encode(writer);
-        match self.layout {
-            Some(layout) => {
-                writer.bool(true);
-                writer.u32(layout);
-            }
-            None => writer.bool(false),
-        }
+        put_vec(writer, &self.layouts, |writer, layout| {
+            layout.encode(writer);
+            Ok(())
+        })?;
         self.content.encode(writer)
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let stage = ContentStage::decode(reader)?;
-        let layout = if reader.bool()? {
-            Some(reader.u32()?)
-        } else {
-            None
-        };
+        let layouts = get_vec(reader, LayoutRange::decode)?;
         Ok(Self {
             stage,
-            layout,
+            layouts,
             content: Content::decode(reader)?,
         })
     }
@@ -135,6 +129,8 @@ pub enum Content {
         image: ObjectId,
         format: PixelFormat,
         extent: [u32; 3],
+        samples: u32,
+        resolve: u32,
         layers: Vec<ContentLayer>,
     },
 }
@@ -201,12 +197,16 @@ impl Content {
                 image,
                 format,
                 extent,
+                samples,
+                resolve,
                 layers,
             } => {
                 writer.u8(1);
                 writer.u32(image.raw());
                 writer.u16(format.code());
                 put_uints(writer, extent);
+                writer.u32(*samples);
+                writer.u32(*resolve);
                 put_vec(writer, layers, |writer, layer| layer.encode(writer))?;
             }
         }
@@ -225,11 +225,15 @@ impl Content {
                 let format =
                     PixelFormat::from_code(code).ok_or(Error::UnknownPixelFormat { code })?;
                 let extent = get_uints(reader)?;
+                let samples = reader.u32()?;
+                let resolve = reader.u32()?;
                 let layers = get_vec(reader, ContentLayer::decode)?;
                 Self::Image {
                     image,
                     format,
                     extent,
+                    samples,
+                    resolve,
                     layers,
                 }
             }
@@ -243,23 +247,13 @@ impl Content {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ImageState {
-    pub image: ObjectId,
-    pub layout: u32,
-}
-
-impl ImageState {
-    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
-        writer.u32(self.image.raw());
-        writer.u32(self.layout);
-        Ok(())
-    }
-
-    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
-            image: ObjectId::from_raw(reader.u32()?),
-            layout: reader.u32()?,
-        })
+impl Content {
+    pub fn multi(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Image {
+                samples, resolve, ..
+            } if *samples > 1 => Some((*samples, *resolve)),
+            _ => None,
+        }
     }
 }

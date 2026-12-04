@@ -51,6 +51,39 @@ pub fn device_extensions(info: &vk::DeviceCreateInfo<'_>) -> Vec<String> {
     )
 }
 
+pub fn device_features(info: &vk::DeviceCreateInfo<'_>) -> crate::state::DeviceFeatures {
+    let mut features = crate::state::DeviceFeatures::default();
+    if let Some(features12) = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceVulkan12Features>(
+            info.p_next,
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw(),
+        )
+    } {
+        let features12 = unsafe { &*features12 };
+        features.separate_depth_stencil_layouts =
+            features12.separate_depth_stencil_layouts == vk::TRUE;
+    }
+    if let Some(features13) = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceVulkan13Features>(
+            info.p_next,
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES.as_raw(),
+        )
+    } {
+        let features13 = unsafe { &*features13 };
+        features.dynamic_rendering = features13.dynamic_rendering == vk::TRUE;
+    }
+    if let Some(rendering) = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceDynamicRenderingFeatures<'_>>(
+            info.p_next,
+            vk::StructureType::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES.as_raw(),
+        )
+    } {
+        let rendering = unsafe { &*rendering };
+        features.dynamic_rendering |= rendering.dynamic_rendering == vk::TRUE;
+    }
+    features.depth_stencil_resolve = features.dynamic_rendering;
+    features
+}
 pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
     Some(match format {
         vk::Format::R8_UNORM => PixelFormat::R8Unorm,
