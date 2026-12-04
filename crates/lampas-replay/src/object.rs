@@ -1,0 +1,499 @@
+use std::collections::{BTreeMap, HashMap};
+
+use ash::vk;
+use lampas_core::ObjectId;
+use lampas_frame::Capture;
+use lampas_model::vulkan::{Content, ContentSnapshot, Object};
+
+use crate::context::Context;
+use crate::error::{Error, check};
+
+pub struct Scene {
+    pub buffers: HashMap<ObjectId, vk::Buffer>,
+    pub images: HashMap<ObjectId, vk::Image>,
+    pub image_formats: HashMap<ObjectId, vk::Format>,
+    pub views: HashMap<ObjectId, vk::ImageView>,
+    pub view_images: HashMap<ObjectId, ObjectId>,
+    pub samplers: HashMap<ObjectId, vk::Sampler>,
+    pub shaders: HashMap<ObjectId, vk::ShaderModule>,
+    pub render_passes: HashMap<ObjectId, vk::RenderPass>,
+    pub framebuffers: HashMap<ObjectId, vk::Framebuffer>,
+    pub set_layouts: HashMap<ObjectId, vk::DescriptorSetLayout>,
+    pub pipeline_layouts: HashMap<ObjectId, vk::PipelineLayout>,
+    pub graphics_pipelines: HashMap<ObjectId, vk::Pipeline>,
+    pub compute_pipelines: HashMap<ObjectId, vk::Pipeline>,
+    pub descriptor_sets: HashMap<ObjectId, vk::DescriptorSet>,
+    pub descriptor_pool: Option<vk::DescriptorPool>,
+    pub push_sets: HashMap<(u32, usize), vk::DescriptorSet>,
+    pub push_layouts: HashMap<(u32, usize), ObjectId>,
+    pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
+    pub layouts: HashMap<ObjectId, u32>,
+    memory: HashMap<ObjectId, vk::DeviceMemory>,
+}
+
+impl Scene {
+    pub fn create(context: &Context, capture: &Capture) -> Result<Self, Error> {
+        let mut scene = Self {
+            buffers: HashMap::new(),
+            images: HashMap::new(),
+            image_formats: HashMap::new(),
+            views: HashMap::new(),
+            view_images: HashMap::new(),
+            samplers: HashMap::new(),
+            shaders: HashMap::new(),
+            render_passes: HashMap::new(),
+            framebuffers: HashMap::new(),
+            set_layouts: HashMap::new(),
+            pipeline_layouts: HashMap::new(),
+            graphics_pipelines: HashMap::new(),
+            compute_pipelines: HashMap::new(),
+            descriptor_sets: HashMap::new(),
+            descriptor_pool: None,
+            push_sets: HashMap::new(),
+            push_layouts: HashMap::new(),
+            start_contents: BTreeMap::new(),
+            layouts: HashMap::new(),
+            memory: HashMap::new(),
+        };
+        for entry in capture.objects.iter() {
+            match &entry.object {
+                Object::Buffer(buffer) => {
+                    scene.create_buffer(context, entry.id, buffer.size, buffer.usage)?;
+                }
+                Object::Image(image) => {
+                    scene.create_image(context, entry.id, image)?;
+                }
+                _ => {}
+            }
+        }
+        for entry in capture.objects.iter() {
+            match &entry.object {
+                Object::ImageView(view) => {
+                    scene.create_view(context, capture, entry.id, view)?;
+                }
+                Object::Sampler(sampler) => {
+                    scene.create_sampler(context, entry.id, sampler)?;
+                }
+                Object::Shader(shader) => {
+                    scene.create_shader(context, entry.id, shader)?;
+                }
+                _ => {}
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::RenderPass(render_pass) = &entry.object {
+                scene.create_render_pass(context, entry.id, render_pass)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::Framebuffer(framebuffer) = &entry.object {
+                scene.create_framebuffer(context, entry.id, framebuffer)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::DescriptorSetLayout(layout) = &entry.object {
+                scene.create_set_layout(context, entry.id, layout)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::PipelineLayout(layout) = &entry.object {
+                scene.create_pipeline_layout(context, entry.id, layout)?;
+            }
+        }
+        crate::pipeline::create_pipelines(&mut scene, context, capture)?;
+        for id in capture.contents.keys().copied() {
+            if let Some(content) = capture.resource_content(id)
+                && let Some(start) = content.start.as_ref()
+            {
+                scene.start_contents.insert(id, start.clone());
+            }
+        }
+        Ok(scene)
+    }
+
+    fn create_buffer(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        size: u64,
+        usage: u32,
+    ) -> Result<(), Error> {
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                vk::BufferUsageFlags::from_raw(usage)
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = check("vkCreateBuffer", unsafe {
+            context.device.create_buffer(&info, None)
+        })?;
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+        let memory_type = context
+            .find_memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size.max(1))
+            .memory_type_index(memory_type);
+        let memory = check("vkAllocateMemory", unsafe {
+            context.device.allocate_memory(&allocate, None)
+        })?;
+        check("vkBindBufferMemory", unsafe {
+            context.device.bind_buffer_memory(buffer, memory, 0)
+        })?;
+        self.buffers.insert(id, buffer);
+        self.memory.insert(id, memory);
+        Ok(())
+    }
+
+    fn create_image(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        image: &lampas_model::vulkan::Image,
+    ) -> Result<(), Error> {
+        let create = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::from_raw(image.image_type as i32))
+            .format(vk::Format::from_raw(image.format as i32))
+            .extent(vk::Extent3D {
+                width: image.extent[0],
+                height: image.extent[1],
+                depth: image.extent[2],
+            })
+            .mip_levels(image.mip_levels)
+            .array_layers(image.array_layers)
+            .samples(vk::SampleCountFlags::from_raw(image.samples))
+            .tiling(vk::ImageTiling::from_raw(image.tiling as i32))
+            .usage(
+                vk::ImageUsageFlags::from_raw(image.usage)
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let handle = check("vkCreateImage", unsafe {
+            context.device.create_image(&create, None)
+        })?;
+        let requirements = unsafe { context.device.get_image_memory_requirements(handle) };
+        let memory_type = context
+            .find_memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size.max(1))
+            .memory_type_index(memory_type);
+        let memory = check("vkAllocateMemory", unsafe {
+            context.device.allocate_memory(&allocate, None)
+        })?;
+        check("vkBindImageMemory", unsafe {
+            context.device.bind_image_memory(handle, memory, 0)
+        })?;
+        self.images.insert(id, handle);
+        self.memory.insert(id, memory);
+        self.image_formats
+            .insert(id, vk::Format::from_raw(image.format as i32));
+        self.layouts
+            .insert(id, vk::ImageLayout::UNDEFINED.as_raw() as u32);
+        Ok(())
+    }
+
+    fn create_view(
+        &mut self,
+        context: &Context,
+        capture: &Capture,
+        id: ObjectId,
+        view: &lampas_model::vulkan::ImageView,
+    ) -> Result<(), Error> {
+        let image = *self
+            .images
+            .get(&view.image)
+            .ok_or(Error::MissingObject(view.image.raw()))?;
+        let image_info = capture
+            .objects
+            .get(view.image)
+            .ok_or(Error::MissingObject(view.image.raw()))?;
+        let format = match &image_info.object {
+            Object::Image(image) => image.format,
+            _ => return Err(Error::MissingObject(view.image.raw())),
+        };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect_for_format(vk::Format::from_raw(format as i32)))
+            .base_mip_level(view.base_mip_level)
+            .level_count(view.level_count.max(1))
+            .base_array_layer(view.base_array_layer)
+            .layer_count(view.layer_count.max(1));
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::from_raw(view.view_type as i32))
+            .format(vk::Format::from_raw(view.format as i32))
+            .subresource_range(range);
+        let handle = check("vkCreateImageView", unsafe {
+            context.device.create_image_view(&info, None)
+        })?;
+        self.views.insert(id, handle);
+        self.view_images.insert(id, view.image);
+        Ok(())
+    }
+
+    fn create_sampler(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        sampler: &lampas_model::vulkan::Sampler,
+    ) -> Result<(), Error> {
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::from_raw(sampler.mag_filter as i32))
+            .min_filter(vk::Filter::from_raw(sampler.min_filter as i32))
+            .mipmap_mode(vk::SamplerMipmapMode::from_raw(sampler.mipmap_mode as i32))
+            .address_mode_u(vk::SamplerAddressMode::from_raw(sampler.address_u as i32))
+            .address_mode_v(vk::SamplerAddressMode::from_raw(sampler.address_v as i32))
+            .address_mode_w(vk::SamplerAddressMode::from_raw(sampler.address_w as i32))
+            .anisotropy_enable(sampler.anisotropy > 1.0)
+            .max_anisotropy(sampler.anisotropy.max(1.0))
+            .compare_enable(sampler.compare != vk::CompareOp::NEVER.as_raw() as u32)
+            .compare_op(vk::CompareOp::from_raw(sampler.compare as i32));
+        let handle = check("vkCreateSampler", unsafe {
+            context.device.create_sampler(&info, None)
+        })?;
+        self.samplers.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_shader(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        shader: &lampas_model::vulkan::Shader,
+    ) -> Result<(), Error> {
+        if shader.code.is_empty() {
+            return Err(Error::MissingShaderCode(id));
+        }
+        let info = vk::ShaderModuleCreateInfo::default().code(&shader.code);
+        let handle = check("vkCreateShaderModule", unsafe {
+            context.device.create_shader_module(&info, None)
+        })?;
+        self.shaders.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_render_pass(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        render_pass: &lampas_model::vulkan::RenderPass,
+    ) -> Result<(), Error> {
+        let attachments: Vec<vk::AttachmentDescription> = render_pass
+            .attachments
+            .iter()
+            .map(|attachment| {
+                vk::AttachmentDescription::default()
+                    .format(vk::Format::from_raw(attachment.format as i32))
+                    .samples(vk::SampleCountFlags::from_raw(attachment.samples))
+                    .load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
+                    .stencil_store_op(vk::AttachmentStoreOp::STORE)
+                    .initial_layout(vk::ImageLayout::from_raw(attachment.initial_layout as i32))
+                    .final_layout(vk::ImageLayout::from_raw(attachment.final_layout as i32))
+            })
+            .collect();
+        struct Build {
+            input: Vec<vk::AttachmentReference>,
+            colors: Vec<vk::AttachmentReference>,
+            depth: Option<vk::AttachmentReference>,
+            resolves: Vec<vk::AttachmentReference>,
+            preserve: Vec<u32>,
+        }
+        let builds: Vec<Build> = render_pass
+            .subpasses
+            .iter()
+            .map(|subpass| Build {
+                input: subpass
+                    .input
+                    .iter()
+                    .map(|reference| {
+                        vk::AttachmentReference::default()
+                            .attachment(reference.attachment)
+                            .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                    })
+                    .collect(),
+                colors: subpass
+                    .colors
+                    .iter()
+                    .map(|reference| {
+                        vk::AttachmentReference::default()
+                            .attachment(reference.attachment)
+                            .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                    })
+                    .collect(),
+                depth: subpass.depth_stencil.map(|reference| {
+                    vk::AttachmentReference::default()
+                        .attachment(reference.attachment)
+                        .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                }),
+                resolves: subpass
+                    .resolves
+                    .iter()
+                    .map(|reference| {
+                        vk::AttachmentReference::default()
+                            .attachment(reference.attachment)
+                            .layout(vk::ImageLayout::from_raw(reference.layout as i32))
+                    })
+                    .collect(),
+                preserve: subpass.preserve.clone(),
+            })
+            .collect();
+        let descriptions: Vec<vk::SubpassDescription> = builds
+            .iter()
+            .map(|build| vk::SubpassDescription {
+                pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
+                input_attachment_count: build.input.len() as u32,
+                p_input_attachments: build.input.as_ptr(),
+                color_attachment_count: build.colors.len() as u32,
+                p_color_attachments: build.colors.as_ptr(),
+                p_resolve_attachments: if build.resolves.is_empty() {
+                    std::ptr::null()
+                } else {
+                    build.resolves.as_ptr()
+                },
+                p_depth_stencil_attachment: build
+                    .depth
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                preserve_attachment_count: build.preserve.len() as u32,
+                p_preserve_attachments: build.preserve.as_ptr(),
+                ..Default::default()
+            })
+            .collect();
+        let info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&descriptions);
+        let handle = check("vkCreateRenderPass", unsafe {
+            context.device.create_render_pass(&info, None)
+        })?;
+        self.render_passes.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_framebuffer(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        framebuffer: &lampas_model::vulkan::Framebuffer,
+    ) -> Result<(), Error> {
+        let render_pass = *self
+            .render_passes
+            .get(&framebuffer.render_pass)
+            .ok_or(Error::MissingObject(framebuffer.render_pass.raw()))?;
+        let attachments: Vec<vk::ImageView> = framebuffer
+            .attachments
+            .iter()
+            .map(|view| {
+                self.views
+                    .get(view)
+                    .copied()
+                    .ok_or(Error::MissingObject(view.raw()))
+            })
+            .collect::<Result<_, _>>()?;
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&attachments)
+            .width(framebuffer.extent[0])
+            .height(framebuffer.extent[1])
+            .layers(1);
+        let handle = check("vkCreateFramebuffer", unsafe {
+            context.device.create_framebuffer(&info, None)
+        })?;
+        self.framebuffers.insert(id, handle);
+        Ok(())
+    }
+
+    pub fn image(&self, id: ObjectId) -> Result<vk::Image, Error> {
+        self.images
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn buffer(&self, id: ObjectId) -> Result<vk::Buffer, Error> {
+        self.buffers
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
+        self.view_images.get(&view).copied()
+    }
+
+    pub fn image_content(&self, id: ObjectId) -> Option<&ContentSnapshot> {
+        self.start_contents
+            .get(&id)
+            .filter(|snapshot| matches!(snapshot.content, Content::Image { .. }))
+    }
+
+    pub fn destroy(&mut self, device: &ash::Device) {
+        unsafe {
+            if let Some(pool) = self.descriptor_pool.take() {
+                device.destroy_descriptor_pool(pool, None);
+            }
+            for pipeline in std::mem::take(&mut self.graphics_pipelines).into_values() {
+                device.destroy_pipeline(pipeline, None);
+            }
+            for pipeline in std::mem::take(&mut self.compute_pipelines).into_values() {
+                device.destroy_pipeline(pipeline, None);
+            }
+            for layout in std::mem::take(&mut self.pipeline_layouts).into_values() {
+                device.destroy_pipeline_layout(layout, None);
+            }
+            for framebuffer in std::mem::take(&mut self.framebuffers).into_values() {
+                device.destroy_framebuffer(framebuffer, None);
+            }
+            for render_pass in std::mem::take(&mut self.render_passes).into_values() {
+                device.destroy_render_pass(render_pass, None);
+            }
+            for layout in std::mem::take(&mut self.set_layouts).into_values() {
+                device.destroy_descriptor_set_layout(layout, None);
+            }
+            for view in std::mem::take(&mut self.views).into_values() {
+                device.destroy_image_view(view, None);
+            }
+            for sampler in std::mem::take(&mut self.samplers).into_values() {
+                device.destroy_sampler(sampler, None);
+            }
+            for shader in std::mem::take(&mut self.shaders).into_values() {
+                device.destroy_shader_module(shader, None);
+            }
+            for image in std::mem::take(&mut self.images).into_values() {
+                device.destroy_image(image, None);
+            }
+            for buffer in std::mem::take(&mut self.buffers).into_values() {
+                device.destroy_buffer(buffer, None);
+            }
+            for memory in std::mem::take(&mut self.memory).into_values() {
+                device.free_memory(memory, None);
+            }
+        }
+        self.descriptor_sets.clear();
+        self.push_sets.clear();
+        self.push_layouts.clear();
+    }
+}
+
+pub fn aspect_for_format(format: vk::Format) -> vk::ImageAspectFlags {
+    match format {
+        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
+        vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        }
+        _ => vk::ImageAspectFlags::COLOR,
+    }
+}

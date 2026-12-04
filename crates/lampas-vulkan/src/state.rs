@@ -114,6 +114,7 @@ pub enum ResourceEntry {
         extent: [u32; 3],
         mip_levels: u32,
         array_layers: u32,
+        samples: u32,
         layout: u32,
         swapchain: bool,
     },
@@ -144,10 +145,10 @@ pub struct ContentBudget {
 }
 
 impl ContentBudget {
-    pub fn take(&mut self, id: ObjectId, label: &str, bytes: u64) -> bool {
+    pub fn take(&mut self, id: ObjectId, stage: &str, label: &str, bytes: u64) -> bool {
         if bytes > self.remaining {
             self.skipped.push(format!(
-                "{label} #{id} needs {bytes} bytes and the capture content budget is exhausted"
+                "{label} #{id} needs {bytes} bytes for the {stage} snapshot and the capture content budget is exhausted"
             ));
             return false;
         }
@@ -185,6 +186,7 @@ pub struct Layer {
     pub queues: HashMap<usize, QueueData>,
     pub command_buffers: HashMap<usize, CommandBufferData>,
     pub recordings: BTreeMap<u32, Arc<ChunkStream>>,
+    pub recorded_commands: BTreeMap<u32, Vec<lampas_model::vulkan::Command>>,
     pub recording_children: BTreeMap<u32, BTreeSet<u32>>,
     pub physical_devices: HashMap<usize, PhysicalDeviceData>,
     pub physical_device_instances: HashMap<usize, vk::Instance>,
@@ -202,6 +204,11 @@ pub struct Layer {
     pub handles: HashMap<ObjectId, usize>,
     pub referenced: HashSet<ObjectId>,
     pub last_referenced: HashSet<ObjectId>,
+    pub frame_start_resources: BTreeSet<ObjectId>,
+    pub frame_used: BTreeSet<ObjectId>,
+    pub frame_layouts: BTreeMap<ObjectId, u32>,
+    pub next_frame_resources: BTreeSet<ObjectId>,
+    pub next_frame_layouts: BTreeMap<ObjectId, u32>,
     pub allocator: ObjectAllocator,
     pub warnings: HashSet<String>,
     pub content: ContentBudget,
@@ -234,6 +241,7 @@ impl Layer {
             queues: HashMap::new(),
             command_buffers: HashMap::new(),
             recordings: BTreeMap::new(),
+            recorded_commands: BTreeMap::new(),
             recording_children: BTreeMap::new(),
             physical_devices: HashMap::new(),
             physical_device_instances: HashMap::new(),
@@ -251,6 +259,11 @@ impl Layer {
             handles: HashMap::new(),
             referenced: HashSet::new(),
             last_referenced: HashSet::new(),
+            frame_start_resources: BTreeSet::new(),
+            frame_used: BTreeSet::new(),
+            frame_layouts: BTreeMap::new(),
+            next_frame_resources: BTreeSet::new(),
+            next_frame_layouts: BTreeMap::new(),
             allocator: ObjectAllocator::default(),
             warnings: HashSet::new(),
             content: ContentBudget {
@@ -569,6 +582,20 @@ impl Layer {
     pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
         match self.resources.get(&view) {
             Some(ResourceEntry::View { image }) => Some(*image),
+            _ => None,
+        }
+    }
+
+    pub fn framebuffer(&self, id: ObjectId) -> Option<&lampas_model::vulkan::Framebuffer> {
+        match self.pending.get(&id).map(|entry| &entry.object) {
+            Some(Object::Framebuffer(framebuffer)) => Some(framebuffer),
+            _ => None,
+        }
+    }
+
+    pub fn render_pass(&self, id: ObjectId) -> Option<&lampas_model::vulkan::RenderPass> {
+        match self.pending.get(&id).map(|entry| &entry.object) {
+            Some(Object::RenderPass(render_pass)) => Some(render_pass),
             _ => None,
         }
     }

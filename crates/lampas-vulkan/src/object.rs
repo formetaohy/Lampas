@@ -118,6 +118,7 @@ pub unsafe extern "system" fn create_image(
         ],
         mip_levels: patches.mip_levels,
         array_layers: patches.array_layers,
+        samples: patches.samples.as_raw(),
         layout: 0,
         swapchain: false,
     };
@@ -1074,6 +1075,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             extent: [template.extent[0], template.extent[1], 1],
             mip_levels: 1,
             array_layers: 1,
+            samples: 1,
             layout: 0,
             swapchain: true,
         };

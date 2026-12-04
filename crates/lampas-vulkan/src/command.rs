@@ -213,7 +213,7 @@ pub unsafe extern "system" fn reset_command_buffer(
         return result;
     }
     let mut layer = state::layer();
-    layer.begin_recording(command_buffer);
+    layer.reset_recording(command_buffer);
     result
 }
 
@@ -228,8 +228,13 @@ pub unsafe extern "system" fn begin_command_buffer(
     if result != vk::Result::SUCCESS {
         return result;
     }
+    let begin = if begin_info.is_null() {
+        None
+    } else {
+        Some(unsafe { &*begin_info })
+    };
     let mut layer = state::layer();
-    layer.begin_recording(command_buffer);
+    layer.begin_recording(command_buffer, begin);
     result
 }
 
@@ -1547,6 +1552,8 @@ fn record_copy_image(
         Command::CopyImage {
             source,
             destination,
+            source_layout: source_layout.as_raw() as u32,
+            destination_layout: destination_layout.as_raw() as u32,
             regions,
         },
     );
@@ -1571,6 +1578,8 @@ fn record_blit_image(
         Command::BlitImage {
             source,
             destination,
+            source_layout: source_layout.as_raw() as u32,
+            destination_layout: destination_layout.as_raw() as u32,
             filter: filter.as_raw() as u32,
             regions,
         },
@@ -1595,6 +1604,8 @@ fn record_resolve_image(
         Command::ResolveImage {
             source,
             destination,
+            source_layout: source_layout.as_raw() as u32,
+            destination_layout: destination_layout.as_raw() as u32,
             regions,
         },
     );
@@ -1617,6 +1628,7 @@ fn record_copy_buffer_image(
         Command::CopyBufferImage {
             buffer,
             image,
+            layout: layout.as_raw() as u32,
             to_image,
             regions,
         },

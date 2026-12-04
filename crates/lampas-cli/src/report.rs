@@ -207,8 +207,10 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
     rows.push((
         "content".to_owned(),
         format!(
-            "{} resources, {}",
+            "{} resources ({} start, {} end), {}",
             capture.content_count(),
+            capture.content_stage_count(lampas_model::vulkan::ContentStage::Start),
+            capture.content_stage_count(lampas_model::vulkan::ContentStage::End),
             format_bytes(capture.content_bytes())
         ),
     ));
@@ -612,7 +614,7 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> String {
             continue;
         }
         let content = capture
-            .content_size(entry.id)
+            .preferred_content_size(entry.id)
             .map(format_bytes)
             .unwrap_or_default();
         let layout = capture
@@ -1047,4 +1049,40 @@ pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
         capture.warnings.len()
     ));
     Ok(output)
+}
+
+pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
+    let mut text = String::new();
+    text.push_str(&format!("device          {}\n", report.device));
+    text.push_str(&format!(
+        "image           #{} {}x{} {}\n",
+        report.image,
+        report.width,
+        report.height,
+        report.format.name()
+    ));
+    text.push_str(&format!(
+        "replayed        {} submissions, {} command buffers\n",
+        report.submissions, report.command_buffers
+    ));
+    if let Some(comparison) = &report.comparison {
+        if comparison.identical {
+            text.push_str("comparison      identical\n");
+        } else {
+            text.push_str(&format!(
+                "comparison      {} of {} bytes differ, max delta {}\n",
+                comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
+            ));
+        }
+    }
+    if let Some(path) = output {
+        text.push_str(&format!("output          {}\n", path.display()));
+    }
+    if !report.warnings.is_empty() {
+        text.push_str(&format!("warnings        {}\n", report.warnings.len()));
+        for warning in &report.warnings {
+            text.push_str(&format!("  {warning}\n"));
+        }
+    }
+    text
 }

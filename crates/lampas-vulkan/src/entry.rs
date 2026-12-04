@@ -423,7 +423,7 @@ pub unsafe extern "system" fn destroy_device(
     if let Some(job) = job {
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
-        layer.complete(contents, warnings);
+        layer.complete(job.stage, &job.layouts, contents, warnings);
     }
     unsafe { (next.destroy_device)(device, allocator) };
     let mut layer = state::layer();

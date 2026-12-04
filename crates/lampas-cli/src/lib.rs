@@ -1,8 +1,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use lampas_frame::{Capture, Frame};
+use lampas_model::vulkan::ContentStage;
 use thiserror::Error;
 
 pub mod capture;
@@ -18,6 +19,8 @@ pub enum Error {
     Frame(#[from] lampas_frame::Error),
     #[error("capture layer failure: {0}")]
     Vulkan(#[from] lampas_vulkan::Error),
+    #[error("replay failure: {0}")]
+    Replay(#[from] lampas_replay::Error),
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
     #[error("image encoding failure: {0}")]
@@ -41,8 +44,8 @@ pub enum Error {
         exit_code: Option<i32>,
         frame: u32,
     },
-    #[error("resource {0} carries no captured content")]
-    MissingContent(u32),
+    #[error("resource {0} carries no {1} captured content")]
+    MissingContent(u32, lampas_model::vulkan::ContentStage),
     #[error("{path} has no file extension; use .raw, .png or .exr")]
     MissingExtension { path: PathBuf },
     #[error("{path} uses an unsupported extension {extension}; use .raw, .png or .exr")]
@@ -58,6 +61,23 @@ pub enum Error {
     },
     #[error("capture {path} has no draw or dispatch event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
+    #[error("replayed image differs from the capture in {differing} of {total} bytes")]
+    ReplayMismatch { differing: u64, total: u64 },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ContentStageArg {
+    Start,
+    End,
+}
+
+impl From<ContentStageArg> for ContentStage {
+    fn from(value: ContentStageArg) -> Self {
+        match value {
+            ContentStageArg::Start => Self::Start,
+            ContentStageArg::End => Self::End,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -127,6 +147,13 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Resource id to export; defaults to the presented image")]
         id: Option<u32>,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "end",
+            help = "Capture stage to export"
+        )]
+        stage: ContentStageArg,
         #[arg(long, default_value_t = 0, help = "Mip level to export")]
         mip: u32,
         #[arg(long, default_value_t = 0, help = "Array layer to export")]
@@ -139,6 +166,19 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Destination file; .png and .exr are supported")]
         out: PathBuf,
+    },
+    #[command(about = "Replay the captured frame on a Vulkan device")]
+    Replay {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Write the replayed presented image to .png, .exr or .raw"
+        )]
+        out: Option<PathBuf>,
+        #[arg(long, help = "Do not compare the replayed image with the capture")]
+        skip_compare: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "List shader modules")]
     Shaders {
@@ -246,12 +286,13 @@ pub fn run() -> Result<(), Error> {
         Command::Content {
             capture,
             id,
+            stage,
             mip,
             layer,
             out,
         } => {
             let data = Capture::load(&capture)?;
-            let exported = content::export(&data, &capture, id, mip, layer, &out)?;
+            let exported = content::export(&data, &capture, id, stage.into(), mip, layer, &out)?;
             format!(
                 "wrote {} bytes to {} ({})\n",
                 exported.bytes,
@@ -268,6 +309,46 @@ pub fn run() -> Result<(), Error> {
                 out.display(),
                 exported.format
             )
+        }
+        Command::Replay {
+            capture,
+            out,
+            skip_compare,
+            json,
+        } => {
+            let data = Capture::load(&capture)?;
+            let report = lampas_replay::replay(
+                &data,
+                &lampas_replay::Options {
+                    compare: !skip_compare,
+                },
+            )?;
+            if let Some(path) = out.as_ref() {
+                content::write_image(
+                    report.width,
+                    report.height,
+                    report.format,
+                    &report.pixels,
+                    path,
+                )?;
+            }
+            if json {
+                print!(
+                    "{}",
+                    json::encode(&json::replay(&report, &capture, out.as_deref()))?
+                );
+            } else {
+                print!("{}", report::replay(&report, out.as_deref()));
+            }
+            if let Some(comparison) = &report.comparison
+                && !comparison.identical
+            {
+                return Err(Error::ReplayMismatch {
+                    differing: comparison.differing_bytes,
+                    total: comparison.total_bytes,
+                });
+            }
+            String::new()
         }
         Command::Shaders {
             capture,

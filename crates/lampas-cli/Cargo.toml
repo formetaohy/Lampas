@@ -13,6 +13,7 @@ lampas-core = { workspace = true }
 lampas-frame = { workspace = true }
 lampas-image = { workspace = true }
 lampas-model = { workspace = true }
+lampas-replay = { workspace = true }
 lampas-shader = { workspace = true }
 lampas-vulkan = { workspace = true }
 serde = { workspace = true }

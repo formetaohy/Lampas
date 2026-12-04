@@ -5,8 +5,9 @@ use lampas_capture::CaptureReader;
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    CaptureInfo, Command, Content, DescriptorBindingContent, DescriptorContent, DeviceInfo,
-    InstanceInfo, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, Submission,
+    CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBindingContent,
+    DescriptorContent, DeviceInfo, InstanceInfo, Object, PhysicalDeviceInfo, Present, QueueInfo,
+    Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -27,6 +28,32 @@ pub enum Error {
     },
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ResourceContent {
+    pub start: Option<ContentSnapshot>,
+    pub end: Option<ContentSnapshot>,
+}
+
+impl ResourceContent {
+    pub fn at(&self, stage: ContentStage) -> Option<&ContentSnapshot> {
+        match stage {
+            ContentStage::Start => self.start.as_ref(),
+            ContentStage::End => self.end.as_ref(),
+        }
+    }
+
+    pub fn preferred(&self) -> Option<&ContentSnapshot> {
+        self.end.as_ref().or(self.start.as_ref())
+    }
+
+    pub fn insert(&mut self, snapshot: ContentSnapshot) {
+        match snapshot.stage {
+            ContentStage::Start => self.start = Some(snapshot),
+            ContentStage::End => self.end = Some(snapshot),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ObjectEntry {
     pub id: ObjectId,
@@ -41,6 +68,7 @@ pub struct ObjectEntry {
 pub struct RecordingInfo {
     pub buffer: ObjectId,
     pub level: u32,
+    pub begin: RecordingBegin,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,8 +173,9 @@ pub struct Capture {
     pub descriptor_snapshots: BTreeMap<(ObjectId, u64), Vec<DescriptorBindingContent>>,
     pub descriptor_sequences: BTreeMap<u64, u64>,
     pub commands: BTreeMap<u32, Vec<Command>>,
-    pub contents: BTreeMap<ObjectId, Content>,
-    pub content_sizes: BTreeMap<ObjectId, u64>,
+    pub contents: BTreeMap<ObjectId, ResourceContent>,
+    pub content_sizes: BTreeMap<(ObjectId, ContentStage), u64>,
+    pub content_resources: std::collections::BTreeSet<ObjectId>,
     pub image_layouts: BTreeMap<ObjectId, u32>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
@@ -182,6 +211,7 @@ impl Capture {
             commands: BTreeMap::new(),
             contents: BTreeMap::new(),
             content_sizes: BTreeMap::new(),
+            content_resources: std::collections::BTreeSet::new(),
             image_layouts: BTreeMap::new(),
             frame_ops: Vec::new(),
             warnings: Vec::new(),
@@ -236,20 +266,39 @@ impl Capture {
                 Record::Content(content) => {
                     capture
                         .content_sizes
-                        .insert(content.resource(), content.byte_len());
-                    capture.contents.insert(content.resource(), content);
+                        .insert((content.resource(), content.stage), content.byte_len());
+                    capture.content_resources.insert(content.resource());
+                    capture
+                        .contents
+                        .entry(content.resource())
+                        .or_default()
+                        .insert(content);
                 }
-                Record::ContentSummary { resource, bytes } => {
-                    capture.content_sizes.entry(resource).or_insert(bytes);
+                Record::ContentSummary {
+                    resource,
+                    stage,
+                    bytes,
+                } => {
+                    capture
+                        .content_sizes
+                        .entry((resource, stage))
+                        .or_insert(bytes);
+                    capture.content_resources.insert(resource);
                 }
                 Record::CommandBuffer {
                     id,
                     recording,
                     level,
+                    begin,
                 } => {
-                    capture
-                        .recordings
-                        .insert(recording, RecordingInfo { buffer: id, level });
+                    capture.recordings.insert(
+                        recording,
+                        RecordingInfo {
+                            buffer: id,
+                            level,
+                            begin,
+                        },
+                    );
                     capture.commands.entry(recording).or_default();
                 }
                 Record::Command { recording, command } => {
@@ -328,12 +377,32 @@ impl Capture {
         self.recordings.get(&recording).map(|info| info.level)
     }
 
+    pub fn recording_begin(&self, recording: u32) -> Option<RecordingBegin> {
+        self.recordings.get(&recording).map(|info| info.begin)
+    }
+
     pub fn content(&self, id: ObjectId) -> Option<&Content> {
+        self.contents
+            .get(&id)
+            .and_then(ResourceContent::preferred)
+            .map(|snapshot| &snapshot.content)
+    }
+
+    pub fn content_at(&self, id: ObjectId, stage: ContentStage) -> Option<&ContentSnapshot> {
+        self.contents.get(&id).and_then(|content| content.at(stage))
+    }
+
+    pub fn resource_content(&self, id: ObjectId) -> Option<&ResourceContent> {
         self.contents.get(&id)
     }
 
-    pub fn content_size(&self, id: ObjectId) -> Option<u64> {
-        self.content_sizes.get(&id).copied()
+    pub fn content_size(&self, id: ObjectId, stage: ContentStage) -> Option<u64> {
+        self.content_sizes.get(&(id, stage)).copied()
+    }
+
+    pub fn preferred_content_size(&self, id: ObjectId) -> Option<u64> {
+        self.content_size(id, ContentStage::End)
+            .or_else(|| self.content_size(id, ContentStage::Start))
     }
 
     pub fn content_bytes(&self) -> u64 {
@@ -341,7 +410,14 @@ impl Capture {
     }
 
     pub fn content_count(&self) -> usize {
-        self.content_sizes.len()
+        self.content_resources.len()
+    }
+
+    pub fn content_stage_count(&self, stage: ContentStage) -> usize {
+        self.content_sizes
+            .keys()
+            .filter(|(_, candidate)| *candidate == stage)
+            .count()
     }
 
     pub fn image_layout(&self, id: ObjectId) -> Option<u32> {

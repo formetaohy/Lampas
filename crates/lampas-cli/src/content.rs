@@ -2,7 +2,7 @@ use std::path::Path;
 
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_model::vulkan::Content;
+use lampas_model::vulkan::{Content, ContentStage};
 
 use crate::Error;
 
@@ -15,6 +15,7 @@ pub fn export(
     capture: &Capture,
     capture_path: &Path,
     id: Option<u32>,
+    stage: ContentStage,
     mip: u32,
     layer: u32,
     out: &Path,
@@ -25,8 +26,10 @@ pub fn export(
             .presented_image()
             .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf()))?,
     };
-    let content = capture.content(id).ok_or(Error::MissingContent(id.raw()))?;
-    write_content(content, mip, layer, out)
+    let content = capture
+        .content_at(id, stage)
+        .ok_or(Error::MissingContent(id.raw(), stage))?;
+    write_content(&content.content, mip, layer, out)
 }
 
 pub fn export_presented(
@@ -38,9 +41,57 @@ pub fn export_presented(
         .presented_image()
         .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf()))?;
     let content = capture
-        .content(image)
-        .ok_or(Error::MissingContent(image.raw()))?;
-    write_content(content, 0, 0, out)
+        .content_at(image, ContentStage::End)
+        .ok_or(Error::MissingContent(image.raw(), ContentStage::End))?;
+    write_content(&content.content, 0, 0, out)
+}
+
+pub fn write_image(
+    width: u32,
+    height: u32,
+    format: lampas_image::PixelFormat,
+    data: &[u8],
+    out: &Path,
+) -> Result<Exported, Error> {
+    let extension = out
+        .extension()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| Error::MissingExtension {
+            path: out.to_path_buf(),
+        })?
+        .to_lowercase();
+    let row_pitch = format.row_pitch(width);
+    match extension.as_str() {
+        "raw" => {
+            std::fs::write(out, data)?;
+            Ok(Exported {
+                bytes: data.len() as u64,
+                format: "image",
+            })
+        }
+        "png" => {
+            let rgba = format.to_rgba8(data, width, height, row_pitch)?;
+            let encoded = lampas_image::encode_png(width, height, &rgba)?;
+            std::fs::write(out, &encoded)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "png",
+            })
+        }
+        "exr" => {
+            let rgba = format.to_rgba32f(data, width, height, row_pitch)?;
+            let encoded = lampas_image::encode_exr(width, height, &rgba)?;
+            std::fs::write(out, &encoded)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "exr",
+            })
+        }
+        _ => Err(Error::UnsupportedExtension {
+            path: out.to_path_buf(),
+            extension,
+        }),
+    }
 }
 
 fn write_content(content: &Content, mip: u32, layer: u32, out: &Path) -> Result<Exported, Error> {

@@ -4,6 +4,62 @@ use lampas_core::binary::{Reader, Writer};
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
 
+#[derive(Clone, Copy, Debug)]
+pub struct RecordingInheritance {
+    pub render_pass: ObjectId,
+    pub subpass: u32,
+    pub framebuffer: ObjectId,
+    pub occlusion_query: bool,
+}
+
+impl RecordingInheritance {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.render_pass.raw());
+        writer.u32(self.subpass);
+        writer.u32(self.framebuffer.raw());
+        writer.bool(self.occlusion_query);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            render_pass: ObjectId::from_raw(reader.u32()?),
+            subpass: reader.u32()?,
+            framebuffer: ObjectId::from_raw(reader.u32()?),
+            occlusion_query: reader.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordingBegin {
+    pub usage: u32,
+    pub inheritance: Option<RecordingInheritance>,
+}
+
+impl RecordingBegin {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.usage);
+        match self.inheritance {
+            Some(inheritance) => {
+                writer.bool(true);
+                inheritance.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            usage: reader.u32()?,
+            inheritance: if reader.bool()? {
+                Some(RecordingInheritance::decode(reader)?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Recording {
     pub buffer: ObjectId,

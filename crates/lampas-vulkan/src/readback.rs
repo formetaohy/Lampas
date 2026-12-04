@@ -4,11 +4,11 @@ use std::sync::Arc;
 use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
 use lampas_image::PixelFormat;
-use lampas_model::vulkan::{Content, ContentLayer};
+use lampas_model::vulkan::{Content, ContentLayer, ContentStage};
 
 use crate::ffi::{DeviceNext, InstanceNext};
 
-pub const CONTENT_BUDGET: u64 = 512 << 20;
+pub const CONTENT_BUDGET: u64 = 1 << 30;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
 
@@ -44,6 +44,8 @@ pub struct Snapshot {
 pub struct CaptureJob {
     pub snapshots: Vec<Snapshot>,
     pub warnings: Vec<String>,
+    pub stage: ContentStage,
+    pub layouts: std::collections::BTreeMap<ObjectId, u32>,
 }
 
 impl CaptureJob {

@@ -5,10 +5,10 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
-use crate::vulkan::content::{Content, ImageState};
+use crate::vulkan::content::{ContentSnapshot, ContentStage, ImageState};
 use crate::vulkan::{
     CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, InstanceInfo, Object,
-    PhysicalDeviceInfo, Present, QueueInfo, Submission,
+    PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin, Submission,
 };
 
 #[derive(Clone, Debug)]
@@ -34,15 +34,17 @@ pub enum Record {
         bindings: Vec<DescriptorBindingContent>,
     },
     ImageState(ImageState),
-    Content(Content),
+    Content(ContentSnapshot),
     ContentSummary {
         resource: ObjectId,
+        stage: ContentStage,
         bytes: u64,
     },
     CommandBuffer {
         id: ObjectId,
         recording: u32,
         level: u32,
+        begin: RecordingBegin,
     },
     Command {
         recording: u32,
@@ -111,18 +113,25 @@ impl Record {
             }
             Self::ImageState(state) => state.encode(&mut writer)?,
             Self::Content(content) => content.encode(&mut writer)?,
-            Self::ContentSummary { resource, bytes } => {
+            Self::ContentSummary {
+                resource,
+                stage,
+                bytes,
+            } => {
                 writer.u32(resource.raw());
+                stage.encode(&mut writer);
                 writer.u64(*bytes);
             }
             Self::CommandBuffer {
                 id,
                 recording,
                 level,
+                begin,
             } => {
                 writer.u32(id.raw());
                 writer.u32(*recording);
                 writer.u32(*level);
+                begin.encode(&mut writer);
             }
             Self::Command { recording, command } => {
                 writer.u32(*recording);
@@ -170,10 +179,11 @@ impl Record {
         } else if id == ids::IMAGE_STATE {
             Self::ImageState(ImageState::decode(&mut reader)?)
         } else if id == ids::CONTENT {
-            Self::Content(Content::decode(&mut reader)?)
+            Self::Content(ContentSnapshot::decode(&mut reader)?)
         } else if id == ids::CONTENT_SUMMARY {
             Self::ContentSummary {
                 resource: ObjectId::from_raw(reader.u32()?),
+                stage: ContentStage::decode(&mut reader)?,
                 bytes: reader.u64()?,
             }
         } else if id == ids::COMMAND_BUFFER {
@@ -181,6 +191,7 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 recording: reader.u32()?,
                 level: reader.u32()?,
+                begin: RecordingBegin::decode(&mut reader)?,
             }
         } else if id == ids::COMMAND {
             Self::Command {

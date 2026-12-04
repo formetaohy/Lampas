@@ -240,23 +240,30 @@ pub enum Command {
     CopyBufferImage {
         buffer: ObjectId,
         image: ObjectId,
+        layout: u32,
         to_image: bool,
         regions: Vec<BufferImageCopy>,
     },
     CopyImage {
         source: ObjectId,
         destination: ObjectId,
+        source_layout: u32,
+        destination_layout: u32,
         regions: Vec<ImageCopy>,
     },
     BlitImage {
         source: ObjectId,
         destination: ObjectId,
+        source_layout: u32,
+        destination_layout: u32,
         filter: u32,
         regions: Vec<ImageBlit>,
     },
     ResolveImage {
         source: ObjectId,
         destination: ObjectId,
+        source_layout: u32,
+        destination_layout: u32,
         regions: Vec<ImageResolve>,
     },
     ClearColorImage {
@@ -837,12 +844,14 @@ impl Command {
             Self::CopyBufferImage {
                 buffer,
                 image,
+                layout,
                 to_image,
                 regions,
             } => {
                 writer.u8(17);
                 put_object(writer, *buffer);
                 put_object(writer, *image);
+                writer.u32(*layout);
                 writer.bool(*to_image);
                 put_vec(writer, regions, |writer, region| {
                     put_buffer_image_copy(writer, region);
@@ -852,11 +861,15 @@ impl Command {
             Self::CopyImage {
                 source,
                 destination,
+                source_layout,
+                destination_layout,
                 regions,
             } => {
                 writer.u8(18);
                 put_object(writer, *source);
                 put_object(writer, *destination);
+                writer.u32(*source_layout);
+                writer.u32(*destination_layout);
                 put_vec(writer, regions, |writer, region| {
                     put_image_copy(writer, region);
                     Ok(())
@@ -865,12 +878,16 @@ impl Command {
             Self::BlitImage {
                 source,
                 destination,
+                source_layout,
+                destination_layout,
                 filter,
                 regions,
             } => {
                 writer.u8(19);
                 put_object(writer, *source);
                 put_object(writer, *destination);
+                writer.u32(*source_layout);
+                writer.u32(*destination_layout);
                 writer.u32(*filter);
                 put_vec(writer, regions, |writer, region| {
                     put_image_blit(writer, region);
@@ -961,11 +978,15 @@ impl Command {
             Self::ResolveImage {
                 source,
                 destination,
+                source_layout,
+                destination_layout,
                 regions,
             } => {
                 writer.u8(28);
                 put_object(writer, *source);
                 put_object(writer, *destination);
+                writer.u32(*source_layout);
+                writer.u32(*destination_layout);
                 put_vec(writer, regions, |writer, region| {
                     put_image_resolve(writer, region);
                     Ok(())
@@ -1195,17 +1216,22 @@ impl Command {
             17 => Self::CopyBufferImage {
                 buffer: get_object(reader)?,
                 image: get_object(reader)?,
+                layout: reader.u32()?,
                 to_image: reader.bool()?,
                 regions: get_vec(reader, get_buffer_image_copy)?,
             },
             18 => Self::CopyImage {
                 source: get_object(reader)?,
                 destination: get_object(reader)?,
+                source_layout: reader.u32()?,
+                destination_layout: reader.u32()?,
                 regions: get_vec(reader, get_image_copy)?,
             },
             19 => Self::BlitImage {
                 source: get_object(reader)?,
                 destination: get_object(reader)?,
+                source_layout: reader.u32()?,
+                destination_layout: reader.u32()?,
                 filter: reader.u32()?,
                 regions: get_vec(reader, get_image_blit)?,
             },
@@ -1252,6 +1278,8 @@ impl Command {
             28 => Self::ResolveImage {
                 source: get_object(reader)?,
                 destination: get_object(reader)?,
+                source_layout: reader.u32()?,
+                destination_layout: reader.u32()?,
                 regions: get_vec(reader, get_image_resolve)?,
             },
             29 => Self::FillBuffer {

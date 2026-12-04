@@ -10,7 +10,7 @@ license = "MIT"
 repository = "https://github.com/formetaohy/Lampas"
 
 [workspace.dependencies]
-ash = { version = "0.38.0", default-features = false, features = ["std"] }
+ash = { version = "0.38.0", default-features = false, features = ["std", "loaded"] }
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 exr = { version = "1.74", default-features = false }
 png = "0.18"
@@ -27,6 +27,7 @@ lampas-core = { version = "0.1.0", path = "crates/lampas-core" }
 lampas-frame = { version = "0.1.0", path = "crates/lampas-frame" }
 lampas-image = { version = "0.1.0", path = "crates/lampas-image" }
 lampas-model = { version = "0.1.0", path = "crates/lampas-model" }
+lampas-replay = { version = "0.1.0", path = "crates/lampas-replay" }
 lampas-shader = { version = "0.1.0", path = "crates/lampas-shader" }
 lampas-vulkan = { version = "0.1.0", path = "crates/lampas-vulkan" }
 

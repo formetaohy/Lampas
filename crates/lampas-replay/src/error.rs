@@ -1,0 +1,59 @@
+use ash::vk;
+use lampas_core::ObjectId;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("Vulkan loader failure: {0}")]
+    Loader(String),
+    #[error("Vulkan call {call} failed: {source}")]
+    Vulkan {
+        call: &'static str,
+        #[source]
+        source: vk::Result,
+    },
+    #[error("the captured device does not support {0}")]
+    MissingExtension(&'static str),
+    #[error("the capture contains no Vulkan device")]
+    NoDevice,
+    #[error("no physical device matches the captured device")]
+    NoPhysicalDevice,
+    #[error("the captured queue family {0} is not available")]
+    MissingQueueFamily(u32),
+    #[error("capture object {0} is missing for replay")]
+    MissingObject(u32),
+    #[error("object {id} has an unsupported kind for {operation}")]
+    UnsupportedObject { id: u32, operation: &'static str },
+    #[error("the capture contains no presented image")]
+    NoPresentedImage,
+    #[error("image {0} has no replay layout for readback")]
+    ImageLayout(ObjectId),
+    #[error("image {0} has no captured end content")]
+    MissingContent(ObjectId),
+    #[error("resource {0} has no captured start content")]
+    MissingStartContent(ObjectId),
+    #[error("pipeline {0} has no shader stages")]
+    MissingShaderStages(ObjectId),
+    #[error("shader {0} has no SPIR-V code")]
+    MissingShaderCode(ObjectId),
+    #[error("image {id} uses pixel format {format}, which replay cannot read")]
+    UnreadableFormat { id: ObjectId, format: &'static str },
+    #[error("replay cannot execute command {0}")]
+    UnsupportedCommand(&'static str),
+    #[error("descriptor type {0} is not supported by replay")]
+    UnsupportedDescriptorType(u32),
+    #[error("no compatible memory type for a replay resource")]
+    MemoryType,
+    #[error("image {0} is multisampled and replay cannot read it back")]
+    MultisampledReadback(ObjectId),
+    #[error("replay cannot emulate push descriptors because descriptor set {0} is missing")]
+    MissingPushDescriptorSet(u32),
+    #[error("io failure: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("image encoding failure: {0}")]
+    Image(#[from] lampas_image::Error),
+}
+
+pub fn check<T>(call: &'static str, result: Result<T, vk::Result>) -> Result<T, Error> {
+    result.map_err(|source| Error::Vulkan { call, source })
+}

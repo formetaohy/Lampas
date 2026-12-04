@@ -11,7 +11,7 @@ pub use command::{
     ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers,
     SubresourceRange, Viewport,
 };
-pub use content::{Content, ContentLayer, ImageState};
+pub use content::{Content, ContentLayer, ContentSnapshot, ContentStage, ImageState};
 pub use metadata::{
     CaptureInfo, DeviceInfo, InstanceInfo, MemoryHeap, MemoryType, PhysicalDeviceInfo,
     QueueFamilyInfo, QueueInfo,
@@ -24,4 +24,6 @@ pub use object::{
     Swapchain, VertexAttribute, VertexBinding,
 };
 pub use state::{ColorBlendAttachment, DynamicKind, DynamicState, StencilOpState};
-pub use submit::{Present, Recording, SemaphoreSignal, Submission};
+pub use submit::{
+    Present, Recording, RecordingBegin, RecordingInheritance, SemaphoreSignal, Submission,
+};

@@ -31,6 +31,90 @@ impl ContentLayer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContentStage {
+    Start,
+    End,
+}
+
+impl ContentStage {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::End => "end",
+        }
+    }
+
+    pub fn encode(self, writer: &mut Writer) {
+        writer.u8(match self {
+            Self::Start => 0,
+            Self::End => 1,
+        });
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(match reader.u8()? {
+            0 => Self::Start,
+            1 => Self::End,
+            value => {
+                return Err(Error::UnknownTag {
+                    kind: "content stage",
+                    value: u32::from(value),
+                });
+            }
+        })
+    }
+}
+
+impl std::fmt::Display for ContentStage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ContentSnapshot {
+    pub stage: ContentStage,
+    pub layout: Option<u32>,
+    pub content: Content,
+}
+
+impl ContentSnapshot {
+    pub fn resource(&self) -> ObjectId {
+        self.content.resource()
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        self.content.byte_len()
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.stage.encode(writer);
+        match self.layout {
+            Some(layout) => {
+                writer.bool(true);
+                writer.u32(layout);
+            }
+            None => writer.bool(false),
+        }
+        self.content.encode(writer)
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let stage = ContentStage::decode(reader)?;
+        let layout = if reader.bool()? {
+            Some(reader.u32()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            stage,
+            layout,
+            content: Content::decode(reader)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Content {
     Buffer {

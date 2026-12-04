@@ -406,6 +406,59 @@ pub struct ResourcesJson {
     pub resources: Vec<ResourceJson>,
 }
 
+#[derive(Serialize)]
+pub struct ReplayComparisonJson {
+    pub identical: bool,
+    pub total_bytes: u64,
+    pub differing_bytes: u64,
+    pub max_difference: u8,
+    pub first_difference: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct ReplayJson {
+    pub capture: String,
+    pub device: String,
+    pub image: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub submissions: usize,
+    pub command_buffers: usize,
+    pub output: Option<String>,
+    pub comparison: Option<ReplayComparisonJson>,
+    pub warnings: Vec<String>,
+}
+
+pub fn replay(
+    report: &lampas_replay::Report,
+    capture: &std::path::Path,
+    output: Option<&std::path::Path>,
+) -> ReplayJson {
+    ReplayJson {
+        capture: capture.display().to_string(),
+        device: report.device.clone(),
+        image: report.image.raw(),
+        width: report.width,
+        height: report.height,
+        format: report.format.name().to_owned(),
+        submissions: report.submissions,
+        command_buffers: report.command_buffers,
+        output: output.map(|path| path.display().to_string()),
+        comparison: report
+            .comparison
+            .as_ref()
+            .map(|comparison| ReplayComparisonJson {
+                identical: comparison.identical,
+                total_bytes: comparison.total_bytes,
+                differing_bytes: comparison.differing_bytes,
+                max_difference: comparison.max_difference,
+                first_difference: comparison.first_difference,
+            }),
+        warnings: report.warnings.clone(),
+    }
+}
+
 pub fn resources(capture: &Capture, kind: Option<&str>) -> ResourcesJson {
     let mut entries = Vec::new();
     for entry in capture.objects.iter() {
@@ -424,7 +477,7 @@ pub fn resources(capture: &Capture, kind: Option<&str>) -> ResourcesJson {
             name: entry.name.clone(),
             destroyed: entry.destroyed,
             layout,
-            content_bytes: capture.content_size(entry.id),
+            content_bytes: capture.preferred_content_size(entry.id),
             detail: crate::report::detail(capture, entry),
         });
     }
