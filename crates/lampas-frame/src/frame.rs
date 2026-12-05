@@ -347,6 +347,13 @@ pub struct Event {
     pub render_area: [u32; 4],
     pub edges: Vec<ResourceEdge>,
     pub state: Option<std::sync::Arc<DrawState>>,
+    pub timestamp: Option<TimestampWrite>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimestampWrite {
+    pub pool: ObjectId,
+    pub query: u32,
 }
 
 const fn carries_pass(kind: EventKind) -> bool {
@@ -571,6 +578,7 @@ impl<'a> Walker<'a> {
             render_area: self.render_area,
             edges: Vec::new(),
             state: None,
+            timestamp: None,
         });
         self.next_event += 1;
         if parent.is_none() {
@@ -1259,7 +1267,11 @@ impl<'a> Walker<'a> {
                 {
                     label.push_str(&format!(" = {nanoseconds:.3} ns"));
                 }
-                self.push_leaf(EventKind::Query, label);
+                let index = self.push_leaf(EventKind::Query, label);
+                self.events[index].timestamp = Some(TimestampWrite {
+                    pool: *pool,
+                    query: *query,
+                });
             }
             Command::CopyQueryPoolResults {
                 pool,

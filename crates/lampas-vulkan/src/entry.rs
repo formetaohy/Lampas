@@ -11,6 +11,7 @@ use crate::ffi::{
 use crate::state::{self, DeviceData};
 
 pub fn initialize() {
+    crate::abi::verify();
     drop(state::layer());
 }
 
@@ -129,7 +130,7 @@ pub unsafe extern "system" fn get_device_proc_addr(
 }
 
 #[unsafe(export_name = "vkCreateInstance")]
-unsafe extern "system" fn create_instance(
+pub unsafe extern "system" fn create_instance(
     create_info: *const vk::InstanceCreateInfo<'_>,
     allocator: *const vk::AllocationCallbacks<'_>,
     instance: *mut vk::Instance,
@@ -225,7 +226,7 @@ fn capture_info(info: &vk::InstanceCreateInfo<'_>) -> CaptureInfo {
     }
 }
 
-unsafe extern "system" fn destroy_instance(
+pub unsafe extern "system" fn destroy_instance(
     instance: vk::Instance,
     allocator: *const vk::AllocationCallbacks<'_>,
 ) {
@@ -237,7 +238,7 @@ unsafe extern "system" fn destroy_instance(
     layer.unregister_instance(instance);
 }
 
-unsafe extern "system" fn enumerate_physical_devices(
+pub unsafe extern "system" fn enumerate_physical_devices(
     instance: vk::Instance,
     count: *mut u32,
     devices: *mut vk::PhysicalDevice,
@@ -321,7 +322,7 @@ fn record_queue_families(
     });
 }
 
-unsafe extern "system" fn get_physical_device_properties(
+pub unsafe extern "system" fn get_physical_device_properties(
     physical_device: vk::PhysicalDevice,
     properties: *mut vk::PhysicalDeviceProperties,
 ) {
@@ -338,7 +339,7 @@ unsafe extern "system" fn get_physical_device_properties(
     record_properties(physical_device, unsafe { &*properties });
 }
 
-unsafe extern "system" fn get_physical_device_properties2(
+pub unsafe extern "system" fn get_physical_device_properties2(
     physical_device: vk::PhysicalDevice,
     properties: *mut c_void,
 ) {
@@ -381,7 +382,7 @@ fn record_resolve_modes(physical_device: vk::PhysicalDevice, chain: *mut c_void)
     });
 }
 
-unsafe extern "system" fn get_physical_device_memory_properties(
+pub unsafe extern "system" fn get_physical_device_memory_properties(
     physical_device: vk::PhysicalDevice,
     properties: *mut vk::PhysicalDeviceMemoryProperties,
 ) {
@@ -398,7 +399,7 @@ unsafe extern "system" fn get_physical_device_memory_properties(
     record_memory_properties(physical_device, unsafe { &*properties });
 }
 
-unsafe extern "system" fn get_physical_device_memory_properties2(
+pub unsafe extern "system" fn get_physical_device_memory_properties2(
     physical_device: vk::PhysicalDevice,
     properties: *mut c_void,
 ) {
@@ -419,7 +420,7 @@ unsafe extern "system" fn get_physical_device_memory_properties2(
     record_memory_properties(physical_device, &info.memory_properties);
 }
 
-unsafe extern "system" fn get_physical_device_queue_family_properties(
+pub unsafe extern "system" fn get_physical_device_queue_family_properties(
     physical_device: vk::PhysicalDevice,
     count: *mut u32,
     properties: *mut vk::QueueFamilyProperties,
@@ -441,7 +442,7 @@ unsafe extern "system" fn get_physical_device_queue_family_properties(
     });
 }
 
-unsafe extern "system" fn get_physical_device_queue_family_properties2(
+pub unsafe extern "system" fn get_physical_device_queue_family_properties2(
     physical_device: vk::PhysicalDevice,
     count: *mut u32,
     properties: *mut c_void,
@@ -472,7 +473,7 @@ unsafe extern "system" fn get_physical_device_queue_family_properties2(
     record_queue_families(physical_device, &families);
 }
 
-unsafe extern "system" fn create_device(
+pub unsafe extern "system" fn create_device(
     physical_device: vk::PhysicalDevice,
     create_info: *const vk::DeviceCreateInfo<'_>,
     allocator: *const vk::AllocationCallbacks<'_>,
@@ -519,6 +520,37 @@ unsafe extern "system" fn create_device(
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*create_info });
+    let known = layer.physical_device_data(physical_device);
+    let needs_properties = known.is_none_or(|data| data.name.is_empty());
+    let needs_families = known.is_none_or(|data| data.queue_families.is_empty());
+    drop(layer);
+    if needs_properties {
+        let mut properties = vk::PhysicalDeviceProperties::default();
+        unsafe { (instance.get_physical_device_properties)(physical_device, &mut properties) };
+        record_properties(physical_device, &properties);
+    }
+    if needs_families {
+        let mut family_count = 0u32;
+        unsafe {
+            (instance.get_physical_device_queue_family_properties)(
+                physical_device,
+                &mut family_count,
+                std::ptr::null_mut(),
+            )
+        };
+        if family_count > 0 {
+            let mut families = vec![vk::QueueFamilyProperties::default(); family_count as usize];
+            unsafe {
+                (instance.get_physical_device_queue_family_properties)(
+                    physical_device,
+                    &mut family_count,
+                    families.as_mut_ptr(),
+                )
+            };
+            record_queue_families(physical_device, &families);
+        }
+    }
+    let layer = state::layer();
     let api_version = match layer.physical_device_data(physical_device) {
         Some(data) => data.api_version,
         None => {

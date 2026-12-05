@@ -1383,19 +1383,23 @@ impl Replayer {
                     constant,
                     clamp,
                     slope,
-                    clamp_enable,
+                    representation,
+                    exact,
                 } => {
                     let Some(set) = self.context.optional.set_depth_bias2 else {
                         return Err(Error::UnsupportedCommand("dynamic depth bias 2"));
                     };
-                    set(
-                        buffer,
-                        &vk::DepthBiasInfoEXT::default()
-                            .depth_bias_constant_factor(constant)
-                            .depth_bias_clamp(clamp)
-                            .depth_bias_slope_factor(slope),
-                    );
-                    let _ = clamp_enable;
+                    let mut representation_info = vk::DepthBiasRepresentationInfoEXT::default()
+                        .depth_bias_representation(vk::DepthBiasRepresentationEXT::from_raw(
+                            representation as i32,
+                        ))
+                        .depth_bias_exact(exact);
+                    let info = vk::DepthBiasInfoEXT::default()
+                        .depth_bias_constant_factor(constant)
+                        .depth_bias_clamp(clamp)
+                        .depth_bias_slope_factor(slope)
+                        .push_next(&mut representation_info);
+                    set(buffer, &info);
                 }
                 DynamicState::AlphaToCoverageEnable(value) => {
                     let Some(set) = self.context.optional.set_alpha_to_coverage_enable else {
@@ -1479,7 +1483,7 @@ impl Replayer {
                     let Some(set) = self.context.optional.set_line_stipple else {
                         return Err(Error::UnsupportedCommand("dynamic line stipple"));
                     };
-                    set(buffer, u32::from(factor), pattern);
+                    set(buffer, factor, pattern);
                 }
                 DynamicState::SampleLocations { .. } => {
                     return Err(Error::UnsupportedCommand("dynamic sample locations"));

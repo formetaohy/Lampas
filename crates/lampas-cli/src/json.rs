@@ -418,12 +418,19 @@ pub fn diff(
 }
 
 #[derive(Serialize)]
-pub struct TimingEntryJson {
+pub struct TimingEventJson {
+    pub event: u32,
+    pub label: String,
     pub pool: u32,
-    pub query: u64,
-    pub value: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nanoseconds: Option<f64>,
+    pub first_query: u32,
+    pub last_query: u32,
+    pub nanoseconds: f64,
+}
+
+#[derive(Serialize)]
+pub struct TimingUnpairedJson {
+    pub pool: u32,
+    pub query: u32,
 }
 
 #[derive(Serialize)]
@@ -431,32 +438,48 @@ pub struct TimingJson {
     pub device: u32,
     pub period: f32,
     pub valid_bits: u32,
-    pub entries: Vec<TimingEntryJson>,
+    pub total_nanoseconds: f64,
+    pub events: Vec<TimingEventJson>,
+    pub unpaired: Vec<TimingUnpairedJson>,
+    pub unclocked: Vec<TimingUnpairedJson>,
 }
 
 pub fn timing(capture: &Capture) -> TimingJson {
-    let mut entries = Vec::new();
-    let mut device = 0;
-    let mut period = 0.0f32;
-    let mut valid_bits = 64u32;
-    for (pool, timestamp) in &capture.query_timestamps {
-        device = timestamp.device;
-        period = timestamp.period;
-        valid_bits = timestamp.valid_bits;
-        for (query, value) in &timestamp.values {
-            entries.push(TimingEntryJson {
-                pool: pool.raw(),
-                query: *query,
-                value: *value,
-                nanoseconds: timestamp.nanoseconds(*query),
-            });
-        }
-    }
+    let frame = lampas_frame::Frame::build(capture);
+    let Some(timing) = lampas_frame::Timing::measure(capture, &frame) else {
+        return TimingJson {
+            device: 0,
+            period: 0.0,
+            valid_bits: 64,
+            total_nanoseconds: 0.0,
+            events: Vec::new(),
+            unpaired: Vec::new(),
+            unclocked: Vec::new(),
+        };
+    };
+    let describe = |entry: &lampas_frame::RawTimestamp| TimingUnpairedJson {
+        pool: entry.pool.raw(),
+        query: entry.query,
+    };
     TimingJson {
-        device,
-        period,
-        valid_bits,
-        entries,
+        device: timing.device,
+        period: timing.period,
+        valid_bits: timing.valid_bits,
+        total_nanoseconds: timing.total_nanoseconds(),
+        events: timing
+            .events
+            .iter()
+            .map(|event| TimingEventJson {
+                event: event.event,
+                label: event.label.clone(),
+                pool: event.pool.raw(),
+                first_query: event.first_query,
+                last_query: event.last_query,
+                nanoseconds: event.nanoseconds,
+            })
+            .collect(),
+        unpaired: timing.unpaired.iter().map(describe).collect(),
+        unclocked: timing.unclocked.iter().map(describe).collect(),
     }
 }
 

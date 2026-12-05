@@ -242,7 +242,8 @@ pub enum DynamicState {
         constant: f32,
         clamp: f32,
         slope: f32,
-        clamp_enable: bool,
+        representation: u32,
+        exact: bool,
     },
     AlphaToCoverageEnable(bool),
     ColorBlendEnable {
@@ -259,7 +260,7 @@ pub enum DynamicState {
     DepthClipEnable(bool),
     DepthClipNegativeOneToOne(bool),
     LineStipple {
-        factor: u16,
+        factor: u32,
         pattern: u16,
     },
     SampleLocations {
@@ -409,13 +410,15 @@ impl DynamicState {
                 constant,
                 clamp,
                 slope,
-                clamp_enable,
+                representation,
+                exact,
             } => {
                 writer.u8(state_tag(self.kind()));
                 writer.f32(*constant);
                 writer.f32(*clamp);
                 writer.f32(*slope);
-                writer.bool(*clamp_enable);
+                writer.u32(*representation);
+                writer.bool(*exact);
             }
             Self::AlphaToCoverageEnable(value)
             | Self::LogicOpEnable(value)
@@ -455,7 +458,7 @@ impl DynamicState {
             }
             Self::LineStipple { factor, pattern } => {
                 writer.u8(state_tag(self.kind()));
-                writer.u16(*factor);
+                writer.u32(*factor);
                 writer.u16(*pattern);
             }
             Self::SampleLocations { locations } => {
@@ -530,7 +533,8 @@ impl DynamicState {
                 constant: reader.f32()?,
                 clamp: reader.f32()?,
                 slope: reader.f32()?,
-                clamp_enable: reader.bool()?,
+                representation: reader.u32()?,
+                exact: reader.bool()?,
             },
             22 => Self::AlphaToCoverageEnable(reader.bool()?),
             23 => {
@@ -564,7 +568,7 @@ impl DynamicState {
             28 => Self::DepthClipEnable(reader.bool()?),
             29 => Self::DepthClipNegativeOneToOne(reader.bool()?),
             30 => Self::LineStipple {
-                factor: reader.u16()?,
+                factor: reader.u32()?,
                 pattern: reader.u16()?,
             },
             31 => {

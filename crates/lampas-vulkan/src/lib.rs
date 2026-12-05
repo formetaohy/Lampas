@@ -1,3 +1,4 @@
+mod abi;
 mod command;
 mod dispatch;
 mod entry;

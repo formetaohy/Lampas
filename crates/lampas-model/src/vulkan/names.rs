@@ -915,3 +915,12 @@ pub fn sample_count(value: u32) -> String {
         value,
     )
 }
+
+pub fn depth_bias_representation(value: u32) -> Option<&'static str> {
+    match value {
+        1 => Some("FLOAT"),
+        2 => Some("LEAST_REPRESENTABLE_VALUE_FORCE_UNORM"),
+        3 => Some("LEAST_REPRESENTABLE_VALUE_AND_FORCE_UNORM"),
+        _ => None,
+    }
+}

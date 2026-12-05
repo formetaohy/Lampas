@@ -298,26 +298,23 @@ impl Layer {
             .iter()
             .flat_map(|submit| submit.recordings.iter().copied())
             .collect();
-        let starts_frame = !self.frame_open && self.present_count + 1 == self.target_frame();
         self.ensure_frame_open();
+        let captures_frame = self.frame_index == self.target_frame();
         for recording in &recordings {
             for reachable in self.reachable_recordings(recording.recording) {
                 self.frame_recordings.insert(reachable);
                 self.submitted_recordings.insert(reachable);
             }
         }
-        let snapshot_targets = if starts_frame {
-            self.frame_used.clear();
+        let snapshot_targets = captures_frame.then(|| {
             let mut targets = BTreeSet::new();
             for id in self.submit_resources(&recordings) {
                 if self.frame_used.insert(id) {
                     targets.insert(id);
                 }
             }
-            Some(targets)
-        } else {
-            None
-        };
+            targets
+        });
         let descriptor_sequence = self.snapshot_descriptors_for(&recordings);
         let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
         let mut sequences = Vec::with_capacity(submits.len());
@@ -1260,6 +1257,7 @@ impl Layer {
         }
         self.frame_mark = self.frames.mark();
         self.frame_index = self.present_count + 1;
+        self.frame_used.clear();
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
     }

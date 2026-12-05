@@ -302,9 +302,11 @@ pub fn dynamic_label(state: DynamicState) -> String {
             constant,
             clamp,
             slope,
-            clamp_enable,
+            representation,
+            exact,
         } => format!(
-            "depth bias 2 constant {constant} clamp {clamp} slope {slope} clamp enable {clamp_enable}"
+            "depth bias 2 constant {constant} clamp {clamp} slope {slope} representation {} exact {exact}",
+            names::depth_bias_representation(representation).unwrap_or("unknown")
         ),
         DynamicState::AlphaToCoverageEnable(value) => format!("alpha to coverage {value}"),
         DynamicState::ColorBlendEnable { first, masks } => format!(
@@ -1390,29 +1392,48 @@ pub fn diff(left: &Capture, left_path: &Path, right: &Capture, right_path: &Path
 }
 
 pub fn timing(capture: &Capture) -> String {
-    if capture.query_timestamps.is_empty() {
+    let frame = Frame::build(capture);
+    let Some(timing) = lampas_frame::Timing::measure(capture, &frame) else {
         return "no query timestamps were captured in this frame\n".to_owned();
-    }
-    let mut table = Table::new(&["pool", "query", "ticks", "nanoseconds"]);
-    for (pool, timestamp) in &capture.query_timestamps {
-        for (query, value) in &timestamp.values {
-            table.row([
-                pool.to_string(),
-                query.to_string(),
-                value.to_string(),
-                timestamp
-                    .nanoseconds(*query)
-                    .map(|nanoseconds| format!("{nanoseconds:.3}"))
-                    .unwrap_or_else(|| "unavailable".to_owned()),
-            ]);
-        }
-    }
-    let first = &capture.query_timestamps[0].1;
+    };
     let mut output = format!(
         "device {}  period {} ns  valid bits {}\n",
-        first.device, first.period, first.valid_bits
+        timing.device, timing.period, timing.valid_bits
     );
-    output.push_str(&table.render());
+    if timing.events.is_empty() {
+        output.push_str("no timestamp pair formed a measurable span\n");
+    } else {
+        let total = timing.total_nanoseconds();
+        let mut table = Table::new(&["event", "pool", "queries", "nanoseconds", "share"]);
+        for event in &timing.events {
+            let share = if total > 0.0 {
+                event.nanoseconds / total * 100.0
+            } else {
+                0.0
+            };
+            table.row([
+                format!("{} {}", event.event, event.label),
+                event.pool.to_string(),
+                format!("{}..{}", event.first_query, event.last_query),
+                format!("{:.3}", event.nanoseconds),
+                format!("{share:.1}%"),
+            ]);
+        }
+        output.push_str(&table.render());
+        output.push_str(&format!("total {total:.3} ns\n"));
+    }
+    if !timing.unpaired.is_empty() {
+        output.push_str("unpaired timestamps\n");
+        for entry in &timing.unpaired {
+            output.push_str(&format!("  pool {} query {}\n", entry.pool, entry.query));
+        }
+    }
+    if !timing.unclocked.is_empty() {
+        output.push_str("timestamps without a calibrated value\n");
+        for entry in &timing.unclocked {
+            output.push_str(&format!("  pool {} query {}\n", entry.pool, entry.query));
+        }
+    }
     output
 }
 

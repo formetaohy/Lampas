@@ -3841,13 +3841,30 @@ pub unsafe extern "system" fn set_depth_bias2(
         return;
     }
     let info = unsafe { &*bias_info };
+    let representation = unsafe {
+        crate::ffi::chain_find::<vk::DepthBiasRepresentationInfoEXT>(
+            info.p_next,
+            vk::StructureType::DEPTH_BIAS_REPRESENTATION_INFO_EXT.as_raw(),
+        )
+    };
+    let (representation, exact) = match representation {
+        Some(pointer) => {
+            let data = unsafe { &*pointer };
+            (
+                data.depth_bias_representation.as_raw() as u32,
+                data.depth_bias_exact != 0,
+            )
+        }
+        None => (0, false),
+    };
     record_dynamic(
         command_buffer,
         lampas_model::vulkan::DynamicState::DepthBias2 {
             constant: info.depth_bias_constant_factor,
             clamp: info.depth_bias_clamp,
             slope: info.depth_bias_slope_factor,
-            clamp_enable: false,
+            representation,
+            exact,
         },
     );
 }
@@ -4030,9 +4047,6 @@ pub unsafe extern "system" fn set_line_stipple(
     unsafe { set(command_buffer, factor, pattern) };
     record_dynamic(
         command_buffer,
-        lampas_model::vulkan::DynamicState::LineStipple {
-            factor: factor as u16,
-            pattern,
-        },
+        lampas_model::vulkan::DynamicState::LineStipple { factor, pattern },
     );
 }
