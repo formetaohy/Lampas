@@ -81,6 +81,7 @@ pub struct EventStatsJson {
     pub clears: usize,
     pub barriers: usize,
     pub queries: usize,
+    pub queues: usize,
 }
 
 #[derive(Serialize)]
@@ -94,6 +95,7 @@ pub struct SummaryJson {
     pub capture: String,
     pub api: String,
     pub size_bytes: u64,
+    pub payload_bytes: u64,
     pub chunks: u64,
     pub tool_version: Option<String>,
     pub created_unix_seconds: Option<u64>,
@@ -219,8 +221,9 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
     SummaryJson {
         capture: path.display().to_string(),
         api: capture.api.name().to_owned(),
-        size_bytes: capture.stored_bytes,
-        chunks: capture.chunks,
+        size_bytes: capture.file_bytes,
+        payload_bytes: capture.stored_bytes,
+        chunks: capture.chunks.saturating_add(2),
         tool_version: information.map(|info| info.tool_version.clone()),
         created_unix_seconds: information.map(|info| info.started_unix_seconds),
         application: information.map(|info| NameVersion {
@@ -248,6 +251,7 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
             clears: stats.clears,
             barriers: stats.barriers,
             queries: stats.queries,
+            queues: stats.queues,
         },
         resources: counts
             .into_iter()
@@ -301,6 +305,8 @@ pub struct IndexBufferJson {
     pub buffer: u32,
     pub offset: u64,
     pub index_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -651,6 +657,7 @@ pub struct AttachmentJson {
     pub view: u32,
     pub image: u32,
     pub resolve: Option<u32>,
+    pub resolve_mode: u32,
     pub format: Option<String>,
     pub usage: String,
     pub layout: String,
@@ -739,6 +746,7 @@ fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
             index_type: names::index_type(index.index_type)
                 .unwrap_or("unknown")
                 .to_owned(),
+            size: index.size,
         }),
         viewports: state
             .viewports
@@ -814,6 +822,7 @@ fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
             view: attachment.view.raw(),
             image: attachment.image.raw(),
             resolve: attachment.resolve.map(|resolve| resolve.raw()),
+            resolve_mode: attachment.resolve_mode,
             format: attachment.format.map(|format| format.to_string()),
             usage: attachment.usage.name().to_owned(),
             layout: names::image_layout(attachment.layout)

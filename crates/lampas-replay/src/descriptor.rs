@@ -320,7 +320,9 @@ impl Writes {
             let Some(descriptor_type) = descriptor_type(descriptor.descriptor_type) else {
                 continue;
             };
-            if !descriptor.immutable_samplers.is_empty() {
+            if !descriptor.immutable_samplers.is_empty()
+                && descriptor_type == vk::DescriptorType::SAMPLER
+            {
                 continue;
             }
             let (kind, first) = match &binding.content {
@@ -357,6 +359,7 @@ impl Writes {
                             .ok_or(Error::MissingObject(view.raw()))?
                     };
                     let sampler = match sampler {
+                        Some(_) if !descriptor.immutable_samplers.is_empty() => vk::Sampler::null(),
                         Some(sampler) => *scene
                             .samplers
                             .get(sampler)
@@ -441,12 +444,14 @@ fn fill_unwritten(
     produced: &[(u32, u32)],
 ) -> Result<(), Error> {
     for descriptor in &layout.bindings {
-        if !descriptor.immutable_samplers.is_empty() {
-            continue;
-        }
         let Some(descriptor_type) = descriptor_type(descriptor.descriptor_type) else {
             continue;
         };
+        if !descriptor.immutable_samplers.is_empty()
+            && descriptor_type == vk::DescriptorType::SAMPLER
+        {
+            continue;
+        }
         let count = binding_count(layout, descriptor, variable_counts);
         let missing: Vec<u32> = (0..count)
             .filter(|index| !produced.contains(&(descriptor.binding, *index)))
@@ -480,7 +485,12 @@ fn fill_unwritten(
             write = match descriptor_type {
                 vk::DescriptorType::SAMPLER => write.image_info(std::slice::from_ref(&sampler)),
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
-                    write.image_info(std::slice::from_ref(&combined))
+                    let info = if descriptor.immutable_samplers.is_empty() {
+                        &combined
+                    } else {
+                        &image
+                    };
+                    write.image_info(std::slice::from_ref(info))
                 }
                 vk::DescriptorType::SAMPLED_IMAGE
                 | vk::DescriptorType::STORAGE_IMAGE

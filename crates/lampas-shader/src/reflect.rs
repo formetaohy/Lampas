@@ -585,7 +585,7 @@ fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) 
         return HashSet::new();
     }
     let mut loads = HashMap::new();
-    let mut images = HashMap::new();
+    let mut images = Vec::new();
     let mut samplers = HashSet::new();
     for instruction in module.all_inst_iter() {
         match instruction.class.opcode {
@@ -603,7 +603,7 @@ fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) 
                 else {
                     continue;
                 };
-                images.insert(result_type, *sampler);
+                images.push((result_type, *sampler));
             }
             _ => {}
         }
@@ -624,7 +624,6 @@ fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) 
     }
     samplers
 }
-
 fn variable_binding(
     instruction: &Instruction,
     types: &HashMap<u32, TypeInfo>,
@@ -672,11 +671,7 @@ fn variable_binding(
         _ => return Ok(None),
     };
     let buffer_size = match layout_type {
-        Some(layout_type) if kind.buffered() => {
-            Some(solver.size(layout_type).ok_or(Error::UnsupportedLayout {
-                type_id: layout_type,
-            })?)
-        }
+        Some(layout_type) if kind.buffered() => solver.size(layout_type),
         _ => None,
     };
     Ok(Some(Binding {
@@ -896,15 +891,7 @@ impl<'a> LayoutSolver<'a> {
                 round_up(end, alignment)
             }
             TypeInfo::Pointer { pointee } => self.size(*pointee),
-            TypeInfo::RuntimeArray { element } => {
-                let element_size = self.size(*element)?;
-                let stride = self
-                    .decorations
-                    .targets
-                    .get(&type_id)
-                    .and_then(|target| target.array_stride)?;
-                (stride >= element_size).then_some(stride)
-            }
+            TypeInfo::RuntimeArray { .. } => Some(0),
             TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
             TypeInfo::Bool => Some(4),
         }
@@ -935,10 +922,8 @@ impl<'a> LayoutSolver<'a> {
             }
             TypeInfo::Pointer { pointee } => self.alignment(*pointee),
             TypeInfo::Bool => Some(4),
-            TypeInfo::Image { .. }
-            | TypeInfo::Sampler
-            | TypeInfo::SampledImage { .. }
-            | TypeInfo::RuntimeArray { .. } => None,
+            TypeInfo::RuntimeArray { element } => self.alignment(*element),
+            TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
         }
     }
 

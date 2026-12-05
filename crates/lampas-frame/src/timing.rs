@@ -164,7 +164,11 @@ impl Timing {
                         }
                     }
                 }
-                QueryKind::Occlusion | QueryKind::PipelineStatistics => {
+                QueryKind::Occlusion
+                | QueryKind::PipelineStatistics
+                | QueryKind::TransformFeedback
+                | QueryKind::Performance
+                | QueryKind::Other => {
                     if annotation.phase != QueryPhase::End {
                         continue;
                     }

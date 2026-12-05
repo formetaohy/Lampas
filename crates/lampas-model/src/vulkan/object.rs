@@ -9,6 +9,7 @@ use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 
 pub const MAX_SUBRESOURCES: u64 = 1 << 16;
+pub const MAX_IMAGE_SUBRESOURCES: u64 = 1 << 20;
 
 fn dimension(value: u32, kind: &'static str) -> Result<u32> {
     if value == 0 {
@@ -301,11 +302,23 @@ impl Image {
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let extent = [reader.u32()?, reader.u32()?, reader.u32()?];
+        let format = reader.u32()?;
+        let mip_levels = dimension(reader.u32()?, "mip level count")?;
+        let array_layers = dimension(reader.u32()?, "array layer count")?;
+        let subresources = u64::from(mip_levels) * u64::from(array_layers);
+        if subresources > MAX_IMAGE_SUBRESOURCES {
+            return Err(Error::OutOfRange {
+                kind: "image subresource count",
+                value: subresources,
+                limit: MAX_IMAGE_SUBRESOURCES,
+            });
+        }
         Ok(Self {
-            extent: [reader.u32()?, reader.u32()?, reader.u32()?],
-            format: reader.u32()?,
-            mip_levels: dimension(reader.u32()?, "mip level count")?,
-            array_layers: dimension(reader.u32()?, "array layer count")?,
+            extent,
+            format,
+            mip_levels,
+            array_layers,
             samples: reader.u32()?,
             usage: reader.u32()?,
             flags: reader.u32()?,
@@ -576,6 +589,7 @@ pub struct GraphicsPipeline {
     pub depth_write: bool,
     pub depth_compare: u32,
     pub depth_bounds_test: bool,
+    pub depth_bounds: [f32; 2],
     pub stencil_test: bool,
     pub stencil_front: StencilOpState,
     pub stencil_back: StencilOpState,
@@ -651,6 +665,8 @@ impl GraphicsPipeline {
         writer.bool(self.depth_write);
         writer.u32(self.depth_compare);
         writer.bool(self.depth_bounds_test);
+        writer.f32(self.depth_bounds[0]);
+        writer.f32(self.depth_bounds[1]);
         writer.bool(self.stencil_test);
         self.stencil_front.encode(writer);
         self.stencil_back.encode(writer);
@@ -725,6 +741,7 @@ impl GraphicsPipeline {
         let depth_write = reader.bool()?;
         let depth_compare = reader.u32()?;
         let depth_bounds_test = reader.bool()?;
+        let depth_bounds = [reader.f32()?, reader.f32()?];
         let stencil_test = reader.bool()?;
         let stencil_front = StencilOpState::decode(reader)?;
         let stencil_back = StencilOpState::decode(reader)?;
@@ -788,6 +805,7 @@ impl GraphicsPipeline {
             depth_write,
             depth_compare,
             depth_bounds_test,
+            depth_bounds,
             stencil_test,
             stencil_front,
             stencil_back,

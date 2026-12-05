@@ -9,6 +9,9 @@ pub enum QueryKind {
     Occlusion,
     PipelineStatistics,
     Timestamp,
+    TransformFeedback,
+    Performance,
+    Other,
 }
 
 impl QueryKind {
@@ -17,6 +20,9 @@ impl QueryKind {
             Self::Occlusion => 0,
             Self::PipelineStatistics => 1,
             Self::Timestamp => 2,
+            Self::TransformFeedback => 3,
+            Self::Performance => 4,
+            Self::Other => 5,
         }
     }
 
@@ -25,6 +31,9 @@ impl QueryKind {
             0 => Some(Self::Occlusion),
             1 => Some(Self::PipelineStatistics),
             2 => Some(Self::Timestamp),
+            3 => Some(Self::TransformFeedback),
+            4 => Some(Self::Performance),
+            5 => Some(Self::Other),
             _ => None,
         }
     }
@@ -34,12 +43,16 @@ impl QueryKind {
             Self::Occlusion => "occlusion",
             Self::PipelineStatistics => "pipeline statistics",
             Self::Timestamp => "timestamp",
+            Self::TransformFeedback => "transform feedback",
+            Self::Performance => "performance",
+            Self::Other => "other",
         }
     }
 
     pub const fn counters(self, statistics: u32) -> u32 {
         match self {
-            Self::Occlusion | Self::Timestamp => 1,
+            Self::Occlusion | Self::Timestamp | Self::Performance | Self::Other => 1,
+            Self::TransformFeedback => 2,
             Self::PipelineStatistics => statistics.count_ones(),
         }
     }
@@ -88,6 +101,7 @@ pub fn statistics_names(statistics: u32) -> Vec<&'static str> {
 #[derive(Clone, Debug)]
 pub struct QueryPool {
     pub kind: QueryKind,
+    pub query_type: u32,
     pub count: u32,
     pub statistics: u32,
 }
@@ -101,12 +115,15 @@ impl QueryPool {
         match self.kind {
             QueryKind::Occlusion => vec!["samples"],
             QueryKind::Timestamp => vec!["ticks"],
+            QueryKind::TransformFeedback => vec!["primitives written", "primitives generated"],
+            QueryKind::Performance | QueryKind::Other => vec!["value"],
             QueryKind::PipelineStatistics => statistics_names(self.statistics),
         }
     }
 
     pub fn encode(&self, writer: &mut Writer) {
         writer.u8(self.kind.code());
+        writer.u32(self.query_type);
         writer.u32(self.count);
         writer.u32(self.statistics);
     }
@@ -119,6 +136,7 @@ impl QueryPool {
         })?;
         Ok(Self {
             kind,
+            query_type: reader.u32()?,
             count: reader.u32()?,
             statistics: reader.u32()?,
         })
@@ -360,6 +378,20 @@ fn validate_shape(
     values: usize,
     availability: Option<&[bool]>,
 ) -> Result<()> {
+    if count == 0 {
+        return Err(crate::error::Error::OutOfRange {
+            kind: "query result count",
+            value: 0,
+            limit: 1,
+        });
+    }
+    if counters == 0 {
+        return Err(crate::error::Error::OutOfRange {
+            kind: "query result counter count",
+            value: 0,
+            limit: 1,
+        });
+    }
     let expected =
         (count as usize)
             .checked_mul(counters as usize)
@@ -442,10 +474,7 @@ impl TimeDomain {
     }
 
     pub const fn is_cpu(self) -> bool {
-        matches!(
-            self,
-            Self::Monotonic | Self::MonotonicRaw | Self::PerformanceCounter
-        )
+        matches!(self, Self::Monotonic | Self::MonotonicRaw)
     }
 }
 
@@ -517,10 +546,7 @@ impl QueryClock {
     }
 
     pub fn cpu_clock_nanoseconds(&self) -> Option<u64> {
-        if let Some(monotonic) = self.monotonic() {
-            return Some(monotonic.reading);
-        }
-        self.performance_counter().map(|counter| counter.reading)
+        self.monotonic().map(|monotonic| monotonic.reading)
     }
 
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {

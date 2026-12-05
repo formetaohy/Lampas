@@ -48,6 +48,14 @@ pub enum Error {
     MissingContent(ObjectId),
     #[error("image {0} was captured with incomplete content")]
     IncompleteContent(ObjectId),
+    #[error(
+        "resource {resource} carries {captured} captured bytes but replay only allocated {available}"
+    )]
+    OverflowingContent {
+        resource: u32,
+        captured: u64,
+        available: u64,
+    },
     #[error("pipeline {0} has no shader stages")]
     MissingShaderStages(ObjectId),
     #[error("shader {0} has no SPIR-V code")]

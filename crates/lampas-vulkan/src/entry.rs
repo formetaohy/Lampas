@@ -401,9 +401,33 @@ fn record_resolve_modes(physical_device: vk::PhysicalDevice, chain: *mut c_void)
     let stencil = properties.supported_stencil_resolve_modes.as_raw();
     let mut layer = state::layer();
     layer.update_physical_device(physical_device, |data| {
-        let changed = data.depth_resolve_modes != depth || data.stencil_resolve_modes != stencil;
+        let changed = data.depth_resolve_modes != depth
+            || data.stencil_resolve_modes != stencil
+            || !data.resolve_modes_known;
         data.depth_resolve_modes = depth;
         data.stencil_resolve_modes = stencil;
+        data.resolve_modes_known = true;
+        changed
+    });
+}
+
+fn probe_resolve_modes(physical_device: vk::PhysicalDevice, next: &crate::ffi::InstanceNext) {
+    let Some(get_properties2) = next.get_physical_device_properties2 else {
+        return;
+    };
+    let mut resolve = vk::PhysicalDeviceDepthStencilResolveProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut resolve);
+    unsafe { get_properties2(physical_device, (&raw mut properties).cast()) };
+    let depth = resolve.supported_depth_resolve_modes.as_raw();
+    let stencil = resolve.supported_stencil_resolve_modes.as_raw();
+    let mut layer = state::layer();
+    layer.update_physical_device(physical_device, |data| {
+        let changed = data.depth_resolve_modes != depth
+            || data.stencil_resolve_modes != stencil
+            || !data.resolve_modes_known;
+        data.depth_resolve_modes = depth;
+        data.stencil_resolve_modes = stencil;
+        data.resolve_modes_known = true;
         changed
     });
 }
@@ -594,6 +618,15 @@ pub unsafe extern "system" fn create_device(
             };
             record_queue_families(physical_device, &families);
         }
+    }
+    let needs_resolve_modes = {
+        let layer = state::layer();
+        layer
+            .physical_device_data(physical_device)
+            .is_none_or(|data| !data.resolve_modes_known && data.api_version >= vk::API_VERSION_1_2)
+    };
+    if needs_resolve_modes {
+        probe_resolve_modes(physical_device, &instance);
     }
     let layer = state::layer();
     let mut features = crate::translate::device_features(unsafe { &*original_info });

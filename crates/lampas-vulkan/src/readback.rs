@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -199,12 +199,14 @@ impl Snapshot {
                 }
                 None => {
                     warnings.push(format!(
-                        "image #{id} is multisampled and lampas could not create a resolve target for it"
+                        "image #{id} is multisampled with {samples} samples and lampas could not create a resolve target for it",
+                        samples = group.request.samples
                     ));
                 }
             }
         }
         let mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>> = BTreeMap::new();
+        let mut recorded = BTreeSet::new();
         let Some(buffer_data) = self.device_content(
             &device,
             &packer.blocks,
@@ -212,6 +214,7 @@ impl Snapshot {
             &groups,
             &targets,
             &mut image_data,
+            &mut recorded,
             warnings,
         ) else {
             for target in targets.into_values() {
@@ -315,14 +318,18 @@ impl Snapshot {
         groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
         targets: &BTreeMap<ObjectId, ResolveTarget>,
         image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
+        recorded: &mut BTreeSet<(ObjectId, usize)>,
         warnings: &mut Vec<String>,
     ) -> Option<Vec<Vec<u8>>> {
         let stagings = Staging::create_all(device, self, blocks, warnings)?;
-        let execution = self.record_device(device, &stagings, buffers, groups, targets, warnings);
+        let execution = self.record_device(
+            device, &stagings, buffers, groups, targets, recorded, warnings,
+        );
         let buffer_data = match execution {
             Execution::Done => {
-                let read =
-                    self.read_device(device, &stagings, buffers, groups, image_data, warnings);
+                let read = self.read_device(
+                    device, &stagings, buffers, groups, recorded, image_data, warnings,
+                );
                 for staging in stagings {
                     unsafe {
                         device.destroy_buffer(staging.buffer, None);
@@ -362,6 +369,7 @@ impl Snapshot {
         buffers: &[Placement<BufferRequest>],
         groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
         targets: &BTreeMap<ObjectId, ResolveTarget>,
+        copied: &mut BTreeSet<(ObjectId, usize)>,
         warnings: &mut Vec<String>,
     ) -> Execution {
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -415,8 +423,14 @@ impl Snapshot {
                 }
                 if group.request.samples <= 1 {
                     self.record_single_sample(device, command_buffer, stagings, group);
+                    record_placements(copied, *id, group, Route::Device);
                 } else if let Some(target) = targets.get(id) {
                     self.record_resolve(device, command_buffer, stagings, group, target, warnings);
+                    record_placements(copied, *id, group, Route::Device);
+                } else {
+                    warnings.push(format!(
+                        "image #{id} is multisampled and its content was not captured because lampas could not build a resolve target for it"
+                    ));
                 }
             }
             recorded = unsafe { device.end_command_buffer(command_buffer) }.is_ok();
@@ -457,6 +471,9 @@ impl Snapshot {
                     };
                 }
             }
+        } else {
+            warnings.push("content snapshot command buffer could not be recorded".to_owned());
+            execution = Execution::Failed;
         }
         if execution != Execution::Unsafe {
             unsafe {
@@ -632,7 +649,7 @@ impl Snapshot {
             .resolve_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .resolve_mode(vk::ResolveModeFlags::from_raw(resolve_mode.code().into()))
             .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE);
+            .store_op(vk::AttachmentStoreOp::STORE);
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
@@ -958,6 +975,7 @@ impl Snapshot {
         stagings: &[Staging],
         buffers: &[Placement<BufferRequest>],
         groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
+        copied: &BTreeSet<(ObjectId, usize)>,
         image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
         warnings: &mut Vec<String>,
     ) -> Option<Vec<Vec<u8>>> {
@@ -992,7 +1010,10 @@ impl Snapshot {
             }
             for (id, group) in groups {
                 for (index, placement) in group.placements.iter().enumerate() {
-                    if placement.route != Route::Device || placement.block != block {
+                    if placement.route != Route::Device
+                        || placement.block != block
+                        || !copied.contains(&(*id, index))
+                    {
                         continue;
                     }
                     image_data.insert(
@@ -1127,6 +1148,19 @@ impl Snapshot {
 
 fn read_bytes(base: *const u8, offset: u64, size: u64) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(base.add(offset as usize), size as usize) }.to_vec()
+}
+
+fn record_placements(
+    copied: &mut BTreeSet<(ObjectId, usize)>,
+    id: ObjectId,
+    group: &ImageGroup<'_>,
+    route: Route,
+) {
+    for (index, placement) in group.placements.iter().enumerate() {
+        if placement.route == route {
+            copied.insert((id, index));
+        }
+    }
 }
 
 struct HostView {
@@ -1572,26 +1606,30 @@ fn concrete_range(
     mip_levels: u32,
     array_layers: u32,
 ) -> vk::ImageSubresourceRange {
+    let base_mip_level = range.base_mip_level.min(mip_levels.max(1) - 1);
+    let base_array_layer = range.base_array_layer.min(array_layers.max(1) - 1);
+    let mip_end = resolve_count(
+        base_mip_level,
+        range.level_count,
+        mip_levels,
+        REMAINING_MIP_LEVELS,
+    )
+    .max(base_mip_level + 1)
+    .min(mip_levels.max(1));
+    let layer_end = resolve_count(
+        base_array_layer,
+        range.layer_count,
+        array_layers,
+        REMAINING_ARRAY_LAYERS,
+    )
+    .max(base_array_layer + 1)
+    .min(array_layers.max(1));
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::from_raw(range.aspect))
-        .base_mip_level(range.base_mip_level)
-        .level_count(
-            resolve_count(
-                range.base_mip_level,
-                range.level_count,
-                mip_levels,
-                REMAINING_MIP_LEVELS,
-            ) - range.base_mip_level,
-        )
-        .base_array_layer(range.base_array_layer)
-        .layer_count(
-            resolve_count(
-                range.base_array_layer,
-                range.layer_count,
-                array_layers,
-                REMAINING_ARRAY_LAYERS,
-            ) - range.base_array_layer,
-        )
+        .base_mip_level(base_mip_level)
+        .level_count(mip_end - base_mip_level)
+        .base_array_layer(base_array_layer)
+        .layer_count(layer_end - base_array_layer)
 }
 
 fn barrier(

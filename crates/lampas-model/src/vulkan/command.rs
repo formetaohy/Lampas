@@ -198,6 +198,7 @@ pub enum Command {
         size: Option<u64>,
     },
     PushConstants {
+        layout: ObjectId,
         stages: u32,
         offset: u32,
         data: Vec<u8>,
@@ -415,6 +416,12 @@ pub enum Command {
         buffer_barriers: Vec<BufferBarrier>,
         image_barriers: Vec<ImageBarrier>,
     },
+    ConditionalRenderingBegin {
+        buffer: ObjectId,
+        offset: u64,
+        flags: u32,
+    },
+    ConditionalRenderingEnd,
 }
 
 fn put_object(writer: &mut Writer, id: ObjectId) {
@@ -844,11 +851,13 @@ impl Command {
                 put_option_u64(writer, *size);
             }
             Self::PushConstants {
+                layout,
                 stages,
                 offset,
                 data,
             } => {
                 writer.u8(8);
+                put_object(writer, *layout);
                 writer.u32(*stages);
                 writer.u32(*offset);
                 put_bytes(writer, data)?;
@@ -1304,6 +1313,17 @@ impl Command {
                     Ok(())
                 })?;
             }
+            Self::ConditionalRenderingBegin {
+                buffer,
+                offset,
+                flags,
+            } => {
+                writer.u8(49);
+                put_object(writer, *buffer);
+                writer.u64(*offset);
+                writer.u32(*flags);
+            }
+            Self::ConditionalRenderingEnd => writer.u8(50),
         }
         Ok(())
     }
@@ -1354,6 +1374,7 @@ impl Command {
                 size: get_option_u64(reader)?,
             },
             8 => Self::PushConstants {
+                layout: get_object(reader)?,
                 stages: reader.u32()?,
                 offset: reader.u32()?,
                 data: get_bytes(reader)?,
@@ -1582,6 +1603,12 @@ impl Command {
                 buffer_barriers: get_vec(reader, get_buffer_barrier)?,
                 image_barriers: get_vec(reader, get_image_barrier)?,
             },
+            49 => Self::ConditionalRenderingBegin {
+                buffer: get_object(reader)?,
+                offset: reader.u64()?,
+                flags: reader.u32()?,
+            },
+            50 => Self::ConditionalRenderingEnd,
             value => {
                 return Err(Error::UnknownTag {
                     kind: "command",

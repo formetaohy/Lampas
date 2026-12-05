@@ -49,8 +49,8 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         "size".to_owned(),
         format!(
             "{} in {} chunks",
-            format_bytes(capture.stored_bytes),
-            capture.chunks
+            format_bytes(capture.file_bytes),
+            capture.chunks.saturating_add(2)
         ),
     ));
     rows.push(("api".to_owned(), capture.api.name().to_owned()));
@@ -775,13 +775,16 @@ pub fn resources(
             .map(format_bytes)
             .unwrap_or_default();
         let layout = layout_summary(capture, entry.id);
+        let label = identified(&entry.name, "");
+        let label = match (entry.destroyed, label.is_empty()) {
+            (true, true) => "(destroyed)".to_owned(),
+            (true, false) => format!("{label} (destroyed)"),
+            (false, _) => label,
+        };
         table.row([
             entry.id.to_string(),
             entry.object.kind().name().to_owned(),
-            identified(
-                &entry.name,
-                if entry.destroyed { "(destroyed)" } else { "" },
-            ),
+            label,
             content,
             layout,
             detail(capture, entry),
@@ -1003,12 +1006,11 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
         ),
         Object::DescriptorSetLayout(layout) => format!("{} bindings", layout.bindings.len()),
         Object::PipelineLayout(layout) => {
-            let push_constant_bytes = layout
+            let push_constant_bytes: u64 = layout
                 .push_constants
                 .iter()
-                .map(|range| range.offset + range.size)
-                .max()
-                .unwrap_or(0);
+                .map(|range| u64::from(range.size))
+                .sum();
             format!(
                 "{} set layouts, {push_constant_bytes} push constant bytes in {} ranges",
                 layout.set_layouts.len(),

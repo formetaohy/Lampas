@@ -31,7 +31,22 @@ pub struct OptionalCommands {
     pub set_depth_clip_negative_one_to_one: Option<FnCmdSetBool>,
     pub set_line_stipple: Option<FnCmdSetLineStipple>,
     pub push_descriptor_set: Option<FnCmdPushDescriptorSet>,
+    pub set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
+    pub set_scissor_with_count: Option<FnCmdSetScissorWithCount>,
+    pub begin_conditional_rendering: Option<FnCmdBeginConditionalRendering>,
+    pub end_conditional_rendering: Option<FnCmdEndConditionalRendering>,
 }
+
+pub type FnCmdBeginConditionalRendering = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::ConditionalRenderingBeginInfoEXT<'a>,
+);
+pub type FnCmdEndConditionalRendering = unsafe extern "system" fn(vk::CommandBuffer);
+
+pub type FnCmdSetViewportWithCount =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Viewport);
+pub type FnCmdSetScissorWithCount =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Rect2D);
 
 pub type FnCmdPushDescriptorSet = for<'a> unsafe extern "system" fn(
     vk::CommandBuffer,
@@ -170,7 +185,7 @@ impl Context {
                 }
             })?;
         trace("instance created");
-        let physical = select_physical_device(&instance, capture)?;
+        let physical = select_physical_device(&instance, capture, &mut warnings)?;
         trace("physical device selected");
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
@@ -307,6 +322,10 @@ impl Context {
             push_descriptor_set: command_pointer(&instance, handle, c"vkCmdPushDescriptorSetKHR")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdPushDescriptorSet"))
                 .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+            set_viewport_with_count: None,
+            set_scissor_with_count: None,
+            begin_conditional_rendering: None,
+            end_conditional_rendering: None,
         };
         macro_rules! extended {
             ($field:ident, $name:literal) => {
@@ -333,6 +352,20 @@ impl Context {
             c"vkCmdSetDepthClipNegativeOneToOneEXT"
         );
         extended!(set_line_stipple, c"vkCmdSetLineStippleEXT");
+        optional.set_viewport_with_count =
+            command_pointer(&instance, handle, c"vkCmdSetViewportWithCount")
+                .or_else(|| command_pointer(&instance, handle, c"vkCmdSetViewportWithCountEXT"))
+                .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        optional.set_scissor_with_count =
+            command_pointer(&instance, handle, c"vkCmdSetScissorWithCount")
+                .or_else(|| command_pointer(&instance, handle, c"vkCmdSetScissorWithCountEXT"))
+                .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        optional.begin_conditional_rendering =
+            command_pointer(&instance, handle, c"vkCmdBeginConditionalRenderingEXT")
+                .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        optional.end_conditional_rendering =
+            command_pointer(&instance, handle, c"vkCmdEndConditionalRenderingEXT")
+                .map(|pointer| unsafe { std::mem::transmute(pointer) });
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let buffer_image_granularity = properties.limits.buffer_image_granularity.max(1);
         Ok(Self {
@@ -528,6 +561,7 @@ fn queue_families(
 fn select_physical_device(
     instance: &ash::Instance,
     capture: &Capture,
+    warnings: &mut Vec<String>,
 ) -> Result<vk::PhysicalDevice, Error> {
     let devices =
         unsafe { instance.enumerate_physical_devices() }.map_err(|source| Error::Vulkan {
@@ -551,7 +585,7 @@ fn select_physical_device(
     {
         return Ok(device);
     }
-    devices
+    let device = devices
         .into_iter()
         .max_by_key(|device| {
             let properties = unsafe { instance.get_physical_device_properties(*device) };
@@ -563,7 +597,18 @@ fn select_physical_device(
                 _ => 0,
             }
         })
-        .ok_or(Error::NoPhysicalDevice)
+        .ok_or(Error::NoPhysicalDevice)?;
+    let properties = unsafe { instance.get_physical_device_properties(device) };
+    let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }.to_string_lossy();
+    match target {
+        Some(target) => warnings.push(format!(
+            "the captured device {target} is not available, so replay runs on {name}; rendering may differ"
+        )),
+        None => warnings.push(format!(
+            "the capture does not name a physical device, so replay runs on {name}"
+        )),
+    }
+    Ok(device)
 }
 
 pub fn c_string(value: &str) -> std::ffi::CString {

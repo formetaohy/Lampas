@@ -30,6 +30,7 @@ pub struct InstanceData {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FormatQuery {
+    physical: usize,
     format: i32,
     image_type: i32,
     tiling: i32,
@@ -115,6 +116,7 @@ pub struct PhysicalDeviceData {
     pub query_valid_bits: u32,
     pub depth_resolve_modes: u32,
     pub stencil_resolve_modes: u32,
+    pub resolve_modes_known: bool,
 }
 
 impl PhysicalDeviceData {
@@ -136,6 +138,7 @@ impl PhysicalDeviceData {
             query_valid_bits: 0,
             depth_resolve_modes: 0,
             stencil_resolve_modes: 0,
+            resolve_modes_known: false,
         }
     }
 
@@ -253,7 +256,7 @@ pub struct Layer {
     pub frame_used: BTreeSet<ObjectId>,
     pub clock_devices: HashSet<usize>,
     pub image_format_cache: HashMap<FormatQuery, bool>,
-    pub format_properties_cache: HashMap<i32, vk::FormatProperties>,
+    pub format_properties_cache: HashMap<(usize, i32), vk::FormatProperties>,
     pub allocator: ObjectAllocator,
     pub warnings: HashSet<String>,
     pub session_start: std::time::Instant,
@@ -790,6 +793,7 @@ impl Layer {
         device: usize,
         first: u32,
         count: u32,
+        data_size: usize,
         data: *const std::ffi::c_void,
         stride: u64,
         flags: vk::QueryResultFlags,
@@ -823,7 +827,18 @@ impl Layer {
             vk::QueryResultFlags::WITH_AVAILABILITY | vk::QueryResultFlags::WITH_STATUS_KHR,
         );
         let slot = width * u64::from(counters) + if availability { 4 } else { 0 };
-        if stride < slot {
+        let extent = if count == 1 {
+            slot
+        } else {
+            (u64::from(count) - 1)
+                .checked_mul(stride)
+                .and_then(|span| span.checked_add(slot))
+                .unwrap_or(u64::MAX)
+        };
+        if stride < slot && count > 1 {
+            return;
+        }
+        if u64::try_from(data_size).unwrap_or(0) < extent {
             return;
         }
         let base = data.cast::<u8>();
@@ -1195,7 +1210,6 @@ impl Layer {
             _ => properties.optimal_tiling_features,
         };
         features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
-            && features.contains(vk::FormatFeatureFlags::TRANSFER_DST)
     }
 
     fn format_properties(
@@ -1203,16 +1217,16 @@ impl Layer {
         device: vk::Device,
         format: vk::Format,
     ) -> Option<vk::FormatProperties> {
-        if let Some(properties) = self.format_properties_cache.get(&format.as_raw()) {
+        let physical = self.physical_device_of(device)?;
+        let key = (physical.as_raw() as usize, format.as_raw());
+        if let Some(properties) = self.format_properties_cache.get(&key) {
             return Some(*properties);
         }
-        let physical = self.physical_device_of(device)?;
         let instance = self.instance_for_physical_device(physical)?;
         let next = self.instance_next(instance)?;
         let mut properties = vk::FormatProperties::default();
         unsafe { (next.get_physical_device_format_properties)(physical, format, &mut properties) };
-        self.format_properties_cache
-            .insert(format.as_raw(), properties);
+        self.format_properties_cache.insert(key, properties);
         Some(properties)
     }
 
@@ -1238,6 +1252,7 @@ impl Layer {
             return self.format_supports_transfer(device, info.format, info.tiling);
         };
         let key = FormatQuery {
+            physical: physical.as_raw() as usize,
             format: info.format.as_raw(),
             image_type: info.image_type.as_raw(),
             tiling: info.tiling.as_raw(),
@@ -1356,6 +1371,10 @@ impl Layer {
         if pointer.is_null() {
             return;
         }
+        let size = self
+            .allocation_size(vk::DeviceMemory::from_raw(memory.as_raw()))
+            .map(|total| size.min(total.saturating_sub(offset)))
+            .unwrap_or(size);
         self.memory_maps.insert(
             memory.as_raw() as usize,
             crate::memory::Mapping {
@@ -1365,6 +1384,17 @@ impl Layer {
                 pointer: pointer as usize,
             },
         );
+    }
+
+    pub fn allocation_size(&self, memory: vk::DeviceMemory) -> Option<u64> {
+        let id = self
+            .object_ids
+            .get(&(ObjectKind::Memory, memory.as_raw() as usize))
+            .copied()?;
+        match self.pending.get(&id).map(|entry| &entry.object)? {
+            Object::Memory(allocation) => Some(allocation.allocation_size),
+            _ => None,
+        }
     }
 
     pub fn forget_map(&mut self, memory: vk::DeviceMemory) {
@@ -1471,6 +1501,21 @@ impl Layer {
         self.descriptor_sets
             .get(&set)
             .map(|state| state.bindings.as_slice())
+    }
+
+    pub fn layout_variable_binding_count(&self, layout: ObjectId) -> usize {
+        let Some(Object::DescriptorSetLayout(layout)) =
+            self.pending.get(&layout).map(|entry| &entry.object)
+        else {
+            return 0;
+        };
+        layout
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0
+            })
+            .count()
     }
 
     pub fn snapshot_descriptor_sets(&mut self, sets: &BTreeSet<ObjectId>) -> u64 {

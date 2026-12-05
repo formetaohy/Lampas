@@ -73,6 +73,16 @@ pub fn device_features(info: &vk::DeviceCreateInfo<'_>) -> crate::state::DeviceF
         let features13 = unsafe { &*features13 };
         features.dynamic_rendering = features13.dynamic_rendering == vk::TRUE;
     }
+    if let Some(separate) = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceSeparateDepthStencilLayoutsFeatures>(
+            info.p_next,
+            vk::StructureType::PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES.as_raw(),
+        )
+    } {
+        let separate = unsafe { &*separate };
+        features.separate_depth_stencil_layouts |=
+            separate.separate_depth_stencil_layouts == vk::TRUE;
+    }
     if let Some(rendering) = unsafe {
         crate::ffi::chain_find::<vk::PhysicalDeviceDynamicRenderingFeatures<'_>>(
             info.p_next,
@@ -723,6 +733,7 @@ pub fn graphics_pipeline(
         depth_write: depth_stencil.depth_write,
         depth_compare: depth_stencil.depth_compare,
         depth_bounds_test: depth_stencil.depth_bounds_test,
+        depth_bounds: depth_stencil.depth_bounds,
         stencil_test: depth_stencil.stencil_test,
         stencil_front: depth_stencil.front,
         stencil_back: depth_stencil.back,
@@ -902,6 +913,7 @@ struct DepthStencilState {
     depth_write: bool,
     depth_compare: u32,
     depth_bounds_test: bool,
+    depth_bounds: [f32; 2],
     stencil_test: bool,
     front: StencilOpState,
     back: StencilOpState,
@@ -914,6 +926,7 @@ fn depth_stencil_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> DepthStenci
             depth_write: false,
             depth_compare: vk::CompareOp::ALWAYS.as_raw() as u32,
             depth_bounds_test: false,
+            depth_bounds: [0.0, 0.0],
             stencil_test: false,
             front: StencilOpState::default(),
             back: StencilOpState::default(),
@@ -924,6 +937,7 @@ fn depth_stencil_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> DepthStenci
         depth_write: state.depth_write_enable != 0,
         depth_compare: state.depth_compare_op.as_raw() as u32,
         depth_bounds_test: state.depth_bounds_test_enable != 0,
+        depth_bounds: [state.min_depth_bounds, state.max_depth_bounds],
         stencil_test: state.stencil_test_enable != 0,
         front: stencil_op_state(&state.front),
         back: stencil_op_state(&state.back),

@@ -1031,18 +1031,20 @@ pub unsafe extern "system" fn push_constants(
         return;
     };
     unsafe { (next.cmd_push_constants)(command_buffer, layout, stages, offset, size, values) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
-        return;
-    }
     let data = if values.is_null() || size == 0 {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(values.cast::<u8>(), size as usize) }.to_vec()
     };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
     layer.record_command(
         command_buffer,
         Command::PushConstants {
+            layout,
             stages: stages.as_raw(),
             offset,
             data,
@@ -4128,4 +4130,49 @@ pub unsafe extern "system" fn set_line_stipple(
         command_buffer,
         lampas_model::vulkan::DynamicState::LineStipple { factor, pattern },
     );
+}
+
+pub unsafe extern "system" fn begin_conditional_rendering(
+    command_buffer: vk::CommandBuffer,
+    begin: *const vk::ConditionalRenderingBeginInfoEXT<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_begin_conditional_rendering else {
+        return;
+    };
+    unsafe { call(command_buffer, begin) };
+    if begin.is_null() {
+        return;
+    }
+    let begin = unsafe { &*begin };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(begin.buffer));
+    layer.record_command(
+        command_buffer,
+        Command::ConditionalRenderingBegin {
+            buffer,
+            offset: begin.offset,
+            flags: begin.flags.as_raw(),
+        },
+    );
+}
+
+pub unsafe extern "system" fn end_conditional_rendering(command_buffer: vk::CommandBuffer) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_end_conditional_rendering else {
+        return;
+    };
+    unsafe { call(command_buffer) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.record_command(command_buffer, Command::ConditionalRenderingEnd);
 }

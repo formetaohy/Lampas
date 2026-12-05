@@ -41,6 +41,15 @@ pub enum Error {
     TooManyChunks(u32),
     #[error("chunk {id} payload exceeds the stored length")]
     PayloadOverflow { id: ChunkId },
+    #[error(
+        "chunk {id} declares {length} payload bytes at offset {offset} but the capture is only {file} bytes"
+    )]
+    PayloadBeyondFile {
+        id: ChunkId,
+        offset: u64,
+        length: u64,
+        file: u64,
+    },
     #[error("capture ends without an end marker")]
     MissingEnd,
     #[error("capture ends inside record {id}")]

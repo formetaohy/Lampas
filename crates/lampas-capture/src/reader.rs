@@ -68,6 +68,7 @@ pub struct CaptureReader {
     hasher: Option<Xxh3>,
     position: u64,
     limit: u64,
+    file_len: u64,
     pending: Option<Fragment>,
     chunk_count: u64,
     chunks: u64,
@@ -95,6 +96,7 @@ impl CaptureReader {
         let (directory, cursor) = read_directory(&mut reader, &mut hasher, hashing, &header)?;
         directory.require_layout(cursor)?;
         let end = directory.end();
+        let file_len = reader.get_ref().metadata()?.len();
         Ok(Self {
             file: reader,
             api,
@@ -103,6 +105,7 @@ impl CaptureReader {
             hasher: hashing.then_some(hasher),
             position: cursor,
             limit: end,
+            file_len,
             pending: None,
             chunk_count: 0,
             chunks: 0,
@@ -123,6 +126,10 @@ impl CaptureReader {
             chunks: self.chunks,
             stream: self.stats,
         }
+    }
+
+    pub fn file_len(&self) -> u64 {
+        self.file_len
     }
 
     pub fn next_metadata_chunk(&mut self) -> Result<Option<Chunk>, Error> {
@@ -403,6 +410,14 @@ impl CaptureReader {
             return Err(Error::ChunkTooLarge {
                 id,
                 size: u64::from(stored_len.max(raw_len)),
+            });
+        }
+        if self.position.saturating_add(u64::from(stored_len)) > self.file_len {
+            return Err(Error::PayloadBeyondFile {
+                id,
+                offset: self.position,
+                length: u64::from(stored_len),
+                file: self.file_len,
             });
         }
         if let Some(hasher) = self.hasher.as_mut()

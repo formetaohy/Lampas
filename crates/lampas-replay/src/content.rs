@@ -47,6 +47,18 @@ pub fn upload(
                 if data.is_empty() {
                     continue;
                 }
+                let size = scene
+                    .buffer_sizes
+                    .get(id)
+                    .copied()
+                    .ok_or(Error::MissingObject(id.raw()))?;
+                if data.len() as u64 > size {
+                    return Err(Error::OverflowingContent {
+                        resource: id.raw(),
+                        captured: data.len() as u64,
+                        available: size,
+                    });
+                }
                 placements.push(Placement::Buffer {
                     id: *id,
                     size: data.len() as u64,

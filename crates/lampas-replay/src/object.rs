@@ -61,14 +61,20 @@ impl Arena {
                 Ok((block.memory, offset))
             }
             None => {
+                let size = size.max(ARENA_BLOCK_BYTES);
+                let allocate = vk::MemoryAllocateInfo::default()
+                    .allocation_size(size)
+                    .memory_type_index(memory_type);
+                let memory = check("vkAllocateMemory", unsafe {
+                    context.device.allocate_memory(&allocate, None)
+                })?;
                 blocks.push(ArenaBlock {
-                    memory: vk::DeviceMemory::null(),
-                    cursor: 0,
-                    size: size.max(ARENA_BLOCK_BYTES),
+                    memory,
+                    cursor: size,
+                    size,
                     linear: Some(linear),
                 });
-                let block = blocks.last_mut().expect("lampas arena block exists");
-                allocate_in(context, memory_type, block, size)
+                Ok((memory, 0))
             }
         }
     }
@@ -76,28 +82,10 @@ impl Arena {
     fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             for block in std::mem::take(&mut self.blocks).into_values().flatten() {
-                if block.memory != vk::DeviceMemory::null() {
-                    device.free_memory(block.memory, None);
-                }
+                device.free_memory(block.memory, None);
             }
         }
     }
-}
-
-fn allocate_in(
-    context: &Context,
-    memory_type: u32,
-    block: &mut ArenaBlock,
-    size: u64,
-) -> Result<(vk::DeviceMemory, u64), Error> {
-    let allocate = vk::MemoryAllocateInfo::default()
-        .allocation_size(block.size)
-        .memory_type_index(memory_type);
-    block.memory = check("vkAllocateMemory", unsafe {
-        context.device.allocate_memory(&allocate, None)
-    })?;
-    block.cursor = size;
-    Ok((block.memory, 0))
 }
 
 fn align_up(value: u64, alignment: u64) -> u64 {
@@ -107,6 +95,7 @@ fn align_up(value: u64, alignment: u64) -> u64 {
 pub struct Scene {
     device: ash::Device,
     pub buffers: HashMap<ObjectId, vk::Buffer>,
+    pub buffer_sizes: HashMap<ObjectId, u64>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
     pub image_formats: HashMap<ObjectId, vk::Format>,
@@ -133,7 +122,6 @@ pub struct Scene {
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
     pub families: Vec<u32>,
     pub concurrent_resources: HashSet<ObjectId>,
-    pub framebuffer_views: HashMap<ObjectId, Vec<ObjectId>>,
     memory: HashMap<ObjectId, vk::DeviceMemory>,
     arena: Arena,
     pub dummy: DummyResources,
@@ -164,6 +152,7 @@ impl Scene {
         let mut scene = Self {
             device: context.device.clone(),
             buffers: HashMap::new(),
+            buffer_sizes: HashMap::new(),
             texel_views: HashMap::new(),
             images: HashMap::new(),
             image_formats: HashMap::new(),
@@ -190,7 +179,6 @@ impl Scene {
             layouts: HashMap::new(),
             families,
             concurrent_resources: HashSet::new(),
-            framebuffer_views: HashMap::new(),
             memory: HashMap::new(),
             arena: Arena::default(),
             dummy: DummyResources::default(),
@@ -240,14 +228,7 @@ impl Scene {
         }
         for entry in capture.objects.iter() {
             if let Object::Framebuffer(framebuffer) = &entry.object {
-                let imageless =
-                    framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0;
-                let views = if imageless {
-                    Some(scanned_framebuffer_views(capture, entry.id)?)
-                } else {
-                    None
-                };
-                scene.create_framebuffer(context, capture, entry.id, framebuffer, views)?;
+                scene.create_framebuffer(context, capture, entry.id, framebuffer)?;
             }
         }
         for entry in capture.objects.iter() {
@@ -294,6 +275,7 @@ impl Scene {
         if sharing == vk::SharingMode::CONCURRENT {
             self.concurrent_resources.insert(id);
         }
+        self.buffer_sizes.insert(id, buffer.size);
         self.allocate_and_bind_buffer(context, id, handle)
     }
 
@@ -637,6 +619,15 @@ impl Scene {
                 vk::QueryType::PIPELINE_STATISTICS
             }
             lampas_model::vulkan::QueryKind::Timestamp => vk::QueryType::TIMESTAMP,
+            lampas_model::vulkan::QueryKind::TransformFeedback => {
+                vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT
+            }
+            lampas_model::vulkan::QueryKind::Other => {
+                vk::QueryType::from_raw(pool.query_type as i32)
+            }
+            lampas_model::vulkan::QueryKind::Performance => {
+                return Err(Error::UnsupportedCommand("performance query pool"));
+            }
         };
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(query_type)
@@ -786,7 +777,6 @@ impl Scene {
         capture: &Capture,
         id: ObjectId,
         framebuffer: &lampas_model::vulkan::Framebuffer,
-        scanned_views: Option<Vec<ObjectId>>,
     ) -> Result<(), Error> {
         let render_pass = *self
             .render_passes
@@ -819,56 +809,28 @@ impl Scene {
             .collect();
         let mut attachments_create = vk::FramebufferAttachmentsCreateInfo::default()
             .attachment_image_infos(&attachment_infos);
+        let attachments: Vec<vk::ImageView> = framebuffer
+            .attachments
+            .iter()
+            .map(|view| {
+                self.views
+                    .get(view)
+                    .copied()
+                    .ok_or(Error::MissingObject(view.raw()))
+            })
+            .collect::<Result<_, _>>()?;
         let mut info = vk::FramebufferCreateInfo::default()
             .flags(vk::FramebufferCreateFlags::from_raw(framebuffer.flags))
             .render_pass(render_pass)
             .width(framebuffer.extent[0])
             .height(framebuffer.extent[1])
             .layers(framebuffer.layers.max(1));
-        match (imageless, scanned_views) {
-            (true, Some(views)) => {
-                let handles: Vec<vk::ImageView> = views
-                    .iter()
-                    .map(|view| {
-                        self.views
-                            .get(view)
-                            .copied()
-                            .ok_or(Error::MissingObject(view.raw()))
-                    })
-                    .collect::<Result<_, _>>()?;
-                let info = info
-                    .flags(vk::FramebufferCreateFlags::empty())
-                    .attachments(&handles);
-                let handle = check("vkCreateFramebuffer", unsafe {
-                    context.device.create_framebuffer(&info, None)
-                })?;
-                self.framebuffer_views.insert(id, views);
-                self.framebuffers.insert(id, handle);
-                return Ok(());
-            }
-            (true, None) => {
-                info = info
-                    .attachment_count(render_pass_object.attachments.len() as u32)
-                    .push_next(&mut attachments_create);
-            }
-            (false, _) => {
-                let attachments: Vec<vk::ImageView> = framebuffer
-                    .attachments
-                    .iter()
-                    .map(|view| {
-                        self.views
-                            .get(view)
-                            .copied()
-                            .ok_or(Error::MissingObject(view.raw()))
-                    })
-                    .collect::<Result<_, _>>()?;
-                let info = info.attachments(&attachments);
-                let handle = check("vkCreateFramebuffer", unsafe {
-                    context.device.create_framebuffer(&info, None)
-                })?;
-                self.framebuffers.insert(id, handle);
-                return Ok(());
-            }
+        if imageless {
+            info = info
+                .attachment_count(render_pass_object.attachments.len() as u32)
+                .push_next(&mut attachments_create);
+        } else {
+            info = info.attachments(&attachments);
         }
         let handle = check("vkCreateFramebuffer", unsafe {
             context.device.create_framebuffer(&info, None)
@@ -980,7 +942,9 @@ impl Scene {
             .size(SIZE)
             .usage(
                 vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
-                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER,
+                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = check("vkCreateBuffer", unsafe {
@@ -1201,35 +1165,4 @@ fn barrier(
             &[barrier],
         );
     }
-}
-
-fn scanned_framebuffer_views(
-    capture: &Capture,
-    framebuffer: ObjectId,
-) -> Result<Vec<ObjectId>, Error> {
-    let mut found: Option<Vec<ObjectId>> = None;
-    for commands in capture.commands.values() {
-        for command in commands.iter() {
-            let leaf = match command {
-                lampas_model::vulkan::Command::BeginRenderPass {
-                    framebuffer: id,
-                    attachments,
-                    ..
-                } if *id == framebuffer && !attachments.is_empty() => attachments,
-                _ => continue,
-            };
-            match &found {
-                Some(existing) if existing != leaf => {
-                    return Err(Error::UnsupportedCommand(
-                        "imageless framebuffer with varying attachment views",
-                    ));
-                }
-                Some(_) => {}
-                None => found = Some(leaf.clone()),
-            }
-        }
-    }
-    found.ok_or(Error::UnsupportedCommand(
-        "imageless framebuffer without captured attachment views",
-    ))
 }

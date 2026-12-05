@@ -8,12 +8,8 @@ use lampas_model::vulkan::{
 use crate::state::{self, Layer, ResourceEntry};
 use crate::translate;
 
-const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
-    vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
-);
-const IMAGE_TRANSFER_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-    vk::ImageUsageFlags::TRANSFER_SRC.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
-);
+const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::TRANSFER_SRC;
+const IMAGE_TRANSFER_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_SRC;
 
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
@@ -41,12 +37,6 @@ fn safe_image_usage<'a>(
     let wanted = patched.usage | IMAGE_TRANSFER_USAGE;
     patched.usage = if layer.image_format_supports(device, info, wanted) {
         wanted
-    } else if layer.image_format_supports(
-        device,
-        info,
-        patched.usage | vk::ImageUsageFlags::TRANSFER_SRC,
-    ) {
-        patched.usage | vk::ImageUsageFlags::TRANSFER_SRC
     } else {
         patched.usage
     };
@@ -76,14 +66,15 @@ pub unsafe extern "system" fn create_buffer(
     if !capturing {
         return result;
     }
-    let mut readable = patched;
+    let mut usage = patches.usage;
     if patched && result != vk::Result::SUCCESS {
         result = unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
-        readable = false;
+        usage = unsafe { *create_info }.usage;
     }
     if result != vk::Result::SUCCESS {
         return result;
     }
+    let readable = usage.contains(vk::BufferUsageFlags::TRANSFER_SRC);
     let mut layer = state::layer();
     let created = unsafe { *buffer };
     let object = Object::Buffer(translate::buffer(unsafe { &*create_info }));
@@ -727,15 +718,24 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
     let created =
         unsafe { std::slice::from_raw_parts(descriptor_sets, info.descriptor_set_count as usize) };
     let pool = handle_of(info.descriptor_pool);
-    let variable_counts = crate::translate::variable_descriptor_counts(info);
-    for (layout, set) in layouts.iter().zip(created.iter()) {
-        let layout = layer.object_id(ObjectKind::DescriptorSetLayout, handle_of(*layout));
+    let counts = crate::translate::variable_descriptor_counts(info);
+    for (index, (layout, set)) in layouts.iter().zip(created.iter()).enumerate() {
+        let layout_id = layer.object_id(ObjectKind::DescriptorSetLayout, handle_of(*layout));
+        let variable_counts = if layer.layout_variable_binding_count(layout_id) == 0 {
+            Vec::new()
+        } else {
+            counts
+                .get(index)
+                .copied()
+                .map(|count| vec![count])
+                .unwrap_or_default()
+        };
         let id = layer.register_object(
             ObjectKind::DescriptorSet,
             handle_of(*set),
             Object::DescriptorSet(DescriptorSet {
-                layout,
-                variable_counts: variable_counts.clone(),
+                layout: layout_id,
+                variable_counts,
             }),
             ResourceEntry::Other,
         );
@@ -1276,9 +1276,6 @@ fn safe_swapchain_usage(
     let wanted = info.image_usage | IMAGE_TRANSFER_USAGE;
     match supported {
         Some(supported) if supported.contains(IMAGE_TRANSFER_USAGE) => wanted,
-        Some(supported) if supported.contains(vk::ImageUsageFlags::TRANSFER_SRC) => {
-            info.image_usage | vk::ImageUsageFlags::TRANSFER_SRC
-        }
         Some(_) => info.image_usage,
         None => info.image_usage,
     }
@@ -1792,6 +1789,29 @@ pub unsafe extern "system" fn map_memory(
     result
 }
 
+pub unsafe extern "system" fn map_memory2(
+    device: vk::Device,
+    info: *const vk::MemoryMapInfoKHR<'_>,
+    data: *mut *mut std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(map) = next.map_memory2 else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { map(device, info, data) };
+    if result != vk::Result::SUCCESS || info.is_null() || data.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if layer.capturing() {
+        let info = unsafe { &*info };
+        layer.record_map(info.memory, info.offset, info.size, unsafe { *data });
+    }
+    result
+}
+
 pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::DeviceMemory) {
     let Some(next) = state::device_next(device) else {
         return;
@@ -1912,13 +1932,17 @@ pub unsafe extern "system" fn create_query_pool(
     let kind = match info.query_type {
         vk::QueryType::OCCLUSION => QueryKind::Occlusion,
         vk::QueryType::PIPELINE_STATISTICS => QueryKind::PipelineStatistics,
-        _ => QueryKind::Timestamp,
+        vk::QueryType::TIMESTAMP => QueryKind::Timestamp,
+        vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT => QueryKind::TransformFeedback,
+        vk::QueryType::PERFORMANCE_QUERY_KHR => QueryKind::Performance,
+        _ => QueryKind::Other,
     };
     layer.register_object(
         ObjectKind::QueryPool,
         handle_of(unsafe { *query_pool }),
         Object::QueryPool(lampas_model::vulkan::QueryPool {
             kind,
+            query_type: info.query_type.as_raw() as u32,
             count: info.query_count,
             statistics: info.pipeline_statistics.as_raw(),
         }),
@@ -1971,6 +1995,7 @@ pub unsafe extern "system" fn get_query_pool_results(
         device.as_raw() as usize,
         first,
         count,
+        data_size,
         data,
         stride,
         flags,

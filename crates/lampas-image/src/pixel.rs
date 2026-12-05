@@ -239,6 +239,17 @@ impl PixelFormat {
         )
     }
 
+    pub fn is_srgb(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba8Srgb
+                | Self::Bgra8Srgb
+                | Self::Bc1RgbaSrgb
+                | Self::Bc3RgbaSrgb
+                | Self::Bc7RgbaSrgb
+        )
+    }
+
     pub fn codec(self) -> Option<BlockCodec> {
         match self {
             Self::Bc1RgbaUnorm | Self::Bc1RgbaSrgb => Some(BlockCodec::Bc1),
@@ -305,7 +316,7 @@ impl PixelFormat {
         validate_extent(width, height)?;
         if let Some(codec) = self.codec() {
             let rgba = block::decode(codec, data, width, height, row_pitch)?;
-            return Ok(block_to_float(&rgba));
+            return Ok(block_to_float(&rgba, self.is_srgb()));
         }
         let sampler = self.rgba32f_sampler()?;
         self.decode_pixels(data, width, height, row_pitch, sampler)
@@ -524,9 +535,9 @@ impl PixelFormat {
             }),
             Self::Rgba8Srgb => Ok(|pixel| {
                 [
-                    unorm8_to_float(pixel[0]),
-                    unorm8_to_float(pixel[1]),
-                    unorm8_to_float(pixel[2]),
+                    srgb8_to_float(pixel[0]),
+                    srgb8_to_float(pixel[1]),
+                    srgb8_to_float(pixel[2]),
                     unorm8_to_float(pixel[3]),
                 ]
             }),
@@ -540,9 +551,9 @@ impl PixelFormat {
             }),
             Self::Bgra8Srgb => Ok(|pixel| {
                 [
-                    unorm8_to_float(pixel[2]),
-                    unorm8_to_float(pixel[1]),
-                    unorm8_to_float(pixel[0]),
+                    srgb8_to_float(pixel[2]),
+                    srgb8_to_float(pixel[1]),
+                    srgb8_to_float(pixel[0]),
                     unorm8_to_float(pixel[3]),
                 ]
             }),
@@ -818,7 +829,7 @@ impl PixelFormat {
             && let Some(codec) = self.codec()
         {
             let rgba = block::decode(codec, data, width, height, row_pitch)?;
-            return Ok(block_to_float(&rgba));
+            return Ok(block_to_float(&rgba, self.is_srgb()));
         }
         let sampler = self.aspect_rgba32f_sampler(aspect)?;
         self.decode_aspect_blocks(data, width, height, row_pitch, aspect, sampler)
@@ -926,19 +937,35 @@ fn mip_dimension(value: u32, mip: u32) -> u64 {
     u64::from(value.checked_shr(mip).unwrap_or(0).max(1))
 }
 
-fn block_to_float(rgba: &[u8]) -> Vec<f32> {
+fn block_to_float(rgba: &[u8], srgb: bool) -> Vec<f32> {
     let (pixels, _) = rgba.as_chunks::<4>();
     pixels
         .iter()
         .flat_map(|pixel| {
+            let channel = |value: u8| {
+                if srgb {
+                    srgb8_to_float(value)
+                } else {
+                    unorm8_to_float(value)
+                }
+            };
             [
-                unorm8_to_float(pixel[0]),
-                unorm8_to_float(pixel[1]),
-                unorm8_to_float(pixel[2]),
+                channel(pixel[0]),
+                channel(pixel[1]),
+                channel(pixel[2]),
                 unorm8_to_float(pixel[3]),
             ]
         })
         .collect()
+}
+
+fn srgb8_to_float(value: u8) -> f32 {
+    let encoded = unorm8_to_float(value);
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 fn unorm8_to_float(value: u8) -> f32 {

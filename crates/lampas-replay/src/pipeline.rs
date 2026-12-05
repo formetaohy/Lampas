@@ -197,9 +197,9 @@ impl Scene {
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::from_raw(pipeline.topology as i32))
             .primitive_restart_enable(pipeline.primitive_restart);
-        let tessellation = (pipeline.patch_control_points > 0).then(|| {
+        let tessellation = tessellated(pipeline).then(|| {
             vk::PipelineTessellationStateCreateInfo::default()
-                .patch_control_points(pipeline.patch_control_points)
+                .patch_control_points(pipeline.patch_control_points.max(1))
         });
         let viewports: Vec<vk::Viewport> = if pipeline.viewports.is_empty() {
             vec![vk::Viewport {
@@ -272,6 +272,8 @@ impl Scene {
             .depth_write_enable(pipeline.depth_write)
             .depth_compare_op(vk::CompareOp::from_raw(pipeline.depth_compare as i32))
             .depth_bounds_test_enable(pipeline.depth_bounds_test)
+            .min_depth_bounds(pipeline.depth_bounds[0])
+            .max_depth_bounds(pipeline.depth_bounds[1])
             .stencil_test_enable(pipeline.stencil_test)
             .front(stencil_state(&pipeline.stencil_front))
             .back(stencil_state(&pipeline.stencil_back));
@@ -445,6 +447,16 @@ impl SpecializationBuild {
                 .data(&self.data),
         )
     }
+}
+
+fn tessellated(pipeline: &GraphicsPipeline) -> bool {
+    let tessellation =
+        vk::ShaderStageFlags::TESSELLATION_CONTROL | vk::ShaderStageFlags::TESSELLATION_EVALUATION;
+    pipeline
+        .stages
+        .iter()
+        .any(|stage| tessellation.as_raw() & stage.stage != 0)
+        || pipeline.topology == vk::PrimitiveTopology::PATCH_LIST.as_raw() as u32
 }
 
 fn stencil_state(state: &StencilOpState) -> vk::StencilOpState {

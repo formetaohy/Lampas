@@ -540,7 +540,9 @@ impl Layer {
                 | Command::WriteTimestamp { .. }
                 | Command::CopyQueryPoolResults { .. }
                 | Command::SetEvent { .. }
-                | Command::ResetEvent { .. } => {}
+                | Command::ResetEvent { .. }
+                | Command::ConditionalRenderingBegin { .. }
+                | Command::ConditionalRenderingEnd => {}
             }
         }
     }
@@ -714,6 +716,9 @@ impl Layer {
             Command::CopyQueryPoolResults { destination, .. } => {
                 used.insert(*destination);
             }
+            Command::ConditionalRenderingBegin { buffer, .. } => {
+                used.insert(*buffer);
+            }
             Command::ExecuteCommands { command_buffers } => {
                 for recording in command_buffers {
                     self.collect_recording_resources(recording.recording, used, visited);
@@ -743,7 +748,8 @@ impl Layer {
             | Command::EndQuery { .. }
             | Command::WriteTimestamp { .. }
             | Command::SetEvent { .. }
-            | Command::ResetEvent { .. } => {}
+            | Command::ResetEvent { .. }
+            | Command::ConditionalRenderingEnd => {}
         }
     }
 

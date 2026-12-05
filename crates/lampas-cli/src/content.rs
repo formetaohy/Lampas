@@ -154,6 +154,9 @@ pub fn export_all(
                 }
             }
             SliceSet::Only(index) => {
+                if index >= subresource.depth() {
+                    continue;
+                }
                 let path = directory.join(format!("{stem}-slice{index}.raw"));
                 let exported = write_raw(&path, &subresource.volume()?.slice(index)?.bytes)?;
                 bytes += exported.bytes;

@@ -413,27 +413,45 @@ pub unsafe extern "system" fn present(
             Some((present, outcome))
         }
     };
-    let mut captured = match pending {
-        Some((_, crate::frame::PresentOutcome::Ignored)) | None => None,
-        Some((present, crate::frame::PresentOutcome::RecordOnly)) => {
-            state::layer().finish_present(present);
-            None
-        }
+    let mut record_only = None;
+    let mut boundary = None;
+    match pending {
         Some((present, crate::frame::PresentOutcome::Boundary(job))) => {
-            state::layer().finish_present(present);
-            Some(job)
+            boundary = Some((present, job));
         }
-    };
-    if let Some(job) = captured.as_mut() {
-        drain_job_devices(job, queue);
-        let started = std::time::Instant::now();
-        let (contents, warnings) = job.execute();
-        let elapsed = started.elapsed();
-        let mut layer = state::layer();
-        layer.record_content_capture(elapsed, &contents);
-        layer.complete(job.stage, contents, warnings);
+        Some((present, crate::frame::PresentOutcome::RecordOnly)) => record_only = Some(present),
+        Some((_, crate::frame::PresentOutcome::Ignored)) | None => {}
     }
+    let executed = match boundary.as_mut() {
+        Some((_, job)) => {
+            drain_job_devices(job, queue);
+            let started = std::time::Instant::now();
+            let (contents, warnings) = job.execute();
+            Some((started.elapsed(), job.stage, contents, warnings))
+        }
+        None => None,
+    };
     let result = unsafe { next_present(queue, present_info) };
-    drop(captured);
+    let presented = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);
+    if !presented {
+        if record_only.is_some() || boundary.is_some() {
+            state::layer().warning(format!(
+                "present on queue 0x{:x} returned {result:?}, so the frame was not counted as presented",
+                queue.as_raw()
+            ));
+        }
+    } else {
+        if let Some(present) = record_only {
+            state::layer().finish_present(present);
+        }
+        if let Some((present, _)) = boundary {
+            state::layer().finish_present(present);
+        }
+        if let Some((elapsed, stage, contents, warnings)) = executed {
+            let mut layer = state::layer();
+            layer.record_content_capture(elapsed, &contents);
+            layer.complete(stage, contents, warnings);
+        }
+    }
     result
 }

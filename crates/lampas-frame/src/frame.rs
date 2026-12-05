@@ -9,6 +9,8 @@ use lampas_model::vulkan::{
 const GRAPHICS_BIND_POINT: u32 = 0;
 
 use crate::capture::{Capture, FrameOp};
+
+const MAX_EXECUTED_COMMANDS: u32 = 1 << 20;
 use crate::timing::{QueryAnnotation, QueryPhase};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,6 +24,8 @@ pub enum EventKind {
     Clear,
     Barrier,
     Query,
+    Event,
+    Condition,
     Execute,
     Label,
     Acquire,
@@ -40,6 +44,8 @@ impl EventKind {
             Self::Clear => "clear",
             Self::Barrier => "barrier",
             Self::Query => "query",
+            Self::Event => "event",
+            Self::Condition => "condition",
             Self::Execute => "execute",
             Self::Label => "label",
             Self::Acquire => "acquire",
@@ -228,8 +234,21 @@ impl DrawState {
     }
 
     pub fn descriptors(&self, capture: &Capture, sequence: u64) -> Vec<ResolvedBinding> {
+        self.bindings(&self.descriptor_sets, capture, sequence)
+    }
+
+    pub fn compute_descriptors(&self, capture: &Capture, sequence: u64) -> Vec<ResolvedBinding> {
+        self.bindings(&self.compute_descriptor_sets, capture, sequence)
+    }
+
+    fn bindings(
+        &self,
+        slots: &[DescriptorSlotState],
+        capture: &Capture,
+        sequence: u64,
+    ) -> Vec<ResolvedBinding> {
         let mut resolved = Vec::new();
-        for slot in &self.descriptor_sets {
+        for slot in slots {
             for entry in slot.entries(capture, sequence) {
                 let dynamic = self.dynamic_offset(slot, capture, entry.binding, entry.array_index);
                 let (resource, secondary, offset, size) = match &entry.content {
@@ -440,7 +459,12 @@ impl Event {
         let Some(state) = self.state.as_ref() else {
             return Vec::new();
         };
-        state.descriptors(capture, capture.descriptor_sequence(self.submission))
+        let sequence = capture.descriptor_sequence(self.submission);
+        if self.kind == EventKind::Dispatch {
+            state.compute_descriptors(capture, sequence)
+        } else {
+            state.descriptors(capture, sequence)
+        }
     }
 }
 
@@ -505,7 +529,13 @@ fn link_dependencies(capture: &Capture, queues: &mut [QueueTree]) {
                 .filter(|(sequence, _, value)| {
                     *sequence < submission.sequence && *value >= wait.value
                 })
-                .min_by_key(|(_, _, value)| *value)
+                .min_by(|left, right| {
+                    if wait.value == 0 {
+                        right.0.cmp(&left.0)
+                    } else {
+                        left.2.cmp(&right.2)
+                    }
+                })
                 .map(|(_, queue, _)| *queue);
             let Some(producer) = producer else {
                 continue;
@@ -621,8 +651,12 @@ impl Frame {
                 EventKind::Barrier => stats.barriers += 1,
                 EventKind::Query => stats.queries += 1,
                 EventKind::Queue => stats.queues += 1,
-                EventKind::Execute | EventKind::Label | EventKind::Acquire | EventKind::Present => {
-                }
+                EventKind::Event
+                | EventKind::Condition
+                | EventKind::Execute
+                | EventKind::Label
+                | EventKind::Acquire
+                | EventKind::Present => {}
             }
         }
         stats
@@ -670,6 +704,7 @@ struct Walker<'a> {
     queues: Vec<QueueTree>,
     command_ordinal: Option<u32>,
     ordinal_count: u32,
+    expansion_limit_hit: bool,
     warnings: Vec<String>,
 }
 
@@ -702,6 +737,7 @@ impl<'a> Walker<'a> {
             queues: Vec::new(),
             command_ordinal: None,
             ordinal_count: 0,
+            expansion_limit_hit: false,
             warnings: Vec::new(),
         }
     }
@@ -715,6 +751,13 @@ impl<'a> Walker<'a> {
     }
 
     fn enter_queue(&mut self, queue: u32, submission: u64) {
+        if !self.stack.is_empty() {
+            self.warning(
+                "the frame leaves marker or pass events open across submissions, so they were closed"
+                    .to_owned(),
+            );
+            self.stack.clear();
+        }
         self.queue = queue;
         self.submission = submission;
         if self.queue_roots.contains_key(&queue) {
@@ -834,6 +877,12 @@ impl<'a> Walker<'a> {
         self.stack.push((index, kind));
     }
 
+    fn open_with(&mut self, kind: EventKind, label: String, edges: Vec<ResourceEdge>) {
+        let index = self.push_event(kind, label);
+        self.events[index].edges = edges;
+        self.stack.push((index, kind));
+    }
+
     fn close(&mut self, kind: EventKind) {
         match self
             .stack
@@ -854,6 +903,15 @@ impl<'a> Walker<'a> {
 
     fn walk_recording(&mut self, recording: u32) {
         if self.visiting.contains(&recording) {
+            return;
+        }
+        if self.ordinal_count >= MAX_EXECUTED_COMMANDS {
+            if !self.expansion_limit_hit {
+                self.expansion_limit_hit = true;
+                self.warning(format!(
+                    "the frame expands past {MAX_EXECUTED_COMMANDS} executed commands, so the rest of it was not recorded"
+                ));
+            }
             return;
         }
         let Some(commands) = self.capture.commands(recording) else {
@@ -1132,15 +1190,9 @@ impl<'a> Walker<'a> {
                 stages,
                 offset,
                 data,
+                ..
             } => {
-                self.state
-                    .push_constants
-                    .retain(|existing| existing.stages != *stages);
-                self.state.push_constants.push(PushConstantRange {
-                    stages: *stages,
-                    offset: *offset,
-                    data: data.clone(),
-                });
+                push_constant_ranges(&mut self.state.push_constants, *stages, *offset, data);
             }
             Command::SetViewport { first, viewports } => {
                 let Some(range) = viewport_range(*first, viewports.len()) else {
@@ -1414,7 +1466,7 @@ impl<'a> Walker<'a> {
                     "FillBuffer({}, {size} bytes)",
                     self.capture.object_label(*buffer)
                 );
-                self.push_leaf_with(EventKind::Clear, label, vec![ResourceEdge::write(*buffer)]);
+                self.push_leaf_with(EventKind::Copy, label, vec![ResourceEdge::write(*buffer)]);
             }
             Command::UpdateBuffer { buffer, data, .. } => {
                 let label = format!(
@@ -1529,11 +1581,11 @@ impl<'a> Walker<'a> {
             }
             Command::SetEvent { event, .. } => {
                 let label = format!("SetEvent({})", self.capture.object_label(*event));
-                self.push_leaf(EventKind::Query, label);
+                self.push_leaf(EventKind::Event, label);
             }
             Command::ResetEvent { event, .. } => {
                 let label = format!("ResetEvent({})", self.capture.object_label(*event));
-                self.push_leaf(EventKind::Query, label);
+                self.push_leaf(EventKind::Event, label);
             }
             Command::WaitEvents {
                 events,
@@ -1567,6 +1619,22 @@ impl<'a> Walker<'a> {
                 }
                 self.push_leaf_with(EventKind::Barrier, label, edges);
             }
+            Command::ConditionalRenderingBegin {
+                buffer,
+                offset,
+                flags,
+            } => {
+                let label = format!(
+                    "ConditionalRendering({}, offset {offset}, flags {flags})",
+                    self.capture.object_label(*buffer)
+                );
+                self.open_with(
+                    EventKind::Condition,
+                    label,
+                    vec![ResourceEdge::read(*buffer)],
+                );
+            }
+            Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
         }
     }
 
@@ -1880,6 +1948,47 @@ fn rendering_attachment(
         store_op: attachment.store_op,
         clear: attachment.clear,
     }
+}
+
+fn push_constant_ranges(
+    ranges: &mut Vec<PushConstantRange>,
+    stages: u32,
+    offset: u32,
+    data: &[u8],
+) {
+    let end = u64::from(offset) + data.len() as u64;
+    let mut replaced: Vec<PushConstantRange> = Vec::with_capacity(ranges.len() + 1);
+    for existing in ranges.drain(..) {
+        let start = u64::from(existing.offset);
+        let stop = start + existing.data.len() as u64;
+        if existing.stages != stages || stop <= u64::from(offset) || start >= end {
+            replaced.push(existing);
+            continue;
+        }
+        if start < u64::from(offset) {
+            let keep = usize::try_from(u64::from(offset) - start).unwrap_or(0);
+            replaced.push(PushConstantRange {
+                stages,
+                offset: existing.offset,
+                data: existing.data[..keep].to_vec(),
+            });
+        }
+        if stop > end {
+            let skip = usize::try_from(end - start).unwrap_or(0);
+            replaced.push(PushConstantRange {
+                stages,
+                offset: u32::try_from(end).unwrap_or(u32::MAX),
+                data: existing.data[skip..].to_vec(),
+            });
+        }
+    }
+    replaced.push(PushConstantRange {
+        stages,
+        offset,
+        data: data.to_vec(),
+    });
+    replaced.sort_by_key(|range| (range.stages, range.offset));
+    *ranges = replaced;
 }
 
 fn viewport_range(first: u32, count: usize) -> Option<(usize, usize)> {

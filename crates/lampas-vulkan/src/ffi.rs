@@ -603,6 +603,11 @@ pub type FnMapMemory = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> vk::Result;
 pub type FnUnmapMemory = unsafe extern "system" fn(vk::Device, vk::DeviceMemory);
+pub type FnMapMemory2 = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::MemoryMapInfoKHR<'a>,
+    *mut *mut c_void,
+) -> vk::Result;
 pub type FnCreateSemaphore = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::SemaphoreCreateInfo<'a>,
@@ -675,6 +680,11 @@ pub type FnCmdBindIndexBuffer2 = unsafe extern "system" fn(
     vk::DeviceSize,
     vk::IndexType,
 );
+pub type FnCmdBeginConditionalRendering = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::ConditionalRenderingBeginInfoEXT<'a>,
+);
+pub type FnCmdEndConditionalRendering = unsafe extern "system" fn(vk::CommandBuffer);
 pub type FnCmdPushConstants = unsafe extern "system" fn(
     vk::CommandBuffer,
     vk::PipelineLayout,
@@ -1116,6 +1126,7 @@ pub struct DeviceNext {
     pub bind_image_memory2: Option<FnBindImageMemory2>,
     pub map_memory: FnMapMemory,
     pub unmap_memory: FnUnmapMemory,
+    pub map_memory2: Option<FnMapMemory2>,
     pub create_semaphore: FnCreateSemaphore,
     pub destroy_semaphore: FnDestroySemaphore,
     pub allocate_command_buffers: FnAllocateCommandBuffers,
@@ -1135,6 +1146,8 @@ pub struct DeviceNext {
     pub cmd_bind_index_buffer: FnCmdBindIndexBuffer,
     pub cmd_bind_index_buffer2: Option<FnCmdBindIndexBuffer2>,
     pub cmd_push_constants: FnCmdPushConstants,
+    pub cmd_begin_conditional_rendering: Option<FnCmdBeginConditionalRendering>,
+    pub cmd_end_conditional_rendering: Option<FnCmdEndConditionalRendering>,
     pub cmd_set_viewport: FnCmdSetViewport,
     pub cmd_set_scissor: FnCmdSetScissor,
     pub cmd_set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
@@ -1329,6 +1342,7 @@ impl DeviceNext {
                 bind_image_memory2: load_alias!(c"vkBindImageMemory2", c"vkBindImageMemory2KHR"),
                 map_memory: load!(c"vkMapMemory"),
                 unmap_memory: load!(c"vkUnmapMemory"),
+                map_memory2: load_alias!(c"vkMapMemory2", c"vkMapMemory2KHR"),
                 create_semaphore: load!(c"vkCreateSemaphore"),
                 destroy_semaphore: load!(c"vkDestroySemaphore"),
                 allocate_command_buffers: load!(c"vkAllocateCommandBuffers"),
@@ -1354,6 +1368,10 @@ impl DeviceNext {
                     c"vkCmdBindIndexBuffer2KHR"
                 ),
                 cmd_push_constants: load!(c"vkCmdPushConstants"),
+                cmd_begin_conditional_rendering: load_optional!(
+                    c"vkCmdBeginConditionalRenderingEXT"
+                ),
+                cmd_end_conditional_rendering: load_optional!(c"vkCmdEndConditionalRenderingEXT"),
                 cmd_set_viewport: load!(c"vkCmdSetViewport"),
                 cmd_set_scissor: load!(c"vkCmdSetScissor"),
                 cmd_set_viewport_with_count: load_alias!(

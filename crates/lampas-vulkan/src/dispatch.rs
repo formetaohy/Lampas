@@ -73,6 +73,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::object::bind_image_memory2 as *const ())
         }
         b"vkMapMemory" => entry(crate::object::map_memory as *const ()),
+        b"vkMapMemory2" | b"vkMapMemory2KHR" => entry(crate::object::map_memory2 as *const ()),
         b"vkUnmapMemory" => entry(crate::object::unmap_memory as *const ()),
         b"vkCreateSemaphore" => entry(crate::object::create_semaphore as *const ()),
         b"vkDestroySemaphore" => entry(crate::object::destroy_semaphore as *const ()),
@@ -296,6 +297,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::set_depth_clip_negative_one_to_one as *const ())
         }
         b"vkCmdSetLineStippleEXT" => entry(crate::command::set_line_stipple as *const ()),
+        b"vkCmdBeginConditionalRenderingEXT" => {
+            entry(crate::command::begin_conditional_rendering as *const ())
+        }
+        b"vkCmdEndConditionalRenderingEXT" => {
+            entry(crate::command::end_conditional_rendering as *const ())
+        }
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),

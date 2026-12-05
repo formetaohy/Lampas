@@ -207,6 +207,7 @@ pub struct Capture {
     pub frame_begin: Option<u32>,
     pub frame_end: Option<u32>,
     pub stored_bytes: u64,
+    pub file_bytes: u64,
     pub chunks: u64,
     pub stats: lampas_capture::CaptureStats,
     pub overhead: Option<lampas_model::vulkan::CaptureOverhead>,
@@ -319,6 +320,7 @@ impl Capture {
             frame_begin: None,
             frame_end: None,
             stored_bytes: 0,
+            file_bytes: 0,
             chunks: 0,
             stats: statistics,
             overhead: None,
@@ -433,6 +435,7 @@ impl Capture {
             }
         }
         let stats = reader.stats();
+        capture.file_bytes = reader.file_len();
         capture.stored_bytes = stats.stream.stored_bytes;
         capture.chunks = stats.chunks;
         capture.stats = stats;

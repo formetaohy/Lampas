@@ -74,6 +74,7 @@ pub fn verify() {
         let _: vk::PFN_vkBindBufferMemory2 = same(crate::object::bind_buffer_memory2);
         let _: vk::PFN_vkBindImageMemory2 = same(crate::object::bind_image_memory2);
         let _: vk::PFN_vkMapMemory = same(crate::object::map_memory);
+        let _: vk::PFN_vkMapMemory2KHR = same(crate::object::map_memory2);
         let _: vk::PFN_vkUnmapMemory = same(crate::object::unmap_memory);
         let _: vk::PFN_vkCreateSemaphore = same(crate::object::create_semaphore);
         let _: vk::PFN_vkDestroySemaphore = same(crate::object::destroy_semaphore);
@@ -214,6 +215,10 @@ pub fn verify() {
         let _: vk::PFN_vkCmdSetDepthClipNegativeOneToOneEXT =
             same(crate::command::set_depth_clip_negative_one_to_one);
         let _: vk::PFN_vkCmdSetLineStippleKHR = same(crate::command::set_line_stipple);
+        let _: vk::PFN_vkCmdBeginConditionalRenderingEXT =
+            same(crate::command::begin_conditional_rendering);
+        let _: vk::PFN_vkCmdEndConditionalRenderingEXT =
+            same(crate::command::end_conditional_rendering);
 
         let _: vk::PFN_vkQueueSubmit = same(crate::queue::submit);
         let _: vk::PFN_vkQueueSubmit2 = same(crate::queue::submit2);
