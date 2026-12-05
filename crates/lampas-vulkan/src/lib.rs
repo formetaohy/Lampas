@@ -1,5 +1,6 @@
 mod abi;
 mod command;
+mod coverage;
 mod dispatch;
 mod entry;
 mod feature;
