@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use lampas_core::{EventId, ObjectId};
+use lampas_image::ImageAspect;
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, Command, DescriptorBindingContent, DescriptorContent,
     DynamicKind, DynamicState, Object, Rect, RenderPassSubpass, Viewport,
@@ -304,6 +305,9 @@ impl DrawState {
     }
 
     pub fn apply_dynamic(&mut self, state: DynamicState) {
+        if let Some(faces) = dynamic_faces(&state) {
+            return self.apply_dynamic_faces(state, faces);
+        }
         let kind = state.kind();
         match self
             .dynamic
@@ -336,6 +340,23 @@ impl DrawState {
                 (existing, state) => *existing = state,
             },
         }
+    }
+
+    fn apply_dynamic_faces(&mut self, state: DynamicState, faces: u32) {
+        let kind = state.kind();
+        let mut rebuilt: Vec<DynamicState> = Vec::with_capacity(self.dynamic.len() + 1);
+        for existing in self.dynamic.drain(..) {
+            if existing.kind() != kind {
+                rebuilt.push(existing);
+                continue;
+            }
+            let remaining = dynamic_faces(&existing).unwrap_or(0) & !faces;
+            if remaining != 0 {
+                rebuilt.push(with_dynamic_faces(&existing, remaining));
+            }
+        }
+        rebuilt.push(state);
+        self.dynamic = rebuilt;
     }
 
     pub fn dynamic(&self, kind: DynamicKind) -> Option<&DynamicState> {
@@ -463,11 +484,40 @@ const fn carries_pass(kind: EventKind) -> bool {
 
 const ATTACHMENT_LOAD_LOAD: u32 = 0;
 const ATTACHMENT_LOAD_CLEAR: u32 = 1;
-const ATTACHMENT_STORE_NONE: u32 = 1_000_301_000;
-const DEPTH_READ_ONLY_LAYOUTS: [u32; 3] = [4, 1_000_117_000, 1_000_241_000];
+
+const LAYOUT_DEPTH_STENCIL_READ_ONLY: u32 = 4;
+const LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT: u32 = 1_000_117_000;
+const LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY: u32 = 1_000_117_001;
+const LAYOUT_DEPTH_READ_ONLY: u32 = 1_000_241_001;
+const LAYOUT_STENCIL_READ_ONLY: u32 = 1_000_241_003;
+const LAYOUT_READ_ONLY: u32 = 1_000_314_000;
 
 fn depth_read_only(layout: u32) -> bool {
-    DEPTH_READ_ONLY_LAYOUTS.contains(&layout)
+    matches!(
+        layout,
+        LAYOUT_DEPTH_STENCIL_READ_ONLY
+            | LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT
+            | LAYOUT_DEPTH_READ_ONLY
+            | LAYOUT_READ_ONLY
+    )
+}
+
+fn stencil_read_only(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_DEPTH_STENCIL_READ_ONLY
+            | LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY
+            | LAYOUT_STENCIL_READ_ONLY
+            | LAYOUT_READ_ONLY
+    )
+}
+
+fn depth_target_of(attachments: &[EventAttachment]) -> Option<ObjectId> {
+    attachments
+        .iter()
+        .find(|attachment| attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL))
+        .filter(|attachment| !attachment.image.is_none())
+        .map(|attachment| attachment.image)
 }
 
 const ACCESS_READ: u64 =
@@ -1130,9 +1180,6 @@ impl<'a> Walker<'a> {
                     ));
                 }
                 let depth_index = colors.len() as u32;
-                self.depth_target = depth
-                    .as_ref()
-                    .and_then(|depth| self.capture.image_of_view(depth.view));
                 if let Some(depth) = depth {
                     self.attachments.push(rendering_attachment(
                         self.capture,
@@ -1149,6 +1196,7 @@ impl<'a> Walker<'a> {
                         AttachmentUsage::DEPTH_STENCIL,
                     ));
                 }
+                self.depth_target = depth_target_of(&self.attachments);
                 self.render_area = [
                     area.offset[0].max(0) as u32,
                     area.offset[1].max(0) as u32,
@@ -1361,7 +1409,7 @@ impl<'a> Walker<'a> {
                 let label = format!(
                     "Draw({vertex_count} vertices, {instance_count} instances, first {first_vertex}, base {first_instance})"
                 );
-                self.push_draw(label);
+                self.push_draw(label, false);
             }
             Command::DrawIndexed {
                 index_count,
@@ -1373,7 +1421,7 @@ impl<'a> Walker<'a> {
                 let label = format!(
                     "DrawIndexed({index_count} indices, {instance_count} instances, first {first_index}, vertex offset {vertex_offset}, base {first_instance})"
                 );
-                self.push_draw(label);
+                self.push_draw(label, true);
             }
             Command::DrawIndirect {
                 buffer,
@@ -1387,7 +1435,7 @@ impl<'a> Walker<'a> {
                     "DrawIndirect"
                 };
                 let label = format!("{kind}({draw_count} draws)");
-                self.push_draw_with(label, vec![ResourceEdge::read(*buffer)]);
+                self.push_draw_with(label, *indexed, vec![ResourceEdge::read(*buffer)]);
             }
             Command::DrawIndirectCount {
                 buffer,
@@ -1404,6 +1452,7 @@ impl<'a> Walker<'a> {
                 let label = format!("{kind}(up to {max_draw_count} draws)");
                 self.push_draw_with(
                     label,
+                    *indexed,
                     vec![
                         ResourceEdge::read(*buffer),
                         ResourceEdge::read(*count_buffer),
@@ -1419,7 +1468,7 @@ impl<'a> Walker<'a> {
                     "DrawMulti({} draws, {instances} instances, base {first_instance})",
                     draws.len()
                 );
-                self.push_draw(label);
+                self.push_draw(label, false);
             }
             Command::DrawMultiIndexed {
                 draws,
@@ -1431,7 +1480,7 @@ impl<'a> Walker<'a> {
                     "DrawMultiIndexed({} draws, {instances} instances, base {first_instance})",
                     draws.len()
                 );
-                self.push_draw(label);
+                self.push_draw(label, true);
             }
             Command::WriteBufferMarker {
                 stage,
@@ -1452,20 +1501,20 @@ impl<'a> Walker<'a> {
             } => {
                 let label =
                     format!("DrawMeshTasks({group_count_x} x {group_count_y} x {group_count_z})");
-                self.push_draw(label);
+                self.push_draw(label, false);
             }
             Command::DrawMeshTasksNv {
                 task_count,
                 first_task,
             } => {
                 let label = format!("DrawMeshTasksNV({task_count} tasks from {first_task})");
-                self.push_draw(label);
+                self.push_draw(label, false);
             }
             Command::DrawMeshTasksIndirect {
                 buffer, draw_count, ..
             } => {
                 let label = format!("DrawMeshTasksIndirect({draw_count} draws)");
-                self.push_draw_with(label, vec![ResourceEdge::read(*buffer)]);
+                self.push_draw_with(label, false, vec![ResourceEdge::read(*buffer)]);
             }
             Command::DrawMeshTasksIndirectCount {
                 buffer,
@@ -1476,6 +1525,7 @@ impl<'a> Walker<'a> {
                 let label = format!("DrawMeshTasksIndirectCount(up to {max_draw_count} draws)");
                 self.push_draw_with(
                     label,
+                    false,
                     vec![
                         ResourceEdge::read(*buffer),
                         ResourceEdge::read(*count_buffer),
@@ -1839,20 +1889,19 @@ impl<'a> Walker<'a> {
         } else {
             self.attachments
                 .iter()
-                .filter(|attachment| attachment.usage.contains(AttachmentUsage::COLOR))
-                .nth(clear.color_attachment as usize)
+                .find(|attachment| attachment.color_index == Some(clear.color_attachment))
         }?;
         (!target.image.is_none()).then_some(target.image)
     }
 
-    fn push_draw(&mut self, label: String) {
-        self.push_draw_with(label, Vec::new());
+    fn push_draw(&mut self, label: String, indexed: bool) {
+        self.push_draw_with(label, indexed, Vec::new());
     }
 
-    fn push_draw_with(&mut self, label: String, extra: Vec<ResourceEdge>) {
-        let mut edges = self.draw_edges();
+    fn push_draw_with(&mut self, label: String, indexed: bool, extra: Vec<ResourceEdge>) {
+        let mut edges = self.draw_edges(indexed);
         edges.extend(extra);
-        self.push_leaf_with(EventKind::Draw, label, edges);
+        self.push_leaf_with(EventKind::Draw, label, merge_edges(edges));
     }
 
     fn push_dispatch(&mut self, label: String) {
@@ -1885,60 +1934,94 @@ impl<'a> Walker<'a> {
     }
 
     fn attachment_access(&self, attachment: &EventAttachment) -> (bool, bool) {
+        if self.dynamic_flag(DynamicKind::RasterizerDiscardEnable) == Some(true) {
+            return (false, false);
+        }
         if attachment.usage.contains(AttachmentUsage::INPUT) {
             return (true, false);
         }
         if attachment.usage.contains(AttachmentUsage::COLOR) {
-            let (mut writes, mut reads) = (true, false);
-            if let Some(index) = attachment.color_index
-                && let Some(pipeline) = self.graphics_pipeline()
-                && let Some(blend) = pipeline.color_attachments.get(index as usize)
+            let pipeline = self.graphics_pipeline();
+            let index = attachment.color_index;
+            let blend = pipeline
+                .zip(index)
+                .and_then(|(pipeline, index)| pipeline.color_attachments.get(index as usize));
+            let mut writes = blend.is_none_or(|blend| blend.write_mask != 0);
+            let mut reads = blend.is_some_and(|blend| blend.blend_enable)
+                || pipeline.is_some_and(|pipeline| pipeline.logic_op_enable);
+            if let (Some(index), Some(DynamicState::ColorWriteMask { first, masks })) =
+                (index, self.state.dynamic(DynamicKind::ColorWriteMask))
+                && let Some(value) = index
+                    .checked_sub(*first)
+                    .and_then(|offset| masks.get(offset as usize))
             {
-                writes = blend.write_mask != 0;
-                reads = blend.blend_enable || pipeline.logic_op_enable;
+                writes = *value != 0;
             }
             if let (
+                Some(index),
                 Some(DynamicState::ColorWriteEnable {
                     attachment_count,
                     mask,
                 }),
-                Some(index),
-            ) = (
-                self.state.dynamic(DynamicKind::ColorWriteEnable),
-                attachment.color_index,
-            ) && index < *attachment_count
+            ) = (index, self.state.dynamic(DynamicKind::ColorWriteEnable))
+                && index < *attachment_count
             {
                 writes &= mask & (1 << index) != 0;
             }
-            if let (Some(DynamicState::ColorBlendEnable { first, masks }), Some(index)) = (
-                self.state.dynamic(DynamicKind::ColorBlendEnable),
-                attachment.color_index,
-            ) && let Some(value) = index
-                .checked_sub(*first)
-                .and_then(|offset| masks.get(offset as usize))
+            if let (Some(index), Some(DynamicState::ColorBlendEnable { first, masks })) =
+                (index, self.state.dynamic(DynamicKind::ColorBlendEnable))
+                && let Some(value) = index
+                    .checked_sub(*first)
+                    .and_then(|offset| masks.get(offset as usize))
             {
                 reads = *value != 0;
+            }
+            if let Some(DynamicState::LogicOpEnable(enabled)) =
+                self.state.dynamic(DynamicKind::LogicOpEnable)
+            {
+                reads |= *enabled;
             }
             return (reads, writes);
         }
         if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
-            let (mut reads, mut writes) = match self.graphics_pipeline() {
-                Some(pipeline) => (
-                    pipeline.depth_test || pipeline.stencil_test,
-                    (pipeline.depth_test && pipeline.depth_write) || pipeline.stencil_test,
-                ),
-                None => (true, true),
-            };
-            if depth_read_only(attachment.layout) {
-                reads = true;
-                writes = false;
-            }
-            if attachment.store_op == ATTACHMENT_STORE_NONE {
-                writes = false;
-            }
-            return (reads, writes);
+            let pipeline = self.graphics_pipeline();
+            let depth_test = self
+                .dynamic_flag(DynamicKind::DepthTestEnable)
+                .or_else(|| pipeline.map(|pipeline| pipeline.depth_test))
+                .unwrap_or(true);
+            let depth_write = self
+                .dynamic_flag(DynamicKind::DepthWriteEnable)
+                .or_else(|| pipeline.map(|pipeline| pipeline.depth_write))
+                .unwrap_or(true);
+            let stencil_test = self
+                .dynamic_flag(DynamicKind::StencilTestEnable)
+                .or_else(|| pipeline.map(|pipeline| pipeline.stencil_test))
+                .unwrap_or(true);
+            let has_depth = attachment
+                .format
+                .is_none_or(|format| format.aspect_bytes(ImageAspect::Depth).is_some());
+            let has_stencil = attachment
+                .format
+                .is_none_or(|format| format.aspect_bytes(ImageAspect::Stencil).is_some());
+            let depth_writes =
+                has_depth && depth_test && depth_write && !depth_read_only(attachment.layout);
+            let stencil_writes =
+                has_stencil && stencil_test && !stencil_read_only(attachment.layout);
+            let reads = (has_depth && depth_test) || (has_stencil && stencil_test);
+            return (reads, depth_writes || stencil_writes);
         }
         (false, false)
+    }
+
+    fn dynamic_flag(&self, kind: DynamicKind) -> Option<bool> {
+        match self.state.dynamic(kind)? {
+            DynamicState::DepthTestEnable(value)
+            | DynamicState::DepthWriteEnable(value)
+            | DynamicState::StencilTestEnable(value)
+            | DynamicState::RasterizerDiscardEnable(value)
+            | DynamicState::LogicOpEnable(value) => Some(*value),
+            _ => None,
+        }
     }
 
     fn graphics_pipeline(&self) -> Option<&lampas_model::vulkan::GraphicsPipeline> {
@@ -2010,7 +2093,7 @@ impl<'a> Walker<'a> {
         self.events[*index].edges = edges;
     }
 
-    fn draw_edges(&self) -> Vec<ResourceEdge> {
+    fn draw_edges(&self, indexed: bool) -> Vec<ResourceEdge> {
         let mut edges: Vec<ResourceEdge> = Vec::new();
         for attachment in &self.attachments {
             self.attachment_access_edge(attachment, &mut edges);
@@ -2020,7 +2103,8 @@ impl<'a> Walker<'a> {
                 edges.push(ResourceEdge::read(vertex.buffer));
             }
         }
-        if let Some(index) = &self.state.index_buffer
+        if indexed
+            && let Some(index) = &self.state.index_buffer
             && !index.buffer.is_none()
         {
             edges.push(ResourceEdge::read(index.buffer));
@@ -2065,8 +2149,6 @@ impl<'a> Walker<'a> {
             .copied();
         self.depth_target = depth
             .filter(|attachment| !attachment.image.is_none())
-            .filter(|attachment| !depth_read_only(attachment.layout))
-            .filter(|attachment| attachment.store_op != ATTACHMENT_STORE_NONE)
             .map(|attachment| attachment.image);
         self.collect_targets();
     }
@@ -2125,16 +2207,22 @@ impl<'a> Walker<'a> {
         };
         let mut entries: Vec<(u32, AttachmentUsage, Option<u32>)> = Vec::new();
         for reference in &subpass.input {
-            entries.push((reference.attachment, AttachmentUsage::INPUT, None));
+            if reference.attachment != u32::MAX {
+                entries.push((reference.attachment, AttachmentUsage::INPUT, None));
+            }
         }
         for (ordinal, reference) in subpass.colors.iter().enumerate() {
-            entries.push((
-                reference.attachment,
-                AttachmentUsage::COLOR,
-                Some(ordinal as u32),
-            ));
+            if reference.attachment != u32::MAX {
+                entries.push((
+                    reference.attachment,
+                    AttachmentUsage::COLOR,
+                    Some(ordinal as u32),
+                ));
+            }
         }
-        if let Some(depth) = subpass.depth_stencil {
+        if let Some(depth) = subpass.depth_stencil
+            && depth.attachment != u32::MAX
+        {
             entries.push((depth.attachment, AttachmentUsage::DEPTH_STENCIL, None));
         }
         for reference in &subpass.resolves {
@@ -2247,6 +2335,45 @@ fn rendering_attachment(
         load_op: attachment.load_op,
         store_op: attachment.store_op,
         clear: attachment.clear,
+    }
+}
+
+fn dynamic_faces(state: &DynamicState) -> Option<u32> {
+    match state {
+        DynamicState::StencilOp { faces, .. }
+        | DynamicState::StencilCompareMask { faces, .. }
+        | DynamicState::StencilWriteMask { faces, .. }
+        | DynamicState::StencilReference { faces, .. } => Some(*faces),
+        _ => None,
+    }
+}
+
+fn with_dynamic_faces(state: &DynamicState, faces: u32) -> DynamicState {
+    match state {
+        DynamicState::StencilOp {
+            fail_op,
+            pass_op,
+            depth_fail_op,
+            compare_op,
+            ..
+        } => DynamicState::StencilOp {
+            faces,
+            fail_op: *fail_op,
+            pass_op: *pass_op,
+            depth_fail_op: *depth_fail_op,
+            compare_op: *compare_op,
+        },
+        DynamicState::StencilCompareMask { mask, .. } => {
+            DynamicState::StencilCompareMask { faces, mask: *mask }
+        }
+        DynamicState::StencilWriteMask { mask, .. } => {
+            DynamicState::StencilWriteMask { faces, mask: *mask }
+        }
+        DynamicState::StencilReference { reference, .. } => DynamicState::StencilReference {
+            faces,
+            reference: *reference,
+        },
+        state => state.clone(),
     }
 }
 

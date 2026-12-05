@@ -118,7 +118,6 @@ impl Timing {
             .map(|anchor| anchor.valid_bits)
             .or_else(|| clock.map(|clock| clock.valid_bits))
             .unwrap_or(64);
-        let mut pending: BTreeMap<(ObjectId, u32), Begin> = BTreeMap::new();
         let mut spans: Vec<Span> = Vec::new();
         let mut points: Vec<Point> = Vec::new();
         let mut counters: Vec<Counter> = Vec::new();
@@ -132,63 +131,24 @@ impl Timing {
                 continue;
             }
             match annotation.kind {
-                QueryKind::Timestamp => match annotation.phase {
-                    QueryPhase::Point => points.push(Point {
+                QueryKind::Timestamp => {
+                    if annotation.phase != QueryPhase::Point {
+                        unpaired.push(Marker {
+                            event: index as u32,
+                            label: annotation.label(),
+                            pool: annotation.pool,
+                            query: annotation.query,
+                        });
+                        continue;
+                    }
+                    points.push(Point {
                         event: index as u32,
                         label: annotation.label(),
                         pool: annotation.pool,
                         query: annotation.query,
                         nanoseconds: capture.query_elapsed(annotation.pool, annotation.query),
-                    }),
-                    QueryPhase::Begin => {
-                        if let Some(previous) = pending.insert(
-                            (annotation.pool, annotation.query),
-                            Begin {
-                                query: annotation.query,
-                                label: annotation.label(),
-                                event: index as u32,
-                                pool: annotation.pool,
-                            },
-                        ) {
-                            unpaired.push(marker_of(&previous));
-                        }
-                    }
-                    QueryPhase::End => {
-                        let Some(begin) = pending.remove(&(annotation.pool, annotation.query))
-                        else {
-                            unavailable.push(Marker {
-                                event: index as u32,
-                                label: annotation.label(),
-                                pool: annotation.pool,
-                                query: annotation.query,
-                            });
-                            continue;
-                        };
-                        match capture.query_span(annotation.pool, begin.query, annotation.query) {
-                            Some(nanoseconds) => spans.push(Span {
-                                event: begin.event,
-                                label: begin.label,
-                                pool: annotation.pool,
-                                depth: frame.events[begin.event as usize].depth,
-                                begin: begin.query,
-                                end: annotation.query,
-                                start_nanoseconds: capture
-                                    .query_elapsed(annotation.pool, begin.query)
-                                    .unwrap_or(0.0),
-                                nanoseconds,
-                            }),
-                            None => {
-                                unavailable.push(Marker {
-                                    event: index as u32,
-                                    label: annotation.label(),
-                                    pool: annotation.pool,
-                                    query: annotation.query,
-                                });
-                                unpaired.push(marker_of(&begin));
-                            }
-                        }
-                    }
-                },
+                    });
+                }
                 QueryKind::Occlusion
                 | QueryKind::PipelineStatistics
                 | QueryKind::TransformFeedback
@@ -219,7 +179,7 @@ impl Timing {
                 }
             }
         }
-        unpaired.extend(pending.into_values().map(|begin| marker_of(&begin)));
+        pairs_of(&mut spans, &points, capture, frame, &mut unpaired);
         unpaired.sort_by_key(|marker| marker.event);
         points.sort_by_key(|point| point.event);
         Some(Self {
@@ -239,19 +199,63 @@ impl Timing {
     }
 }
 
-struct Begin {
-    query: u32,
-    label: String,
-    event: u32,
-    pool: ObjectId,
+fn pairs_of(
+    spans: &mut Vec<Span>,
+    points: &[Point],
+    capture: &Capture,
+    frame: &Frame,
+    unpaired: &mut Vec<Marker>,
+) {
+    let origin = points
+        .iter()
+        .filter_map(|point| capture.query_absolute(point.pool, point.query))
+        .fold(f64::INFINITY, f64::min);
+    let mut open: BTreeMap<Option<usize>, usize> = BTreeMap::new();
+    for (pointer, point) in points.iter().enumerate() {
+        let parent = frame.events[point.event as usize].parent;
+        let Some(begin) = open.remove(&parent) else {
+            open.insert(parent, pointer);
+            continue;
+        };
+        let start = &points[begin];
+        let paired = start.pool == point.pool
+            && capture
+                .query_span(start.pool, start.query, point.query)
+                .is_some();
+        if !paired {
+            unpaired.push(marker_at(start));
+            unpaired.push(marker_at(point));
+            continue;
+        }
+        let nanoseconds = capture
+            .query_span(start.pool, start.query, point.query)
+            .expect("lampas timestamp pair reports a span");
+        let start_nanoseconds = capture
+            .query_absolute(start.pool, start.query)
+            .map(|absolute| absolute - origin)
+            .unwrap_or(0.0);
+        spans.push(Span {
+            event: start.event,
+            label: start.label.clone(),
+            pool: start.pool,
+            depth: frame.events[start.event as usize].depth,
+            begin: start.query,
+            end: point.query,
+            start_nanoseconds,
+            nanoseconds,
+        });
+    }
+    for pointer in open.into_values() {
+        unpaired.push(marker_at(&points[pointer]));
+    }
 }
 
-fn marker_of(begin: &Begin) -> Marker {
+fn marker_at(point: &Point) -> Marker {
     Marker {
-        event: begin.event,
-        label: begin.label.clone(),
-        pool: begin.pool,
-        query: begin.query,
+        event: point.event,
+        label: point.label.clone(),
+        pool: point.pool,
+        query: point.query,
     }
 }
 

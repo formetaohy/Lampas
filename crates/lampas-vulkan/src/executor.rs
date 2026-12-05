@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lampas_capture::ChunkStream;
+use lampas_core::ObjectId;
 use lampas_model::vulkan::ContentStage;
 
 use crate::readback::Pending;
@@ -12,6 +13,7 @@ pub use crate::readback::Resolved;
 
 struct Shared {
     completed: Mutex<BTreeMap<u64, Resolved>>,
+    in_flight: Mutex<BTreeMap<u64, BTreeSet<ObjectId>>>,
     ready: Condvar,
 }
 
@@ -22,7 +24,18 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn reserve(&self, sequence: u64, resources: BTreeSet<ObjectId>) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(sequence, resources);
+    }
+
     fn deposit(&self, resolved: Resolved) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&resolved.sequence);
         self.lock().insert(resolved.sequence, resolved);
         self.ready.notify_all();
     }
@@ -65,6 +78,7 @@ impl Executor {
     pub fn new() -> Self {
         let shared = Arc::new(Shared {
             completed: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
             ready: Condvar::new(),
         });
         let (sender, receiver) = channel::<Pending>();
@@ -85,12 +99,24 @@ impl Executor {
         let sequence = self.sequence;
         self.sequence = self.sequence.saturating_add(1);
         pending.sequence = sequence;
+        self.shared.reserve(sequence, pending.resources.clone());
         if let Some(sender) = self.sender.as_ref()
             && let Err(std::sync::mpsc::SendError(returned)) = sender.send(pending)
         {
             self.shared.deposit(returned.resolve());
         }
         sequence
+    }
+
+    pub fn in_flight_resources(&self) -> BTreeSet<ObjectId> {
+        self.shared
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .flatten()
+            .copied()
+            .collect()
     }
 
     pub fn take(&self, sequence: u64) -> Option<Resolved> {

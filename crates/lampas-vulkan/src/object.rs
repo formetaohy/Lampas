@@ -95,6 +95,7 @@ pub unsafe extern "system" fn destroy_buffer(
     let Some(next) = state::device_next(device) else {
         return;
     };
+    state::layer().settle_handle(ObjectKind::Buffer, handle_of(buffer));
     unsafe { (next.destroy_buffer)(device, buffer, allocator) };
     let mut layer = state::layer();
     layer.destroy_object(ObjectKind::Buffer, handle_of(buffer));
@@ -183,6 +184,7 @@ pub unsafe extern "system" fn destroy_image(
     let Some(next) = state::device_next(device) else {
         return;
     };
+    state::layer().settle_handle(ObjectKind::Image, handle_of(image));
     unsafe { (next.destroy_image)(device, image, allocator) };
     let mut layer = state::layer();
     layer.destroy_object(ObjectKind::Image, handle_of(image));
@@ -969,6 +971,7 @@ pub unsafe extern "system" fn create_descriptor_update_template(
         state::UpdateTemplateData {
             set_layout,
             pipeline_layout,
+            bind_point: info.pipeline_bind_point.as_raw() as u32,
             set: info.set,
             entries,
         },
@@ -1294,9 +1297,14 @@ pub unsafe extern "system" fn destroy_swapchain(
         return;
     };
     drop(layer);
+    let images = {
+        let mut layer = state::layer();
+        layer.unregister_swapchain(swapchain)
+    };
+    state::layer().settle_resources(images.iter().copied());
     unsafe { next_destroy(device, swapchain, allocator) };
     let mut layer = state::layer();
-    for image in layer.unregister_swapchain(swapchain) {
+    for image in images {
         layer.destroy_resource(ObjectKind::Image, image);
     }
     layer.destroy_object(ObjectKind::Swapchain, handle_of(swapchain));
@@ -1678,6 +1686,7 @@ pub unsafe extern "system" fn free_memory(
     let Some(next) = state::device_next(device) else {
         return;
     };
+    state::layer().settle_memory(handle_of(memory));
     unsafe { (next.free_memory)(device, memory, allocator) };
     let mut layer = state::layer();
     layer.forget_map(memory);

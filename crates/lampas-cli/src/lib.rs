@@ -610,6 +610,7 @@ pub fn run() -> Result<(), Error> {
                     compare: !skip_compare,
                     validate,
                     boundary,
+                    target: image.map(lampas_core::ObjectId::from_raw),
                 },
             )?;
             if let Some(path) = out.as_ref() {

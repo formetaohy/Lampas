@@ -30,5 +30,4 @@ pub struct HostMemory {
     pub offset: u64,
     pub size: u64,
     pub coherent: bool,
-    pub mapping: Option<Mapping>,
 }

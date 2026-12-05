@@ -72,7 +72,6 @@ pub struct CommandBufferData {
     pub recording: u32,
     pub level: u32,
     pub pool: usize,
-    pub bind_point: u32,
 }
 
 #[derive(Default)]
@@ -96,6 +95,7 @@ pub struct UpdateTemplateEntry {
 pub struct UpdateTemplateData {
     pub set_layout: ObjectId,
     pub pipeline_layout: ObjectId,
+    pub bind_point: u32,
     pub set: u32,
     pub entries: Vec<UpdateTemplateEntry>,
 }
@@ -378,20 +378,24 @@ impl Layer {
 
     pub fn stage_job(
         &mut self,
-        job: Option<crate::readback::CaptureJob>,
+        job: crate::readback::CaptureJob,
         warnings: Vec<String>,
     ) -> Option<u64> {
         let started = std::time::Instant::now();
         self.drain_content();
-        let job = job?;
         let stage = job.stage;
         let mut pending = crate::readback::Pending::new(stage);
         let mut messages = job.warnings;
         messages.extend(warnings);
         for snapshot in &job.snapshots {
             let key = (snapshot.device.as_raw() as usize, snapshot.family);
-            let pool = self.readback.entry(key).or_default();
-            pending.merge(snapshot.stage(pool, stage, &mut messages));
+            let Self {
+                readback,
+                memory_maps,
+                ..
+            } = self;
+            let pool = readback.entry(key).or_default();
+            pending.merge(snapshot.stage(pool, memory_maps, stage, &mut messages));
         }
         pending.warnings = messages;
         let executor = self
@@ -444,6 +448,62 @@ impl Layer {
         }
         if drained > 0 {
             self.account_content(started.elapsed());
+        }
+    }
+
+    pub fn settle_resources(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
+        let Some(executor) = self.executor.as_ref() else {
+            return;
+        };
+        let pending = executor.in_flight_resources();
+        if pending.is_empty() {
+            return;
+        }
+        let waiting: Vec<ObjectId> = ids.into_iter().filter(|id| pending.contains(id)).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        for id in waiting {
+            self.warning(format!(
+                "object #{id} was destroyed while a content snapshot still referenced it, so the capture waited for those copies before releasing it"
+            ));
+        }
+        self.join_content();
+    }
+
+    pub fn settle_handle(&mut self, kind: ObjectKind, handle: usize) {
+        if let Some(id) = self.object_ids.get(&(kind, handle)).copied() {
+            self.settle_resources([id]);
+        }
+    }
+
+    pub fn settle_memory(&mut self, handle: usize) {
+        let Some(executor) = self.executor.as_ref() else {
+            return;
+        };
+        let pending = executor.in_flight_resources();
+        if pending.is_empty() {
+            return;
+        }
+        let Some(memory) = self.object_ids.get(&(ObjectKind::Memory, handle)).copied() else {
+            return;
+        };
+        if pending
+            .iter()
+            .any(|id| self.bound_memory(*id) == Some(memory))
+        {
+            self.warning(format!(
+                "memory 0x{handle:x} was freed while a content snapshot still referenced resources it backs, so the capture waited for those copies before releasing it"
+            ));
+            self.join_content();
+        }
+    }
+
+    fn bound_memory(&self, id: ObjectId) -> Option<ObjectId> {
+        match self.pending.get(&id).map(|entry| &entry.object)? {
+            Object::Buffer(buffer) => buffer.memory.memory,
+            Object::Image(image) => image.memory.memory,
+            _ => None,
         }
     }
 
@@ -858,17 +918,6 @@ impl Layer {
         let Some(id) = self.object_ids.remove(&(kind, handle)) else {
             return;
         };
-        if self.capturing()
-            && !self.boundary_taken
-            && self.frame_used.contains(&id)
-            && matches!(kind, ObjectKind::Buffer | ObjectKind::Image)
-        {
-            self.warning(format!(
-                "{} #{} was destroyed during the captured frame after the frame used it, so its captured content may be incomplete",
-                kind.name(),
-                id.raw()
-            ));
-        }
         self.write_object(id);
         self.handles.remove(&id);
         self.resources.remove(&id);
@@ -994,10 +1043,9 @@ impl Layer {
         } else {
             4u64
         };
-        let availability = flags.intersects(
-            vk::QueryResultFlags::WITH_AVAILABILITY | vk::QueryResultFlags::WITH_STATUS_KHR,
-        );
-        let slot = width * u64::from(counters) + if availability { 4 } else { 0 };
+        let statuses = flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
+        let availability = statuses || flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
+        let slot = width * u64::from(counters) + if availability { width } else { 0 };
         let extent = if count == 1 {
             slot
         } else {
@@ -1032,14 +1080,13 @@ impl Layer {
                 values.push(read(offset + width * u64::from(counter)));
             }
             if availability {
-                available.push(
-                    unsafe {
-                        std::ptr::read_unaligned(
-                            base.add(offset as usize + (width * u64::from(counters)) as usize)
-                                .cast::<i32>(),
-                        )
-                    } >= 0,
-                );
+                let raw = read(offset + width * u64::from(counters));
+                let signed = if width == 8 {
+                    raw as i64
+                } else {
+                    i64::from((raw as u32) as i32)
+                };
+                available.push(if statuses { signed >= 0 } else { raw != 0 });
             }
         }
         let origin = QueryOrigin::Application;
@@ -1627,7 +1674,6 @@ impl Layer {
             offset: image.memory.offset,
             size: allocation.allocation_size,
             coherent: flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT),
-            mapping: self.memory_maps.get(&handle).copied(),
         })
     }
 

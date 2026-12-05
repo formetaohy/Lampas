@@ -1605,6 +1605,7 @@ pub fn timing(capture: &Capture) -> String {
         output.push_str("no timestamp pair formed a measurable span\n");
     } else {
         let total = timing.total_nanoseconds();
+        output.push_str("spans start at the earliest timestamp sample of the frame\n");
         let mut table = Table::new(&["event", "pool", "queries", "nanoseconds", "share"]);
         for span in &timing.spans {
             let share = if total > 0.0 {
@@ -1628,7 +1629,7 @@ pub fn timing(capture: &Capture) -> String {
         for point in &timing.points {
             let elapsed = point
                 .nanoseconds
-                .map(|value| format!("{value:.3} ns since frame start"))
+                .map(|value| format!("{value:.3} ns after the earliest sample of its pool"))
                 .unwrap_or_else(|| "<unavailable>".to_owned());
             output.push_str(&format!(
                 "  event {} pool {} query {}: {elapsed}\n",

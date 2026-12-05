@@ -1040,8 +1040,14 @@ impl Scene {
         let Some(layouts) = self.layouts.get(&image) else {
             return Err(Error::MissingObject(image.raw()));
         };
+        let combined = self.combines_depth_stencil(image);
+        let aspect = if combined {
+            lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Depth)
+        } else {
+            range.aspect
+        };
         let runs = layouts.runs(
-            range.aspect,
+            aspect,
             range.base_mip_level,
             range.level_count,
             range.base_array_layer,
@@ -1054,7 +1060,14 @@ impl Scene {
                 barriers.push((run.range, current));
             }
         }
-        for (barrier_range, current) in barriers {
+        for (mut barrier_range, current) in barriers {
+            if combined {
+                barrier_range.aspect =
+                    lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Depth)
+                        | lampas_model::vulkan::layout::aspect_flag(
+                            lampas_image::ImageAspect::Stencil,
+                        );
+            }
             barrier(
                 device,
                 command_buffer,
@@ -1074,6 +1087,20 @@ impl Scene {
         if let Some(layouts) = self.layouts.get_mut(&image) {
             layouts.set(range, image_layout(layout).as_raw() as u32);
         }
+    }
+
+    pub fn combines_depth_stencil(&self, image: ObjectId) -> bool {
+        self.image_formats
+            .get(&image)
+            .and_then(|format| lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32))
+            .is_some_and(|format| {
+                format
+                    .aspect_bytes(lampas_image::ImageAspect::Depth)
+                    .is_some()
+                    && format
+                        .aspect_bytes(lampas_image::ImageAspect::Stencil)
+                        .is_some()
+            })
     }
 
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
@@ -1172,7 +1199,7 @@ impl Scene {
                     | vk::ImageUsageFlags::INPUT_ATTACHMENT,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::GENERAL);
+            .initial_layout(vk::ImageLayout::UNDEFINED);
         let image = check("vkCreateImage", unsafe {
             device.create_image(&image_info, None)
         })?;
@@ -1207,6 +1234,36 @@ impl Scene {
             device.create_sampler(&vk::SamplerCreateInfo::default(), None)
         })?;
         Ok(())
+    }
+
+    pub fn transition_dummy(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
+        let barrier = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.dummy.image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            )
+        };
     }
 
     pub fn destroy(&mut self, device: &ash::Device) {

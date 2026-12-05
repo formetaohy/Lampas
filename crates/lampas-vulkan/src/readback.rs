@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -278,6 +278,7 @@ pub struct DeviceRead {
     fills: Vec<Fill>,
     items: Vec<usize>,
     slot: SlotId,
+    retained: Vec<Retained>,
 }
 
 pub struct Pending {
@@ -287,7 +288,6 @@ pub struct Pending {
     pub resources: BTreeSet<ObjectId>,
     items: Vec<Option<Item>>,
     reads: Vec<DeviceRead>,
-    retained: Vec<Retained>,
 }
 
 pub struct Retained {
@@ -326,6 +326,7 @@ impl Pending {
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut slots = Vec::with_capacity(self.reads.len());
         let mut poisoned = Vec::new();
+        let mut retained = Vec::new();
         for read in std::mem::take(&mut self.reads) {
             slots.push(read.slot);
             match read.execute(&mut warnings) {
@@ -333,10 +334,18 @@ impl Pending {
                     for fill in fills {
                         fill.apply(&mut self.items);
                     }
+                    retained.extend(read.retained);
                 }
                 Err(failure) => {
                     if failure.abandoned {
                         poisoned.push(read.slot);
+                        warnings.push(format!(
+                            "content snapshot on vk device 0x{:x} was abandoned, so {} resolve target(s) stay allocated instead of racing the driver",
+                            read.slot.device,
+                            read.retained.len()
+                        ));
+                    } else {
+                        retained.extend(read.retained);
                     }
                     warnings.push(failure.message);
                     for item in read.items {
@@ -392,7 +401,7 @@ impl Pending {
             warnings,
             slots,
             poisoned,
-            retained: std::mem::take(&mut self.retained),
+            retained,
             resources: std::mem::take(&mut self.resources),
             bytes,
         }
@@ -477,6 +486,7 @@ impl Snapshot {
     pub fn stage(
         &self,
         pool: &mut Pool,
+        mappings: &HashMap<usize, crate::memory::Mapping>,
         stage: ContentStage,
         warnings: &mut Vec<String>,
     ) -> Pending {
@@ -586,53 +596,8 @@ impl Snapshot {
             }));
             group_items.insert(*id, (first, group));
         }
-        let mut fills = Vec::new();
-        for (position, placement) in buffers.iter().enumerate() {
-            fills.push(Fill {
-                item: buffer_items[position],
-                layer: None,
-                block: placement.block,
-                offset: placement.block_offset,
-                size: placement.size,
-            });
-        }
-        let mut index_of = BTreeMap::new();
-        for (id, (first, group)) in &group_items {
-            index_of.insert(*id, *first);
-            if !group.has_device() {
-                continue;
-            }
-            if group.request.samples <= 1 {
-                for placement in group.route(Route::Device) {
-                    let position = group
-                        .placements
-                        .iter()
-                        .position(|candidate| std::ptr::eq(*candidate, placement))
-                        .expect("lampas image placement belongs to its group");
-                    fills.push(Fill {
-                        item: *first,
-                        layer: Some(position),
-                        block: placement.block,
-                        offset: placement.block_offset,
-                        size: placement.size,
-                    });
-                }
-            } else if targets.contains_key(id) {
-                for placement in group.route(Route::Device) {
-                    let position = group
-                        .placements
-                        .iter()
-                        .position(|candidate| std::ptr::eq(*candidate, placement))
-                        .expect("lampas image placement belongs to its group");
-                    fills.push(Fill {
-                        item: *first,
-                        layer: Some(position),
-                        block: placement.block,
-                        offset: placement.block_offset,
-                        size: placement.size,
-                    });
-                }
-            } else {
+        for (id, group) in &groups {
+            if group.request.samples > 1 && group.has_device() && !targets.contains_key(id) {
                 warnings.push(format!(
                     "image #{id} is multisampled and its content was not captured because lampas could not build a resolve target for it"
                 ));
@@ -646,13 +611,60 @@ impl Snapshot {
             &targets,
             warnings,
         );
+        let mut fills = Vec::new();
+        if let Some(recorded) = &recorded {
+            for (position, placement) in buffers.iter().enumerate() {
+                fills.push(Fill {
+                    item: buffer_items[position],
+                    layer: None,
+                    block: placement.block,
+                    offset: placement.block_offset,
+                    size: placement.size,
+                });
+            }
+            for (id, (first, group)) in &group_items {
+                let positions = recorded.get(id);
+                for (position, placement) in group.placements.iter().enumerate() {
+                    if placement.route != Route::Device {
+                        continue;
+                    }
+                    if !positions.is_some_and(|recorded| recorded.contains(&position)) {
+                        continue;
+                    }
+                    fills.push(Fill {
+                        item: *first,
+                        layer: Some(position),
+                        block: placement.block,
+                        offset: placement.block_offset,
+                        size: placement.size,
+                    });
+                }
+            }
+        }
         let slot = SlotId {
             device: self.device.as_raw() as usize,
             family: self.family,
             index,
         };
         let mut reads = Vec::new();
-        if recorded {
+        let mut retained = Vec::new();
+        for target in std::mem::take(&mut targets).into_values() {
+            if recorded.is_some() {
+                retained.push(Retained {
+                    ash: Arc::clone(&self.ash),
+                    image: target.image,
+                    memory: target.memory,
+                    views: target
+                        .views
+                        .into_values()
+                        .flat_map(|(source, resolved)| [source, resolved])
+                        .collect(),
+                });
+            } else {
+                self.destroy_resolve_target(device, target);
+            }
+        }
+        if recorded.is_some() {
             let commands = pool.slots[index]
                 .commands
                 .as_ref()
@@ -677,6 +689,7 @@ impl Snapshot {
                 fills,
                 items: items_by_read,
                 slot,
+                retained: std::mem::take(&mut retained),
             });
         } else {
             for item in &buffer_items {
@@ -687,24 +700,7 @@ impl Snapshot {
             }
             pool.release(index);
         }
-        let mut retained = Vec::new();
-        for target in std::mem::take(&mut targets).into_values() {
-            if recorded {
-                retained.push(Retained {
-                    ash: Arc::clone(&self.ash),
-                    image: target.image,
-                    memory: target.memory,
-                    views: target
-                        .views
-                        .into_values()
-                        .flat_map(|(source, resolved)| [source, resolved])
-                        .collect(),
-                });
-            } else {
-                self.destroy_resolve_target(device, target);
-            }
-        }
-        self.host_content(device, &group_items, &mut items, warnings);
+        self.host_content(device, mappings, &group_items, &mut items, warnings);
         let mut resources: BTreeSet<ObjectId> =
             buffers.iter().map(|buffer| buffer.request.id).collect();
         resources.extend(group_items.keys().copied());
@@ -715,7 +711,6 @@ impl Snapshot {
             resources,
             items,
             reads,
-            retained,
         }
     }
 
@@ -889,7 +884,7 @@ impl Snapshot {
         groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
         targets: &BTreeMap<ObjectId, ResolveTarget>,
         warnings: &mut Vec<String>,
-    ) -> bool {
+    ) -> Option<BTreeMap<ObjectId, BTreeSet<usize>>> {
         let commands = slot
             .commands
             .as_ref()
@@ -899,16 +894,16 @@ impl Snapshot {
         let fence = commands.fence;
         if unsafe { device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()) }.is_err() {
             warnings.push("content snapshot command pool could not be reset".to_owned());
-            return false;
+            return None;
         }
         if !self.adopt_dispatch(command_buffer, warnings) {
-            return false;
+            return None;
         }
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         if unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_err() {
             warnings.push("content snapshot command buffer could not be recorded".to_owned());
-            return false;
+            return None;
         }
         Self::record_availability(device, command_buffer);
         for placement in buffers {
@@ -925,31 +920,45 @@ impl Snapshot {
                 )
             };
         }
+        let mut recorded: BTreeMap<ObjectId, BTreeSet<usize>> = BTreeMap::new();
         for (id, (_, group)) in groups {
             if !group.has_device() {
                 continue;
             }
-            if group.request.samples <= 1 {
+            let positions = if group.request.samples <= 1 {
                 self.record_single_sample(device, command_buffer, slot, group);
+                Self::device_positions(group).collect()
             } else if let Some(target) = targets.get(id) {
-                self.record_resolve(device, command_buffer, slot, group, target, warnings);
-            }
+                self.record_resolve(device, command_buffer, slot, group, target, warnings)
+            } else {
+                BTreeSet::new()
+            };
+            recorded.insert(*id, positions);
         }
         if unsafe { device.end_command_buffer(command_buffer) }.is_err() {
             warnings.push("content snapshot command buffer could not be recorded".to_owned());
-            return false;
+            return None;
         }
         let command_buffers = [command_buffer];
         let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
         if unsafe { device.reset_fences(&[fence]) }.is_err() {
             warnings.push("content snapshot fence could not be reset".to_owned());
-            return false;
+            return None;
         }
         if unsafe { device.queue_submit(self.queue, &submits, fence) }.is_err() {
             warnings.push("content snapshot could not be submitted".to_owned());
-            return false;
+            return None;
         }
-        true
+        Some(recorded)
+    }
+
+    fn device_positions<'a>(group: &'a ImageGroup<'a>) -> impl Iterator<Item = usize> + 'a {
+        group
+            .placements
+            .iter()
+            .enumerate()
+            .filter(|(_, placement)| placement.route == Route::Device)
+            .map(|(position, _)| position)
     }
 
     fn record_single_sample(
@@ -986,7 +995,7 @@ impl Snapshot {
         group: &ImageGroup<'_>,
         target: &ResolveTarget,
         warnings: &mut Vec<String>,
-    ) {
+    ) -> BTreeSet<usize> {
         let request = group.request;
         let source_layout = if target.depth {
             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
@@ -1013,9 +1022,13 @@ impl Snapshot {
             vk::AccessFlags::empty(),
             vk::AccessFlags::MEMORY_WRITE,
         );
+        let mut recorded = BTreeSet::new();
         if target.depth {
-            for placement in group.route(Route::Device) {
-                self.record_depth_resolve(command_buffer, group, target, placement, warnings);
+            for position in Self::device_positions(group) {
+                let placement = group.placements[position];
+                if self.record_depth_resolve(command_buffer, group, target, placement, warnings) {
+                    recorded.insert(position);
+                }
             }
         } else {
             for placement in group.route(Route::Device) {
@@ -1053,6 +1066,7 @@ impl Snapshot {
                     );
                 }
             }
+            recorded.extend(Self::device_positions(group));
         }
         barrier(
             device,
@@ -1068,12 +1082,13 @@ impl Snapshot {
             vk::AccessFlags::MEMORY_WRITE,
             vk::AccessFlags::TRANSFER_READ,
         );
-        for placement in group.route(Route::Device) {
-            let mut resolved = (*placement).clone();
+        for position in &recorded {
+            let mut resolved = (*group.placements[*position]).clone();
             resolved.request.image = target.image;
             self.record_image_copy(device, command_buffer, slot, &resolved);
         }
         self.record_group_layouts(device, command_buffer, group, source_layout, false);
+        recorded
     }
 
     fn record_depth_resolve(
@@ -1083,7 +1098,7 @@ impl Snapshot {
         target: &ResolveTarget,
         placement: &Placement<ImageRequest>,
         warnings: &mut Vec<String>,
-    ) {
+    ) -> bool {
         let (Some(begin_rendering), Some(end_rendering)) =
             (self.next.cmd_begin_rendering, self.next.cmd_end_rendering)
         else {
@@ -1091,7 +1106,20 @@ impl Snapshot {
                 "depth stencil resolve needs vkCmdBeginRendering, which this device does not provide"
                     .to_owned(),
             );
-            return;
+            return false;
+        };
+        let needs_depth = group.aspects.contains(&ImageAspect::Depth);
+        let needs_stencil = group.aspects.contains(&ImageAspect::Stencil);
+        let Some(resolve_mode) = common_resolve_mode(
+            target_modes(self, &group.aspects),
+            needs_depth,
+            needs_stencil,
+        ) else {
+            warnings.push(format!(
+                "image #{} has depth or stencil resolve modes that do not overlap, so mip {} layer {} was not resolved",
+                group.request.id, placement.mip_level, placement.array_layer
+            ));
+            return false;
         };
         let request = group.request;
         let extent = mip_extent(request.extent, placement.mip_level);
@@ -1099,17 +1127,12 @@ impl Snapshot {
             .views
             .get(&(placement.mip_level, placement.array_layer))
         else {
-            return;
+            warnings.push(format!(
+                "image #{} has no resolve views for mip {} layer {}, so it was not resolved",
+                request.id, placement.mip_level, placement.array_layer
+            ));
+            return false;
         };
-        let resolve_mode = supported_resolve_mode(
-            if group.aspects.contains(&ImageAspect::Depth) {
-                ImageAspect::Depth
-            } else {
-                ImageAspect::Stencil
-            },
-            target_modes(self, &group.aspects),
-        );
-        let aspect_mask = vk::ImageAspectFlags::from_raw(aspect_bits(&group.aspects));
         let attachment = vk::RenderingAttachmentInfo::default()
             .image_view(*source_view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -1126,15 +1149,18 @@ impl Snapshot {
                     height: extent[1],
                 },
             })
-            .layer_count(1)
-            .depth_attachment(&attachment);
-        if aspect_mask.contains(vk::ImageAspectFlags::STENCIL) {
+            .layer_count(1);
+        if needs_depth {
+            info = info.depth_attachment(&attachment);
+        }
+        if needs_stencil {
             info = info.stencil_attachment(&attachment);
         }
         unsafe {
             begin_rendering(command_buffer, &info);
             end_rendering(command_buffer);
         }
+        true
     }
 
     fn record_group_layouts(
@@ -1245,9 +1271,22 @@ impl Snapshot {
             }
             let needs_depth = group.aspects.contains(&ImageAspect::Depth);
             let needs_stencil = group.aspects.contains(&ImageAspect::Stencil);
-            if target_modes(self, &group.aspects).empty(needs_depth, needs_stencil) {
+            if common_resolve_mode(
+                target_modes(self, &group.aspects),
+                needs_depth,
+                needs_stencil,
+            )
+            .is_none()
+            {
                 warnings.push(format!(
-                    "image #{} is a multisampled depth or stencil attachment and the device reports no matching resolve mode",
+                    "image #{} is a multisampled depth or stencil attachment and the device reports no resolve mode that both aspects support",
+                    request.id
+                ));
+                return None;
+            }
+            if self.next.cmd_begin_rendering.is_none() || self.next.cmd_end_rendering.is_none() {
+                warnings.push(format!(
+                    "image #{} is a multisampled depth or stencil attachment and this device provides no dynamic rendering, so it cannot be resolved",
                     request.id
                 ));
                 return None;
@@ -1440,6 +1479,7 @@ impl Snapshot {
     fn host_content(
         &self,
         device: &ash::Device,
+        mappings: &HashMap<usize, crate::memory::Mapping>,
         groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
         items: &mut [Option<Item>],
         warnings: &mut Vec<String>,
@@ -1454,7 +1494,8 @@ impl Snapshot {
                 ));
                 continue;
             };
-            let Some((view, owned)) = self.map_host(device, &host, group, warnings, *id) else {
+            let Some((view, owned)) = self.map_host(device, mappings, &host, group, warnings, *id)
+            else {
                 continue;
             };
             for (index, placement) in group.placements.iter().enumerate() {
@@ -1485,6 +1526,7 @@ impl Snapshot {
     fn map_host(
         &self,
         device: &ash::Device,
+        mappings: &HashMap<usize, crate::memory::Mapping>,
         host: &HostMemory,
         group: &ImageGroup<'_>,
         warnings: &mut Vec<String>,
@@ -1509,7 +1551,7 @@ impl Snapshot {
             })
             .max()?;
         let start = host.offset;
-        let (view, owned) = match host.mapping {
+        let (view, owned) = match mappings.get(&(host.memory.as_raw() as usize)) {
             Some(mapping) if mapping.covers(start, end.saturating_sub(start)) => (
                 HostView {
                     pointer: mapping.pointer_at(start),
@@ -1570,7 +1612,6 @@ impl Pending {
             resources: BTreeSet::new(),
             items: Vec::new(),
             reads: Vec::new(),
-            retained: Vec::new(),
         }
     }
 
@@ -1586,7 +1627,6 @@ impl Pending {
         }
         self.items.append(&mut other.items);
         self.reads.append(&mut other.reads);
-        self.retained.append(&mut other.retained);
         self.resources.append(&mut other.resources);
         self.warnings.append(&mut other.warnings);
     }
@@ -1860,11 +1900,6 @@ impl ResolveModes {
                 .then_some(features.stencil_resolve_modes),
         }
     }
-
-    fn empty(self, needs_depth: bool, needs_stencil: bool) -> bool {
-        (needs_depth && self.depth.unwrap_or(0) == 0)
-            || (needs_stencil && self.stencil.unwrap_or(0) == 0)
-    }
 }
 
 fn resolve_mode_for(aspect: ImageAspect, samples: u32, modes: ResolveModes) -> ResolveMode {
@@ -1876,17 +1911,27 @@ fn resolve_mode_for(aspect: ImageAspect, samples: u32, modes: ResolveModes) -> R
                 ResolveMode::SampleZero
             }
         }
-        ImageAspect::Depth | ImageAspect::Stencil => supported_resolve_mode(aspect, modes),
+        ImageAspect::Depth => {
+            common_resolve_mode(modes, true, false).unwrap_or(ResolveMode::SampleZero)
+        }
+        ImageAspect::Stencil => {
+            common_resolve_mode(modes, false, true).unwrap_or(ResolveMode::SampleZero)
+        }
     }
 }
 
-fn supported_resolve_mode(aspect: ImageAspect, modes: ResolveModes) -> ResolveMode {
-    let available = match aspect {
-        ImageAspect::Depth => modes.depth,
-        ImageAspect::Stencil => modes.stencil,
-        ImageAspect::Color => None,
+fn common_resolve_mode(
+    modes: ResolveModes,
+    needs_depth: bool,
+    needs_stencil: bool,
+) -> Option<ResolveMode> {
+    let mut available = u32::MAX;
+    if needs_depth {
+        available &= modes.depth.unwrap_or(0);
     }
-    .unwrap_or(0);
+    if needs_stencil {
+        available &= modes.stencil.unwrap_or(0);
+    }
     for (flag, mode) in [
         (vk::ResolveModeFlags::MIN, ResolveMode::Minimum),
         (vk::ResolveModeFlags::MAX, ResolveMode::Maximum),
@@ -1894,10 +1939,10 @@ fn supported_resolve_mode(aspect: ImageAspect, modes: ResolveModes) -> ResolveMo
         (vk::ResolveModeFlags::AVERAGE, ResolveMode::Average),
     ] {
         if available & flag.as_raw() != 0 {
-            return mode;
+            return Some(mode);
         }
     }
-    ResolveMode::SampleZero
+    None
 }
 
 fn resolve_count(base: u32, count: u32, limit: u32, remaining: u32) -> u32 {

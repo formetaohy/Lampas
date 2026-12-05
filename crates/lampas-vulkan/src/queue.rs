@@ -199,6 +199,7 @@ pub fn drain_queues(waits: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)>) -> Vec
 }
 
 fn stage_job(job: Option<crate::readback::CaptureJob>, queue: vk::Queue) -> Option<u64> {
+    let job = job?;
     let waits = state::layer().dirty_queues(Some(queue));
     let warnings = drain_queues(waits);
     state::layer().stage_job(job, warnings)

@@ -899,10 +899,10 @@ impl Capture {
 
     fn query_index_of(&self, pool: ObjectId, query: u32) -> Option<usize> {
         let candidates = self.query_index.get(&(pool, query))?;
-        candidates.iter().copied().max_by_key(|index| {
-            let result = &self.query_results[*index];
-            (result.available(query), result.sequence)
-        })
+        candidates
+            .iter()
+            .copied()
+            .max_by_key(|index| self.query_results[*index].sequence)
     }
 
     pub fn query_ticks(&self, pool: ObjectId, query: u32) -> Option<u64> {
@@ -937,6 +937,12 @@ impl Capture {
         let ticks = self.query_ticks(pool, query)?;
         let delta = ticks.wrapping_sub(base) & mask;
         Some(delta as f64 * period)
+    }
+
+    pub fn query_absolute(&self, pool: ObjectId, query: u32) -> Option<f64> {
+        let period = f64::from(self.query_period(pool, query)?);
+        let ticks = self.query_ticks(pool, query)?;
+        Some(ticks as f64 * period)
     }
 
     pub fn query_clock(&self, device: u32) -> Option<&crate::QueryClock> {

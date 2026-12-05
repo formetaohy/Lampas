@@ -660,10 +660,16 @@ pub unsafe extern "system" fn bind_pipeline(
     }
     let kind = match bind_point {
         vk::PipelineBindPoint::GRAPHICS => ObjectKind::GraphicsPipeline,
-        _ => ObjectKind::ComputePipeline,
+        vk::PipelineBindPoint::COMPUTE => ObjectKind::ComputePipeline,
+        _ => {
+            layer.warning(format!(
+                "vkCmdBindPipeline used bind point {}, which lampas cannot model, so the binding was not recorded",
+                bind_point.as_raw()
+            ));
+            return;
+        }
     };
     let pipeline = layer.object_id(kind, handle_of(pipeline));
-    layer.set_bind_point(command_buffer, bind_point.as_raw() as u32);
     layer.record_command(
         command_buffer,
         Command::BindPipeline {
@@ -750,7 +756,6 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
         return;
     }
     let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(info.layout));
-    let bind_point = layer.bind_point(command_buffer);
     let sets = if info.descriptor_set_count == 0 || info.p_descriptor_sets.is_null() {
         Vec::new()
     } else {
@@ -769,16 +774,35 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
         }
         .to_vec()
     };
-    layer.record_command(
-        command_buffer,
-        Command::BindDescriptorSets {
-            bind_point,
-            layout,
-            first_set: info.first_set,
-            sets,
-            dynamic_offsets: offsets,
-        },
-    );
+    let graphics_stages = vk::ShaderStageFlags::ALL_GRAPHICS
+        | vk::ShaderStageFlags::TASK_EXT
+        | vk::ShaderStageFlags::MESH_EXT;
+    let mut bind_points = Vec::with_capacity(2);
+    if info.stage_flags.intersects(graphics_stages) {
+        bind_points.push(vk::PipelineBindPoint::GRAPHICS);
+    }
+    if info.stage_flags.contains(vk::ShaderStageFlags::COMPUTE) {
+        bind_points.push(vk::PipelineBindPoint::COMPUTE);
+    }
+    if bind_points.is_empty() {
+        layer.warning(format!(
+            "vkCmdBindDescriptorSets2KHR used stage flags 0x{:x}, which match no pipeline bind point",
+            info.stage_flags.as_raw()
+        ));
+        return;
+    }
+    for bind_point in bind_points {
+        layer.record_command(
+            command_buffer,
+            Command::BindDescriptorSets {
+                bind_point: bind_point.as_raw() as u32,
+                layout,
+                first_set: info.first_set,
+                sets: sets.clone(),
+                dynamic_offsets: offsets.clone(),
+            },
+        );
+    }
 }
 
 pub unsafe extern "system" fn push_descriptor_set(
@@ -846,7 +870,7 @@ pub unsafe extern "system" fn push_descriptor_set_with_template(
         return;
     };
     let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
-    let bind_point = layer.bind_point(command_buffer);
+    let bind_point = template_data.bind_point;
     let bindings = crate::object::template_bindings(&mut layer, &template_data, data);
     layer.record_command(
         command_buffer,
@@ -3666,7 +3690,7 @@ pub unsafe extern "system" fn set_event2(
                     info.image_memory_barrier_count as usize,
                 )
             } {
-                stage |= barrier.dst_stage_mask.as_raw();
+                stage |= barrier.src_stage_mask.as_raw();
             }
         }
         if !info.p_buffer_memory_barriers.is_null() {
@@ -3676,7 +3700,7 @@ pub unsafe extern "system" fn set_event2(
                     info.buffer_memory_barrier_count as usize,
                 )
             } {
-                stage |= barrier.dst_stage_mask.as_raw();
+                stage |= barrier.src_stage_mask.as_raw();
             }
         }
         if !info.p_memory_barriers.is_null() {
@@ -3686,7 +3710,7 @@ pub unsafe extern "system" fn set_event2(
                     info.memory_barrier_count as usize,
                 )
             } {
-                stage |= barrier.dst_stage_mask.as_raw();
+                stage |= barrier.src_stage_mask.as_raw();
             }
         }
         stage

@@ -20,6 +20,7 @@ pub struct Options {
     pub compare: bool,
     pub validate: bool,
     pub boundary: Option<Boundary>,
+    pub target: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +36,7 @@ impl Default for Options {
             compare: true,
             validate: false,
             boundary: None,
+            target: None,
         }
     }
 }
@@ -79,10 +81,14 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let mut warnings = capture.warnings.clone();
     warnings.extend(context.warnings.iter().cloned());
     let mut scene = Scene::create(&context, capture, &mut warnings)?;
+    let (upload_queue, upload_family) = context.upload_queue(capture)?;
+    context.one_shot(upload_queue, upload_family, |command_buffer| {
+        scene.transition_dummy(&context.device, command_buffer);
+        Ok::<(), Error>(())
+    })??;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture, &mut warnings)?;
     trace("upload contents");
-    let (upload_queue, upload_family) = context.upload_queue(capture)?;
     crate::content::upload(
         &mut scene,
         &context,
@@ -106,13 +112,16 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         descriptor_sequence: 0,
         remaining,
         active_attachments: BTreeSet::new(),
+        open_queries: Vec::new(),
     };
     trace("execute");
     replayer.execute(capture)?;
     trace("queries");
     let queries = replayer.verify_queries(capture)?;
     trace("readback");
-    let target = options.boundary.and_then(|boundary| boundary.resource);
+    let target = options
+        .target
+        .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
     let readback = replayer.readback(capture, options.compare, target)?;
     trace("report");
     let report = Report {
@@ -160,6 +169,7 @@ struct Replayer {
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
     active_attachments: BTreeSet<ObjectId>,
+    open_queries: Vec<(vk::QueryPool, u32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -279,6 +289,9 @@ impl Replayer {
         buffer: &vk::CommandBuffer,
         passes: &mut Vec<PassState>,
     ) {
+        for (pool, query) in std::mem::take(&mut self.open_queries) {
+            unsafe { self.context.device.cmd_end_query(*buffer, pool, query) };
+        }
         while let Some(state) = passes.pop() {
             match state {
                 PassState::RenderPass {
@@ -1435,12 +1448,20 @@ impl Replayer {
                         vk::QueryControlFlags::from_raw(*flags),
                     )
                 };
+                self.open_queries.push((handle, *query));
             }
             Command::EndQuery { pool, query } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
                     return Ok(());
                 };
                 unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
+                if let Some(position) = self
+                    .open_queries
+                    .iter()
+                    .position(|(candidate, index)| *candidate == handle && *index == *query)
+                {
+                    self.open_queries.remove(position);
+                }
             }
             Command::WriteTimestamp { stage, pool, query } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
@@ -2301,9 +2322,27 @@ impl Replayer {
                     concurrent,
                 )?);
             } else {
+                let combined = self.scene.combines_depth_stencil(image);
+                let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
                 for run in runs {
                     let old = image_layout(run.layout);
-                    images.push(self.image_barrier(barrier, &run.range, old, concurrent)?);
+                    let mut range = run.range;
+                    if combined {
+                        range.aspect = lampas_model::vulkan::layout::aspect_flag(
+                            lampas_image::ImageAspect::Depth,
+                        ) | lampas_model::vulkan::layout::aspect_flag(
+                            lampas_image::ImageAspect::Stencil,
+                        );
+                        if let Some(_existing) =
+                            merged.iter_mut().find(|(candidate, _)| *candidate == range)
+                        {
+                            continue;
+                        }
+                    }
+                    merged.push((range, old));
+                }
+                for (range, old) in merged {
+                    images.push(self.image_barrier(barrier, &range, old, concurrent)?);
                 }
             }
             updates.push((
@@ -2452,6 +2491,7 @@ impl Replayer {
 
     fn verify_queries(&mut self, capture: &Capture) -> Result<QueryComparison, Error> {
         let mut comparison = QueryComparison::default();
+        let latest = latest_query_results(capture);
         for result in &capture.query_results {
             let Some(entry) = capture.objects.get(result.pool) else {
                 continue;
@@ -2499,6 +2539,9 @@ impl Replayer {
             for offset in 0..result.count {
                 let query = result.first + offset;
                 if !result.available(query) {
+                    continue;
+                }
+                if latest.get(&(result.pool, query)).copied() != Some(result.sequence) {
                     continue;
                 }
                 let base = offset as usize * slot;
@@ -2624,7 +2667,7 @@ impl Replayer {
         if *samples != lampas_model::vulkan::ContentSamples::Single {
             return Err(Error::MultisampledReadback(image));
         }
-        let comparison_enabled = compare && target.is_none() && self.remaining.is_none();
+        let comparison_enabled = compare && self.remaining.is_none();
         let mut offsets = Vec::with_capacity(layers.len());
         let mut total = 0u64;
         let mut expected_total = 0u64;
@@ -2654,6 +2697,22 @@ impl Replayer {
                     transitions.push((run.range, current));
                 }
             }
+        }
+        if self.scene.combines_depth_stencil(image) {
+            let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
+            for (range, current) in std::mem::take(&mut transitions) {
+                match merged.iter_mut().find(|(candidate, layout)| {
+                    candidate.base_mip_level == range.base_mip_level
+                        && candidate.level_count == range.level_count
+                        && candidate.base_array_layer == range.base_array_layer
+                        && candidate.layer_count == range.layer_count
+                        && *layout == current
+                }) {
+                    Some((candidate, _)) => candidate.aspect |= range.aspect,
+                    None => merged.push((range, current)),
+                }
+            }
+            transitions = merged;
         }
         let (queue, family) = self.context.upload_queue(capture)?;
         unsafe {
@@ -2994,6 +3053,24 @@ fn barrier(
 
 fn align(value: u64) -> u64 {
     value.div_ceil(16) * 16
+}
+
+fn latest_query_results(capture: &Capture) -> std::collections::BTreeMap<(ObjectId, u32), u64> {
+    let mut latest: std::collections::BTreeMap<(ObjectId, u32), u64> =
+        std::collections::BTreeMap::new();
+    for result in &capture.query_results {
+        for offset in 0..result.count {
+            let query = result.first + offset;
+            if !result.available(query) {
+                continue;
+            }
+            let entry = latest.entry((result.pool, query)).or_insert(0);
+            if result.sequence >= *entry {
+                *entry = result.sequence;
+            }
+        }
+    }
+    latest
 }
 
 fn trace(message: &str) {

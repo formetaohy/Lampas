@@ -694,7 +694,7 @@ pub unsafe extern "system" fn destroy_device(
             .map(|entry| entry.0)
     };
     let job = state::layer().prepare_flush(queue);
-    if job.is_some() {
+    if let Some(job) = job {
         let waits = state::layer().dirty_queues(queue);
         let warnings = crate::queue::drain_queues(waits);
         let mut layer = state::layer();

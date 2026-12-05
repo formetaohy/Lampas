@@ -934,6 +934,13 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         )
     }
     .map(|pointer| unsafe { *pointer });
+    let depth_clip = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRasterizationDepthClipStateCreateInfoEXT<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { *pointer }.depth_clip_enable == 0);
     RasterizationState {
         polygon_mode: state.polygon_mode.as_raw() as u32,
         cull_mode: state.cull_mode.as_raw(),
@@ -946,7 +953,7 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         ],
         depth_bias_enable: state.depth_bias_enable != 0,
         rasterizer_discard: state.rasterizer_discard_enable != 0,
-        depth_clamp: state.depth_clamp_enable != 0,
+        depth_clamp: depth_clip.unwrap_or(state.depth_clamp_enable != 0),
         provoking_vertex_mode,
         line_rasterization_mode: line
             .map(|line| line.line_rasterization_mode.as_raw() as u32)
@@ -986,7 +993,17 @@ fn multisample_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> MultisampleSt
         sample_mask: if state.p_sample_mask.is_null() {
             [u32::MAX; 2]
         } else {
-            unsafe { [*state.p_sample_mask, *state.p_sample_mask.add(1)] }
+            let words = state.rasterization_samples.as_raw().div_ceil(32);
+            unsafe {
+                [
+                    *state.p_sample_mask,
+                    if words > 1 {
+                        *state.p_sample_mask.add(1)
+                    } else {
+                        u32::MAX
+                    },
+                ]
+            }
         },
         alpha_to_coverage: state.alpha_to_coverage_enable != 0,
         alpha_to_one: state.alpha_to_one_enable != 0,
