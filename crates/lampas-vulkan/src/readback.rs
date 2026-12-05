@@ -3,13 +3,16 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use ash::vk::{self, Handle};
+use lampas_capture::ChunkStream;
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
+use lampas_model::Record;
 use lampas_model::vulkan::layout::{
     LayoutRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT,
 };
 use lampas_model::vulkan::{
-    Content, ContentLayer, ContentSamples, ContentStage, ResolveMode, SubresourceRange,
+    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,
+    SubresourceRange,
 };
 
 use crate::ffi::{DeviceNext, InstanceNext};
@@ -19,13 +22,6 @@ use crate::state::DeviceFeatures;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const STAGING_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Execution {
-    Done,
-    Failed,
-    Unsafe,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BufferRequest {
@@ -89,18 +85,14 @@ pub struct CaptureJob {
     pub stage: ContentStage,
 }
 
-impl CaptureJob {
-    pub fn execute(&self) -> (Vec<Captured>, Vec<String>) {
-        let mut warnings = self.warnings.clone();
-        let mut captured = Vec::new();
-        for snapshot in &self.snapshots {
-            captured.extend(snapshot.execute(&mut warnings));
-        }
-        (captured, warnings)
-    }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct SlotId {
+    pub device: usize,
+    pub family: u32,
+    pub index: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Placement<T> {
     request: T,
     route: Route,
@@ -159,6 +151,78 @@ struct Staging {
     size: u64,
 }
 
+struct CommandSlot {
+    pool: vk::CommandPool,
+    buffer: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+struct Slot {
+    stagings: Vec<Staging>,
+    commands: Option<CommandSlot>,
+    busy: bool,
+    poisoned: bool,
+}
+
+impl Slot {
+    fn suits(&self, sizes: &[u64]) -> bool {
+        !self.busy
+            && !self.poisoned
+            && self.stagings.len() == sizes.len()
+            && self
+                .stagings
+                .iter()
+                .zip(sizes)
+                .all(|(staging, size)| staging.size >= *size)
+    }
+}
+
+#[derive(Default)]
+pub struct Pool {
+    slots: Vec<Slot>,
+}
+
+impl Pool {
+    pub fn release(&mut self, index: usize) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            slot.busy = false;
+        }
+    }
+
+    pub fn poison(&mut self, index: usize) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            slot.busy = false;
+            slot.poisoned = true;
+        }
+    }
+
+    fn claim(&mut self, sizes: &[u64]) -> Option<usize> {
+        let index = self.slots.iter().position(|slot| slot.suits(sizes))?;
+        self.slots[index].busy = true;
+        Some(index)
+    }
+
+    pub fn destroy(self, device: &ash::Device) {
+        for slot in self.slots {
+            if slot.poisoned {
+                continue;
+            }
+            for staging in slot.stagings {
+                unsafe {
+                    device.destroy_buffer(staging.buffer, None);
+                    device.free_memory(staging.memory, None);
+                }
+            }
+            if let Some(commands) = slot.commands {
+                unsafe {
+                    device.destroy_fence(commands.fence, None);
+                    device.destroy_command_pool(commands.pool, None);
+                }
+            }
+        }
+    }
+}
+
 struct ResolveTarget {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -166,11 +230,275 @@ struct ResolveTarget {
     depth: bool,
 }
 
+struct Item {
+    captured: Captured,
+    expected: Vec<(Option<usize>, u64)>,
+}
+
+impl Item {
+    fn filled(&self) -> bool {
+        self.expected.iter().all(|(layer, size)| {
+            let data = match (&self.captured.content, layer) {
+                (Content::Buffer { data, .. }, None) => data,
+                (Content::Image { layers, .. }, Some(index)) => match layers.get(*index) {
+                    Some(layer) => &layer.data,
+                    None => return false,
+                },
+                _ => return false,
+            };
+            data.len() as u64 == *size
+        })
+    }
+}
+
+pub struct Fill {
+    item: usize,
+    layer: Option<usize>,
+    block: usize,
+    offset: u64,
+    size: u64,
+}
+
+struct Filled {
+    item: usize,
+    layer: Option<usize>,
+    data: Vec<u8>,
+}
+
+pub struct BlockView {
+    memory: vk::DeviceMemory,
+    size: u64,
+    host_coherent: bool,
+}
+
+pub struct DeviceRead {
+    ash: Arc<ash::Device>,
+    fence: vk::Fence,
+    blocks: Vec<BlockView>,
+    fills: Vec<Fill>,
+    items: Vec<usize>,
+    slot: SlotId,
+}
+
+pub struct Pending {
+    pub sequence: u64,
+    pub stage: ContentStage,
+    pub warnings: Vec<String>,
+    pub resources: BTreeSet<ObjectId>,
+    items: Vec<Option<Item>>,
+    reads: Vec<DeviceRead>,
+    retained: Vec<Retained>,
+}
+
+pub struct Retained {
+    ash: Arc<ash::Device>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    views: Vec<vk::ImageView>,
+}
+
+impl Retained {
+    pub fn destroy(self) {
+        unsafe {
+            for view in self.views {
+                self.ash.destroy_image_view(view, None);
+            }
+            self.ash.destroy_image(self.image, None);
+            self.ash.free_memory(self.memory, None);
+        }
+    }
+}
+
+pub struct Resolved {
+    pub stage: ContentStage,
+    pub sequence: u64,
+    pub stream: ChunkStream,
+    pub warnings: Vec<String>,
+    pub slots: Vec<SlotId>,
+    pub poisoned: Vec<SlotId>,
+    pub retained: Vec<Retained>,
+    pub resources: BTreeSet<ObjectId>,
+    pub bytes: u64,
+}
+
+impl Pending {
+    pub fn resolve(mut self) -> Resolved {
+        let mut warnings = std::mem::take(&mut self.warnings);
+        let mut slots = Vec::with_capacity(self.reads.len());
+        let mut poisoned = Vec::new();
+        for read in std::mem::take(&mut self.reads) {
+            slots.push(read.slot);
+            match read.execute(&mut warnings) {
+                Ok(fills) => {
+                    for fill in fills {
+                        fill.apply(&mut self.items);
+                    }
+                }
+                Err(failure) => {
+                    if failure.abandoned {
+                        poisoned.push(read.slot);
+                    }
+                    warnings.push(failure.message);
+                    for item in read.items {
+                        self.items[item] = None;
+                    }
+                }
+            }
+        }
+        let mut captured = Vec::with_capacity(self.items.len());
+        let mut bytes = 0u64;
+        for item in self.items.into_iter().flatten() {
+            let mut item = item;
+            item.captured.complete = item.filled();
+            bytes = bytes.saturating_add(item.captured.content.byte_len());
+            captured.push(item.captured);
+        }
+        let mut batch = Vec::with_capacity(captured.len());
+        for captured in captured {
+            let resource = captured.content.resource();
+            let snapshot = ContentSnapshot {
+                stage: self.stage,
+                layouts: captured.layouts,
+                content: captured.content,
+                complete: captured.complete,
+            };
+            let mut unit = Vec::with_capacity(3);
+            for record in [
+                Record::ContentHeader {
+                    resource,
+                    stage: self.stage,
+                },
+                Record::ContentSummary {
+                    resource,
+                    stage: self.stage,
+                    bytes: snapshot.byte_len(),
+                    source_samples: snapshot.content.source_samples(),
+                    samples: snapshot.content.samples(),
+                },
+            ] {
+                unit.push(encoded(record));
+            }
+            unit.push(encoded(Record::Content(snapshot)));
+            batch.push(unit);
+        }
+        let mut stream = ChunkStream::new();
+        stream
+            .push_batch(&batch)
+            .expect("lampas content stream append must succeed");
+        Resolved {
+            stage: self.stage,
+            sequence: self.sequence,
+            stream,
+            warnings,
+            slots,
+            poisoned,
+            retained: std::mem::take(&mut self.retained),
+            resources: std::mem::take(&mut self.resources),
+            bytes,
+        }
+    }
+}
+
+struct Failure {
+    message: String,
+    abandoned: bool,
+}
+
+impl Filled {
+    fn apply(self, items: &mut [Option<Item>]) {
+        let Some(Some(item)) = items.get_mut(self.item) else {
+            return;
+        };
+        let data: &mut Vec<u8> = match (&mut item.captured.content, self.layer) {
+            (Content::Buffer { data, .. }, None) => data,
+            (Content::Image { layers, .. }, Some(index)) => match layers.get_mut(index) {
+                Some(layer) => &mut layer.data,
+                None => return,
+            },
+            _ => return,
+        };
+        *data = self.data;
+    }
+}
+
+impl DeviceRead {
+    fn execute(&self, warnings: &mut Vec<String>) -> Result<Vec<Filled>, Failure> {
+        let device = &*self.ash;
+        if unsafe { device.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NANOSECONDS) }
+            .is_err()
+        {
+            return Err(Failure {
+                message: format!(
+                    "content snapshot on vk device 0x{:x} did not reach its fence and was abandoned",
+                    self.slot.device
+                ),
+                abandoned: true,
+            });
+        }
+        let mut filled = Vec::with_capacity(self.fills.len());
+        for (index, block) in self.blocks.iter().enumerate() {
+            let pointer = match unsafe {
+                device.map_memory(block.memory, 0, block.size, vk::MemoryMapFlags::empty())
+            } {
+                Ok(pointer) => pointer,
+                Err(error) => {
+                    return Err(Failure {
+                        message: format!("content snapshot staging map failed: {error}"),
+                        abandoned: false,
+                    });
+                }
+            };
+            if !block.host_coherent {
+                let range = vk::MappedMemoryRange::default()
+                    .memory(block.memory)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE);
+                if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
+                    warnings.push(format!(
+                        "content snapshot staging invalidate failed: {error}"
+                    ));
+                }
+            }
+            let base = pointer.cast::<u8>();
+            for fill in self.fills.iter().filter(|fill| fill.block == index) {
+                filled.push(Filled {
+                    item: fill.item,
+                    layer: fill.layer,
+                    data: read_bytes(base, fill.offset, fill.size),
+                });
+            }
+            unsafe { device.unmap_memory(block.memory) };
+        }
+        Ok(filled)
+    }
+}
+
 impl Snapshot {
-    fn execute(&self, warnings: &mut Vec<String>) -> Vec<Captured> {
+    pub fn stage(
+        &self,
+        pool: &mut Pool,
+        stage: ContentStage,
+        warnings: &mut Vec<String>,
+    ) -> Pending {
         let (mut buffers, mut images, total) = self.plan();
         if total == 0 {
-            return Vec::new();
+            return Pending::new(stage);
+        }
+        let mut items: Vec<Option<Item>> = Vec::with_capacity(buffers.len() + images.len());
+        let mut buffer_items = Vec::with_capacity(buffers.len());
+        for placement in &buffers {
+            buffer_items.push(items.len());
+            items.push(Some(Item {
+                captured: Captured {
+                    complete: false,
+                    content: Content::Buffer {
+                        buffer: placement.request.id,
+                        data: Vec::new(),
+                    },
+                    layouts: Vec::new(),
+                },
+                expected: vec![(None, placement.size)],
+            }));
         }
         let device = &*self.ash;
         let mut packer = Packer::default();
@@ -180,6 +508,15 @@ impl Snapshot {
                 .iter_mut()
                 .filter(|placement| placement.route == Route::Device),
         );
+        let blocks = packer.blocks.clone();
+        let sizes: Vec<u64> = blocks.iter().map(|block| block.size.max(1)).collect();
+        let index = match pool.claim(&sizes) {
+            Some(index) => index,
+            None => match self.create_slot(pool, &sizes, warnings) {
+                Some(index) => index,
+                None => return Pending::new(stage),
+            },
+        };
         let groups = group_images(&images);
         let mut targets = BTreeMap::new();
         for (id, group) in &groups {
@@ -198,36 +535,277 @@ impl Snapshot {
                 }
             }
         }
-        let mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>> = BTreeMap::new();
-        let mut recorded = BTreeSet::new();
-        let Some(buffer_data) = self.device_content(
+        let mut group_items: BTreeMap<ObjectId, (usize, &ImageGroup<'_>)> = BTreeMap::new();
+        for (id, group) in &groups {
+            let first = items.len();
+            let mut layers = Vec::with_capacity(group.placements.len());
+            let mut expected = Vec::with_capacity(group.placements.len());
+            for (position, placement) in group.placements.iter().enumerate() {
+                let extent = mip_extent(group.request.extent, placement.mip_level);
+                let row_pitch = group
+                    .request
+                    .format
+                    .aspect_row_pitch(extent[0], placement.request.aspect)
+                    .expect("lampas image request uses a supported aspect");
+                layers.push(ContentLayer {
+                    mip_level: placement.mip_level,
+                    array_layer: placement.array_layer,
+                    aspect: placement.request.aspect,
+                    row_pitch,
+                    data: Vec::new(),
+                });
+                expected.push((Some(position), placement.size));
+            }
+            let samples = if targets.contains_key(id) {
+                ContentSamples::Resolved(resolve_mode_for(
+                    group.request.aspect,
+                    group.request.samples,
+                    ResolveModes::of(self.features, &group.aspects),
+                ))
+            } else if group.request.samples <= 1 {
+                ContentSamples::Single
+            } else {
+                ContentSamples::Sampled {
+                    samples: group.request.samples,
+                }
+            };
+            items.push(Some(Item {
+                captured: Captured {
+                    complete: false,
+                    content: Content::Image {
+                        image: *id,
+                        format: group.request.format,
+                        extent: group.request.extent,
+                        source_samples: group.request.samples,
+                        samples,
+                        layers,
+                    },
+                    layouts: group.contents(),
+                },
+                expected,
+            }));
+            group_items.insert(*id, (first, group));
+        }
+        let mut fills = Vec::new();
+        for (position, placement) in buffers.iter().enumerate() {
+            fills.push(Fill {
+                item: buffer_items[position],
+                layer: None,
+                block: placement.block,
+                offset: placement.block_offset,
+                size: placement.size,
+            });
+        }
+        let mut index_of = BTreeMap::new();
+        for (id, (first, group)) in &group_items {
+            index_of.insert(*id, *first);
+            if !group.has_device() {
+                continue;
+            }
+            if group.request.samples <= 1 {
+                for placement in group.route(Route::Device) {
+                    let position = group
+                        .placements
+                        .iter()
+                        .position(|candidate| std::ptr::eq(*candidate, placement))
+                        .expect("lampas image placement belongs to its group");
+                    fills.push(Fill {
+                        item: *first,
+                        layer: Some(position),
+                        block: placement.block,
+                        offset: placement.block_offset,
+                        size: placement.size,
+                    });
+                }
+            } else if targets.contains_key(id) {
+                for placement in group.route(Route::Device) {
+                    let position = group
+                        .placements
+                        .iter()
+                        .position(|candidate| std::ptr::eq(*candidate, placement))
+                        .expect("lampas image placement belongs to its group");
+                    fills.push(Fill {
+                        item: *first,
+                        layer: Some(position),
+                        block: placement.block,
+                        offset: placement.block_offset,
+                        size: placement.size,
+                    });
+                }
+            } else {
+                warnings.push(format!(
+                    "image #{id} is multisampled and its content was not captured because lampas could not build a resolve target for it"
+                ));
+            }
+        }
+        let recorded = self.record_device(
             device,
-            &packer.blocks,
+            &mut pool.slots[index],
             &buffers,
-            &groups,
+            &group_items,
             &targets,
-            &mut image_data,
-            &mut recorded,
             warnings,
-        ) else {
-            for target in targets.into_values() {
+        );
+        let slot = SlotId {
+            device: self.device.as_raw() as usize,
+            family: self.family,
+            index,
+        };
+        let mut reads = Vec::new();
+        if recorded {
+            let commands = pool.slots[index]
+                .commands
+                .as_ref()
+                .expect("lampas readback slot keeps its command resources");
+            let items_by_read: Vec<usize> = group_items
+                .values()
+                .map(|(first, _)| *first)
+                .chain(buffer_items.iter().copied())
+                .collect();
+            reads.push(DeviceRead {
+                ash: Arc::clone(&self.ash),
+                fence: commands.fence,
+                blocks: pool.slots[index]
+                    .stagings
+                    .iter()
+                    .map(|staging| BlockView {
+                        memory: staging.memory,
+                        size: staging.size,
+                        host_coherent: staging.host_coherent,
+                    })
+                    .collect(),
+                fills,
+                items: items_by_read,
+                slot,
+            });
+        } else {
+            for item in &buffer_items {
+                items[*item] = None;
+            }
+            for (first, _) in group_items.values() {
+                items[*first] = None;
+            }
+            pool.release(index);
+        }
+        let mut retained = Vec::new();
+        for target in std::mem::take(&mut targets).into_values() {
+            if recorded {
+                retained.push(Retained {
+                    ash: Arc::clone(&self.ash),
+                    image: target.image,
+                    memory: target.memory,
+                    views: target
+                        .views
+                        .into_values()
+                        .flat_map(|(source, resolved)| [source, resolved])
+                        .collect(),
+                });
+            } else {
                 self.destroy_resolve_target(device, target);
             }
-            return Vec::new();
-        };
-        self.host_content(device, &groups, &mut image_data, warnings);
-        let captured = collect(
-            buffer_data,
-            image_data,
-            &buffers,
-            &groups,
-            &targets,
-            self.features,
-        );
-        for target in targets.into_values() {
-            self.destroy_resolve_target(device, target);
         }
-        captured
+        self.host_content(device, &group_items, &mut items, warnings);
+        let mut resources: BTreeSet<ObjectId> =
+            buffers.iter().map(|buffer| buffer.request.id).collect();
+        resources.extend(group_items.keys().copied());
+        Pending {
+            sequence: 0,
+            stage,
+            warnings: Vec::new(),
+            resources,
+            items,
+            reads,
+            retained,
+        }
+    }
+
+    fn create_slot(
+        &self,
+        pool: &mut Pool,
+        sizes: &[u64],
+        warnings: &mut Vec<String>,
+    ) -> Option<usize> {
+        let device = &*self.ash;
+        let mut stagings = Vec::with_capacity(sizes.len());
+        for size in sizes {
+            match Staging::create(device, self, *size, warnings) {
+                Some(staging) => stagings.push(staging),
+                None => {
+                    for staging in stagings {
+                        unsafe {
+                            device.destroy_buffer(staging.buffer, None);
+                            device.free_memory(staging.memory, None);
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        let commands = match self.create_commands(device, warnings) {
+            Some(commands) => commands,
+            None => {
+                for staging in stagings {
+                    unsafe {
+                        device.destroy_buffer(staging.buffer, None);
+                        device.free_memory(staging.memory, None);
+                    }
+                }
+                return None;
+            }
+        };
+        let index = pool.slots.len();
+        pool.slots.push(Slot {
+            stagings,
+            commands: Some(commands),
+            busy: true,
+            poisoned: false,
+        });
+        Some(index)
+    }
+
+    fn create_commands(
+        &self,
+        device: &ash::Device,
+        warnings: &mut Vec<String>,
+    ) -> Option<CommandSlot> {
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        let pool = match unsafe { device.create_command_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(error) => {
+                warnings.push(format!("content snapshot command pool failed: {error}"));
+                return None;
+            }
+        };
+        let allocate_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let buffers = match unsafe { device.allocate_command_buffers(&allocate_info) } {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                warnings.push(format!("content snapshot command buffer failed: {error}"));
+                unsafe { device.destroy_command_pool(pool, None) };
+                return None;
+            }
+        };
+        let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                warnings.push(format!("content snapshot fence failed: {error}"));
+                unsafe {
+                    device.free_command_buffers(pool, &buffers);
+                    device.destroy_command_pool(pool, None);
+                }
+                return None;
+            }
+        };
+        Some(CommandSlot {
+            pool,
+            buffer: buffers[0],
+            fence,
+        })
     }
 
     fn plan(
@@ -303,185 +881,82 @@ impl Snapshot {
         (buffers, images, offset)
     }
 
-    fn device_content(
-        &self,
-        device: &ash::Device,
-        blocks: &[Block],
-        buffers: &[Placement<BufferRequest>],
-        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
-        targets: &BTreeMap<ObjectId, ResolveTarget>,
-        image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
-        recorded: &mut BTreeSet<(ObjectId, usize)>,
-        warnings: &mut Vec<String>,
-    ) -> Option<Vec<Vec<u8>>> {
-        let stagings = Staging::create_all(device, self, blocks, warnings)?;
-        let execution = self.record_device(
-            device, &stagings, buffers, groups, targets, recorded, warnings,
-        );
-        let buffer_data = match execution {
-            Execution::Done => {
-                let read = self.read_device(
-                    device, &stagings, buffers, groups, recorded, image_data, warnings,
-                );
-                for staging in stagings {
-                    unsafe {
-                        device.destroy_buffer(staging.buffer, None);
-                        device.free_memory(staging.memory, None);
-                    }
-                }
-                read?
-            }
-            Execution::Failed => {
-                warnings.push(format!(
-                    "content snapshot on vk device 0x{:x} failed to execute",
-                    self.device.as_raw()
-                ));
-                for staging in stagings {
-                    unsafe {
-                        device.destroy_buffer(staging.buffer, None);
-                        device.free_memory(staging.memory, None);
-                    }
-                }
-                return None;
-            }
-            Execution::Unsafe => {
-                warnings.push(format!(
-                    "content snapshot on vk device 0x{:x} left its staging resources allocated because the queue did not drain",
-                    self.device.as_raw()
-                ));
-                return None;
-            }
-        };
-        Some(buffer_data)
-    }
-
     fn record_device(
         &self,
         device: &ash::Device,
-        stagings: &[Staging],
+        slot: &mut Slot,
         buffers: &[Placement<BufferRequest>],
-        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
+        groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
         targets: &BTreeMap<ObjectId, ResolveTarget>,
-        copied: &mut BTreeSet<(ObjectId, usize)>,
         warnings: &mut Vec<String>,
-    ) -> Execution {
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(self.family)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-        let pool = match unsafe { device.create_command_pool(&pool_info, None) } {
-            Ok(pool) => pool,
-            Err(_) => return Execution::Failed,
-        };
-        let allocate_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let command_buffers = match unsafe { device.allocate_command_buffers(&allocate_info) } {
-            Ok(command_buffers) => command_buffers,
-            Err(_) => {
-                unsafe { device.destroy_command_pool(pool, None) };
-                return Execution::Failed;
-            }
-        };
-        let command_buffer = command_buffers[0];
+    ) -> bool {
+        let commands = slot
+            .commands
+            .as_ref()
+            .expect("lampas readback slot keeps its command resources");
+        let pool = commands.pool;
+        let command_buffer = commands.buffer;
+        let fence = commands.fence;
+        if unsafe { device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()) }.is_err() {
+            warnings.push("content snapshot command pool could not be reset".to_owned());
+            return false;
+        }
         if !self.adopt_dispatch(command_buffer, warnings) {
-            unsafe {
-                device.free_command_buffers(pool, &command_buffers);
-                device.destroy_command_pool(pool, None);
-            }
-            return Execution::Failed;
+            return false;
         }
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        let mut recorded = unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_ok();
-        if recorded {
-            Self::record_availability(device, command_buffer);
-            for placement in buffers {
-                let region = vk::BufferCopy::default()
-                    .src_offset(0)
-                    .dst_offset(placement.block_offset)
-                    .size(placement.size);
-                unsafe {
-                    device.cmd_copy_buffer(
-                        command_buffer,
-                        placement.request.buffer,
-                        stagings[placement.block].buffer,
-                        &[region],
-                    )
-                };
-            }
-            for (id, group) in groups {
-                if !group.has_device() {
-                    continue;
-                }
-                if group.request.samples <= 1 {
-                    self.record_single_sample(device, command_buffer, stagings, group);
-                    record_placements(copied, *id, group, Route::Device);
-                } else if let Some(target) = targets.get(id) {
-                    self.record_resolve(device, command_buffer, stagings, group, target, warnings);
-                    record_placements(copied, *id, group, Route::Device);
-                } else {
-                    warnings.push(format!(
-                        "image #{id} is multisampled and its content was not captured because lampas could not build a resolve target for it"
-                    ));
-                }
-            }
-            recorded = unsafe { device.end_command_buffer(command_buffer) }.is_ok();
-        }
-        let mut execution = Execution::Done;
-        if recorded {
-            let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
-            let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) };
-            match fence {
-                Ok(fence) => {
-                    let submitted =
-                        unsafe { device.queue_submit(self.queue, &[submit], fence) }.is_ok();
-                    if !submitted {
-                        warnings.push("content snapshot could not be submitted".to_owned());
-                        execution = Execution::Failed;
-                    } else if unsafe {
-                        device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NANOSECONDS)
-                    }
-                    .is_err()
-                    {
-                        warnings.push(
-                            "content snapshot did not reach its fence and was abandoned".to_owned(),
-                        );
-                        execution = if unsafe { device.queue_wait_idle(self.queue) }.is_ok() {
-                            Execution::Failed
-                        } else {
-                            Execution::Unsafe
-                        };
-                    }
-                    unsafe { device.destroy_fence(fence, None) };
-                }
-                Err(error) => {
-                    warnings.push(format!("content snapshot fence failed: {error}"));
-                    execution = if unsafe { device.queue_wait_idle(self.queue) }.is_ok() {
-                        Execution::Failed
-                    } else {
-                        Execution::Unsafe
-                    };
-                }
-            }
-        } else {
+        if unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_err() {
             warnings.push("content snapshot command buffer could not be recorded".to_owned());
-            execution = Execution::Failed;
+            return false;
         }
-        if execution != Execution::Unsafe {
+        Self::record_availability(device, command_buffer);
+        for placement in buffers {
+            let region = vk::BufferCopy::default()
+                .src_offset(0)
+                .dst_offset(placement.block_offset)
+                .size(placement.size);
             unsafe {
-                device.free_command_buffers(pool, &command_buffers);
-                device.destroy_command_pool(pool, None);
+                device.cmd_copy_buffer(
+                    command_buffer,
+                    placement.request.buffer,
+                    slot.stagings[placement.block].buffer,
+                    &[region],
+                )
+            };
+        }
+        for (id, (_, group)) in groups {
+            if !group.has_device() {
+                continue;
+            }
+            if group.request.samples <= 1 {
+                self.record_single_sample(device, command_buffer, slot, group);
+            } else if let Some(target) = targets.get(id) {
+                self.record_resolve(device, command_buffer, slot, group, target, warnings);
             }
         }
-        execution
+        if unsafe { device.end_command_buffer(command_buffer) }.is_err() {
+            warnings.push("content snapshot command buffer could not be recorded".to_owned());
+            return false;
+        }
+        let command_buffers = [command_buffer];
+        let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+        if unsafe { device.reset_fences(&[fence]) }.is_err() {
+            warnings.push("content snapshot fence could not be reset".to_owned());
+            return false;
+        }
+        if unsafe { device.queue_submit(self.queue, &submits, fence) }.is_err() {
+            warnings.push("content snapshot could not be submitted".to_owned());
+            return false;
+        }
+        true
     }
 
     fn record_single_sample(
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
-        stagings: &[Staging],
+        slot: &Slot,
         group: &ImageGroup<'_>,
     ) {
         self.record_group_layouts(
@@ -492,7 +967,7 @@ impl Snapshot {
             true,
         );
         for placement in group.route(Route::Device) {
-            self.record_image_copy(device, command_buffer, stagings, placement);
+            self.record_image_copy(device, command_buffer, slot, placement);
         }
         self.record_group_layouts(
             device,
@@ -507,7 +982,7 @@ impl Snapshot {
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
-        stagings: &[Staging],
+        slot: &Slot,
         group: &ImageGroup<'_>,
         target: &ResolveTarget,
         warnings: &mut Vec<String>,
@@ -596,7 +1071,7 @@ impl Snapshot {
         for placement in group.route(Route::Device) {
             let mut resolved = (*placement).clone();
             resolved.request.image = target.image;
-            self.record_image_copy(device, command_buffer, stagings, &resolved);
+            self.record_image_copy(device, command_buffer, slot, &resolved);
         }
         self.record_group_layouts(device, command_buffer, group, source_layout, false);
     }
@@ -716,7 +1191,7 @@ impl Snapshot {
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
-        stagings: &[Staging],
+        slot: &Slot,
         placement: &Placement<ImageRequest>,
     ) {
         let request = placement.request.clone();
@@ -743,7 +1218,7 @@ impl Snapshot {
                 command_buffer,
                 request.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                stagings[placement.block].buffer,
+                slot.stagings[placement.block].buffer,
                 &[region],
             )
         };
@@ -962,72 +1437,14 @@ impl Snapshot {
         }
     }
 
-    fn read_device(
-        &self,
-        device: &ash::Device,
-        stagings: &[Staging],
-        buffers: &[Placement<BufferRequest>],
-        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
-        copied: &BTreeSet<(ObjectId, usize)>,
-        image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
-        warnings: &mut Vec<String>,
-    ) -> Option<Vec<Vec<u8>>> {
-        let mut buffer_data: Vec<Vec<u8>> = buffers.iter().map(|_| Vec::new()).collect();
-        for (block, staging) in stagings.iter().enumerate() {
-            let pointer = match unsafe {
-                device.map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
-            } {
-                Ok(pointer) => pointer,
-                Err(error) => {
-                    warnings.push(format!("content snapshot staging map failed: {error}"));
-                    return None;
-                }
-            };
-            if !staging.host_coherent {
-                let range = vk::MappedMemoryRange::default()
-                    .memory(staging.memory)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE);
-                if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
-                    warnings.push(format!(
-                        "content snapshot staging invalidate failed: {error}"
-                    ));
-                }
-            }
-            let base = pointer.cast::<u8>();
-            for (index, placement) in buffers.iter().enumerate() {
-                if placement.block != block {
-                    continue;
-                }
-                buffer_data[index] = read_bytes(base, placement.block_offset, placement.size);
-            }
-            for (id, group) in groups {
-                for (index, placement) in group.placements.iter().enumerate() {
-                    if placement.route != Route::Device
-                        || placement.block != block
-                        || !copied.contains(&(*id, index))
-                    {
-                        continue;
-                    }
-                    image_data.insert(
-                        (*id, index),
-                        read_bytes(base, placement.block_offset, placement.size),
-                    );
-                }
-            }
-            unsafe { device.unmap_memory(staging.memory) };
-        }
-        Some(buffer_data)
-    }
-
     fn host_content(
         &self,
         device: &ash::Device,
-        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
-        image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
+        groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
+        items: &mut [Option<Item>],
         warnings: &mut Vec<String>,
     ) {
-        for (id, group) in groups {
+        for (id, (first, group)) in groups {
             if group.host.is_empty() {
                 continue;
             }
@@ -1046,7 +1463,12 @@ impl Snapshot {
                 }
                 match read_host_placement(&view, &host, placement) {
                     Some(data) => {
-                        image_data.insert((*id, index), data);
+                        if let Some(Some(item)) = items.get_mut(*first)
+                            && let Content::Image { layers, .. } = &mut item.captured.content
+                            && let Some(layer) = layers.get_mut(index)
+                        {
+                            layer.data = data;
+                        }
                     }
                     None => warnings.push(format!(
                         "image #{id} subresource mip {} layer {} could not be read from host memory",
@@ -1139,21 +1561,46 @@ impl Snapshot {
     }
 }
 
-fn read_bytes(base: *const u8, offset: u64, size: u64) -> Vec<u8> {
-    unsafe { std::slice::from_raw_parts(base.add(offset as usize), size as usize) }.to_vec()
-}
-
-fn record_placements(
-    copied: &mut BTreeSet<(ObjectId, usize)>,
-    id: ObjectId,
-    group: &ImageGroup<'_>,
-    route: Route,
-) {
-    for (index, placement) in group.placements.iter().enumerate() {
-        if placement.route == route {
-            copied.insert((id, index));
+impl Pending {
+    pub fn new(stage: ContentStage) -> Self {
+        Self {
+            sequence: 0,
+            stage,
+            warnings: Vec::new(),
+            resources: BTreeSet::new(),
+            items: Vec::new(),
+            reads: Vec::new(),
+            retained: Vec::new(),
         }
     }
+
+    pub fn merge(&mut self, mut other: Self) {
+        let base = self.items.len();
+        for read in &mut other.reads {
+            for fill in &mut read.fills {
+                fill.item += base;
+            }
+            for item in &mut read.items {
+                *item += base;
+            }
+        }
+        self.items.append(&mut other.items);
+        self.reads.append(&mut other.reads);
+        self.retained.append(&mut other.retained);
+        self.resources.append(&mut other.resources);
+        self.warnings.append(&mut other.warnings);
+    }
+}
+
+fn encoded(record: Record) -> lampas_capture::Record {
+    let payload = record
+        .encode()
+        .expect("lampas capture record encoding must succeed");
+    lampas_capture::Record::new(record.chunk_id(), record.category(), payload)
+}
+
+fn read_bytes(base: *const u8, offset: u64, size: u64) -> Vec<u8> {
+    unsafe { std::slice::from_raw_parts(base.add(offset as usize), size as usize) }.to_vec()
 }
 
 struct HostView {
@@ -1265,38 +1712,15 @@ fn create_view(
 }
 
 impl Staging {
-    fn create_all(
-        device: &ash::Device,
-        snapshot: &Snapshot,
-        blocks: &[Block],
-        warnings: &mut Vec<String>,
-    ) -> Option<Vec<Staging>> {
-        let mut stagings = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            match Staging::create(device, snapshot, block, warnings) {
-                Some(staging) => stagings.push(staging),
-                None => {
-                    for staging in stagings {
-                        unsafe {
-                            device.destroy_buffer(staging.buffer, None);
-                            device.free_memory(staging.memory, None);
-                        }
-                    }
-                    return None;
-                }
-            }
-        }
-        Some(stagings)
-    }
-
     fn create(
         device: &ash::Device,
         snapshot: &Snapshot,
-        block: &Block,
+        size: u64,
         warnings: &mut Vec<String>,
     ) -> Option<Staging> {
+        let size = size.max(1);
         let buffer_info = vk::BufferCreateInfo::default()
-            .size(block.size.max(1))
+            .size(size)
             .usage(vk::BufferUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = match unsafe { device.create_buffer(&buffer_info, None) } {
@@ -1348,7 +1772,7 @@ impl Staging {
                 buffer,
                 memory,
                 host_coherent,
-                size: block.size.max(1),
+                size,
             }),
             Err(error) => {
                 warnings.push(format!("content snapshot staging bind failed: {error}"));
@@ -1409,79 +1833,6 @@ fn group_images<'a>(
         group.host.sort_by_key(layout_key);
     }
     groups
-}
-
-fn collect(
-    buffer_data: Vec<Vec<u8>>,
-    mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>>,
-    buffers: &[Placement<BufferRequest>],
-    groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
-    targets: &BTreeMap<ObjectId, ResolveTarget>,
-    features: DeviceFeatures,
-) -> Vec<Captured> {
-    let mut captured = Vec::with_capacity(buffers.len() + groups.len());
-    for (placement, data) in buffers.iter().zip(buffer_data) {
-        captured.push(Captured {
-            complete: data.len() as u64 == placement.size,
-            content: Content::Buffer {
-                buffer: placement.request.id,
-                data,
-            },
-            layouts: Vec::new(),
-        });
-    }
-    for (id, group) in groups {
-        let request = group.request;
-        let complete = group
-            .placements
-            .iter()
-            .enumerate()
-            .all(|(index, _)| image_data.contains_key(&(*id, index)));
-        let mut layers = Vec::with_capacity(group.placements.len());
-        for (index, placement) in group.placements.iter().enumerate() {
-            let extent = mip_extent(request.extent, placement.mip_level);
-            layers.push(ContentLayer {
-                mip_level: placement.mip_level,
-                array_layer: placement.array_layer,
-                aspect: placement.request.aspect,
-                row_pitch: placement
-                    .request
-                    .format
-                    .aspect_row_pitch(extent[0], placement.request.aspect)
-                    .expect("lampas image request uses a supported aspect"),
-                data: image_data.remove(&(*id, index)).unwrap_or_default(),
-            });
-        }
-        let resolved = targets.contains_key(id);
-        let samples = if !resolved {
-            if request.samples <= 1 {
-                ContentSamples::Single
-            } else {
-                ContentSamples::Sampled {
-                    samples: request.samples,
-                }
-            }
-        } else {
-            ContentSamples::Resolved(resolve_mode_for(
-                request.aspect,
-                request.samples,
-                ResolveModes::of(features, &group.aspects),
-            ))
-        };
-        captured.push(Captured {
-            content: Content::Image {
-                image: *id,
-                format: request.format,
-                extent: request.extent,
-                source_samples: request.samples,
-                samples,
-                layers,
-            },
-            layouts: group.contents(),
-            complete,
-        });
-    }
-    captured
 }
 
 pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {

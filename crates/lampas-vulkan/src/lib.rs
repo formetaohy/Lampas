@@ -3,6 +3,7 @@ mod command;
 mod coverage;
 mod dispatch;
 mod entry;
+mod executor;
 mod feature;
 mod ffi;
 pub mod frame;

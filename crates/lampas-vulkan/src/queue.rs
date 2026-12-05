@@ -92,45 +92,6 @@ fn wait_stage_masks(submit: &vk::SubmitInfo<'_>) -> Vec<u64> {
     .collect()
 }
 
-fn drain_device_queues(device: usize, trigger: vk::Queue) -> Vec<String> {
-    let queues: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> = {
-        let layer = state::layer();
-        layer
-            .queues
-            .iter()
-            .filter(|(_, data)| data.device == device)
-            .filter_map(|(handle, data)| {
-                let queue = vk::Queue::from_raw(*handle as u64);
-                (queue != trigger)
-                    .then(|| data.next.queue_wait_idle.map(|wait| (queue, wait)))
-                    .flatten()
-            })
-            .collect()
-    };
-    let mut warnings = Vec::new();
-    for (queue, wait) in queues {
-        let result = unsafe { wait(queue) };
-        if result != vk::Result::SUCCESS {
-            warnings.push(format!(
-                "content snapshot could not drain vk queue 0x{:x}: {result:?}",
-                queue.as_raw()
-            ));
-        }
-    }
-    warnings
-}
-
-fn drain_job_devices(job: &mut crate::readback::CaptureJob, trigger: vk::Queue) {
-    let devices: std::collections::BTreeSet<usize> = job
-        .snapshots
-        .iter()
-        .map(|snapshot| snapshot.device.as_raw() as usize)
-        .collect();
-    for device in devices {
-        job.warnings.extend(drain_device_queues(device, trigger));
-    }
-}
-
 fn capture_submits(layer: &mut state::Layer, submits: &[vk::SubmitInfo<'_>]) -> Vec<SubmitCapture> {
     let mut captures = Vec::with_capacity(submits.len());
     for submit in submits {
@@ -223,17 +184,24 @@ fn capture_semaphore_submits(
     captures
 }
 
-fn execute_job(job: Option<crate::readback::CaptureJob>, queue: vk::Queue) {
-    let Some(mut job) = job else {
-        return;
-    };
-    drain_job_devices(&mut job, queue);
-    let started = std::time::Instant::now();
-    let (contents, warnings) = job.execute();
-    let elapsed = started.elapsed();
-    let mut layer = state::layer();
-    layer.record_content_capture(elapsed, &contents);
-    layer.complete_start(job.stage, contents, warnings);
+pub fn drain_queues(waits: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (queue, wait) in waits {
+        let result = unsafe { wait(queue) };
+        if result != vk::Result::SUCCESS {
+            warnings.push(format!(
+                "content snapshot could not drain vk queue 0x{:x}: {result:?}",
+                queue.as_raw()
+            ));
+        }
+    }
+    warnings
+}
+
+fn stage_job(job: Option<crate::readback::CaptureJob>, queue: vk::Queue) -> Option<u64> {
+    let waits = state::layer().dirty_queues(Some(queue));
+    let warnings = drain_queues(waits);
+    state::layer().stage_job(job, warnings)
 }
 
 pub unsafe extern "system" fn submit(
@@ -259,7 +227,7 @@ pub unsafe extern "system" fn submit(
         (plan, captures)
     };
     let mut plan = plan;
-    execute_job(plan.take_job(), queue);
+    let _ = stage_job(plan.take_job(), queue);
     let result = unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
@@ -300,7 +268,7 @@ pub unsafe extern "system" fn submit2(
         (plan, captures)
     };
     let mut plan = plan;
-    execute_job(plan.take_job(), queue);
+    let _ = stage_job(plan.take_job(), queue);
     let result = unsafe { next_submit(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
@@ -415,27 +383,25 @@ pub unsafe extern "system" fn present(
     };
     let mut record_only = None;
     let mut boundary = None;
+    let mut job = None;
     match pending {
-        Some((present, crate::frame::PresentOutcome::Boundary(job))) => {
-            boundary = Some((present, job));
+        Some((present, crate::frame::PresentOutcome::Boundary(capture))) => {
+            job = Some(capture);
+            boundary = Some(present);
         }
         Some((present, crate::frame::PresentOutcome::RecordOnly)) => record_only = Some(present),
         Some((_, crate::frame::PresentOutcome::Ignored)) | None => {}
     }
-    let executed = match boundary.as_mut() {
-        Some((_, job)) => {
-            drain_job_devices(job, queue);
-            let started = std::time::Instant::now();
-            let (contents, warnings) = job.execute();
-            Some((started.elapsed(), job.stage, contents, warnings))
-        }
-        None => None,
-    };
+    let staged = stage_job(job, queue);
     let result = unsafe { next_present(queue, present_info) };
     let presented = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);
     if !presented {
         if record_only.is_some() || boundary.is_some() {
-            state::layer().warning(format!(
+            let mut layer = state::layer();
+            if let Some(sequence) = staged {
+                layer.discard_content(sequence);
+            }
+            layer.warning(format!(
                 "present on queue 0x{:x} returned {result:?}, so the frame was not counted as presented",
                 queue.as_raw()
             ));
@@ -444,13 +410,11 @@ pub unsafe extern "system" fn present(
         if let Some(present) = record_only {
             state::layer().finish_present(present);
         }
-        if let Some((present, _)) = boundary {
+        if let Some(present) = boundary {
             state::layer().finish_present(present);
         }
-        if let Some((elapsed, stage, contents, warnings)) = executed {
-            let mut layer = state::layer();
-            layer.record_content_capture(elapsed, &contents);
-            layer.complete(stage, contents, warnings);
+        if staged.is_some() {
+            state::layer().complete();
         }
     }
     result

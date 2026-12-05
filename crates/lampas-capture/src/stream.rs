@@ -120,6 +120,18 @@ impl ChunkStream {
         &self.stats
     }
 
+    pub fn append(&mut self, mut other: ChunkStream) -> Result<(), Error> {
+        let chunks = self
+            .chunks
+            .checked_add(other.chunks)
+            .ok_or(Error::TooManyChunks(self.chunks))?;
+        self.buffer.reserve(other.buffer.len());
+        self.buffer.append(&mut other.buffer);
+        self.chunks = chunks;
+        self.stats.merge(&other.stats);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.buffer.len()
     }

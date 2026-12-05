@@ -155,7 +155,7 @@ impl ContentSamples {
         }
     }
 
-    fn encode(self, writer: &mut Writer) {
+    pub fn encode(self, writer: &mut Writer) {
         match self {
             Self::Single => writer.u8(0),
             Self::Sampled { samples } => {
@@ -169,7 +169,7 @@ impl ContentSamples {
         }
     }
 
-    fn decode(reader: &mut Reader<'_>, source_samples: u32) -> Result<Self> {
+    pub fn decode(reader: &mut Reader<'_>, source_samples: u32) -> Result<Self> {
         let tag = reader.u8()?;
         let samples = match tag {
             0 => Self::Single,

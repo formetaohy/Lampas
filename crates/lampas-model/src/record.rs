@@ -6,7 +6,7 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
-use crate::vulkan::content::{ContentSnapshot, ContentStage};
+use crate::vulkan::content::{ContentSamples, ContentSnapshot, ContentStage};
 use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
     Acquire, CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, InstanceInfo,
@@ -50,6 +50,8 @@ pub enum Record {
         resource: ObjectId,
         stage: ContentStage,
         bytes: u64,
+        source_samples: u32,
+        samples: ContentSamples,
     },
     CommandBuffer {
         id: ObjectId,
@@ -159,10 +161,14 @@ impl Record {
                 resource,
                 stage,
                 bytes,
+                source_samples,
+                samples,
             } => {
                 writer.u32(resource.raw());
                 stage.encode(&mut writer);
                 writer.u64(*bytes);
+                writer.u32(*source_samples);
+                samples.encode(&mut writer);
             }
             Self::CommandBuffer {
                 id,
@@ -241,10 +247,16 @@ impl Record {
                 stage: ContentStage::decode(&mut reader)?,
             }
         } else if id == ids::CONTENT_SUMMARY {
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let stage = ContentStage::decode(&mut reader)?;
+            let bytes = reader.u64()?;
+            let source_samples = reader.u32()?;
             Self::ContentSummary {
-                resource: ObjectId::from_raw(reader.u32()?),
-                stage: ContentStage::decode(&mut reader)?,
-                bytes: reader.u64()?,
+                resource,
+                stage,
+                bytes,
+                source_samples,
+                samples: ContentSamples::decode(&mut reader, source_samples)?,
             }
         } else if id == ids::COMMAND_BUFFER {
             Self::CommandBuffer {

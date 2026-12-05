@@ -9,12 +9,11 @@ use lampas_model::vulkan::layout::{
     REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT, aspect_flag,
 };
 use lampas_model::vulkan::{
-    Command, ContentSnapshot, ContentStage, ImageLayout, Object, Present, Recording,
-    RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission,
-    SubresourceRange,
+    Command, ContentStage, ImageLayout, Object, Present, Recording, RecordingBegin,
+    RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission, SubresourceRange,
 };
 
-use crate::readback::{BufferRequest, CaptureJob, Captured, ImageRequest, Snapshot};
+use crate::readback::{BufferRequest, CaptureJob, ImageRequest, Snapshot};
 use crate::state::{CommandBufferData, Layer, ResourceEntry};
 
 pub enum PresentOutcome {
@@ -348,6 +347,7 @@ impl Layer {
         if !self.capturing() || self.boundary_taken || submits.is_empty() {
             return SubmitPlan::Absent;
         }
+        self.dirty_queues.insert(queue.as_raw() as usize);
         let recordings: Vec<Recording> = submits
             .iter()
             .flat_map(|submit| submit.recordings.iter().copied())
@@ -1130,60 +1130,8 @@ impl Layer {
         )
     }
 
-    pub fn complete(
-        &mut self,
-        stage: ContentStage,
-        captured: Vec<Captured>,
-        warnings: Vec<String>,
-    ) {
-        self.record_contents(stage, captured, warnings);
+    pub fn complete(&mut self) {
         self.finish();
-    }
-
-    pub fn complete_start(
-        &mut self,
-        stage: ContentStage,
-        captured: Vec<Captured>,
-        warnings: Vec<String>,
-    ) {
-        self.record_contents(stage, captured, warnings);
-    }
-
-    fn record_contents(
-        &mut self,
-        stage: ContentStage,
-        captured: Vec<Captured>,
-        warnings: Vec<String>,
-    ) {
-        for message in warnings {
-            self.warning(message);
-        }
-        let mut batch = Vec::with_capacity(captured.len());
-        for captured in captured {
-            let resource = captured.content.resource();
-            let snapshot = ContentSnapshot {
-                stage,
-                layouts: captured.layouts,
-                content: captured.content,
-                complete: captured.complete,
-            };
-            let mut unit = Vec::with_capacity(3);
-            for record in [
-                Record::ContentHeader { resource, stage },
-                Record::ContentSummary {
-                    resource,
-                    stage,
-                    bytes: snapshot.byte_len(),
-                },
-            ] {
-                unit.push(encoded(record));
-            }
-            unit.push(encoded(Record::Content(snapshot)));
-            batch.push(unit);
-        }
-        self.contents
-            .push_batch(&batch)
-            .expect("lampas content stream append must succeed");
     }
 
     fn ensure_frame_open(&mut self) {
@@ -1206,6 +1154,8 @@ impl Layer {
     }
 
     fn finish(&mut self) {
+        self.join_content();
+        self.release_readback();
         if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
@@ -1263,14 +1213,10 @@ impl Layer {
         self.render_pass_final_layouts.clear();
         self.swapchains.clear();
         self.presented_image = None;
+        self.discarded.clear();
+        self.dirty_queues.clear();
+        self.content_sequence = 0;
     }
-}
-
-fn encoded(record: Record) -> lampas_capture::Record {
-    let payload = record
-        .encode()
-        .expect("lampas capture record encoding must succeed");
-    lampas_capture::Record::new(record.chunk_id(), record.category(), payload)
 }
 
 fn image_aspects(format: lampas_image::PixelFormat) -> Vec<lampas_image::ImageAspect> {

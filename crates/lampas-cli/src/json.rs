@@ -117,7 +117,17 @@ pub struct SummaryJson {
     pub content_resources: usize,
     pub content_bytes: u64,
     pub overhead: Option<OverheadJson>,
+    pub lossy_content: Vec<LossyJson>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct LossyJson {
+    pub resource: u32,
+    pub stage: String,
+    pub source_samples: u32,
+    pub stored_samples: u32,
+    pub resolve_mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -266,6 +276,20 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
         presents: capture.presents().count(),
         content_resources: capture.content_count(),
         content_bytes: capture.content_bytes(),
+        lossy_content: capture
+            .lossy_content()
+            .iter()
+            .map(|entry| LossyJson {
+                resource: entry.resource.raw(),
+                stage: entry.stage.name().to_owned(),
+                source_samples: entry.source_samples,
+                stored_samples: entry.samples.stored_samples(),
+                resolve_mode: entry
+                    .samples
+                    .resolve_mode()
+                    .map(|mode| mode.name().to_owned()),
+            })
+            .collect(),
         overhead: capture.overhead.map(|overhead| OverheadJson {
             session_nanos: overhead.session_nanos,
             content_nanos: overhead.content_nanos,

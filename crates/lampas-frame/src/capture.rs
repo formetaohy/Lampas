@@ -38,6 +38,29 @@ pub struct ResourceContent {
     pub end: Option<ContentSnapshot>,
 }
 
+pub struct LossyContent {
+    pub resource: ObjectId,
+    pub stage: ContentStage,
+    pub source_samples: u32,
+    pub samples: lampas_model::vulkan::ContentSamples,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ContentSummary {
+    pub bytes: u64,
+    pub source_samples: u32,
+    pub samples: lampas_model::vulkan::ContentSamples,
+}
+
+impl ContentSummary {
+    pub fn lossy(&self) -> bool {
+        matches!(
+            self.samples,
+            lampas_model::vulkan::ContentSamples::Resolved(_)
+        )
+    }
+}
+
 impl ResourceContent {
     pub fn at(&self, stage: ContentStage) -> Option<&ContentSnapshot> {
         match stage {
@@ -194,7 +217,7 @@ pub struct Capture {
     pub descriptor_sequences: BTreeMap<u64, u64>,
     pub commands: BTreeMap<u32, Arc<[Command]>>,
     pub contents: BTreeMap<ObjectId, ResourceContent>,
-    pub content_sizes: BTreeMap<(ObjectId, ContentStage), u64>,
+    pub content_summaries: BTreeMap<(ObjectId, ContentStage), ContentSummary>,
     pub content_resources: BTreeSet<ObjectId>,
     pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
     pub linear_images: BTreeMap<ObjectId, lampas_model::vulkan::LinearImageMemory>,
@@ -265,8 +288,13 @@ impl Capture {
     fn insert_content(&mut self, record: Record) {
         match record {
             Record::Content(content) => {
-                self.content_sizes
-                    .insert((content.resource(), content.stage), content.byte_len());
+                self.record_content_summary(
+                    content.resource(),
+                    content.stage,
+                    content.byte_len(),
+                    content.content.source_samples(),
+                    content.content.samples(),
+                );
                 self.content_resources.insert(content.resource());
                 self.contents
                     .entry(content.resource())
@@ -277,8 +305,10 @@ impl Capture {
                 resource,
                 stage,
                 bytes,
+                source_samples,
+                samples,
             } => {
-                self.content_sizes.entry((resource, stage)).or_insert(bytes);
+                self.record_content_summary(resource, stage, bytes, source_samples, samples);
                 self.content_resources.insert(resource);
             }
             Record::ContentHeader { .. } => {}
@@ -307,7 +337,7 @@ impl Capture {
             descriptor_sequences: BTreeMap::new(),
             commands: BTreeMap::new(),
             contents: BTreeMap::new(),
-            content_sizes: BTreeMap::new(),
+            content_summaries: BTreeMap::new(),
             content_resources: BTreeSet::new(),
             image_layouts: BTreeMap::new(),
             linear_images: BTreeMap::new(),
@@ -374,9 +404,13 @@ impl Capture {
                     capture.overhead = Some(overhead);
                 }
                 Record::Content(content) => {
-                    capture
-                        .content_sizes
-                        .insert((content.resource(), content.stage), content.byte_len());
+                    capture.record_content_summary(
+                        content.resource(),
+                        content.stage,
+                        content.byte_len(),
+                        content.content.source_samples(),
+                        content.content.samples(),
+                    );
                     capture.content_resources.insert(content.resource());
                     capture
                         .contents
@@ -388,11 +422,10 @@ impl Capture {
                     resource,
                     stage,
                     bytes,
+                    source_samples,
+                    samples,
                 } => {
-                    capture
-                        .content_sizes
-                        .entry((resource, stage))
-                        .or_insert(bytes);
+                    capture.record_content_summary(resource, stage, bytes, source_samples, samples);
                     capture.content_resources.insert(resource);
                 }
                 Record::ContentHeader { .. } => {}
@@ -551,6 +584,22 @@ impl Capture {
             .map(|snapshot| &snapshot.content)
     }
 
+    pub fn lossy_content(&self) -> Vec<LossyContent> {
+        let mut lossy = Vec::new();
+        for ((resource, stage), summary) in &self.content_summaries {
+            if !summary.lossy() {
+                continue;
+            }
+            lossy.push(LossyContent {
+                resource: *resource,
+                stage: *stage,
+                source_samples: summary.source_samples,
+                samples: summary.samples,
+            });
+        }
+        lossy
+    }
+
     pub fn content_at(&self, id: ObjectId, stage: ContentStage) -> Option<&ContentSnapshot> {
         self.contents.get(&id).and_then(|content| content.at(stage))
     }
@@ -560,16 +609,30 @@ impl Capture {
     }
 
     pub fn content_size(&self, id: ObjectId, stage: ContentStage) -> Option<u64> {
-        self.content_sizes.get(&(id, stage)).copied()
+        self.content_summaries
+            .get(&(id, stage))
+            .map(|summary| summary.bytes)
+    }
+
+    pub fn content_summary(&self, id: ObjectId, stage: ContentStage) -> Option<&ContentSummary> {
+        self.content_summaries.get(&(id, stage))
+    }
+
+    pub fn preferred_content_summary(&self, id: ObjectId) -> Option<&ContentSummary> {
+        self.content_summary(id, ContentStage::End)
+            .or_else(|| self.content_summary(id, ContentStage::Start))
     }
 
     pub fn preferred_content_size(&self, id: ObjectId) -> Option<u64> {
-        self.content_size(id, ContentStage::End)
-            .or_else(|| self.content_size(id, ContentStage::Start))
+        self.preferred_content_summary(id)
+            .map(|summary| summary.bytes)
     }
 
     pub fn content_bytes(&self) -> u64 {
-        self.content_sizes.values().sum()
+        self.content_summaries
+            .values()
+            .map(|summary| summary.bytes)
+            .sum()
     }
 
     pub fn content_count(&self) -> usize {
@@ -577,10 +640,27 @@ impl Capture {
     }
 
     pub fn content_stage_count(&self, stage: ContentStage) -> usize {
-        self.content_sizes
+        self.content_summaries
             .keys()
             .filter(|(_, candidate)| *candidate == stage)
             .count()
+    }
+
+    fn record_content_summary(
+        &mut self,
+        resource: ObjectId,
+        stage: ContentStage,
+        bytes: u64,
+        source_samples: u32,
+        samples: lampas_model::vulkan::ContentSamples,
+    ) {
+        self.content_summaries
+            .entry((resource, stage))
+            .or_insert(ContentSummary {
+                bytes,
+                source_samples,
+                samples,
+            });
     }
 
     pub fn image_layouts(&self, id: ObjectId) -> &[LayoutRange] {

@@ -687,17 +687,19 @@ pub unsafe extern "system" fn destroy_device(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let job = {
-        let mut layer = state::layer();
-        let queue = layer
+    let queue = {
+        let layer = state::layer();
+        layer
             .queue_for_device(device.as_raw() as usize, None)
-            .map(|entry| entry.0);
-        layer.prepare_flush(queue)
+            .map(|entry| entry.0)
     };
-    if let Some(job) = job {
-        let (contents, warnings) = job.execute();
+    let job = state::layer().prepare_flush(queue);
+    if job.is_some() {
+        let waits = state::layer().dirty_queues(queue);
+        let warnings = crate::queue::drain_queues(waits);
         let mut layer = state::layer();
-        layer.complete(job.stage, contents, warnings);
+        layer.stage_job(job, warnings);
+        layer.complete();
     }
     unsafe { (next.destroy_device)(device, allocator) };
     let remaining = {

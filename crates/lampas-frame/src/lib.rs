@@ -2,7 +2,7 @@ pub mod capture;
 pub mod frame;
 pub mod timing;
 
-pub use capture::{Capture, Error, FrameOp, ObjectEntry, ObjectTable, RecordingInfo};
+pub use capture::{Capture, Error, FrameOp, LossyContent, ObjectEntry, ObjectTable, RecordingInfo};
 pub use frame::{
     AttachmentUsage, DescriptorSlotState, DrawState, Event, EventAttachment, EventKind, Frame,
     FrameStats, IndexBindingState, PushConstantRange, QueueDependency, QueueTree, ResolvedBinding,

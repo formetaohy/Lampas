@@ -233,6 +233,10 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
             format_bytes(capture.content_bytes())
         ),
     ));
+    let lossy = capture.lossy_content();
+    if !lossy.is_empty() {
+        rows.push(("fidelity".to_owned(), lossy_summary(&lossy)));
+    }
     if let Some(overhead) = capture.overhead {
         rows.push((
             "overhead".to_owned(),
@@ -263,6 +267,25 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         output.push_str(&format!("warning: {warning}\n"));
     }
     output
+}
+
+pub fn lossy_summary(lossy: &[lampas_frame::LossyContent]) -> String {
+    let entries: Vec<String> = lossy
+        .iter()
+        .map(|entry| {
+            format!(
+                "#{} {} {}",
+                entry.resource.raw(),
+                entry.stage,
+                entry.samples.describe(entry.source_samples)
+            )
+        })
+        .collect();
+    format!(
+        "{} snapshots hold fewer samples than the source image: {}",
+        lossy.len(),
+        entries.join(", ")
+    )
 }
 
 pub fn dynamic_label(state: DynamicState) -> String {
@@ -806,7 +829,10 @@ pub fn resources(
         }
         let content = capture
             .preferred_content_size(entry.id)
-            .map(format_bytes)
+            .map(|bytes| match capture.preferred_content_summary(entry.id) {
+                Some(summary) if summary.lossy() => format!("{} (resolved)", format_bytes(bytes)),
+                _ => format_bytes(bytes),
+            })
             .unwrap_or_default();
         let layout = layout_summary(capture, entry.id);
         let label = identified(&entry.name, "");

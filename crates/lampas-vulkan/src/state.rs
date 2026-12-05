@@ -262,6 +262,11 @@ pub struct Layer {
     pub warnings: HashSet<String>,
     pub session_start: std::time::Instant,
     pub overhead: lampas_model::vulkan::CaptureOverhead,
+    pub readback: HashMap<(usize, u32), crate::readback::Pool>,
+    pub executor: Option<crate::executor::Executor>,
+    pub content_sequence: u64,
+    pub discarded: BTreeSet<u64>,
+    pub dirty_queues: BTreeSet<usize>,
 }
 
 impl Layer {
@@ -326,6 +331,11 @@ impl Layer {
             warnings: HashSet::new(),
             session_start: std::time::Instant::now(),
             overhead: lampas_model::vulkan::CaptureOverhead::default(),
+            readback: HashMap::new(),
+            executor: None,
+            content_sequence: 0,
+            discarded: BTreeSet::new(),
+            dirty_queues: BTreeSet::new(),
         }
     }
 
@@ -352,6 +362,136 @@ impl Layer {
                 .map(|entry| entry.content.byte_len())
                 .sum::<u64>(),
         );
+    }
+
+    fn account_content(&mut self, elapsed: std::time::Duration) {
+        self.overhead.content_nanos = self
+            .overhead
+            .content_nanos
+            .saturating_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
+    }
+
+    pub fn stage_job(
+        &mut self,
+        job: Option<crate::readback::CaptureJob>,
+        warnings: Vec<String>,
+    ) -> Option<u64> {
+        let started = std::time::Instant::now();
+        self.drain_content();
+        let job = job?;
+        let stage = job.stage;
+        let mut pending = crate::readback::Pending::new(stage);
+        let mut messages = job.warnings;
+        messages.extend(warnings);
+        for snapshot in &job.snapshots {
+            let key = (snapshot.device.as_raw() as usize, snapshot.family);
+            let pool = self.readback.entry(key).or_default();
+            pending.merge(snapshot.stage(pool, stage, &mut messages));
+        }
+        pending.warnings = messages;
+        let executor = self
+            .executor
+            .get_or_insert_with(crate::executor::Executor::new);
+        let sequence = executor.submit(pending);
+        self.account_content(started.elapsed());
+        Some(sequence)
+    }
+
+    pub fn dirty_queues(
+        &mut self,
+        trigger: Option<vk::Queue>,
+    ) -> Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> {
+        let trigger = trigger.map(|queue| queue.as_raw() as usize);
+        let mut pending = Vec::new();
+        for handle in std::mem::take(&mut self.dirty_queues) {
+            if Some(handle) == trigger {
+                continue;
+            }
+            let Some(data) = self.queues.get(&handle) else {
+                continue;
+            };
+            if let Some(wait) = data.next.queue_wait_idle {
+                pending.push((vk::Queue::from_raw(handle as u64), wait));
+            }
+        }
+        pending
+    }
+
+    pub fn discard_content(&mut self, sequence: u64) {
+        self.discarded.insert(sequence);
+    }
+
+    pub fn drain_content(&mut self) {
+        let started = std::time::Instant::now();
+        let mut drained = 0usize;
+        loop {
+            let sequence = self.content_sequence;
+            let Some(executor) = self.executor.as_mut() else {
+                break;
+            };
+            let Some(resolved) = executor.take(sequence) else {
+                break;
+            };
+            self.content_sequence = sequence.saturating_add(1);
+            self.append_resolved(resolved);
+            drained = drained.saturating_add(1);
+        }
+        if drained > 0 {
+            self.account_content(started.elapsed());
+        }
+    }
+
+    pub fn join_content(&mut self) {
+        let last = match self.executor.as_ref() {
+            Some(executor) => executor.next_sequence(),
+            None => return,
+        };
+        while self.content_sequence < last {
+            let sequence = self.content_sequence;
+            let Some(executor) = self.executor.as_mut() else {
+                break;
+            };
+            let Some(resolved) = executor.wait(sequence) else {
+                break;
+            };
+            self.content_sequence = sequence.saturating_add(1);
+            self.append_resolved(resolved);
+        }
+        self.drain_content();
+    }
+
+    fn append_resolved(&mut self, resolved: crate::executor::Resolved) {
+        for slot in &resolved.slots {
+            if let Some(pool) = self.readback.get_mut(&(slot.device, slot.family)) {
+                pool.release(slot.index);
+            }
+        }
+        for slot in &resolved.poisoned {
+            if let Some(pool) = self.readback.get_mut(&(slot.device, slot.family)) {
+                pool.poison(slot.index);
+            }
+        }
+        let discarded = self.discarded.remove(&resolved.sequence);
+        for message in resolved.warnings {
+            self.warning(message);
+        }
+        if discarded || resolved.bytes == 0 {
+            return;
+        }
+        self.overhead.content_snapshots = self.overhead.content_snapshots.saturating_add(1);
+        self.overhead.readback_bytes = self.overhead.readback_bytes.saturating_add(resolved.bytes);
+        self.contents
+            .append(resolved.stream)
+            .expect("lampas content stream append must succeed");
+    }
+
+    pub fn release_readback(&mut self) {
+        for ((device, _), pool) in std::mem::take(&mut self.readback) {
+            if let Some(data) = self.devices.get(&device) {
+                pool.destroy(&data.ash);
+            }
+        }
+        self.executor = None;
     }
 
     pub fn session_nanos(&self) -> u64 {
