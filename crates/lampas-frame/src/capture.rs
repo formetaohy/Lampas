@@ -7,9 +7,9 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     Acquire, CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBinding,
-    DescriptorBindingContent, DescriptorContent, DeviceInfo, InstanceInfo, LayoutRange,
-    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin,
-    Submission,
+    DescriptorBindingContent, DescriptorContent, DescriptorSetLayout, DeviceInfo, InstanceInfo,
+    LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording,
+    RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -28,6 +28,8 @@ pub enum Error {
         chunk: lampas_capture::ChunkId,
         source: lampas_model::Error,
     },
+    #[error("record type {chunk} is not part of this build's capture model")]
+    UnknownRecord { chunk: lampas_capture::ChunkId },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -198,6 +200,8 @@ pub struct Capture {
     pub linear_images: BTreeMap<ObjectId, lampas_model::vulkan::LinearImageMemory>,
     pub query_results: Vec<crate::QueryResult>,
     pub query_clocks: Vec<crate::QueryClock>,
+    pub query_index: BTreeMap<(ObjectId, u32), Vec<usize>>,
+    pub query_baseline: BTreeMap<ObjectId, u64>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
@@ -218,6 +222,16 @@ impl Capture {
     pub fn load_content(path: &Path, resources: &BTreeSet<ObjectId>) -> Result<Self, Error> {
         let mut capture = Self::load_metadata(path)?;
         capture.attach_content(path, |resource, _stage| resources.contains(&resource))?;
+        Ok(capture)
+    }
+
+    pub fn load_content_of(
+        path: &Path,
+        choose: impl FnOnce(&Self) -> ObjectId,
+    ) -> Result<Self, Error> {
+        let mut capture = Self::load_metadata(path)?;
+        let resource = choose(&capture);
+        capture.attach_content(path, |candidate, _stage| candidate == resource)?;
         Ok(capture)
     }
 
@@ -291,6 +305,8 @@ impl Capture {
             linear_images: BTreeMap::new(),
             query_results: Vec::new(),
             query_clocks: Vec::new(),
+            query_index: BTreeMap::new(),
+            query_baseline: BTreeMap::new(),
             frame_ops: Vec::new(),
             warnings: Vec::new(),
             frame_begin: None,
@@ -433,7 +449,29 @@ impl Capture {
             return Err(Error::NoFrame);
         }
         capture.frame_ops.sort_by_key(FrameOp::sequence);
+        capture.build_query_index();
         Ok(capture)
+    }
+
+    fn build_query_index(&mut self) {
+        let mut baseline: BTreeMap<ObjectId, u64> = BTreeMap::new();
+        for (index, result) in self.query_results.iter().enumerate() {
+            for query in result.first..result.end() {
+                self.query_index
+                    .entry((result.pool, query))
+                    .or_default()
+                    .push(index);
+            }
+            for query in result.first..result.end() {
+                if let Some(ticks) = result.ticks(query) {
+                    let entry = baseline.entry(result.pool).or_insert(ticks);
+                    if ticks < *entry {
+                        *entry = ticks;
+                    }
+                }
+            }
+        }
+        self.query_baseline = baseline;
     }
 
     pub fn frame_index(&self) -> Option<u32> {
@@ -615,18 +653,7 @@ impl Capture {
     }
 
     pub fn dynamic_index(&self, set: ObjectId, binding: u32, array_index: u32) -> Option<u32> {
-        let Some(Object::DescriptorSet(descriptor_set)) =
-            self.objects.get(set).map(|entry| &entry.object)
-        else {
-            return None;
-        };
-        let Some(Object::DescriptorSetLayout(layout)) = self
-            .objects
-            .get(descriptor_set.layout)
-            .map(|entry| &entry.object)
-        else {
-            return None;
-        };
+        let layout = self.descriptor_set_layout(set)?;
         let mut dynamic: Vec<&DescriptorBinding> = layout
             .bindings
             .iter()
@@ -641,6 +668,34 @@ impl Capture {
             ordinal += candidate.count;
         }
         None
+    }
+
+    pub fn dynamic_count(&self, set: ObjectId) -> u32 {
+        let Some(layout) = self.descriptor_set_layout(set) else {
+            return 0;
+        };
+        layout
+            .bindings
+            .iter()
+            .filter(|binding| is_dynamic(binding.descriptor_type))
+            .map(|binding| binding.count)
+            .sum()
+    }
+
+    fn descriptor_set_layout(&self, set: ObjectId) -> Option<&DescriptorSetLayout> {
+        let Some(Object::DescriptorSet(descriptor_set)) =
+            self.objects.get(set).map(|entry| &entry.object)
+        else {
+            return None;
+        };
+        match self
+            .objects
+            .get(descriptor_set.layout)
+            .map(|entry| &entry.object)
+        {
+            Some(Object::DescriptorSetLayout(layout)) => Some(layout),
+            _ => None,
+        }
     }
 
     pub fn descriptor_content_label(
@@ -694,10 +749,16 @@ impl Capture {
     }
 
     pub fn query_result_of(&self, pool: ObjectId, query: u32) -> Option<&crate::QueryResult> {
-        self.query_results
-            .iter()
-            .filter(|result| result.pool == pool && result.contains(query))
-            .max_by_key(|result| (result.available(query), result.sequence))
+        self.query_index_of(pool, query)
+            .and_then(|index| self.query_results.get(index))
+    }
+
+    fn query_index_of(&self, pool: ObjectId, query: u32) -> Option<usize> {
+        let candidates = self.query_index.get(&(pool, query))?;
+        candidates.iter().copied().max_by_key(|index| {
+            let result = &self.query_results[*index];
+            (result.available(query), result.sequence)
+        })
     }
 
     pub fn query_ticks(&self, pool: ObjectId, query: u32) -> Option<u64> {
@@ -728,13 +789,7 @@ impl Capture {
     pub fn query_elapsed(&self, pool: ObjectId, query: u32) -> Option<f64> {
         let period = f64::from(self.query_period(pool, query)?);
         let mask = self.query_mask(pool, query)?;
-        let base = self
-            .query_results
-            .iter()
-            .filter(|candidate| candidate.pool == pool)
-            .flat_map(|candidate| candidate.first..candidate.end())
-            .filter_map(|candidate| self.query_ticks(pool, candidate))
-            .min()?;
+        let base = *self.query_baseline.get(&pool)?;
         let ticks = self.query_ticks(pool, query)?;
         let delta = ticks.wrapping_sub(base) & mask;
         Some(delta as f64 * period)
@@ -760,48 +815,15 @@ fn is_dynamic(descriptor_type: u32) -> bool {
     descriptor_type == UNIFORM_BUFFER_DYNAMIC || descriptor_type == STORAGE_BUFFER_DYNAMIC
 }
 
-fn is_known_chunk(id: lampas_capture::ChunkId) -> bool {
-    use lampas_capture::ids;
-    [
-        ids::CAPTURE_INFO,
-        ids::INSTANCE,
-        ids::PHYSICAL_DEVICE,
-        ids::DEVICE,
-        ids::OBJECT_CREATED,
-        ids::OBJECT_DESTROYED,
-        ids::OBJECT_NAMED,
-        ids::OBJECT_MEMORY,
-        ids::DESCRIPTOR_WRITE,
-        ids::IMAGE_STATE,
-        ids::IMAGE_MEMORY,
-        ids::CONTENT,
-        ids::CONTENT_HEADER,
-        ids::CONTENT_SUMMARY,
-        ids::QUEUE,
-        ids::WARNING,
-        ids::COMMAND_BUFFER,
-        ids::COMMAND,
-        ids::SUBMIT,
-        ids::ACQUIRE,
-        ids::PRESENT,
-        ids::FRAME_BEGIN,
-        ids::FRAME_END,
-        ids::QUERY_RESULT,
-        ids::QUERY_CLOCK,
-    ]
-    .contains(&id)
-}
-
 fn decode_record(chunk: &lampas_capture::Chunk) -> Result<Option<Record>, Error> {
-    if !is_known_chunk(chunk.id) {
-        return Ok(None);
-    }
-    Record::decode(chunk.id, &chunk.data)
-        .map(Some)
-        .map_err(|source| Error::Record {
+    match Record::decode(chunk.id, &chunk.data) {
+        Ok(record) => Ok(Some(record)),
+        Err(lampas_model::Error::UnknownChunk(id)) => Err(Error::UnknownRecord { chunk: id }),
+        Err(source) => Err(Error::Record {
             chunk: chunk.id,
             source,
-        })
+        }),
+    }
 }
 
 fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDeviceInfo) {

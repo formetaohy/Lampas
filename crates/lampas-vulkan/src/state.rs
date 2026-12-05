@@ -219,6 +219,7 @@ pub struct Layer {
     pub frame_recordings: BTreeSet<u32>,
     pub last_frame_recordings: BTreeSet<u32>,
     pub submitted_recordings: BTreeSet<u32>,
+    pub last_submitted_recordings: BTreeSet<u32>,
     pub physical_devices: HashMap<usize, PhysicalDeviceData>,
     pub physical_device_instances: HashMap<usize, vk::Instance>,
     pub swapchains: HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>,
@@ -277,6 +278,7 @@ impl Layer {
             frame_recordings: BTreeSet::new(),
             last_frame_recordings: BTreeSet::new(),
             submitted_recordings: BTreeSet::new(),
+            last_submitted_recordings: BTreeSet::new(),
             physical_devices: HashMap::new(),
             physical_device_instances: HashMap::new(),
             swapchains: HashMap::new(),
@@ -610,10 +612,16 @@ impl Layer {
             return;
         }
         entry.written = true;
-        let payload = Record::encode_object_created(id, &entry.name, &entry.object)
+        let record = Record::ObjectCreated {
+            id,
+            name: entry.name.clone(),
+            object: Box::new(entry.object.clone()),
+        };
+        let payload = record
+            .encode()
             .expect("lampas object record encoding must succeed");
         self.objects
-            .push(lampas_capture::ids::OBJECT_CREATED, &payload)
+            .push(record.chunk_id(), &payload)
             .expect("lampas object stream append must succeed");
     }
 
@@ -655,6 +663,7 @@ impl Layer {
         keep.extend(self.frame_recordings.iter().copied());
         keep.extend(self.last_frame_recordings.iter().copied());
         keep.extend(self.submitted_recordings.iter().copied());
+        keep.extend(self.last_submitted_recordings.iter().copied());
         let mut pending: Vec<u32> = keep.iter().copied().collect();
         while let Some(recording) = pending.pop() {
             if let Some(children) = self.recording_children.get(&recording) {
@@ -747,8 +756,10 @@ impl Layer {
         let availability = flags.intersects(
             vk::QueryResultFlags::WITH_AVAILABILITY | vk::QueryResultFlags::WITH_STATUS_KHR,
         );
-        let slot = width * u64::from(counters) + if availability { width } else { 0 };
-        let stride = stride.max(slot);
+        let slot = width * u64::from(counters) + if availability { 4 } else { 0 };
+        if stride < slot {
+            return;
+        }
         let base = data.cast::<u8>();
         let read = |offset: u64| -> u64 {
             unsafe {
@@ -770,14 +781,18 @@ impl Layer {
             }
             if availability {
                 available.push(
-                    unsafe { std::ptr::read_unaligned(base.add(offset as usize).cast::<i32>()) }
-                        >= 0,
+                    unsafe {
+                        std::ptr::read_unaligned(
+                            base.add(offset as usize + (width * u64::from(counters)) as usize)
+                                .cast::<i32>(),
+                        )
+                    } >= 0,
                 );
             }
         }
         let origin = QueryOrigin::Application;
         let sequence = self.reserve_sequence();
-        self.record(Record::QueryResult(QueryResult::new(
+        let result = match QueryResult::new(
             pool,
             index,
             first,
@@ -789,7 +804,17 @@ impl Layer {
             values,
             availability.then_some(available),
             sequence,
-        )));
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                self.warning(format!(
+                    "query pool #{} result of {count} queries could not be recorded: {error}",
+                    pool.raw()
+                ));
+                return;
+            }
+        };
+        self.record(Record::QueryResult(result));
     }
 
     fn query_period(&self, device: u32) -> f32 {

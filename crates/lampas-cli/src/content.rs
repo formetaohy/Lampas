@@ -154,12 +154,13 @@ pub fn write_image(
     width: u32,
     height: u32,
     format: PixelFormat,
+    aspect: ImageAspect,
     data: &[u8],
     out: &Path,
 ) -> Result<Exported, Error> {
     Plane {
         format,
-        aspect: ImageAspect::Color,
+        aspect,
         bytes: data,
         width,
         height,

@@ -85,7 +85,8 @@ impl Timing {
             .map(|anchor| anchor.valid_bits)
             .or_else(|| clock.map(|clock| clock.valid_bits))
             .unwrap_or(64);
-        let mut pending: BTreeMap<ObjectId, Begin> = BTreeMap::new();
+        let mut pending: BTreeMap<(ObjectId, u32), Begin> = BTreeMap::new();
+        let mut point_open: BTreeMap<ObjectId, Begin> = BTreeMap::new();
         let mut spans: Vec<Span> = Vec::new();
         let mut counters: Vec<Counter> = Vec::new();
         let mut unpaired: Vec<Marker> = Vec::new();
@@ -99,21 +100,25 @@ impl Timing {
             }
             match annotation.kind {
                 QueryKind::Timestamp => {
-                    let key = annotation.pool;
-                    match pending.remove(&key) {
-                        Some(begin) => {
-                            let span =
-                                capture.query_span(annotation.pool, begin.query, annotation.query);
-                            match span {
-                                Some(nanoseconds) => spans.push(Span {
-                                    event: begin.event,
-                                    label: begin.label,
+                    let begin = match annotation.phase {
+                        QueryPhase::Point => point_open.remove(&annotation.pool),
+                        QueryPhase::Begin => {
+                            if let Some(previous) = pending.insert(
+                                (annotation.pool, annotation.query),
+                                Begin {
+                                    query: annotation.query,
+                                    label: annotation.label(),
+                                    event: index as u32,
                                     pool: annotation.pool,
-                                    depth: frame.events[begin.event as usize].depth,
-                                    begin: begin.query,
-                                    end: annotation.query,
-                                    nanoseconds,
-                                }),
+                                },
+                            ) {
+                                unpaired.push(marker_of(&previous));
+                            }
+                            continue;
+                        }
+                        QueryPhase::End => {
+                            match pending.remove(&(annotation.pool, annotation.query)) {
+                                Some(begin) => Some(begin),
                                 None => {
                                     unavailable.push(Marker {
                                         event: index as u32,
@@ -121,24 +126,41 @@ impl Timing {
                                         pool: annotation.pool,
                                         query: annotation.query,
                                     });
-                                    unpaired.push(Marker {
-                                        event: begin.event,
-                                        label: begin.label,
-                                        pool: annotation.pool,
-                                        query: begin.query,
-                                    });
+                                    continue;
                                 }
                             }
                         }
+                    };
+                    let Some(begin) = begin else {
+                        point_open.insert(
+                            annotation.pool,
+                            Begin {
+                                query: annotation.query,
+                                label: annotation.label(),
+                                event: index as u32,
+                                pool: annotation.pool,
+                            },
+                        );
+                        continue;
+                    };
+                    match capture.query_span(annotation.pool, begin.query, annotation.query) {
+                        Some(nanoseconds) => spans.push(Span {
+                            event: begin.event,
+                            label: begin.label,
+                            pool: annotation.pool,
+                            depth: frame.events[begin.event as usize].depth,
+                            begin: begin.query,
+                            end: annotation.query,
+                            nanoseconds,
+                        }),
                         None => {
-                            pending.insert(
-                                key,
-                                Begin {
-                                    query: annotation.query,
-                                    label: annotation.label(),
-                                    event: index as u32,
-                                },
-                            );
+                            unavailable.push(Marker {
+                                event: index as u32,
+                                label: annotation.label(),
+                                pool: annotation.pool,
+                                query: annotation.query,
+                            });
+                            unpaired.push(marker_of(&begin));
                         }
                     }
                 }
@@ -168,12 +190,9 @@ impl Timing {
                 }
             }
         }
-        unpaired.extend(pending.into_iter().map(|(pool, begin)| Marker {
-            event: begin.event,
-            label: begin.label,
-            pool,
-            query: begin.query,
-        }));
+        unpaired.extend(pending.into_values().map(|begin| marker_of(&begin)));
+        unpaired.extend(point_open.into_values().map(|begin| marker_of(&begin)));
+        unpaired.sort_by_key(|marker| marker.event);
         Some(Self {
             device,
             period,
@@ -194,6 +213,16 @@ struct Begin {
     query: u32,
     label: String,
     event: u32,
+    pool: ObjectId,
+}
+
+fn marker_of(begin: &Begin) -> Marker {
+    Marker {
+        event: begin.event,
+        label: begin.label.clone(),
+        pool: begin.pool,
+        query: begin.query,
+    }
 }
 
 fn statistics(

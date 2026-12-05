@@ -55,6 +55,7 @@ pub struct Report {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
+    pub aspect: lampas_image::ImageAspect,
     pub pixels: Vec<u8>,
     pub comparison: Option<Comparison>,
     pub warnings: Vec<String>,
@@ -107,6 +108,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         width: readback.width,
         height: readback.height,
         format: readback.format,
+        aspect: readback.aspect,
         pixels: readback.pixels,
         comparison: readback.comparison,
         warnings: std::mem::take(&mut replayer.warnings),
@@ -2191,6 +2193,7 @@ impl Replayer {
             width: (extent[0] >> first.mip_level).max(1),
             height: (extent[1] >> first.mip_level).max(1),
             format: *format,
+            aspect: first.aspect,
             pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
             comparison,
         })
@@ -2208,6 +2211,7 @@ struct Readback {
     width: u32,
     height: u32,
     format: PixelFormat,
+    aspect: lampas_image::ImageAspect,
     pixels: Vec<u8>,
     comparison: Option<Comparison>,
 }

@@ -8,6 +8,22 @@ use crate::vulkan::command::{Rect, Viewport};
 use crate::vulkan::query::EventObject;
 use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 
+pub const MAX_SUBRESOURCES: u64 = 1 << 16;
+
+fn dimension(value: u32, kind: &'static str) -> Result<u32> {
+    if value == 0 {
+        return Err(Error::MissingDimension { kind });
+    }
+    if u64::from(value) > MAX_SUBRESOURCES {
+        return Err(Error::OutOfRange {
+            kind,
+            value: u64::from(value),
+            limit: MAX_SUBRESOURCES,
+        });
+    }
+    Ok(value)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryBinding {
     pub memory: Option<ObjectId>,
@@ -288,8 +304,8 @@ impl Image {
         Ok(Self {
             extent: [reader.u32()?, reader.u32()?, reader.u32()?],
             format: reader.u32()?,
-            mip_levels: reader.u32()?,
-            array_layers: reader.u32()?,
+            mip_levels: dimension(reader.u32()?, "mip level count")?,
+            array_layers: dimension(reader.u32()?, "array layer count")?,
             samples: reader.u32()?,
             usage: reader.u32()?,
             flags: reader.u32()?,

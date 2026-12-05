@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
 use lampas_model::vulkan::ContentStage;
 use thiserror::Error;
@@ -40,6 +41,8 @@ pub enum Error {
         program: String,
         source: std::io::Error,
     },
+    #[error("capture destination already exists: {path}")]
+    DestinationExists { path: PathBuf },
     #[error(
         "no capture was written to {path} (frame {frame}); the program exited with code {exit_code:?}. The capture layer may not have loaded, or the program presented fewer frames than requested"
     )]
@@ -445,10 +448,16 @@ pub fn run() -> Result<(), Error> {
             slice,
             out,
         } => {
-            let metadata = Capture::load_metadata(&capture)?;
+            let data = Capture::load_content_of(&capture, |metadata| {
+                content::target(metadata, &capture, id).unwrap_or(ObjectId::NONE)
+            })?;
+            let target = if id.is_none() {
+                data.presented_image()
+                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?
+            } else {
+                content::target(&data, &capture, id)?
+            };
             if let Some(directory) = dir {
-                let target = content::target(&metadata, &capture, id)?;
-                let data = Capture::load_content(&capture, &BTreeSet::from([target]))?;
                 let exported = content::export_all(
                     &data,
                     &capture,
@@ -466,8 +475,6 @@ pub fn run() -> Result<(), Error> {
                 )
             } else {
                 let out = out.ok_or(Error::MissingDestination)?;
-                let target = content::target(&metadata, &capture, id)?;
-                let data = Capture::load_content(&capture, &BTreeSet::from([target]))?;
                 let exported = content::export(
                     &data,
                     &capture,
@@ -490,9 +497,9 @@ pub fn run() -> Result<(), Error> {
             }
         }
         Command::Screenshot { capture, out } => {
-            let metadata = Capture::load_metadata(&capture)?;
-            let image = content::target(&metadata, &capture, None)?;
-            let data = Capture::load_content(&capture, &BTreeSet::from([image]))?;
+            let data = Capture::load_content_of(&capture, |metadata| {
+                metadata.presented_image().unwrap_or(ObjectId::NONE)
+            })?;
             let exported = content::export_presented(&data, &capture, &out)?;
             format!(
                 "wrote {} bytes to {} ({})\n",
@@ -555,6 +562,7 @@ pub fn run() -> Result<(), Error> {
                     report.width,
                     report.height,
                     report.format,
+                    report.aspect,
                     &report.pixels,
                     path,
                 )?;
@@ -592,17 +600,14 @@ pub fn run() -> Result<(), Error> {
             }
             if let Some(directory) = dump {
                 let written = report::dump_shaders(&data, &directory)?;
-                text.push_str(&format!(
-                    "wrote {written} SPIR-V modules to {}\n",
-                    directory.display()
-                ));
+                eprintln!("wrote {written} SPIR-V modules to {}", directory.display());
             }
             if let Some(directory) = disassemble {
                 let written = shader::disassemble_all(&data, &directory)?;
-                text.push_str(&format!(
-                    "wrote {written} SPIR-V assembly listings to {}\n",
+                eprintln!(
+                    "wrote {written} SPIR-V assembly listings to {}",
                     directory.display()
-                ));
+                );
             }
             text
         }

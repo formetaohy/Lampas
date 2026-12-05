@@ -155,6 +155,53 @@ impl ContentSamples {
         }
     }
 
+    fn encode(self, writer: &mut Writer) {
+        match self {
+            Self::Single => writer.u8(0),
+            Self::Sampled { samples } => {
+                writer.u8(1);
+                writer.u32(samples);
+            }
+            Self::Resolved(mode) => {
+                writer.u8(2);
+                writer.u8(mode.code());
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>, source_samples: u32) -> Result<Self> {
+        let tag = reader.u8()?;
+        let samples = match tag {
+            0 => Self::Single,
+            1 => {
+                let samples = reader.u32()?;
+                if samples == 0 || samples > source_samples {
+                    return Err(Error::OutOfRange {
+                        kind: "stored sample count",
+                        value: u64::from(samples),
+                        limit: u64::from(source_samples.max(1)),
+                    });
+                }
+                Self::Sampled { samples }
+            }
+            2 => {
+                let code = reader.u8()?;
+                let mode = ResolveMode::from_code(code).ok_or(Error::UnknownTag {
+                    kind: "resolve mode",
+                    value: u32::from(code),
+                })?;
+                Self::Resolved(mode)
+            }
+            value => {
+                return Err(Error::UnknownTag {
+                    kind: "content samples",
+                    value: u32::from(value),
+                });
+            }
+        };
+        Ok(samples)
+    }
+
     pub fn describe(self, source_samples: u32) -> String {
         match self {
             Self::Single => format!("{source_samples} sample image"),
@@ -308,7 +355,7 @@ impl Content {
                 writer.u32(format.vulkan_code());
                 put_uints(writer, extent);
                 writer.u32(*source_samples);
-                writer.u8(samples.resolve_mode().map_or(0, ResolveMode::code));
+                samples.encode(writer);
                 put_vec(writer, layers, |writer, layer| layer.encode(writer))?;
             }
         }
@@ -328,20 +375,7 @@ impl Content {
                     .ok_or(Error::UnknownPixelFormat { code })?;
                 let extent = get_uints(reader)?;
                 let source_samples = reader.u32()?;
-                let resolve = reader.u8()?;
-                let samples = match ResolveMode::from_code(resolve) {
-                    Some(mode) => ContentSamples::Resolved(mode),
-                    None if resolve == 0 && source_samples <= 1 => ContentSamples::Single,
-                    None if resolve == 0 => ContentSamples::Sampled {
-                        samples: source_samples,
-                    },
-                    None => {
-                        return Err(Error::UnknownTag {
-                            kind: "resolve mode",
-                            value: u32::from(resolve),
-                        });
-                    }
-                };
+                let samples = ContentSamples::decode(reader, source_samples)?;
                 let layers = get_vec(reader, ContentLayer::decode)?;
                 Self::Image {
                     image,

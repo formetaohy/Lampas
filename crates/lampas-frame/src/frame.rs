@@ -128,8 +128,30 @@ pub struct IndexBindingState {
 pub struct DescriptorSlotState {
     pub slot: u32,
     pub set: ObjectId,
-    pub inline: Option<Vec<DescriptorBindingContent>>,
+    pub pushed: BTreeMap<(u32, u32), DescriptorBindingContent>,
     pub dynamic_offsets: Vec<u32>,
+}
+
+impl DescriptorSlotState {
+    fn entries<'a>(
+        &'a self,
+        capture: &'a Capture,
+        sequence: u64,
+    ) -> Vec<&'a DescriptorBindingContent> {
+        let mut entries: Vec<&DescriptorBindingContent> = Vec::new();
+        if !self.set.is_none()
+            && let Some(bound) = capture.descriptor_bindings(self.set, sequence)
+        {
+            entries.extend(bound.iter().filter(|entry| {
+                !self
+                    .pushed
+                    .contains_key(&(entry.binding, entry.array_index))
+            }));
+        }
+        entries.extend(self.pushed.values());
+        entries.sort_by_key(|entry| (entry.binding, entry.array_index));
+        entries
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -180,14 +202,7 @@ impl DrawState {
     pub fn descriptors(&self, capture: &Capture, sequence: u64) -> Vec<ResolvedBinding> {
         let mut resolved = Vec::new();
         for slot in &self.descriptor_sets {
-            let entries: &[DescriptorBindingContent] = match &slot.inline {
-                Some(bindings) => bindings,
-                None => match capture.descriptor_bindings(slot.set, sequence) {
-                    Some(bindings) => bindings,
-                    None => continue,
-                },
-            };
-            for entry in entries {
+            for entry in slot.entries(capture, sequence) {
                 let dynamic = self.dynamic_offset(slot, capture, entry.binding, entry.array_index);
                 let (resource, secondary, offset, size) = match &entry.content {
                     DescriptorContent::Unused => (None, None, 0, None),
@@ -418,22 +433,20 @@ pub struct QueueTree {
     pub dependencies: Vec<QueueDependency>,
 }
 
-fn link_dependencies(
-    capture: &Capture,
-    events: &[Event],
-    roots: &[usize],
-    queues: &mut [QueueTree],
-) {
-    let mut producers: BTreeMap<ObjectId, Vec<(u32, u64)>> = BTreeMap::new();
+fn link_dependencies(capture: &Capture, queues: &mut [QueueTree]) {
+    let mut producers: BTreeMap<ObjectId, Vec<(u64, u32, u64)>> = BTreeMap::new();
     for submission in capture.submissions() {
         for signal in &submission.signals {
-            producers
-                .entry(signal.semaphore)
-                .or_default()
-                .push((submission.queue, signal.value));
+            producers.entry(signal.semaphore).or_default().push((
+                submission.sequence,
+                submission.queue,
+                signal.value,
+            ));
         }
     }
-    let _ = roots;
+    for candidates in producers.values_mut() {
+        candidates.sort_by_key(|(sequence, _, _)| *sequence);
+    }
     for submission in capture.submissions() {
         let Some(tree) = queues
             .iter_mut()
@@ -442,26 +455,26 @@ fn link_dependencies(
             continue;
         };
         for wait in &submission.waits {
-            let producer = match producers.get(&wait.semaphore) {
-                Some(candidates) if wait.value > 0 => candidates
-                    .iter()
-                    .filter(|(_, value)| *value >= wait.value)
-                    .min_by_key(|(_, value)| *value)
-                    .map(|(queue, _)| *queue),
-                Some(candidates) => candidates
-                    .iter()
-                    .map(|(queue, _)| *queue)
-                    .find(|queue| *queue != submission.queue),
-                None => None,
+            let Some(candidates) = producers.get(&wait.semaphore) else {
+                continue;
             };
+            let producer = candidates
+                .iter()
+                .filter(|(sequence, _, value)| {
+                    *sequence < submission.sequence && *value >= wait.value
+                })
+                .min_by_key(|(_, _, value)| *value)
+                .map(|(_, queue, _)| *queue);
             let Some(producer) = producer else {
                 continue;
             };
-            if producer == submission.queue
-                || tree
-                    .dependencies
-                    .iter()
-                    .any(|entry| entry.semaphore == wait.semaphore && entry.value == wait.value)
+            if producer == submission.queue {
+                continue;
+            }
+            if tree
+                .dependencies
+                .iter()
+                .any(|entry| entry.semaphore == wait.semaphore && entry.value == wait.value)
             {
                 continue;
             }
@@ -472,7 +485,6 @@ fn link_dependencies(
             });
         }
     }
-    let _ = events;
 }
 
 pub struct Frame {
@@ -480,6 +492,7 @@ pub struct Frame {
     pub roots: Vec<usize>,
     pub draws: Vec<usize>,
     pub queues: Vec<QueueTree>,
+    pub warnings: Vec<String>,
 }
 
 impl Frame {
@@ -526,12 +539,13 @@ impl Frame {
             }
         }
         let mut queues = walker.queues;
-        link_dependencies(capture, &walker.events, &walker.roots, &mut queues);
+        link_dependencies(capture, &mut queues);
         Self {
             events: walker.events,
             roots: walker.roots,
             draws: walker.draws,
             queues,
+            warnings: walker.warnings,
         }
     }
 
@@ -582,6 +596,11 @@ struct CachedState {
     state: std::sync::Arc<DrawState>,
 }
 
+struct SavedState {
+    state: DrawState,
+    serial: u64,
+}
+
 struct Walker<'a> {
     capture: &'a Capture,
     events: Vec<Event>,
@@ -591,7 +610,7 @@ struct Walker<'a> {
     state: DrawState,
     state_serial: u64,
     cached_state: Option<CachedState>,
-    saved: Vec<DrawState>,
+    saved: Vec<SavedState>,
     targets: Vec<ObjectId>,
     depth_target: Option<ObjectId>,
     attachments: Vec<EventAttachment>,
@@ -609,6 +628,7 @@ struct Walker<'a> {
     queues: Vec<QueueTree>,
     command_ordinal: Option<u32>,
     ordinal_count: u32,
+    warnings: Vec<String>,
 }
 
 impl<'a> Walker<'a> {
@@ -640,6 +660,7 @@ impl<'a> Walker<'a> {
             queues: Vec::new(),
             command_ordinal: None,
             ordinal_count: 0,
+            warnings: Vec::new(),
         }
     }
 
@@ -684,7 +705,10 @@ impl<'a> Walker<'a> {
             .last()
             .map(|(index, _)| *index)
             .or_else(|| self.queue_roots.get(&self.queue).copied());
-        let depth = self.stack.len() as u32;
+        let depth = match parent {
+            None => 0,
+            Some(_) => self.stack.len() as u32 + 1,
+        };
         let index = self.events.len();
         self.events.push(Event {
             id: EventId::from_raw(self.next_event),
@@ -948,13 +972,23 @@ impl<'a> Walker<'a> {
                 ..
             } => {
                 let compute = *bind_point != GRAPHICS_BIND_POINT;
+                let expected: usize = sets
+                    .iter()
+                    .map(|set| self.capture.dynamic_count(*set) as usize)
+                    .sum();
+                if expected != dynamic_offsets.len() {
+                    self.warning(format!(
+                        "BindDescriptorSets carries {} dynamic offsets for {expected} declared dynamic descriptors",
+                        dynamic_offsets.len()
+                    ));
+                }
                 let mut consumed = 0usize;
                 for (index, set) in sets.iter().enumerate() {
                     let Some(slot) = first_set.checked_add(index as u32) else {
                         continue;
                     };
-                    let count = self.dynamic_count(*set);
-                    let end = (consumed + count as usize).min(dynamic_offsets.len());
+                    let count = self.capture.dynamic_count(*set) as usize;
+                    let end = (consumed + count).min(dynamic_offsets.len());
                     let offsets = dynamic_offsets[consumed..end].to_vec();
                     consumed = end;
                     let target = if compute {
@@ -969,7 +1003,7 @@ impl<'a> Walker<'a> {
                         DescriptorSlotState {
                             slot,
                             set: *set,
-                            inline: None,
+                            pushed: BTreeMap::new(),
                             dynamic_offsets: offsets,
                         },
                     );
@@ -990,15 +1024,10 @@ impl<'a> Walker<'a> {
                 };
                 match target.iter_mut().find(|existing| existing.slot == slot) {
                     Some(existing) => {
-                        let merged = existing.inline.get_or_insert_with(Vec::new);
                         for write in bindings {
-                            match merged.iter_mut().find(|current| {
-                                current.binding == write.binding
-                                    && current.array_index == write.array_index
-                            }) {
-                                Some(current) => current.content = write.content.clone(),
-                                None => merged.push(write.clone()),
-                            }
+                            existing
+                                .pushed
+                                .insert((write.binding, write.array_index), write.clone());
                         }
                     }
                     None => {
@@ -1008,7 +1037,12 @@ impl<'a> Walker<'a> {
                             DescriptorSlotState {
                                 slot,
                                 set: ObjectId::NONE,
-                                inline: Some(bindings.clone()),
+                                pushed: bindings
+                                    .iter()
+                                    .map(|write| {
+                                        ((write.binding, write.array_index), write.clone())
+                                    })
+                                    .collect(),
                                 dynamic_offsets: Vec::new(),
                             },
                         );
@@ -1372,9 +1406,15 @@ impl<'a> Walker<'a> {
                 let label = format!("ExecuteCommands({})", command_buffers.len());
                 self.push_leaf(EventKind::Execute, label);
                 for recording in command_buffers {
-                    self.saved.push(self.state.clone());
+                    self.saved.push(SavedState {
+                        state: self.state.clone(),
+                        serial: self.state_serial,
+                    });
                     self.walk_recording(recording.recording);
-                    self.state = self.saved.pop().expect("lampas saved state is balanced");
+                    let saved = self.saved.pop().expect("lampas saved state is balanced");
+                    self.state = saved.state;
+                    self.state_serial = saved.serial;
+                    self.cached_state = None;
                 }
             }
             Command::ResetQueryPool { pool, first, count } => {
@@ -1530,15 +1570,18 @@ impl<'a> Walker<'a> {
     }
 
     fn slot_edges(&self, slot: &DescriptorSlotState, edges: &mut Vec<ResourceEdge>) {
-        if let Some(inline) = &slot.inline {
-            self.binding_edges(inline, edges);
-            return;
-        }
-        if let Some(bindings) = self
-            .capture
-            .descriptor_bindings(slot.set, self.capture.descriptor_sequence(self.submission))
-        {
-            self.binding_edges(bindings, edges);
+        let sequence = self.capture.descriptor_sequence(self.submission);
+        let entries = slot.entries(self.capture, sequence);
+        self.binding_edges_ref(&entries, edges);
+    }
+
+    fn binding_edges_ref(
+        &self,
+        bindings: &[&DescriptorBindingContent],
+        edges: &mut Vec<ResourceEdge>,
+    ) {
+        for binding in bindings {
+            self.binding_edge(binding, edges);
         }
     }
 
@@ -1565,37 +1608,30 @@ impl<'a> Walker<'a> {
         {
             edges.push(ResourceEdge::read(index.buffer));
         }
-        for slot in self
-            .state
-            .descriptor_sets
-            .iter()
-            .chain(self.state.compute_descriptor_sets.iter())
-        {
+        for slot in &self.state.descriptor_sets {
             self.slot_edges(slot, &mut edges);
         }
         edges
     }
 
-    fn binding_edges(&self, bindings: &[DescriptorBindingContent], edges: &mut Vec<ResourceEdge>) {
-        for binding in bindings {
-            match &binding.content {
-                DescriptorContent::Buffer { buffer, .. } => {
-                    if !buffer.is_none() {
-                        edges.push(ResourceEdge::read(*buffer));
-                    }
+    fn binding_edge(&self, binding: &DescriptorBindingContent, edges: &mut Vec<ResourceEdge>) {
+        match &binding.content {
+            DescriptorContent::Buffer { buffer, .. } => {
+                if !buffer.is_none() {
+                    edges.push(ResourceEdge::read(*buffer));
                 }
-                DescriptorContent::Image { view, .. } => {
-                    if let Some(image) = self.capture.image_of_view(*view) {
-                        edges.push(ResourceEdge::read(image));
-                    }
-                }
-                DescriptorContent::TexelBuffer { view } => {
-                    if let Some(image) = self.capture.image_of_view(*view) {
-                        edges.push(ResourceEdge::read(image));
-                    }
-                }
-                DescriptorContent::Unused => {}
             }
+            DescriptorContent::Image { view, .. } => {
+                if let Some(image) = self.capture.image_of_view(*view) {
+                    edges.push(ResourceEdge::read(image));
+                }
+            }
+            DescriptorContent::TexelBuffer { view } => {
+                if let Some(image) = self.capture.image_of_view(*view) {
+                    edges.push(ResourceEdge::read(image));
+                }
+            }
+            DescriptorContent::Unused => {}
         }
     }
 
@@ -1745,26 +1781,10 @@ impl<'a> Walker<'a> {
             .join(", ")
     }
 
-    fn dynamic_count(&self, set: ObjectId) -> u32 {
-        let Some(Object::DescriptorSet(descriptor_set)) =
-            self.capture.objects.get(set).map(|entry| &entry.object)
-        else {
-            return 0;
-        };
-        let Some(Object::DescriptorSetLayout(layout)) = self
-            .capture
-            .objects
-            .get(descriptor_set.layout)
-            .map(|entry| &entry.object)
-        else {
-            return 0;
-        };
-        layout
-            .bindings
-            .iter()
-            .filter(|binding| matches!(binding.descriptor_type, 8 | 9))
-            .map(|binding| binding.count)
-            .sum()
+    fn warning(&mut self, message: String) {
+        if !self.warnings.contains(&message) {
+            self.warnings.push(message);
+        }
     }
 }
 

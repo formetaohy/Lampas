@@ -882,8 +882,8 @@ impl Snapshot {
             unsafe { device.unmap_memory(staging.memory) };
         }
         collect(
-            &buffer_data,
-            &image_data,
+            buffer_data,
+            image_data,
             buffers,
             groups,
             targets,
@@ -1118,19 +1118,19 @@ fn group_images<'a>(
 }
 
 fn collect(
-    buffer_data: &[Vec<u8>],
-    image_data: &BTreeMap<(ObjectId, usize), Vec<u8>>,
+    buffer_data: Vec<Vec<u8>>,
+    mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>>,
     buffers: &[Placement<BufferRequest>],
     groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
     targets: &BTreeMap<ObjectId, ResolveTarget>,
     features: DeviceFeatures,
 ) -> Vec<Captured> {
     let mut captured = Vec::with_capacity(buffers.len() + groups.len());
-    for (index, placement) in buffers.iter().enumerate() {
+    for (placement, data) in buffers.iter().zip(buffer_data) {
         captured.push(Captured {
             content: Content::Buffer {
                 buffer: placement.request.id,
-                data: buffer_data[index].clone(),
+                data,
             },
             layouts: Vec::new(),
         });
@@ -1162,7 +1162,7 @@ fn collect(
                             .aspect_row_pitch(extent[0], placement.request.aspect)
                             .expect("lampas image request uses a supported aspect")
                     }),
-                data: image_data.get(&(*id, index)).cloned().unwrap_or_default(),
+                data: image_data.remove(&(*id, index)).unwrap_or_default(),
             });
         }
         let resolved = targets.contains_key(id);

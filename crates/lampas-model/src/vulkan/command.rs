@@ -1118,7 +1118,7 @@ impl Command {
             }
             Self::SetDynamic(state) => {
                 writer.u8(32);
-                state.encode(writer);
+                state.encode(writer)?;
             }
             Self::ClearAttachments { attachments, rects } => {
                 writer.u8(33);

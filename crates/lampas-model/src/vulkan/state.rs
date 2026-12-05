@@ -324,7 +324,7 @@ impl DynamicState {
         }
     }
 
-    pub fn encode(&self, writer: &mut Writer) {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
             Self::CullMode(value) | Self::FrontFace(value) | Self::PrimitiveTopology(value) => {
                 writer.u8(state_tag(self.kind()));
@@ -434,9 +434,7 @@ impl DynamicState {
             Self::ColorBlendEnable { first, masks } => {
                 writer.u8(state_tag(self.kind()));
                 writer.u32(*first);
-                writer
-                    .count(masks.len())
-                    .expect("lampas blend masks encode");
+                writer.count(masks.len())?;
                 for mask in masks {
                     writer.u32(*mask);
                 }
@@ -444,9 +442,7 @@ impl DynamicState {
             Self::ColorBlendEquation { first, equations } => {
                 writer.u8(state_tag(self.kind()));
                 writer.u32(*first);
-                writer
-                    .count(equations.len())
-                    .expect("lampas blend equations encode");
+                writer.count(equations.len())?;
                 for equation in equations {
                     writer.u32(equation.source_color);
                     writer.u32(equation.destination_color);
@@ -463,9 +459,7 @@ impl DynamicState {
             }
             Self::SampleLocations { locations } => {
                 writer.u8(state_tag(self.kind()));
-                writer
-                    .count(locations.len())
-                    .expect("lampas sample locations encode");
+                writer.count(locations.len())?;
                 for location in locations {
                     writer.f32(location.x);
                     writer.f32(location.y);
@@ -477,6 +471,7 @@ impl DynamicState {
                 writer.i32(value[1]);
             }
         }
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {

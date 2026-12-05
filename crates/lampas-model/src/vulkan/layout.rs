@@ -10,6 +10,14 @@ pub const UNDEFINED_LAYOUT: u32 = 0;
 pub const REMAINING_MIP_LEVELS: u32 = u32::MAX;
 pub const REMAINING_ARRAY_LAYERS: u32 = u32::MAX;
 
+fn slot_count(mip_levels: u32, array_layers: u32) -> usize {
+    let mip = usize::try_from(mip_levels).expect("lampas mip level count fits usize");
+    let layer = usize::try_from(array_layers).expect("lampas array layer count fits usize");
+    mip.checked_mul(layer)
+        .and_then(|product| product.checked_mul(3))
+        .expect("lampas subresource count fits usize")
+}
+
 const ASPECT_COLOR: u32 = 1;
 const ASPECT_DEPTH: u32 = 2;
 const ASPECT_STENCIL: u32 = 4;
@@ -159,23 +167,20 @@ pub struct SubresourceLayouts {
 
 impl SubresourceLayouts {
     pub fn new(mip_levels: u32, array_layers: u32) -> Self {
-        let mip_levels = mip_levels.max(1);
-        let array_layers = array_layers.max(1);
-        let slots = vec![UNDEFINED_LAYOUT; 3 * mip_levels as usize * array_layers as usize];
-        Self {
-            mip_levels,
-            array_layers,
-            slots,
-        }
+        Self::filled_with(mip_levels, array_layers, UNDEFINED_LAYOUT)
     }
 
     pub fn filled(mip_levels: u32, array_layers: u32, layout: u32) -> Self {
+        Self::filled_with(mip_levels, array_layers, layout)
+    }
+
+    fn filled_with(mip_levels: u32, array_layers: u32, layout: u32) -> Self {
         let mip_levels = mip_levels.max(1);
         let array_layers = array_layers.max(1);
         Self {
             mip_levels,
             array_layers,
-            slots: vec![layout; 3 * mip_levels as usize * array_layers as usize],
+            slots: vec![layout; slot_count(mip_levels, array_layers)],
         }
     }
 
@@ -274,59 +279,63 @@ impl SubresourceLayouts {
         if base_mip_level >= mip_end || base_array_layer >= layer_end {
             return ranges;
         }
+        let mut uniform = None;
+        let mut uniform_value = UNDEFINED_LAYOUT;
+        let mut uniform_holds = true;
         for aspect in ASPECTS {
             if aspects & aspect == 0 {
                 continue;
             }
-            match self.uniform_in(aspect, base_mip_level, mip_end, base_array_layer, layer_end) {
-                Some(uniform) => {
-                    if uniform != UNDEFINED_LAYOUT || !populated {
-                        ranges.push(LayoutRange {
-                            range: SubresourceRange {
-                                aspect,
-                                base_mip_level,
-                                level_count: mip_end - base_mip_level,
-                                base_array_layer,
-                                layer_count: layer_end - base_array_layer,
-                            },
-                            layout: uniform,
-                        });
+            for mip_level in base_mip_level..mip_end {
+                for array_layer in base_array_layer..layer_end {
+                    let layout = self.layout(aspect, mip_level, array_layer);
+                    if uniform_holds {
+                        match uniform {
+                            None => uniform_value = layout,
+                            Some(()) if uniform_value != layout => uniform_holds = false,
+                            Some(()) => {}
+                        }
+                        uniform = Some(());
                     }
                 }
-                None => self.push_runs(
-                    aspect,
-                    base_mip_level,
-                    mip_end,
-                    base_array_layer,
-                    layer_end,
-                    populated,
-                    &mut ranges,
-                ),
             }
+            if !uniform_holds {
+                break;
+            }
+        }
+        if uniform_holds && (uniform_value != UNDEFINED_LAYOUT || !populated) {
+            for aspect in ASPECTS {
+                if aspects & aspect == 0 {
+                    continue;
+                }
+                ranges.push(LayoutRange {
+                    range: SubresourceRange {
+                        aspect,
+                        base_mip_level,
+                        level_count: mip_end - base_mip_level,
+                        base_array_layer,
+                        layer_count: layer_end - base_array_layer,
+                    },
+                    layout: uniform_value,
+                });
+            }
+            return ranges;
+        }
+        for aspect in ASPECTS {
+            if aspects & aspect == 0 {
+                continue;
+            }
+            self.push_runs(
+                aspect,
+                base_mip_level,
+                mip_end,
+                base_array_layer,
+                layer_end,
+                populated,
+                &mut ranges,
+            );
         }
         ranges
-    }
-
-    fn uniform_in(
-        &self,
-        aspect: u32,
-        base_mip_level: u32,
-        mip_end: u32,
-        base_array_layer: u32,
-        layer_end: u32,
-    ) -> Option<u32> {
-        let mut value = None;
-        for mip_level in base_mip_level..mip_end {
-            for array_layer in base_array_layer..layer_end {
-                let layout = self.layout(aspect, mip_level, array_layer);
-                match value {
-                    Some(existing) if existing != layout => return None,
-                    Some(_) => {}
-                    None => value = Some(layout),
-                }
-            }
-        }
-        value
     }
 
     fn push_runs(

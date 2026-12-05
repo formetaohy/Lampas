@@ -28,6 +28,13 @@ impl BindingKind {
             BindingKind::Sampler { comparison: false } => "sampler",
         }
     }
+
+    pub fn buffered(self) -> bool {
+        matches!(
+            self,
+            BindingKind::UniformBuffer | BindingKind::StorageBuffer { .. }
+        )
+    }
 }
 
 pub type BufferSize = u32;
@@ -36,6 +43,7 @@ pub type BufferSize = u32;
 pub struct Binding {
     pub group: u32,
     pub binding: u32,
+    pub variable: u32,
     pub kind: BindingKind,
     pub name: String,
     pub buffer_size: Option<BufferSize>,

@@ -80,7 +80,7 @@ pub unsafe extern "system" fn create_buffer(
     }
     let mut layer = state::layer();
     let created = unsafe { *buffer };
-    let object = Object::Buffer(translate::buffer(&patches));
+    let object = Object::Buffer(translate::buffer(unsafe { &*create_info }));
     let entry = ResourceEntry::Buffer {
         device: device.as_raw() as usize,
         size: patches.size,
@@ -438,19 +438,30 @@ struct PatchedFramebuffer {
     info: vk::FramebufferCreateInfo<'static>,
 }
 
-fn patch_imageless_framebuffer(info: &vk::FramebufferCreateInfo<'_>) -> Option<PatchedFramebuffer> {
+enum FramebufferPatch {
+    Untouched,
+    Patched(PatchedFramebuffer),
+    Detached,
+}
+
+fn patch_imageless_framebuffer(info: &vk::FramebufferCreateInfo<'_>) -> FramebufferPatch {
     if !info.flags.contains(vk::FramebufferCreateFlags::IMAGELESS) {
-        return None;
+        return FramebufferPatch::Untouched;
     }
-    let pointer = unsafe {
+    let Some(pointer) = (unsafe {
         crate::ffi::chain_find::<vk::FramebufferAttachmentsCreateInfo<'_>>(
             info.p_next,
             vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO.as_raw(),
         )
-    }?;
+    }) else {
+        return FramebufferPatch::Untouched;
+    };
+    if info.p_next != pointer.cast::<std::ffi::c_void>() {
+        return FramebufferPatch::Detached;
+    }
     let attachments = unsafe { &*pointer };
     if attachments.p_attachment_image_infos.is_null() {
-        return None;
+        return FramebufferPatch::Untouched;
     }
     let mut images: Vec<vk::FramebufferAttachmentImageInfo<'static>> = unsafe {
         std::slice::from_raw_parts(
@@ -468,39 +479,13 @@ fn patch_imageless_framebuffer(info: &vk::FramebufferCreateInfo<'_>) -> Option<P
     patched.attachment_image_info_count = images.len() as u32;
     patched.p_attachment_image_infos = images.as_ptr();
     let mut copy: vk::FramebufferCreateInfo<'static> = unsafe { std::mem::transmute(*info) };
-    if info.p_next == pointer.cast::<std::ffi::c_void>() {
-        copy.p_next = std::ptr::from_ref(patched.as_ref()).cast::<std::ffi::c_void>();
-    } else {
-        copy.p_next = replace_chain_node(info.p_next, pointer, patched.as_ref());
-    }
-    Some(PatchedFramebuffer {
+    copy.p_next = patched.as_ref() as *const vk::FramebufferAttachmentsCreateInfo<'_>
+        as *const std::ffi::c_void;
+    FramebufferPatch::Patched(PatchedFramebuffer {
         attachments: patched,
         images,
         info: copy,
     })
-}
-
-fn replace_chain_node(
-    head: *const std::ffi::c_void,
-    target: *const vk::FramebufferAttachmentsCreateInfo<'_>,
-    replacement: &vk::FramebufferAttachmentsCreateInfo<'_>,
-) -> *const std::ffi::c_void {
-    let mut previous: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut current = head as *mut std::ffi::c_void;
-    let target = target.cast::<std::ffi::c_void>() as *mut std::ffi::c_void;
-    let replacement = std::ptr::from_ref(replacement).cast::<std::ffi::c_void>();
-    while !current.is_null() {
-        if current == target {
-            if previous.is_null() {
-                return replacement;
-            }
-            unsafe { (*previous.cast::<vk::BaseOutStructure>()).p_next = replacement as *mut _ };
-            return head;
-        }
-        previous = current;
-        current = unsafe { (*current.cast::<vk::BaseOutStructure>()).p_next as *mut _ };
-    }
-    head
 }
 
 pub unsafe extern "system" fn create_framebuffer(
@@ -513,17 +498,23 @@ pub unsafe extern "system" fn create_framebuffer(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let capturing = state::layer().capturing();
-    let patched = if capturing && !create_info.is_null() {
+    let mut patched = if capturing && !create_info.is_null() {
         patch_imageless_framebuffer(unsafe { &*create_info })
     } else {
-        None
+        FramebufferPatch::Untouched
     };
-    let info_pointer = match &patched {
-        Some(patched) => {
+    if matches!(patched, FramebufferPatch::Detached) {
+        state::layer().warning(
+            "imageless framebuffer keeps the attachments structure behind another chain node and was created unpatched"
+                .to_owned(),
+        );
+    }
+    let info_pointer = match &mut patched {
+        FramebufferPatch::Patched(patched) => {
             let _ = (&patched.attachments, &patched.images);
             std::ptr::from_ref(&patched.info)
         }
-        None => create_info,
+        FramebufferPatch::Untouched | FramebufferPatch::Detached => create_info,
     };
     let result = unsafe { (next.create_framebuffer)(device, info_pointer, allocator, framebuffer) };
     if result != vk::Result::SUCCESS || framebuffer.is_null() || create_info.is_null() {

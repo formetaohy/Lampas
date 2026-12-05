@@ -383,19 +383,33 @@ impl Layer {
     }
 
     fn commit_recording_layouts(&mut self, recording: u32, visited: &mut BTreeSet<u32>) {
+        let mut updates: Vec<(ObjectId, SubresourceRange, u32)> = Vec::new();
+        let mut render_passes: Vec<(ObjectId, ObjectId, Vec<ObjectId>)> = Vec::new();
+        self.collect_layout_updates(recording, visited, &mut updates, &mut render_passes);
+        for (image, range, layout) in updates {
+            self.set_image_layouts(image, &range, layout);
+        }
+    }
+
+    fn collect_layout_updates(
+        &self,
+        recording: u32,
+        visited: &mut BTreeSet<u32>,
+        updates: &mut Vec<(ObjectId, SubresourceRange, u32)>,
+        render_passes: &mut Vec<(ObjectId, ObjectId, Vec<ObjectId>)>,
+    ) {
         if !visited.insert(recording) {
             return;
         }
-        let Some(commands) = self.recorded_commands.get(&recording).cloned() else {
+        let Some(commands) = self.recorded_commands.get(&recording) else {
             return;
         };
-        let mut render_passes = Vec::new();
         for command in commands {
             match command {
                 Command::Barrier { image_barriers, .. } => {
                     for barrier in image_barriers {
                         if let Some(image) = barrier.image {
-                            self.set_image_layouts(image, &barrier.range, barrier.new_layout);
+                            updates.push((image, barrier.range, barrier.new_layout));
                         }
                     }
                 }
@@ -405,18 +419,18 @@ impl Layer {
                     attachments,
                     ..
                 } => {
-                    let views = self.framebuffer_views(framebuffer, &attachments);
-                    if let Some(pass) = self.render_pass(render_pass).cloned() {
+                    let views = self.framebuffer_views(*framebuffer, attachments);
+                    if let Some(pass) = self.render_pass(*render_pass) {
                         for (index, view) in views.iter().enumerate() {
                             let Some(attachment) = pass.attachments.get(index) else {
                                 continue;
                             };
                             if let Some((image, range)) = self.view_range(*view) {
-                                self.set_image_layouts(image, &range, attachment.initial_layout);
+                                updates.push((image, range, attachment.initial_layout));
                             }
                         }
                     }
-                    render_passes.push((framebuffer, render_pass, attachments.clone()));
+                    render_passes.push((*framebuffer, *render_pass, attachments.clone()));
                 }
                 Command::EndRenderPass => {
                     if let Some((framebuffer, render_pass, attachments)) = render_passes.pop() {
@@ -428,20 +442,25 @@ impl Layer {
                             .unwrap_or_default();
                         for (resolved, layout) in attachments.iter().zip(layouts.iter()) {
                             if let Some((image, range)) = resolved {
-                                self.set_image_layouts(*image, range, *layout);
+                                updates.push((*image, *range, *layout));
                             }
                         }
                     }
                 }
                 Command::ExecuteCommands { command_buffers } => {
                     for child in command_buffers {
-                        self.commit_recording_layouts(child.recording, visited);
+                        self.collect_layout_updates(
+                            child.recording,
+                            visited,
+                            updates,
+                            render_passes,
+                        );
                     }
                 }
                 Command::WaitEvents { image_barriers, .. } => {
                     for barrier in image_barriers {
                         if let Some(image) = barrier.image {
-                            self.set_image_layouts(image, &barrier.range, barrier.new_layout);
+                            updates.push((image, barrier.range, barrier.new_layout));
                         }
                     }
                 }
@@ -452,17 +471,17 @@ impl Layer {
                     ..
                 } => {
                     for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                        if let Some(range) = self.view_range(attachment.view) {
-                            self.set_image_layouts(range.0, &range.1, attachment.layout);
+                        if let Some((image, range)) = self.view_range(attachment.view) {
+                            updates.push((image, range, attachment.layout));
                         }
                         if let Some(resolve) = attachment.resolve_view
-                            && let Some(range) = self.view_range(resolve)
+                            && let Some((image, range)) = self.view_range(resolve)
                         {
-                            self.set_image_layouts(
-                                range.0,
-                                &range.1,
+                            updates.push((
+                                image,
+                                range,
                                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
-                            );
+                            ));
                         }
                     }
                 }
@@ -926,6 +945,7 @@ impl Layer {
         self.last_frames = std::mem::replace(&mut self.frames, ChunkStream::new());
         self.last_referenced = std::mem::take(&mut self.referenced);
         self.last_frame_recordings = std::mem::take(&mut self.frame_recordings);
+        self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
         self.frame_mark = self.frames.mark();
         self.frame_open = false;
         self.prune_recordings();
@@ -1220,7 +1240,6 @@ impl Layer {
             self.warning(message);
         }
         let mut batch = Vec::with_capacity(captured.len() * 3);
-        let mut seen: BTreeSet<(ObjectId, u64)> = BTreeSet::new();
         for captured in captured {
             let resource = captured.content.resource();
             let snapshot = ContentSnapshot {
@@ -1228,10 +1247,6 @@ impl Layer {
                 layouts: captured.layouts,
                 content: captured.content,
             };
-            let fingerprint = content_fingerprint(&snapshot.content);
-            if !seen.insert((resource, fingerprint)) {
-                continue;
-            }
             let mut unit = Vec::with_capacity(3);
             for record in [
                 Record::ContentHeader { resource, stage },
@@ -1314,6 +1329,8 @@ impl Layer {
         self.recording_children.clear();
         self.frame_recordings.clear();
         self.last_frame_recordings.clear();
+        self.submitted_recordings.clear();
+        self.last_submitted_recordings.clear();
         self.referenced.clear();
         self.last_referenced.clear();
         self.frame_used.clear();
@@ -1329,42 +1346,6 @@ impl Layer {
         self.swapchains.clear();
         self.presented_image = None;
     }
-}
-
-fn content_fingerprint(content: &lampas_model::vulkan::Content) -> u64 {
-    use lampas_model::vulkan::Content;
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    match content {
-        Content::Buffer { data, .. } => {
-            hasher.update(&[0]);
-            hasher.update(data);
-        }
-        Content::Image {
-            format,
-            extent,
-            source_samples,
-            samples,
-            layers,
-            ..
-        } => {
-            hasher.update(&[1]);
-            hasher.update(&format.vulkan_code().to_le_bytes());
-            for value in extent {
-                hasher.update(&value.to_le_bytes());
-            }
-            hasher.update(&source_samples.to_le_bytes());
-            hasher.update(&[samples.resolve_mode().map_or(0, |mode| mode.code())]);
-            hasher.update(&samples.stored_samples().to_le_bytes());
-            for layer in layers {
-                hasher.update(&layer.mip_level.to_le_bytes());
-                hasher.update(&layer.array_layer.to_le_bytes());
-                hasher.update(&[layer.aspect.code()]);
-                hasher.update(&layer.row_pitch.to_le_bytes());
-                hasher.update(&layer.data);
-            }
-        }
-    }
-    hasher.digest()
 }
 
 fn image_aspects(format: lampas_image::PixelFormat) -> Vec<lampas_image::ImageAspect> {

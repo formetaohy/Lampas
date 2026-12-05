@@ -51,7 +51,10 @@ impl SectionKind {
     }
 
     pub const fn version(self) -> u32 {
-        SECTION_VERSION
+        match self {
+            Self::Contents => 2,
+            Self::Objects | Self::Recordings | Self::Frames => SECTION_VERSION,
+        }
     }
 }
 

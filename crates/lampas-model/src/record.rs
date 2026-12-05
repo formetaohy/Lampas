@@ -71,14 +71,6 @@ pub enum Record {
 }
 
 impl Record {
-    pub fn encode_object_created(id: ObjectId, name: &str, object: &Object) -> Result<Vec<u8>> {
-        let mut writer = Writer::new();
-        writer.u32(id.raw());
-        writer.string(name)?;
-        object.encode(&mut writer)?;
-        Ok(writer.finish())
-    }
-
     pub fn chunk_id(&self) -> ChunkId {
         match self {
             Self::CaptureInfo(_) => ids::CAPTURE_INFO,

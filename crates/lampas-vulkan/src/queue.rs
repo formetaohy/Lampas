@@ -410,28 +410,24 @@ pub unsafe extern "system" fn present(
             Some((present, outcome))
         }
     };
-    let result = unsafe { next_present(queue, present_info) };
-    if let Some((present, outcome)) = pending {
-        let job = match outcome {
-            crate::frame::PresentOutcome::Ignored => None,
-            crate::frame::PresentOutcome::RecordOnly => {
-                let mut layer = state::layer();
-                layer.finish_present(present);
-                None
-            }
-            crate::frame::PresentOutcome::Boundary(mut job) => {
-                let mut layer = state::layer();
-                layer.finish_present(present);
-                drop(layer);
-                drain_job_devices(&mut job, queue);
-                Some(job)
-            }
-        };
-        if let Some(job) = job {
-            let (contents, warnings) = job.execute();
-            let mut layer = state::layer();
-            layer.complete(job.stage, contents, warnings);
+    let mut captured = match pending {
+        Some((_, crate::frame::PresentOutcome::Ignored)) | None => None,
+        Some((present, crate::frame::PresentOutcome::RecordOnly)) => {
+            state::layer().finish_present(present);
+            None
         }
+        Some((present, crate::frame::PresentOutcome::Boundary(job))) => {
+            state::layer().finish_present(present);
+            Some(job)
+        }
+    };
+    if let Some(job) = captured.as_mut() {
+        drain_job_devices(job, queue);
+        let (contents, warnings) = job.execute();
+        let mut layer = state::layer();
+        layer.complete(job.stage, contents, warnings);
     }
+    let result = unsafe { next_present(queue, present_info) };
+    drop(captured);
     result
 }

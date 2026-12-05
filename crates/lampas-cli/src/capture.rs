@@ -24,18 +24,21 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
     let program = args.program.split_first().ok_or(Error::MissingProgram)?;
     let executable = PathBuf::from(program.0);
     let layer_library = lampas_vulkan::resolve_library(&executable_directory()?)?;
-    let layer_directory = std::env::temp_dir().join(format!("lampas-layer-{}", std::process::id()));
-    lampas_vulkan::write_manifest(&layer_directory, &layer_library)?;
+    let layer_directory = LayerDirectory::create()?;
+    lampas_vulkan::write_manifest(layer_directory.path(), &layer_library)?;
     let output = args
         .out
         .unwrap_or_else(|| PathBuf::from(format!("capture-{}.lcap", unix_seconds())));
     let output = absolute(&output)?;
+    if output.exists() {
+        return Err(Error::DestinationExists { path: output });
+    }
     let request = CaptureRequest::new(output.clone(), args.frame)?;
 
     let mut command = Command::new(&executable);
     command.args(program.1);
     command.stdin(Stdio::inherit());
-    for (key, value) in request.environment(&layer_directory) {
+    for (key, value) in request.environment(layer_directory.path()) {
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(|error| Error::Spawn {
@@ -65,7 +68,7 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let _ = std::fs::remove_dir_all(&layer_directory);
+    drop(layer_directory);
     if killed {
         eprintln!("lampas: program was terminated");
     }
@@ -80,6 +83,25 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         path: output,
         exit_code: status.code(),
     })
+}
+
+struct LayerDirectory(PathBuf);
+
+impl LayerDirectory {
+    fn create() -> Result<Self, Error> {
+        let path = std::env::temp_dir().join(format!("lampas-layer-{}", std::process::id()));
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for LayerDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn executable_directory() -> Result<PathBuf, Error> {

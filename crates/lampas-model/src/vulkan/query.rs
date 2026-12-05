@@ -183,13 +183,9 @@ impl QueryResult {
         values: Vec<u64>,
         availability: Option<Vec<bool>>,
         sequence: u64,
-    ) -> Self {
-        debug_assert_eq!(values.len(), count as usize * counters as usize);
-        debug_assert_eq!(
-            availability.as_ref().map(Vec::len),
-            availability.as_ref().map(|_| count as usize)
-        );
-        Self {
+    ) -> Result<Self> {
+        validate_shape(count, counters, values.len(), availability.as_deref())?;
+        Ok(Self {
             pool,
             device,
             first,
@@ -201,7 +197,7 @@ impl QueryResult {
             values,
             availability,
             sequence,
-        }
+        })
     }
 
     pub const fn count(&self) -> u32 {
@@ -341,21 +337,7 @@ impl QueryResult {
         } else {
             None
         };
-        if values.len() != count as usize * counters as usize {
-            return Err(crate::error::Error::UnknownTag {
-                kind: "query result values",
-                value: values.len() as u32,
-            });
-        }
-        if availability
-            .as_ref()
-            .is_some_and(|entries| entries.len() != count as usize)
-        {
-            return Err(crate::error::Error::UnknownTag {
-                kind: "query result availability",
-                value: count,
-            });
-        }
+        validate_shape(count, counters, values.len(), availability.as_deref())?;
         Ok(Self {
             pool,
             device,
@@ -370,6 +352,37 @@ impl QueryResult {
             sequence,
         })
     }
+}
+
+fn validate_shape(
+    count: u32,
+    counters: u32,
+    values: usize,
+    availability: Option<&[bool]>,
+) -> Result<()> {
+    let expected =
+        (count as usize)
+            .checked_mul(counters as usize)
+            .ok_or(crate::error::Error::OutOfRange {
+                kind: "query result value count",
+                value: u64::from(count) * u64::from(counters),
+                limit: usize::MAX as u64,
+            })?;
+    if values != expected {
+        return Err(crate::error::Error::UnknownTag {
+            kind: "query result values",
+            value: values as u32,
+        });
+    }
+    if let Some(entries) = availability
+        && entries.len() != count as usize
+    {
+        return Err(crate::error::Error::UnknownTag {
+            kind: "query result availability",
+            value: entries.len() as u32,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

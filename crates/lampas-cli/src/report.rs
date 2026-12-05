@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lampas_frame::{Capture, EventKind, Frame, ObjectEntry};
@@ -1330,11 +1330,11 @@ pub fn difference(left: &Capture, right: &Capture) -> Difference {
             })
             .sum()
     };
-    let keys = |capture: &Capture| -> Vec<(u32, String)> {
+    let keys = |capture: &Capture| -> BTreeMap<u32, &'static str> {
         capture
             .objects
             .iter()
-            .map(|entry| (entry.id.raw(), entry.object.kind().name().to_owned()))
+            .map(|entry| (entry.id.raw(), entry.object.kind().name()))
             .collect()
     };
     let left_keys = keys(left);
@@ -1348,17 +1348,19 @@ pub fn difference(left: &Capture, right: &Capture) -> Difference {
         shader_bytes: (shader_bytes(left), shader_bytes(right)),
         content_bytes: (left.content_bytes(), right.content_bytes()),
         warnings: (left.warnings.len(), right.warnings.len()),
-        resources_only_left: left_keys
-            .iter()
-            .filter(|(id, _)| !right_keys.iter().any(|(other, _)| other == id))
-            .cloned()
-            .collect(),
-        resources_only_right: right_keys
-            .iter()
-            .filter(|(id, _)| !left_keys.iter().any(|(other, _)| other == id))
-            .cloned()
-            .collect(),
+        resources_only_left: only_left(&left_keys, &right_keys),
+        resources_only_right: only_left(&right_keys, &left_keys),
     }
+}
+
+fn only_left(
+    left: &BTreeMap<u32, &'static str>,
+    right: &BTreeMap<u32, &'static str>,
+) -> Vec<(u32, String)> {
+    left.iter()
+        .filter(|(id, _)| !right.contains_key(id))
+        .map(|(id, kind)| (*id, (*kind).to_owned()))
+        .collect()
 }
 
 pub fn diff(left: &Capture, left_path: &Path, right: &Capture, right_path: &Path) -> String {
