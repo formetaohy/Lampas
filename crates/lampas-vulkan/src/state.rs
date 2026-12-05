@@ -70,6 +70,7 @@ pub struct CommandBufferData {
     pub recording: u32,
     pub level: u32,
     pub pool: usize,
+    pub bind_point: u32,
 }
 
 #[derive(Default)]

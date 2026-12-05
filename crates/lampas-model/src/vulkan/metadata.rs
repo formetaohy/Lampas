@@ -168,6 +168,62 @@ pub struct QueueFamilyInfo {
     pub flags: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureBlock {
+    pub structure_type: u32,
+    pub name: String,
+    pub values: Vec<u32>,
+}
+
+impl FeatureBlock {
+    pub fn of(structure_type: u32, name: impl Into<String>, values: Vec<u32>) -> Self {
+        Self {
+            structure_type,
+            name: name.into(),
+            values,
+        }
+    }
+
+    pub fn enabled(&self) -> impl Iterator<Item = usize> + '_ {
+        self.values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value != 0)
+            .map(|(index, _)| index)
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.structure_type);
+        writer.string(&self.name)?;
+        writer.count(self.values.len())?;
+        for value in &self.values {
+            writer.u32(*value);
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let structure_type = reader.u32()?;
+        let name = reader.string()?;
+        let count = reader.count()?;
+        let mut values = Vec::with_capacity(count.min(1 << 12));
+        for _ in 0..count {
+            values.push(reader.u32()?);
+        }
+        Ok(Self {
+            structure_type,
+            name,
+            values,
+        })
+    }
+
+    pub fn differences(&self, supported: &Self) -> Vec<usize> {
+        self.enabled()
+            .filter(|index| supported.values.get(*index).copied().unwrap_or(0) == 0)
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct QueueInfo {
     pub id: u32,
@@ -196,6 +252,7 @@ impl QueueInfo {
 pub struct DeviceInfo {
     pub physical_device: u32,
     pub enabled_extensions: Vec<String>,
+    pub enabled_features: Vec<FeatureBlock>,
     pub queue_families: Vec<QueueFamilyInfo>,
 }
 
@@ -203,6 +260,10 @@ impl DeviceInfo {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.physical_device);
         put_strings(writer, &self.enabled_extensions)?;
+        writer.count(self.enabled_features.len())?;
+        for feature in &self.enabled_features {
+            feature.encode(writer)?;
+        }
         writer.count(self.queue_families.len())?;
         for family in &self.queue_families {
             writer.u32(family.index);
@@ -215,6 +276,11 @@ impl DeviceInfo {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let physical_device = reader.u32()?;
         let enabled_extensions = get_strings(reader)?;
+        let feature_count = reader.count()?;
+        let mut enabled_features = Vec::with_capacity(feature_count.min(1 << 8));
+        for _ in 0..feature_count {
+            enabled_features.push(FeatureBlock::decode(reader)?);
+        }
         let family_count = reader.count()?;
         let mut queue_families = Vec::with_capacity(family_count.min(64));
         for _ in 0..family_count {
@@ -227,7 +293,14 @@ impl DeviceInfo {
         Ok(Self {
             physical_device,
             enabled_extensions,
+            enabled_features,
             queue_families,
         })
+    }
+
+    pub fn feature(&self, structure_type: u32) -> Option<&FeatureBlock> {
+        self.enabled_features
+            .iter()
+            .find(|block| block.structure_type == structure_type)
     }
 }

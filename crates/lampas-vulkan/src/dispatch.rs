@@ -243,6 +243,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::draw_mesh_tasks_indirect_count as *const ())
         }
         b"vkCmdPushDescriptorSetKHR" => entry(crate::command::push_descriptor_set as *const ()),
+        b"vkCmdBindDescriptorSets2KHR" | b"vkCmdBindDescriptorSets2" => {
+            entry(crate::command::bind_descriptor_sets2 as *const ())
+        }
         b"vkCmdTraceRaysKHR" => entry(crate::command::trace_rays as *const ()),
         b"vkCmdTraceRaysNV" => entry(crate::command::trace_rays_nv as *const ()),
         b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),

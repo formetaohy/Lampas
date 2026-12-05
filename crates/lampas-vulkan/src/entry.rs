@@ -564,6 +564,7 @@ pub unsafe extern "system" fn create_device(
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*original_info });
+    let features_chain = crate::feature::FeatureChain::read(unsafe { &*original_info });
     let known = layer.physical_device_data(physical_device);
     let needs_properties = known.is_none_or(|data| data.name.is_empty());
     let needs_families = known.is_none_or(|data| data.queue_families.is_empty());
@@ -623,6 +624,7 @@ pub unsafe extern "system" fn create_device(
     layer.record_device_info(DeviceInfo {
         physical_device: physical_device_index,
         enabled_extensions: extensions,
+        enabled_features: features_chain.blocks,
         queue_families: families,
     });
     drop(layer);

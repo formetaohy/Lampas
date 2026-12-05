@@ -184,6 +184,7 @@ pub fn verify() {
         let _: vk::PFN_vkCmdPushDescriptorSetKHR = same(crate::command::push_descriptor_set);
         let _: vk::PFN_vkCmdPushDescriptorSetWithTemplateKHR =
             same(crate::command::push_descriptor_set_with_template);
+        let _: vk::PFN_vkCmdBindDescriptorSets2KHR = same(crate::command::bind_descriptor_sets2);
         let _: vk::PFN_vkCmdTraceRaysKHR = same(crate::command::trace_rays);
         let _: vk::PFN_vkCmdTraceRaysNV = same(crate::command::trace_rays_nv);
         let _: vk::PFN_vkCmdResetQueryPool = same(crate::command::reset_query_pool);

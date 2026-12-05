@@ -727,12 +727,16 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
     let created =
         unsafe { std::slice::from_raw_parts(descriptor_sets, info.descriptor_set_count as usize) };
     let pool = handle_of(info.descriptor_pool);
+    let variable_counts = crate::translate::variable_descriptor_counts(info);
     for (layout, set) in layouts.iter().zip(created.iter()) {
         let layout = layer.object_id(ObjectKind::DescriptorSetLayout, handle_of(*layout));
         let id = layer.register_object(
             ObjectKind::DescriptorSet,
             handle_of(*set),
-            Object::DescriptorSet(DescriptorSet { layout }),
+            Object::DescriptorSet(DescriptorSet {
+                layout,
+                variable_counts: variable_counts.clone(),
+            }),
             ResourceEntry::Other,
         );
         layer.register_descriptor_set(id, pool);

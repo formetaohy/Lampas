@@ -1312,17 +1312,29 @@ impl DescriptorBindingContent {
 #[derive(Clone, Debug)]
 pub struct DescriptorSet {
     pub layout: ObjectId,
+    pub variable_counts: Vec<u32>,
 }
 
 impl DescriptorSet {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.layout.raw());
+        writer.count(self.variable_counts.len())?;
+        for count in &self.variable_counts {
+            writer.u32(*count);
+        }
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let layout = ObjectId::from_raw(reader.u32()?);
+        let count = reader.count()?;
+        let mut variable_counts = Vec::with_capacity(count.min(1 << 8));
+        for _ in 0..count {
+            variable_counts.push(reader.u32()?);
+        }
         Ok(Self {
-            layout: ObjectId::from_raw(reader.u32()?),
+            layout,
+            variable_counts,
         })
     }
 }

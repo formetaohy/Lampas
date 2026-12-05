@@ -4,8 +4,7 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
-    Content, ContentSnapshot, DescriptorBindingContent, Object, SubresourceLayouts,
-    SubresourceRange,
+    Content, ContentSnapshot, Object, SubresourceLayouts, SubresourceRange,
 };
 
 use crate::context::{Context, image_layout};
@@ -127,8 +126,6 @@ pub struct Scene {
     pub descriptor_sets: HashMap<(ObjectId, u64), vk::DescriptorSet>,
     pub descriptor_sequences: HashMap<ObjectId, Vec<u64>>,
     pub descriptor_pool: Option<vk::DescriptorPool>,
-    pub push_sets: HashMap<(u32, usize), vk::DescriptorSet>,
-    pub push_bindings: HashMap<(u32, usize), Vec<DescriptorBindingContent>>,
     pub semaphores: HashMap<ObjectId, vk::Semaphore>,
     pub query_pools: HashMap<ObjectId, vk::QueryPool>,
     pub events: HashMap<ObjectId, vk::Event>,
@@ -186,8 +183,6 @@ impl Scene {
             descriptor_sets: HashMap::new(),
             descriptor_sequences: HashMap::new(),
             descriptor_pool: None,
-            push_sets: HashMap::new(),
-            push_bindings: HashMap::new(),
             semaphores: HashMap::new(),
             query_pools: HashMap::new(),
             events: HashMap::new(),
@@ -1151,8 +1146,6 @@ impl Scene {
         }
         self.descriptor_sets.clear();
         self.descriptor_sequences.clear();
-        self.push_sets.clear();
-        self.push_bindings.clear();
     }
 }
 

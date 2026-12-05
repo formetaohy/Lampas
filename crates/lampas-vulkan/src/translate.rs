@@ -1157,3 +1157,25 @@ pub fn timeline_value(info: &vk::SemaphoreCreateInfo<'_>) -> Option<u64> {
         _ => None,
     }
 }
+
+pub fn variable_descriptor_counts(info: &vk::DescriptorSetAllocateInfo<'_>) -> Vec<u32> {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<vk::DescriptorSetVariableDescriptorCountAllocateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO.as_raw(),
+        )
+    }) else {
+        return Vec::new();
+    };
+    let counts = unsafe { &*pointer };
+    if counts.p_descriptor_counts.is_null() || counts.descriptor_set_count == 0 {
+        return Vec::new();
+    }
+    unsafe {
+        std::slice::from_raw_parts(
+            counts.p_descriptor_counts,
+            counts.descriptor_set_count as usize,
+        )
+    }
+    .to_vec()
+}

@@ -71,8 +71,25 @@ impl Layer {
                 recording: 0,
                 level,
                 pool,
+                bind_point: vk::PipelineBindPoint::GRAPHICS.as_raw() as u32,
             },
         );
+    }
+
+    pub fn set_bind_point(&mut self, command_buffer: vk::CommandBuffer, bind_point: u32) {
+        if let Some(data) = self
+            .command_buffers
+            .get_mut(&(command_buffer.as_raw() as usize))
+        {
+            data.bind_point = bind_point;
+        }
+    }
+
+    pub fn bind_point(&self, command_buffer: vk::CommandBuffer) -> u32 {
+        self.command_buffers
+            .get(&(command_buffer.as_raw() as usize))
+            .map(|data| data.bind_point)
+            .unwrap_or(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32)
     }
 
     pub fn begin_recording(
@@ -142,6 +159,7 @@ impl Layer {
         self.recorded_commands.insert(recording, Vec::new());
         if let Some(data) = self.command_buffers.get_mut(&handle) {
             data.recording = recording;
+            data.bind_point = vk::PipelineBindPoint::GRAPHICS.as_raw() as u32;
         }
     }
 
@@ -151,6 +169,7 @@ impl Layer {
             .get_mut(&(command_buffer.as_raw() as usize))
         {
             data.recording = 0;
+            data.bind_point = vk::PipelineBindPoint::GRAPHICS.as_raw() as u32;
         }
     }
 

@@ -12,7 +12,7 @@ pub mod submit;
 pub use command::{
     Attachment, BufferBarrier, BufferCopy, BufferImageCopy, ClearAttachment, ClearRect, Command,
     ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers,
-    SubresourceRange, UNSPECIFIED_BIND_POINT, Viewport,
+    SubresourceRange, Viewport,
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,
@@ -21,8 +21,8 @@ pub use layout::{
     ImageLayout, LayoutRange, LinearImageMemory, SubresourceLayouts, SubresourceMemory,
 };
 pub use metadata::{
-    CaptureInfo, DeviceInfo, InstanceInfo, MemoryHeap, MemoryType, PhysicalDeviceInfo,
-    QueueFamilyInfo, QueueInfo,
+    CaptureInfo, DeviceInfo, FeatureBlock, InstanceInfo, MemoryHeap, MemoryType,
+    PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
 };
 pub use object::{
     AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool, ComputePipeline,

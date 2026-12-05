@@ -69,9 +69,10 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let context = Context::create(capture, options.validate)?;
     trace("create scene");
     let mut warnings = capture.warnings.clone();
+    warnings.extend(context.warnings.iter().cloned());
     let mut scene = Scene::create(&context, capture)?;
     trace("create descriptors");
-    descriptor::create_descriptors(&mut scene, &context, capture)?;
+    descriptor::create_descriptors(&mut scene, &context, capture, &mut warnings)?;
     trace("upload contents");
     let (upload_queue, upload_family) = context.upload_queue(capture)?;
     crate::content::upload(
@@ -225,7 +226,7 @@ impl Replayer {
         }
         let commands = capture.commands_arc(recording).unwrap_or_default();
         let mut cut = false;
-        for (index, command) in commands.iter().enumerate() {
+        for command in commands.iter() {
             if self
                 .remaining
                 .is_some_and(|remaining| remaining.commands == 0)
@@ -233,9 +234,7 @@ impl Replayer {
                 cut = true;
                 break;
             }
-            self.record_command(
-                capture, buffer, recording, index, command, visited, passes, family,
-            )?;
+            self.record_command(capture, buffer, recording, command, visited, passes, family)?;
             if let Some(remaining) = self.remaining.as_mut()
                 && remaining.commands > 0
             {
@@ -364,7 +363,6 @@ impl Replayer {
         capture: &Capture,
         buffer: vk::CommandBuffer,
         recording: u32,
-        index: usize,
         command: &Command,
         visited: &mut BTreeSet<u32>,
         passes: &mut Vec<PassState>,
@@ -565,41 +563,20 @@ impl Replayer {
                 bind_point,
                 layout,
                 set,
-                bindings: _,
+                bindings,
             } => {
-                let key = (recording, index);
-                let set_handle = *self
-                    .scene
-                    .push_sets
-                    .get(&key)
-                    .ok_or(Error::MissingPushDescriptorSet(*set))?;
-                let bindings = self
-                    .scene
-                    .push_bindings
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default();
-                self.ensure_binding_layouts(buffer, &bindings)?;
-                let layout = *self
-                    .scene
-                    .pipeline_layouts
-                    .get(layout)
-                    .ok_or(Error::MissingObject(layout.raw()))?;
-                let point = if *bind_point == lampas_model::vulkan::UNSPECIFIED_BIND_POINT {
-                    self.active_bind_point(buffer)
-                } else {
-                    vk::PipelineBindPoint::from_raw(*bind_point as i32)
-                };
-                unsafe {
-                    self.context.device.cmd_bind_descriptor_sets(
-                        buffer,
-                        point,
-                        layout,
-                        *set,
-                        &[set_handle],
-                        &[],
-                    )
-                };
+                self.ensure_binding_layouts(buffer, bindings)?;
+                let point = vk::PipelineBindPoint::from_raw(*bind_point as i32);
+                crate::descriptor::push_descriptors(
+                    &self.scene,
+                    &self.context,
+                    capture,
+                    buffer,
+                    point,
+                    *layout,
+                    *set,
+                    bindings,
+                )?;
             }
             Command::BindVertexBuffer {
                 binding,
@@ -1578,12 +1555,6 @@ impl Replayer {
         Ok(())
     }
 
-    fn active_bind_point(&self, buffer: vk::CommandBuffer) -> vk::PipelineBindPoint {
-        self.bind_points
-            .get(&buffer)
-            .copied()
-            .unwrap_or(vk::PipelineBindPoint::GRAPHICS)
-    }
     fn ensure_descriptor_layouts(
         &mut self,
         capture: &Capture,

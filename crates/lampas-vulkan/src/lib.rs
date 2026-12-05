@@ -2,6 +2,7 @@ mod abi;
 mod command;
 mod dispatch;
 mod entry;
+mod feature;
 mod ffi;
 pub mod frame;
 pub mod host;

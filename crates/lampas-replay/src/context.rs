@@ -4,6 +4,7 @@ use std::ffi::CStr;
 use ash::vk;
 use lampas_frame::Capture;
 
+use crate::device::Profile;
 use crate::error::{Error, check};
 
 pub fn image_layout(raw: u32) -> vk::ImageLayout {
@@ -29,7 +30,17 @@ pub struct OptionalCommands {
     pub set_depth_clip_enable: Option<FnCmdSetBool>,
     pub set_depth_clip_negative_one_to_one: Option<FnCmdSetBool>,
     pub set_line_stipple: Option<FnCmdSetLineStipple>,
+    pub push_descriptor_set: Option<FnCmdPushDescriptorSet>,
 }
+
+pub type FnCmdPushDescriptorSet = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::PipelineBindPoint,
+    vk::PipelineLayout,
+    u32,
+    u32,
+    *const vk::WriteDescriptorSet<'a>,
+);
 
 pub type FnCmdSetLogicOp = unsafe extern "system" fn(vk::CommandBuffer, vk::LogicOp);
 pub type FnCmdSetColorWriteEnable =
@@ -65,10 +76,12 @@ pub struct Context {
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub buffer_image_granularity: u64,
     pub name: String,
+    pub warnings: Vec<String>,
 }
 
 impl Context {
     pub fn create(capture: &Capture, validate: bool) -> Result<Self, Error> {
+        let profile = Profile::of(capture)?;
         let entry =
             unsafe { ash::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
         trace("entry loaded");
@@ -77,16 +90,45 @@ impl Context {
                 call: "vkEnumerateInstanceExtensionProperties",
                 source,
             })?;
-        let mut instance_extension_names: Vec<&std::ffi::CStr> = Vec::new();
-        if validate
-            && instance_extensions.iter().any(|extension| {
-                unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_bytes()
-                    == b"VK_EXT_debug_utils"
+        let available_instance_extensions: Vec<String> = instance_extensions
+            .iter()
+            .map(|extension| {
+                unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
             })
-        {
-            instance_extension_names.push(c"VK_EXT_debug_utils");
+            .collect();
+        let mut warnings: Vec<String> = Vec::new();
+        let (mut instance_extension_names, missing_instance_extensions) =
+            profile.instance_extensions(&available_instance_extensions);
+        if !missing_instance_extensions.is_empty() {
+            warnings.push(format!(
+                "this loader does not offer the captured instance extensions {}, so replay continues without them",
+                missing_instance_extensions.join(", ")
+            ));
         }
-        let instance_extension_pointers: Vec<*const std::ffi::c_char> = instance_extension_names
+        if validate
+            && available_instance_extensions
+                .iter()
+                .any(|extension| extension == "VK_EXT_debug_utils")
+            && !instance_extension_names
+                .iter()
+                .any(|extension| extension == "VK_EXT_debug_utils")
+        {
+            instance_extension_names.push("VK_EXT_debug_utils".to_owned());
+        }
+        if profile.api_version > profile.captured_api_version {
+            warnings.push(format!(
+                "replay requested Vulkan {} because its own implementation needs it, while the capture used Vulkan {}",
+                version_text(profile.api_version),
+                version_text(profile.captured_api_version),
+            ));
+        }
+        let instance_extension_strings: Vec<std::ffi::CString> = instance_extension_names
+            .iter()
+            .map(|name| c_string(name))
+            .collect();
+        let instance_extension_pointers: Vec<*const std::ffi::c_char> = instance_extension_strings
             .iter()
             .map(|name| name.as_ptr())
             .collect();
@@ -109,11 +151,17 @@ impl Context {
             .application_version(1)
             .engine_name(c"lampas")
             .engine_version(1)
-            .api_version(vk::API_VERSION_1_3);
-        let instance_info = vk::InstanceCreateInfo::default()
+            .api_version(profile.api_version);
+        let mut instance_info = vk::InstanceCreateInfo::default()
             .application_info(&application)
             .enabled_extension_names(&instance_extension_pointers)
             .enabled_layer_names(&layer_names);
+        if instance_extension_names
+            .iter()
+            .any(|extension| extension == "VK_KHR_portability_enumeration")
+        {
+            instance_info = instance_info.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
         let instance =
             unsafe { entry.create_instance(&instance_info, None) }.map_err(|source| {
                 Error::Vulkan {
@@ -129,6 +177,10 @@ impl Context {
             .to_string_lossy()
             .into_owned();
         trace(&format!("device {name}"));
+        if properties.api_version < vk::API_VERSION_1_1 {
+            unsafe { instance.destroy_instance(None) };
+            return Err(Error::MissingExtension("Vulkan 1.1"));
+        }
         let families = queue_families(&instance, physical, capture)?;
         let family_count =
             unsafe { instance.get_physical_device_queue_family_properties(physical) }.len() as u32;
@@ -151,72 +203,46 @@ impl Context {
                     .queue_priorities(priorities)
             })
             .collect();
-        if properties.api_version < vk::API_VERSION_1_3 {
-            unsafe { instance.destroy_instance(None) };
-            return Err(Error::MissingExtension("Vulkan 1.3"));
-        }
-        let device_extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
-            .map_err(|source| Error::Vulkan {
-                call: "vkEnumerateDeviceExtensionProperties",
-                source,
-            })?;
-        let extension_names: Vec<String> = device_extensions
-            .iter()
-            .map(|extension| {
-                unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        let enabled_extension_names: Vec<std::ffi::CString> = [
-            "VK_KHR_maintenance5",
-            "VK_EXT_extended_dynamic_state",
-            "VK_EXT_extended_dynamic_state2",
-            "VK_EXT_color_write_enable",
-            "VK_EXT_line_rasterization",
-        ]
-        .into_iter()
-        .filter(|name| extension_names.iter().any(|candidate| candidate == name))
-        .map(c_string)
-        .collect();
-        let enabled_extension_pointers: Vec<*const std::ffi::c_char> = enabled_extension_names
-            .iter()
-            .map(|name| name.as_ptr())
-            .collect();
-        let supported = unsafe { instance.get_physical_device_features(physical) };
-        let mut core = supported;
-        core.robust_buffer_access = vk::FALSE;
-        let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
-        let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut query = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut supported11)
-            .push_next(&mut supported12)
-            .push_next(&mut supported13);
-        unsafe { instance.get_physical_device_features2(physical, &mut query) };
-        supported11.p_next = std::ptr::null_mut();
-        supported12.p_next = std::ptr::null_mut();
-        supported13.p_next = std::ptr::null_mut();
-        if supported12.timeline_semaphore == vk::FALSE
-            || supported13.synchronization2 == vk::FALSE
-            || supported13.dynamic_rendering == vk::FALSE
-        {
-            unsafe { instance.destroy_instance(None) };
-            return Err(Error::MissingExtension(
-                "timeline semaphores, synchronization2 and dynamic rendering",
+        let available: Vec<String> =
+            unsafe { instance.enumerate_device_extension_properties(physical) }
+                .map_err(|source| Error::Vulkan {
+                    call: "vkEnumerateDeviceExtensionProperties",
+                    source,
+                })?
+                .iter()
+                .map(|extension| {
+                    unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+        let (enabled_extensions, missing_extensions) = profile.extensions(&available);
+        if !missing_extensions.is_empty() {
+            warnings.push(format!(
+                "this device does not offer the captured device extensions {}, so replay continues without them",
+                missing_extensions.join(", ")
             ));
         }
-        let mut features11 = supported11;
-        let mut features12 = supported12;
-        let mut features13 = supported13;
-        trace("features queried");
-        let create_info = vk::DeviceCreateInfo::default()
+        let enabled_extension_names: Vec<std::ffi::CString> = enabled_extensions
+            .iter()
+            .map(|name| c_string(name))
+            .collect();
+        let enabled_extension_pointers: Vec<*const std::ffi::c_char> = enabled_extension_names
+            .iter()
+            .map(|extension| extension.as_ptr())
+            .collect();
+        let unsupported = profile.missing_features(&instance, physical)?;
+        if !unsupported.is_empty() {
+            unsafe { instance.destroy_instance(None) };
+            return Err(Error::UnsupportedFeatures {
+                features: unsupported.join(", "),
+            });
+        }
+        let mut chain = profile.chain();
+        let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&create_infos)
-            .enabled_extension_names(&enabled_extension_pointers)
-            .enabled_features(&core)
-            .push_next(&mut features11)
-            .push_next(&mut features12)
-            .push_next(&mut features13);
+            .enabled_extension_names(&enabled_extension_pointers);
+        create_info.p_next = chain.head().cast();
         trace("creating device");
         let device =
             unsafe { instance.create_device(physical, &create_info, None) }.map_err(|source| {
@@ -278,6 +304,9 @@ impl Context {
             set_depth_clip_enable: None,
             set_depth_clip_negative_one_to_one: None,
             set_line_stipple: None,
+            push_descriptor_set: command_pointer(&instance, handle, c"vkCmdPushDescriptorSetKHR")
+                .or_else(|| command_pointer(&instance, handle, c"vkCmdPushDescriptorSet"))
+                .map(|pointer| unsafe { std::mem::transmute(pointer) }),
         };
         macro_rules! extended {
             ($field:ident, $name:literal) => {
@@ -318,6 +347,7 @@ impl Context {
             memory_properties,
             buffer_image_granularity,
             name,
+            warnings,
         })
     }
 
@@ -454,6 +484,15 @@ fn command_pointer(
     name: &std::ffi::CStr,
 ) -> vk::PFN_vkVoidFunction {
     unsafe { instance.get_device_proc_addr(device, name.as_ptr()) }
+}
+
+fn version_text(version: u32) -> String {
+    format!(
+        "{}.{}.{}",
+        vk::api_version_major(version),
+        vk::api_version_minor(version),
+        vk::api_version_patch(version)
+    )
 }
 
 fn queue_families(

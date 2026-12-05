@@ -138,6 +138,23 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
             .collect::<Vec<_>>()
             .join("; ");
         rows.push(("queue families".to_owned(), families));
+        rows.push((
+            "device features".to_owned(),
+            format!(
+                "{} in {} structures, {} enabled",
+                device
+                    .enabled_features
+                    .iter()
+                    .map(|block| block.values.len())
+                    .sum::<usize>(),
+                device.enabled_features.len(),
+                device
+                    .enabled_features
+                    .iter()
+                    .map(|block| block.enabled().count())
+                    .sum::<usize>()
+            ),
+        ));
     }
     let queues = capture
         .queues

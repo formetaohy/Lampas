@@ -20,6 +20,8 @@ pub enum Error {
     },
     #[error("the captured device does not support {0}")]
     MissingExtension(&'static str),
+    #[error("this device does not support features the captured device enabled: {features}")]
+    UnsupportedFeatures { features: String },
     #[error("the capture contains no Vulkan device")]
     NoDevice,
     #[error("no physical device matches the captured device")]

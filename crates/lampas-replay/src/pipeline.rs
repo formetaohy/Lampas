@@ -78,9 +78,7 @@ impl Scene {
         let mut flag_info =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let mut info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(
-                layout.flags & !vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw(),
-            ))
+            .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(layout.flags))
             .bindings(&bindings);
         if binding_flags.iter().any(|flag| !flag.is_empty()) {
             info = info.push_next(&mut flag_info);

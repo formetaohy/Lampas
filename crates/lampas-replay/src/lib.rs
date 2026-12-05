@@ -1,6 +1,7 @@
 pub mod content;
 pub mod context;
 pub mod descriptor;
+pub mod device;
 pub mod error;
 pub mod object;
 pub mod pipeline;

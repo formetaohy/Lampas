@@ -1025,6 +1025,8 @@ pub type FnCmdPushDescriptorSet = for<'a> unsafe extern "system" fn(
     u32,
     *const vk::WriteDescriptorSet<'a>,
 );
+pub type FnCmdBindDescriptorSets2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::BindDescriptorSetsInfoKHR<'a>);
 pub type FnCmdTraceRays = for<'a> unsafe extern "system" fn(
     vk::CommandBuffer,
     *const vk::StridedDeviceAddressRegionKHR,
@@ -1207,6 +1209,7 @@ pub struct DeviceNext {
     pub cmd_draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
     pub cmd_draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
     pub cmd_push_descriptor_set: Option<FnCmdPushDescriptorSet>,
+    pub cmd_bind_descriptor_sets2: Option<FnCmdBindDescriptorSets2>,
     pub cmd_trace_rays: Option<FnCmdTraceRays>,
     pub cmd_trace_rays_nv: Option<FnCmdTraceRaysNv>,
     pub create_command_pool: FnCreateCommandPool,
@@ -1496,6 +1499,10 @@ impl DeviceNext {
                 cmd_push_descriptor_set: load_alias!(
                     c"vkCmdPushDescriptorSetKHR",
                     c"vkCmdPushDescriptorSet"
+                ),
+                cmd_bind_descriptor_sets2: load_alias!(
+                    c"vkCmdBindDescriptorSets2KHR",
+                    c"vkCmdBindDescriptorSets2"
                 ),
                 cmd_trace_rays: load_optional!(c"vkCmdTraceRaysKHR"),
                 cmd_trace_rays_nv: load_optional!(c"vkCmdTraceRaysNV"),

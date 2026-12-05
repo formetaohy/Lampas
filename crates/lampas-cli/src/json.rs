@@ -59,6 +59,18 @@ pub struct QueueJson {
 }
 
 #[derive(Serialize)]
+pub struct DeviceProfileJson {
+    pub extensions: Vec<String>,
+    pub feature_structures: Vec<FeatureJson>,
+}
+
+#[derive(Serialize)]
+pub struct FeatureJson {
+    pub structure: String,
+    pub enabled_fields: Vec<usize>,
+}
+
+#[derive(Serialize)]
 pub struct EventStatsJson {
     pub events: usize,
     pub markers: usize,
@@ -90,6 +102,7 @@ pub struct SummaryJson {
     pub executable: Option<String>,
     pub process_id: Option<u32>,
     pub devices: Vec<DeviceJson>,
+    pub device_profile: Option<DeviceProfileJson>,
     pub queue_families: Vec<QueueFamilyJson>,
     pub queues: Vec<QueueJson>,
     pub frame: Option<u32>,
@@ -170,6 +183,7 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
         })
         .collect();
     let mut queue_families = Vec::new();
+    let mut device_profile = None;
     if let Some(device) = capture.devices.first() {
         queue_families = device
             .queue_families
@@ -180,6 +194,17 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
                 flags: names::queue_flag(family.flags),
             })
             .collect();
+        device_profile = Some(DeviceProfileJson {
+            extensions: device.enabled_extensions.clone(),
+            feature_structures: device
+                .enabled_features
+                .iter()
+                .map(|block| FeatureJson {
+                    structure: block.name.clone(),
+                    enabled_fields: block.enabled().collect(),
+                })
+                .collect(),
+        });
     }
     let queues = capture
         .queues
@@ -209,6 +234,7 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
         executable: information.map(|info| info.executable.clone()),
         process_id: information.map(|info| info.process_id),
         devices,
+        device_profile,
         queue_families,
         queues,
         frame: capture.frame_index(),

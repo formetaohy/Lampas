@@ -663,6 +663,7 @@ pub unsafe extern "system" fn bind_pipeline(
         _ => ObjectKind::ComputePipeline,
     };
     let pipeline = layer.object_id(kind, handle_of(pipeline));
+    layer.set_bind_point(command_buffer, bind_point.as_raw() as u32);
     layer.record_command(
         command_buffer,
         Command::BindPipeline {
@@ -722,6 +723,58 @@ pub unsafe extern "system" fn bind_descriptor_sets(
             bind_point: bind_point.as_raw() as u32,
             layout,
             first_set,
+            sets,
+            dynamic_offsets: offsets,
+        },
+    );
+}
+
+pub unsafe extern "system" fn bind_descriptor_sets2(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::BindDescriptorSetsInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(bind) = next.cmd_bind_descriptor_sets2 else {
+        state::missing_function("vkCmdBindDescriptorSets2KHR");
+        return;
+    };
+    unsafe { bind(command_buffer, info) };
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(info.layout));
+    let bind_point = layer.bind_point(command_buffer);
+    let sets = if info.descriptor_set_count == 0 || info.p_descriptor_sets.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(info.p_descriptor_sets, info.descriptor_set_count as usize)
+        }
+        .iter()
+        .map(|set| layer.object_id(ObjectKind::DescriptorSet, handle_of(*set)))
+        .collect()
+    };
+    let offsets = if info.dynamic_offset_count == 0 || info.p_dynamic_offsets.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(info.p_dynamic_offsets, info.dynamic_offset_count as usize)
+        }
+        .to_vec()
+    };
+    layer.record_command(
+        command_buffer,
+        Command::BindDescriptorSets {
+            bind_point,
+            layout,
+            first_set: info.first_set,
             sets,
             dynamic_offsets: offsets,
         },
@@ -793,11 +846,12 @@ pub unsafe extern "system" fn push_descriptor_set_with_template(
         return;
     };
     let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
+    let bind_point = layer.bind_point(command_buffer);
     let bindings = crate::object::template_bindings(&mut layer, &template_data, data);
     layer.record_command(
         command_buffer,
         Command::PushDescriptorSet {
-            bind_point: lampas_model::vulkan::UNSPECIFIED_BIND_POINT,
+            bind_point,
             layout,
             set,
             bindings,
