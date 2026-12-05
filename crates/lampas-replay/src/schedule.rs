@@ -62,20 +62,18 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
                 Some(candidates) if timeline.contains(&wait.semaphore) => candidates
                     .iter()
                     .filter(|candidate| candidate.value >= wait.value)
-                    .min_by_key(|candidate| candidate.value),
+                    .min_by_key(|candidate| (candidate.value, candidate.submission)),
                 Some(candidates) => candidates
                     .iter()
                     .rev()
-                    .find(|candidate| candidate.submission <= index)
-                    .or_else(|| candidates.last()),
+                    .find(|candidate| candidate.submission <= index),
                 None => None,
             };
             match producer {
+                Some(producer) if producer.submission == index => {}
                 Some(producer) => {
                     waits[index].push(*wait);
-                    if producer.submission != index
-                        && !dependencies[index].contains(&producer.submission)
-                    {
+                    if !dependencies[index].contains(&producer.submission) {
                         dependencies[index].push(producer.submission);
                     }
                 }
@@ -106,17 +104,14 @@ fn topological(dependencies: &[Vec<usize>]) -> Result<Vec<usize>, Error> {
             consumers[*dependency].push(index);
         }
     }
-    let mut ready: Vec<usize> = (0..count)
-        .filter(|index| remaining[*index] == 0)
-        .rev()
-        .collect();
+    let mut ready: BTreeSet<usize> = (0..count).filter(|index| remaining[*index] == 0).collect();
     let mut order = Vec::with_capacity(count);
-    while let Some(index) = ready.pop() {
+    while let Some(index) = ready.pop_first() {
         order.push(index);
-        for consumer in consumers[index].iter().rev() {
+        for consumer in &consumers[index] {
             remaining[*consumer] -= 1;
             if remaining[*consumer] == 0 {
-                ready.push(*consumer);
+                ready.insert(*consumer);
             }
         }
     }

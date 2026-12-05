@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use lampas_capture::{CaptureReader, Verification};
 use lampas_vulkan::CaptureRequest;
 
 use crate::Error;
@@ -50,9 +51,8 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
     let mut killed = false;
     let status = loop {
-        if args.exit_after_capture && output.is_file() {
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = child.kill();
+        if args.exit_after_capture && complete_capture(&output) {
+            child.kill()?;
             killed = true;
             break child.wait()?;
         }
@@ -83,6 +83,19 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         path: output,
         exit_code: status.code(),
     })
+}
+
+fn complete_capture(path: &Path) -> bool {
+    let Ok(mut reader) = CaptureReader::open(path, Verification::Structural) else {
+        return false;
+    };
+    loop {
+        match reader.next_metadata_chunk() {
+            Ok(Some(_)) => continue,
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
 }
 
 struct LayerDirectory(PathBuf);

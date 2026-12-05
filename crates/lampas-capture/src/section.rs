@@ -142,6 +142,21 @@ impl SectionDirectory {
             .unwrap_or(0)
     }
 
+    pub fn require_layout(&self, start: u64) -> Result<(), Error> {
+        let Some(first) = self.entries.first() else {
+            return Err(Error::EmptyDirectory);
+        };
+        if first.offset != start {
+            return Err(Error::SectionGap(first.kind.name()));
+        }
+        for pair in self.entries.windows(2) {
+            if pair[0].end() != pair[1].offset {
+                return Err(Error::SectionGap(pair[1].kind.name()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<(), Error> {
         writer.count(self.entries.len())?;
         for entry in &self.entries {

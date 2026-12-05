@@ -26,7 +26,7 @@ pub use metadata::{
 };
 pub use object::{
     AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool, ComputePipeline,
-    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorSet,
+    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorKind, DescriptorSet,
     DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView, Memory, MemoryBinding,
     Object, PipelineLayout, PipelineStage, PushConstantRange, RenderPass, RenderPassAttachment,
     RenderPassSubpass, Sampler, Semaphore, Shader, Specialization, SpecializationConstant,

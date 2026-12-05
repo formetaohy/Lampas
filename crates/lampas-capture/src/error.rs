@@ -15,6 +15,10 @@ pub enum Error {
     DuplicateSection(&'static str),
     #[error("capture sections overlap or the directory is misplaced")]
     SectionOverlap,
+    #[error("capture section {0} does not start where the previous section ended")]
+    SectionGap(&'static str),
+    #[error("capture declares no section")]
+    EmptyDirectory,
     #[error("capture declares {0} sections, which exceeds the format limit")]
     SectionCount(usize),
     #[error("capture section entry carries non zero padding")]
@@ -39,6 +43,18 @@ pub enum Error {
     PayloadOverflow { id: ChunkId },
     #[error("capture ends without an end marker")]
     MissingEnd,
+    #[error("capture ends inside record {id}")]
+    TruncatedFragment { id: ChunkId },
+    #[error("content record at offset {offset} is not paired with a content header")]
+    ContentPairing { offset: u64 },
+    #[error("capture section {0} was not read to its declared end")]
+    SectionUndersized(&'static str),
+    #[error("capture section {section} declares {declared} chunks but carries {actual}")]
+    SectionChunks {
+        section: &'static str,
+        declared: u64,
+        actual: u64,
+    },
     #[error("content cannot be read before the capture has been scanned and verified")]
     UnverifiedAccess,
     #[error("capture file hash mismatch")]

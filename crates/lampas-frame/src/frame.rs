@@ -58,6 +58,7 @@ pub struct EventAttachment {
     pub view: ObjectId,
     pub image: ObjectId,
     pub resolve: Option<ObjectId>,
+    pub resolve_mode: u32,
     pub format: Option<lampas_image::PixelFormat>,
     pub usage: AttachmentUsage,
     pub layout: u32,
@@ -66,30 +67,57 @@ pub struct EventAttachment {
     pub clear: lampas_image::ClearValue,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum AttachmentUsage {
-    Color,
-    DepthStencil,
-    Input,
-    Resolve,
-}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AttachmentUsage(u8);
 
 impl AttachmentUsage {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Color => "color",
-            Self::DepthStencil => "depth_stencil",
-            Self::Input => "input",
-            Self::Resolve => "resolve",
-        }
+    pub const COLOR: Self = Self(1 << 0);
+    pub const DEPTH_STENCIL: Self = Self(1 << 1);
+    pub const INPUT: Self = Self(1 << 2);
+    pub const RESOLVE: Self = Self(1 << 3);
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
     }
 
     pub const fn reads(self) -> bool {
-        matches!(self, Self::Input)
+        self.contains(Self::INPUT)
     }
 
     pub const fn writes(self) -> bool {
-        matches!(self, Self::Color | Self::DepthStencil | Self::Resolve)
+        self.0 & (Self::COLOR.0 | Self::DEPTH_STENCIL.0 | Self::RESOLVE.0) != 0
+    }
+
+    pub fn name(self) -> String {
+        let mut name = String::new();
+        for (flag, label) in [
+            (Self::COLOR, "color"),
+            (Self::DEPTH_STENCIL, "depth_stencil"),
+            (Self::INPUT, "input"),
+            (Self::RESOLVE, "resolve"),
+        ] {
+            if self.contains(flag) {
+                if !name.is_empty() {
+                    name.push('|');
+                }
+                name.push_str(label);
+            }
+        }
+        name
+    }
+}
+
+impl std::ops::BitOr for AttachmentUsage {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for AttachmentUsage {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
     }
 }
 
@@ -224,9 +252,14 @@ impl DrawState {
                         0,
                         None,
                     ),
-                    DescriptorContent::TexelBuffer { view } => {
-                        ((!view.is_none()).then_some(*view), None, 0, None)
-                    }
+                    DescriptorContent::TexelBuffer { view } => (
+                        capture
+                            .buffer_of_view(*view)
+                            .or_else(|| (!view.is_none()).then_some(*view)),
+                        None,
+                        0,
+                        None,
+                    ),
                 };
                 resolved.push(ResolvedBinding {
                     slot: slot.slot,
@@ -327,6 +360,15 @@ impl ResourceEdge {
         }
     }
 
+    pub const fn accessed(resource: ObjectId, access: ResourceAccess) -> Self {
+        Self {
+            resource,
+            access,
+            previous_layout: None,
+            layout: None,
+        }
+    }
+
     pub const fn transition(resource: ObjectId, previous_layout: u32, layout: u32) -> Self {
         Self {
             resource,
@@ -374,7 +416,7 @@ pub struct Event {
 const fn carries_pass(kind: EventKind) -> bool {
     matches!(
         kind,
-        EventKind::Pass | EventKind::Draw | EventKind::Dispatch
+        EventKind::Pass | EventKind::Draw | EventKind::Dispatch | EventKind::Execute
     )
 }
 
@@ -915,9 +957,8 @@ impl<'a> Walker<'a> {
                     self.attachments.push(rendering_attachment(
                         self.capture,
                         color,
-                        color.resolve_view,
                         index as u32,
-                        AttachmentUsage::Color,
+                        AttachmentUsage::COLOR,
                     ));
                 }
                 let depth_index = colors.len() as u32;
@@ -928,18 +969,16 @@ impl<'a> Walker<'a> {
                     self.attachments.push(rendering_attachment(
                         self.capture,
                         depth,
-                        depth.resolve_view,
                         depth_index,
-                        AttachmentUsage::DepthStencil,
+                        AttachmentUsage::DEPTH_STENCIL,
                     ));
                 }
                 if let Some(stencil) = stencil {
                     self.attachments.push(rendering_attachment(
                         self.capture,
                         stencil,
-                        stencil.resolve_view,
                         depth_index + 1,
-                        AttachmentUsage::DepthStencil,
+                        AttachmentUsage::DEPTH_STENCIL,
                     ));
                 }
                 self.render_area = [
@@ -1104,22 +1143,30 @@ impl<'a> Walker<'a> {
                 });
             }
             Command::SetViewport { first, viewports } => {
-                let first = *first as usize;
-                if self.state.viewports.len() < first + viewports.len() {
-                    self.state
-                        .viewports
-                        .resize(first + viewports.len(), Viewport::default());
+                let Some(range) = viewport_range(*first, viewports.len()) else {
+                    self.warning(format!(
+                        "SetViewport targets {} viewports from index {first}, beyond the supported viewport range",
+                        viewports.len()
+                    ));
+                    return;
+                };
+                if self.state.viewports.len() < range.1 {
+                    self.state.viewports.resize(range.1, Viewport::default());
                 }
-                self.state.viewports[first..first + viewports.len()].copy_from_slice(viewports);
+                self.state.viewports[range.0..range.1].copy_from_slice(viewports);
             }
             Command::SetScissor { first, scissors } => {
-                let first = *first as usize;
-                if self.state.scissors.len() < first + scissors.len() {
-                    self.state
-                        .scissors
-                        .resize(first + scissors.len(), Rect::default());
+                let Some(range) = viewport_range(*first, scissors.len()) else {
+                    self.warning(format!(
+                        "SetScissor targets {} scissors from index {first}, beyond the supported viewport range",
+                        scissors.len()
+                    ));
+                    return;
+                };
+                if self.state.scissors.len() < range.1 {
+                    self.state.scissors.resize(range.1, Rect::default());
                 }
-                self.state.scissors[first..first + scissors.len()].copy_from_slice(scissors);
+                self.state.scissors[range.0..range.1].copy_from_slice(scissors);
             }
             Command::SetDynamic(state) => {
                 self.state.apply_dynamic(state.clone());
@@ -1199,6 +1246,13 @@ impl<'a> Walker<'a> {
             } => {
                 let label =
                     format!("DrawMeshTasks({group_count_x} x {group_count_y} x {group_count_z})");
+                self.push_draw(label);
+            }
+            Command::DrawMeshTasksNv {
+                task_count,
+                first_task,
+            } => {
+                let label = format!("DrawMeshTasksNV({task_count} tasks from {first_task})");
                 self.push_draw(label);
             }
             Command::DrawMeshTasksIndirect {
@@ -1406,7 +1460,8 @@ impl<'a> Walker<'a> {
             }
             Command::ExecuteCommands { command_buffers } => {
                 let label = format!("ExecuteCommands({})", command_buffers.len());
-                self.push_leaf(EventKind::Execute, label);
+                self.state_serial = self.state_serial.wrapping_add(1);
+                self.open(EventKind::Execute, label);
                 for recording in command_buffers {
                     self.saved.push(SavedState {
                         state: self.state.clone(),
@@ -1418,6 +1473,7 @@ impl<'a> Walker<'a> {
                     self.state_serial = saved.serial;
                     self.cached_state = None;
                 }
+                self.close(EventKind::Execute);
             }
             Command::ResetQueryPool { pool, first, count } => {
                 let label = format!(
@@ -1538,11 +1594,11 @@ impl<'a> Walker<'a> {
         let target = if depth_stencil {
             self.attachments
                 .iter()
-                .find(|attachment| attachment.usage == AttachmentUsage::DepthStencil)
+                .find(|attachment| attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL))
         } else {
             self.attachments
                 .iter()
-                .filter(|attachment| attachment.usage == AttachmentUsage::Color)
+                .filter(|attachment| attachment.usage.contains(AttachmentUsage::COLOR))
                 .nth(clear.color_attachment as usize)
         }?;
         (!target.image.is_none()).then_some(target.image)
@@ -1596,7 +1652,7 @@ impl<'a> Walker<'a> {
             .map(|id| ResourceEdge::write(*id))
             .collect();
         for attachment in &self.attachments {
-            if attachment.usage == AttachmentUsage::Input && !attachment.image.is_none() {
+            if attachment.usage.reads() && !attachment.image.is_none() {
                 edges.push(ResourceEdge::read(attachment.image));
             }
         }
@@ -1617,23 +1673,21 @@ impl<'a> Walker<'a> {
     }
 
     fn binding_edge(&self, binding: &DescriptorBindingContent, edges: &mut Vec<ResourceEdge>) {
-        match &binding.content {
-            DescriptorContent::Buffer { buffer, .. } => {
-                if !buffer.is_none() {
-                    edges.push(ResourceEdge::read(*buffer));
-                }
-            }
-            DescriptorContent::Image { view, .. } => {
-                if let Some(image) = self.capture.image_of_view(*view) {
-                    edges.push(ResourceEdge::read(image));
-                }
-            }
-            DescriptorContent::TexelBuffer { view } => {
-                if let Some(image) = self.capture.image_of_view(*view) {
-                    edges.push(ResourceEdge::read(image));
-                }
-            }
-            DescriptorContent::Unused => {}
+        let access = if binding.descriptor_type.writable() {
+            ResourceAccess::ReadWrite
+        } else {
+            ResourceAccess::Read
+        };
+        let resource = match &binding.content {
+            DescriptorContent::Buffer { buffer, .. } => Some(*buffer),
+            DescriptorContent::Image { view, .. } => self.capture.image_of_view(*view),
+            DescriptorContent::TexelBuffer { view } => self.capture.buffer_of_view(*view),
+            DescriptorContent::Unused => None,
+        };
+        if let Some(resource) = resource
+            && !resource.is_none()
+        {
+            edges.push(ResourceEdge::accessed(resource, access));
         }
     }
 
@@ -1715,28 +1769,33 @@ impl<'a> Walker<'a> {
         };
         let mut entries: Vec<(u32, AttachmentUsage)> = Vec::new();
         for reference in &subpass.input {
-            entries.push((reference.attachment, AttachmentUsage::Input));
+            entries.push((reference.attachment, AttachmentUsage::INPUT));
         }
         for reference in &subpass.colors {
-            entries.push((reference.attachment, AttachmentUsage::Color));
+            entries.push((reference.attachment, AttachmentUsage::COLOR));
         }
         if let Some(depth) = subpass.depth_stencil {
-            entries.push((depth.attachment, AttachmentUsage::DepthStencil));
+            entries.push((depth.attachment, AttachmentUsage::DEPTH_STENCIL));
         }
         for reference in &subpass.resolves {
             if reference.attachment != u32::MAX {
-                entries.push((reference.attachment, AttachmentUsage::Resolve));
+                entries.push((reference.attachment, AttachmentUsage::RESOLVE));
             }
         }
-        let mut seen: Vec<u32> = Vec::new();
-        entries.retain(|(index, _)| {
-            if (*index as usize) >= views.len() || seen.contains(index) {
-                return false;
+        let mut merged: Vec<(u32, AttachmentUsage)> = Vec::new();
+        for (index, usage) in entries {
+            if (index as usize) >= views.len() {
+                self.warning(format!(
+                    "render pass {render_pass} references attachment {index}, which the framebuffer does not provide"
+                ));
+                continue;
             }
-            seen.push(*index);
-            true
-        });
-        entries
+            match merged.iter_mut().find(|(candidate, _)| *candidate == index) {
+                Some(slot) => slot.1 |= usage,
+                None => merged.push((index, usage)),
+            }
+        }
+        merged
             .into_iter()
             .map(|(index, usage)| {
                 let view = views[index as usize];
@@ -1759,6 +1818,7 @@ impl<'a> Walker<'a> {
                     view,
                     image: self.capture.image_of_view(view).unwrap_or(ObjectId::NONE),
                     resolve,
+                    resolve_mode: 0,
                     format: self.attachment_format(view),
                     usage,
                     layout: subpass_layout
@@ -1793,7 +1853,6 @@ impl<'a> Walker<'a> {
 fn rendering_attachment(
     capture: &Capture,
     attachment: &Attachment,
-    resolve_view: Option<ObjectId>,
     index: u32,
     usage: AttachmentUsage,
 ) -> EventAttachment {
@@ -1804,11 +1863,16 @@ fn rendering_attachment(
         Some(Object::Image(image)) => lampas_image::PixelFormat::from_vulkan_raw(image.format),
         _ => None,
     };
+    let resolve = attachment
+        .resolve_view
+        .filter(|view| attachment.resolve_mode != 0 && !view.is_none())
+        .and_then(|view| capture.image_of_view(view));
     EventAttachment {
         index,
         view: attachment.view,
         image,
-        resolve: resolve_view.and_then(|view| capture.image_of_view(view)),
+        resolve,
+        resolve_mode: attachment.resolve_mode,
         format,
         usage,
         layout: attachment.layout,
@@ -1816,6 +1880,13 @@ fn rendering_attachment(
         store_op: attachment.store_op,
         clear: attachment.clear,
     }
+}
+
+fn viewport_range(first: u32, count: usize) -> Option<(usize, usize)> {
+    const MAX_VIEWPORT_SLOTS: usize = 64;
+    let start = usize::try_from(first).ok()?;
+    let end = start.checked_add(count)?;
+    (end <= MAX_VIEWPORT_SLOTS).then_some((start, end))
 }
 
 fn resolve_attachment(subpass: &RenderPassSubpass, attachment: u32) -> Option<AttachmentReference> {

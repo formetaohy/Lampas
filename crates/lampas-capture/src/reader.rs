@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -16,6 +17,13 @@ use crate::stream::{
 };
 use crate::validate::CaptureStats;
 use crate::writer::{HEADER_LEN, MAGIC};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verification {
+    Complete,
+    Structural,
+    Content,
+}
 
 pub struct Chunk {
     pub id: ChunkId,
@@ -47,32 +55,30 @@ struct Fragment {
     data: Vec<u8>,
 }
 
+enum Assembled {
+    Partial,
+    Complete(Chunk),
+}
+
 pub struct CaptureReader {
     file: BufReader<File>,
     api: GraphicsApi,
     directory: SectionDirectory,
+    verification: Verification,
     hasher: Option<Xxh3>,
     position: u64,
     limit: u64,
     pending: Option<Fragment>,
     chunk_count: u64,
     chunks: u64,
+    section_counts: BTreeMap<SectionKind, u64>,
     stats: StreamStats,
     finished: bool,
-    whole: bool,
     locations: Vec<ContentLocation>,
 }
 
 impl CaptureReader {
-    pub fn open(path: &Path) -> Result<Self, Error> {
-        Self::open_with(path, true)
-    }
-
-    pub fn open_content(path: &Path) -> Result<Self, Error> {
-        Self::open_with(path, false)
-    }
-
-    fn open_with(path: &Path, verifying: bool) -> Result<Self, Error> {
+    pub fn open(path: &Path, verification: Verification) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         let mut header = [0u8; HEADER_LEN];
@@ -82,42 +88,33 @@ impl CaptureReader {
         }
         let api = GraphicsApi::from_code(header[8]).ok_or(Error::Api(header[8]))?;
         let mut hasher = Xxh3::new();
-        if verifying {
+        let hashing = verification == Verification::Complete;
+        if hashing {
             hasher.update(&header);
         }
-        let (directory, cursor) = read_directory(&mut reader, &mut hasher, verifying, &header)?;
+        let (directory, cursor) = read_directory(&mut reader, &mut hasher, hashing, &header)?;
+        directory.require_layout(cursor)?;
         let end = directory.end();
         Ok(Self {
             file: reader,
             api,
             directory,
-            hasher: verifying.then_some(hasher),
+            verification,
+            hasher: hashing.then_some(hasher),
             position: cursor,
             limit: end,
             pending: None,
             chunk_count: 0,
             chunks: 0,
+            section_counts: BTreeMap::new(),
             stats: StreamStats::default(),
             finished: false,
-            whole: false,
             locations: Vec::new(),
         })
     }
 
     pub fn api(&self) -> GraphicsApi {
         self.api
-    }
-
-    pub fn directory(&self) -> &SectionDirectory {
-        &self.directory
-    }
-
-    pub fn locations(&self) -> &[ContentLocation] {
-        &self.locations
-    }
-
-    pub fn section_of(&self, offset: u64) -> Option<SectionKind> {
-        self.directory.section_of(offset).map(|entry| entry.kind)
     }
 
     pub fn stats(&self) -> CaptureStats {
@@ -128,13 +125,8 @@ impl CaptureReader {
         }
     }
 
-    pub fn next_chunk(&mut self) -> Result<Option<Chunk>, Error> {
-        self.whole = true;
-        self.read_next(false)
-    }
-
-    pub fn next_chunk_metadata(&mut self) -> Result<Option<Chunk>, Error> {
-        self.read_next(true)
+    pub fn next_metadata_chunk(&mut self) -> Result<Option<Chunk>, Error> {
+        self.read_next()
     }
 
     pub fn collect_content(&mut self) -> Result<&[ContentLocation], Error> {
@@ -145,34 +137,42 @@ impl CaptureReader {
         if let Some(section) = self.directory.find(SectionKind::Contents) {
             self.seek_to(section.offset)?;
             self.limit = section.end();
-            let mut pending_resource = None;
-            let mut pending_stage = 0u8;
+            let mut pending: Option<(u32, u8)> = None;
             while self.position < self.limit {
                 let header = self.read_header()?.ok_or(Error::MissingEnd)?;
-                self.account(&header);
                 let offset = self.position - CHUNK_HEADER_LEN as u64;
                 if header.id == ids::CONTENT_HEADER {
+                    if pending.is_some() {
+                        return Err(Error::ContentPairing { offset });
+                    }
                     let data = self.read_payload(&header)?;
                     let mut payload = PayloadReader::new(&data);
-                    pending_resource = Some(payload.u32()?);
-                    pending_stage = payload.u8()?;
+                    let resource = payload.u32()?;
+                    let stage = payload.u8()?;
                     payload.finish()?;
+                    pending = Some((resource, stage));
                     continue;
                 }
                 if header.id == ids::CONTENT
                     && (header.flags & FLAG_FRAGMENT == 0 || header.part == 0)
                 {
-                    if let Some(resource) = pending_resource.take() {
-                        self.locations.push(ContentLocation {
-                            resource,
-                            stage: pending_stage,
-                            offset,
-                        });
-                    }
+                    let (resource, stage) =
+                        pending.take().ok_or(Error::ContentPairing { offset })?;
+                    self.locations.push(ContentLocation {
+                        resource,
+                        stage,
+                        offset,
+                    });
                     self.skip_payload(&header)?;
                     continue;
                 }
                 self.skip_payload(&header)?;
+            }
+            if self.position != self.limit {
+                return Err(Error::SectionUndersized(SectionKind::Contents.name()));
+            }
+            if pending.is_some() {
+                return Err(Error::ContentPairing { offset: self.limit });
             }
         }
         self.seek_to(self.directory.end())?;
@@ -184,29 +184,35 @@ impl CaptureReader {
         self.read_end(&header)?;
         Ok(&self.locations)
     }
+
     pub fn read_record_at(&mut self, offset: u64) -> Result<Chunk, Error> {
         if !self.finished {
             return Err(Error::UnverifiedAccess);
         }
-        let start = offset;
         self.seek_to(offset)?;
+        let mut start = None;
         loop {
             let header = self.read_header()?.ok_or(Error::MissingEnd)?;
             if header.id == ids::END {
                 return Err(Error::MissingEnd);
             }
             self.account(&header);
+            if start.is_none() {
+                start = Some(self.position - CHUNK_HEADER_LEN as u64);
+            }
             let data = self.read_payload(&header)?;
-            let complete = header.flags & FLAG_FRAGMENT == 0 || header.last;
-            let mut assembled = self.assemble(&header, data)?;
-            if complete {
-                assembled.offset = start;
-                return Ok(assembled);
+            match self.assemble(&header, data)? {
+                Assembled::Partial => continue,
+                Assembled::Complete(mut chunk) => {
+                    chunk.offset = start.expect("lampas record start is recorded before assembly");
+                    return Ok(chunk);
+                }
             }
         }
     }
 
-    fn read_next(&mut self, metadata: bool) -> Result<Option<Chunk>, Error> {
+    fn read_next(&mut self) -> Result<Option<Chunk>, Error> {
+        let mut start = None;
         loop {
             if self.finished {
                 return Ok(None);
@@ -214,6 +220,7 @@ impl CaptureReader {
             if self.position >= self.limit {
                 self.seek_to(self.directory.end())?;
                 self.limit = u64::MAX;
+                start = None;
             }
             let Some(header) = self.read_header()? else {
                 return Err(Error::MissingEnd);
@@ -222,18 +229,22 @@ impl CaptureReader {
                 return self.read_end(&header);
             }
             self.account(&header);
-            if metadata && (header.id == ids::CONTENT || header.id == ids::CONTENT_HEADER) {
+            let offset = self.position - CHUNK_HEADER_LEN as u64;
+            if header.id == ids::CONTENT || header.id == ids::CONTENT_HEADER {
                 self.skip_payload(&header)?;
+                start = None;
                 continue;
             }
-            let offset = self.position - CHUNK_HEADER_LEN as u64;
+            if start.is_none() {
+                start = Some(offset);
+            }
             let data = self.read_payload(&header)?;
-            let complete = header.flags & FLAG_FRAGMENT == 0 || header.last;
-            let assembled = self.assemble(&header, data)?;
-            if complete {
-                let mut assembled = assembled;
-                assembled.offset = offset;
-                return Ok(Some(assembled));
+            match self.assemble(&header, data)? {
+                Assembled::Partial => continue,
+                Assembled::Complete(mut chunk) => {
+                    chunk.offset = start.expect("lampas record start is recorded before assembly");
+                    return Ok(Some(chunk));
+                }
             }
         }
     }
@@ -249,6 +260,9 @@ impl CaptureReader {
         if self.file.read(&mut trailing)? != 0 {
             return Err(Error::TrailingData);
         }
+        if let Some(pending) = self.pending.take() {
+            return Err(Error::TruncatedFragment { id: pending.id });
+        }
         let mut reader = PayloadReader::new(&payload);
         let declared = reader.u64()?;
         let mut digest = [0u8; 16];
@@ -256,16 +270,23 @@ impl CaptureReader {
             *byte = reader.u8()?;
         }
         reader.finish()?;
-        let actual = if self.whole {
-            self.chunk_count + 1
-        } else {
-            declared
-        };
-        if declared != actual {
-            return Err(Error::ChunkCount { declared, actual });
+        if self.verification != Verification::Content {
+            let actual = self.chunk_count + 1;
+            if declared != actual {
+                return Err(Error::ChunkCount { declared, actual });
+            }
+            for entry in self.directory.entries() {
+                let actual = self.section_counts.get(&entry.kind).copied().unwrap_or(0);
+                if actual != entry.chunks {
+                    return Err(Error::SectionChunks {
+                        section: entry.kind.name(),
+                        declared: entry.chunks,
+                        actual,
+                    });
+                }
+            }
         }
-        if self.whole
-            && let Some(hasher) = self.hasher.as_ref()
+        if let Some(hasher) = self.hasher.as_ref()
             && hasher.digest128().to_le_bytes() != digest
         {
             return Err(Error::HashMismatch);
@@ -274,16 +295,16 @@ impl CaptureReader {
         Ok(None)
     }
 
-    fn assemble(&mut self, header: &RawHeader, data: Vec<u8>) -> Result<Chunk, Error> {
+    fn assemble(&mut self, header: &RawHeader, data: Vec<u8>) -> Result<Assembled, Error> {
         if header.flags & FLAG_FRAGMENT == 0 {
             if let Some(pending) = self.pending.take() {
                 return Err(Error::ChunkFlags { id: pending.id });
             }
-            return Ok(Chunk {
+            return Ok(Assembled::Complete(Chunk {
                 id: header.id,
                 data,
                 offset: 0,
-            });
+            }));
         }
         let mut fragment = match self.pending.take() {
             Some(pending) => {
@@ -318,17 +339,13 @@ impl CaptureReader {
             .ok_or(Error::ChunkFlags { id: header.id })?;
         if !header.last {
             self.pending = Some(fragment);
-            return Ok(Chunk {
-                id: header.id,
-                data: Vec::new(),
-                offset: 0,
-            });
+            return Ok(Assembled::Partial);
         }
-        Ok(Chunk {
+        Ok(Assembled::Complete(Chunk {
             id: fragment.id,
             data: fragment.data,
             offset: 0,
-        })
+        }))
     }
 
     fn read_header(&mut self) -> Result<Option<RawHeader>, Error> {
@@ -406,6 +423,10 @@ impl CaptureReader {
     }
 
     fn account(&mut self, header: &RawHeader) {
+        if self.verification == Verification::Content {
+            return;
+        }
+        let start = self.position - CHUNK_HEADER_LEN as u64;
         self.chunk_count += 1;
         self.stats.account(
             header.category,
@@ -415,6 +436,9 @@ impl CaptureReader {
         );
         if header.id != ids::END {
             self.chunks += 1;
+        }
+        if let Some(section) = self.directory.section_of(start) {
+            *self.section_counts.entry(section.kind).or_default() += 1;
         }
     }
 
@@ -468,7 +492,7 @@ impl CaptureReader {
 fn read_directory(
     reader: &mut BufReader<File>,
     hasher: &mut Xxh3,
-    verifying: bool,
+    hashing: bool,
     header: &[u8; HEADER_LEN],
 ) -> Result<(SectionDirectory, u64), Error> {
     let offset = u64::from_le_bytes(header[12..20].try_into().expect("offset"));
@@ -500,12 +524,13 @@ fn read_directory(
     if xxhash_rust::xxh3::xxh3_64(&payload) != checksum {
         return Err(Error::Checksum { id });
     }
-    if verifying {
+    if hashing {
         hasher.update(&raw);
         hasher.update(&payload);
     }
     let mut body = PayloadReader::new(&payload);
     let directory = SectionDirectory::decode(&mut body)?;
+    body.finish()?;
     Ok((
         directory,
         offset + (CHUNK_HEADER_LEN + length as usize) as u64,

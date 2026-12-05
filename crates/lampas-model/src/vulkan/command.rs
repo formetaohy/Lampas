@@ -333,6 +333,10 @@ pub enum Command {
         group_count_y: u32,
         group_count_z: u32,
     },
+    DrawMeshTasksNv {
+        task_count: u32,
+        first_task: u32,
+    },
     DrawMeshTasksIndirect {
         buffer: ObjectId,
         offset: u64,
@@ -1153,6 +1157,14 @@ impl Command {
                 writer.u32(*draw_count);
                 writer.u32(*stride);
             }
+            Self::DrawMeshTasksNv {
+                task_count,
+                first_task,
+            } => {
+                writer.u8(48);
+                writer.u32(*task_count);
+                writer.u32(*first_task);
+            }
             Self::DrawMeshTasksIndirectCount {
                 buffer,
                 offset,
@@ -1490,6 +1502,10 @@ impl Command {
                 offset: reader.u64()?,
                 draw_count: reader.u32()?,
                 stride: reader.u32()?,
+            },
+            48 => Self::DrawMeshTasksNv {
+                task_count: reader.u32()?,
+                first_task: reader.u32()?,
             },
             36 => Self::DrawMeshTasksIndirectCount {
                 buffer: get_object(reader)?,

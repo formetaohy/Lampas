@@ -28,11 +28,34 @@ pub struct Selection {
 
 pub fn target(capture: &Capture, capture_path: &Path, id: Option<u32>) -> Result<ObjectId, Error> {
     match id {
-        Some(id) => Ok(ObjectId::from_raw(id)),
+        Some(id) => {
+            let target = ObjectId::from_raw(id);
+            if capture.objects.get(target).is_none() {
+                return Err(Error::MissingResource {
+                    path: capture_path.to_path_buf(),
+                    resource: id,
+                });
+            }
+            Ok(target)
+        }
         None => capture
             .presented_image()
             .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf())),
     }
+}
+
+fn snapshot(
+    capture: &Capture,
+    id: ObjectId,
+    stage: ContentStage,
+) -> Result<&lampas_model::vulkan::ContentSnapshot, Error> {
+    let content = capture
+        .content_at(id, stage)
+        .ok_or(Error::MissingContent(id.raw(), stage))?;
+    if !content.complete {
+        return Err(Error::IncompleteContent(id.raw()));
+    }
+    Ok(content)
 }
 
 pub fn export(
@@ -44,9 +67,7 @@ pub fn export(
     out: &Path,
 ) -> Result<Exported, Error> {
     let id = target(capture, capture_path, id)?;
-    let content = capture
-        .content_at(id, stage)
-        .ok_or(Error::MissingContent(id.raw(), stage))?;
+    let content = snapshot(capture, id, stage)?;
     write_content(&content.content, selection, out)
 }
 
@@ -58,9 +79,7 @@ pub fn export_presented(
     let image = capture
         .presented_image()
         .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf()))?;
-    let content = capture
-        .content_at(image, ContentStage::End)
-        .ok_or(Error::MissingContent(image.raw(), ContentStage::End))?;
+    let content = snapshot(capture, image, ContentStage::End)?;
     write_content(
         &content.content,
         Selection {
@@ -83,9 +102,7 @@ pub fn export_all(
     directory: &Path,
 ) -> Result<ExportedSet, Error> {
     let id = target(capture, capture_path, id)?;
-    let content = capture
-        .content_at(id, stage)
-        .ok_or(Error::MissingContent(id.raw(), stage))?;
+    let content = snapshot(capture, id, stage)?;
     std::fs::create_dir_all(directory)?;
     let Content::Image {
         image,

@@ -1,3 +1,4 @@
+use lampas_capture::Category;
 use lampas_capture::ChunkId;
 use lampas_capture::ids;
 use lampas_core::ObjectId;
@@ -100,6 +101,17 @@ impl Record {
             Self::QueryClock(_) => ids::QUERY_CLOCK,
             Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
+        }
+    }
+
+    pub fn category(&self) -> Category {
+        match self {
+            Self::Command { .. } | Self::CommandBuffer { .. } => Category::Command,
+            Self::Content(snapshot) => match snapshot.content {
+                crate::vulkan::content::Content::Image { .. } => Category::Texture,
+                crate::vulkan::content::Content::Buffer { .. } => Category::Geometry,
+            },
+            _ => Category::Metadata,
         }
     }
 

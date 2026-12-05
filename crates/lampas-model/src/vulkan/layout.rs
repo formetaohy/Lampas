@@ -77,7 +77,7 @@ pub struct SubresourceMemory {
     pub offset: u64,
     pub size: u64,
     pub row_pitch: u64,
-    pub image_height: u64,
+    pub array_pitch: u64,
     pub depth_pitch: u64,
 }
 
@@ -89,7 +89,7 @@ impl SubresourceMemory {
         writer.u64(self.offset);
         writer.u64(self.size);
         writer.u64(self.row_pitch);
-        writer.u64(self.image_height);
+        writer.u64(self.array_pitch);
         writer.u64(self.depth_pitch);
     }
 
@@ -101,7 +101,7 @@ impl SubresourceMemory {
             offset: reader.u64()?,
             size: reader.u64()?,
             row_pitch: reader.u64()?,
-            image_height: reader.u64()?,
+            array_pitch: reader.u64()?,
             depth_pitch: reader.u64()?,
         })
     }

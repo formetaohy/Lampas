@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -10,16 +11,13 @@ pub struct CapturePayload {
     pub path: PathBuf,
     pub objects: ChunkStream,
     pub contents: ChunkStream,
-    pub recordings: Vec<ChunkStream>,
+    pub recordings: Vec<Arc<ChunkStream>>,
     pub frames: ChunkStream,
 }
 
 impl CapturePayload {
     fn write(&self) -> Result<PathBuf, lampas_capture::Error> {
-        let mut recordings = ChunkStream::new();
-        for stream in &self.recordings {
-            recordings.push_bytes(stream.bytes())?;
-        }
+        let recordings = ChunkStream::concat(self.recordings.iter().map(|stream| stream.as_ref()))?;
         let sections = [
             Section {
                 kind: SectionKind::Objects,

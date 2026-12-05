@@ -221,7 +221,7 @@ impl Layer {
     fn push_into(stream: &mut ChunkStream, record: Record, failure: &str) {
         let payload = record.encode().expect(failure);
         stream
-            .push(record.chunk_id(), &payload)
+            .push(record.chunk_id(), record.category(), &payload)
             .expect("lampas capture stream append must succeed");
     }
 
@@ -470,11 +470,12 @@ impl Layer {
                         if let Some(resolve) = attachment.resolve_view
                             && let Some((image, range)) = self.view_range(resolve)
                         {
-                            updates.push((
-                                image,
-                                range,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
-                            ));
+                            let layout = if attachment.resolve_layout != 0 {
+                                attachment.resolve_layout
+                            } else {
+                                attachment.layout
+                            };
+                            updates.push((image, range, layout));
                         }
                     }
                 }
@@ -508,6 +509,7 @@ impl Layer {
                 | Command::SetDynamic(_)
                 | Command::ClearAttachments { .. }
                 | Command::DrawMeshTasks { .. }
+                | Command::DrawMeshTasksNv { .. }
                 | Command::DrawMeshTasksIndirect { .. }
                 | Command::DrawMeshTasksIndirectCount { .. }
                 | Command::DispatchBase { .. }
@@ -714,6 +716,7 @@ impl Layer {
             | Command::SetDynamic(_)
             | Command::ClearAttachments { .. }
             | Command::DrawMeshTasks { .. }
+            | Command::DrawMeshTasksNv { .. }
             | Command::DispatchBase { .. }
             | Command::TraceRays { .. }
             | Command::ResetQueryPool { .. }
@@ -861,8 +864,18 @@ impl Layer {
         let mut grouped: BTreeMap<usize, (Vec<BufferRequest>, Vec<ImageRequest>)> = BTreeMap::new();
         for id in targets {
             match self.resources.get(&id).cloned() {
-                Some(ResourceEntry::Buffer { device, size }) => {
+                Some(ResourceEntry::Buffer {
+                    device,
+                    size,
+                    readable,
+                }) => {
                     if size == 0 || !self.buffer_is_bound(id) {
+                        continue;
+                    }
+                    if !readable {
+                        warnings.push(format!(
+                            "buffer #{id} has no transfer support on this device and was captured without content"
+                        ));
                         continue;
                     }
                     let Some(handle) = self.handles.get(&id).copied() else {
@@ -1076,13 +1089,14 @@ impl Layer {
         for message in warnings {
             self.warning(message);
         }
-        let mut batch = Vec::with_capacity(captured.len() * 3);
+        let mut batch = Vec::with_capacity(captured.len());
         for captured in captured {
             let resource = captured.content.resource();
             let snapshot = ContentSnapshot {
                 stage,
                 layouts: captured.layouts,
                 content: captured.content,
+                complete: captured.complete,
             };
             let mut unit = Vec::with_capacity(3);
             for record in [
@@ -1093,20 +1107,13 @@ impl Layer {
                     bytes: snapshot.byte_len(),
                 },
             ] {
-                let payload = record
-                    .encode()
-                    .expect("lampas content header encoding must succeed");
-                unit.push((record.chunk_id(), payload));
+                unit.push(encoded(record));
             }
-            let record = Record::Content(snapshot);
-            let payload = record
-                .encode()
-                .expect("lampas content encoding must succeed");
-            unit.push((record.chunk_id(), payload));
+            unit.push(encoded(Record::Content(snapshot)));
             batch.push(unit);
         }
         self.contents
-            .push_batch(batch)
+            .push_batch(&batch)
             .expect("lampas content stream append must succeed");
     }
 
@@ -1188,6 +1195,13 @@ impl Layer {
         self.swapchains.clear();
         self.presented_image = None;
     }
+}
+
+fn encoded(record: Record) -> lampas_capture::Record {
+    let payload = record
+        .encode()
+        .expect("lampas capture record encoding must succeed");
+    lampas_capture::Record::new(record.chunk_id(), record.category(), payload)
 }
 
 fn image_aspects(format: lampas_image::PixelFormat) -> Vec<lampas_image::ImageAspect> {

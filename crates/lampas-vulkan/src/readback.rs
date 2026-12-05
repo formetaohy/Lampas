@@ -79,6 +79,7 @@ pub struct Snapshot {
 pub struct Captured {
     pub content: Content,
     pub layouts: Vec<LayoutRange>,
+    pub complete: bool,
 }
 
 pub struct CaptureJob {
@@ -415,7 +416,7 @@ impl Snapshot {
                 if group.request.samples <= 1 {
                     self.record_single_sample(device, command_buffer, stagings, group);
                 } else if let Some(target) = targets.get(id) {
-                    self.record_resolve(device, command_buffer, stagings, group, target);
+                    self.record_resolve(device, command_buffer, stagings, group, target, warnings);
                 }
             }
             recorded = unsafe { device.end_command_buffer(command_buffer) }.is_ok();
@@ -499,6 +500,7 @@ impl Snapshot {
         stagings: &[Staging],
         group: &ImageGroup<'_>,
         target: &ResolveTarget,
+        warnings: &mut Vec<String>,
     ) {
         let request = group.request;
         let source_layout = if target.depth {
@@ -528,7 +530,7 @@ impl Snapshot {
         );
         if target.depth {
             for placement in group.route(Route::Device) {
-                self.record_depth_resolve(device, command_buffer, group, target, placement);
+                self.record_depth_resolve(command_buffer, group, target, placement, warnings);
             }
         } else {
             for placement in group.route(Route::Device) {
@@ -591,12 +593,21 @@ impl Snapshot {
 
     fn record_depth_resolve(
         &self,
-        device: &ash::Device,
         command_buffer: vk::CommandBuffer,
         group: &ImageGroup<'_>,
         target: &ResolveTarget,
         placement: &Placement<ImageRequest>,
+        warnings: &mut Vec<String>,
     ) {
+        let (Some(begin_rendering), Some(end_rendering)) =
+            (self.next.cmd_begin_rendering, self.next.cmd_end_rendering)
+        else {
+            warnings.push(
+                "depth stencil resolve needs vkCmdBeginRendering, which this device does not provide"
+                    .to_owned(),
+            );
+            return;
+        };
         let request = group.request;
         let extent = mip_extent(request.extent, placement.mip_level);
         let Some((source_view, target_view)) = target
@@ -636,8 +647,8 @@ impl Snapshot {
             info = info.stencil_attachment(&attachment);
         }
         unsafe {
-            device.cmd_begin_rendering(command_buffer, &info);
-            device.cmd_end_rendering(command_buffer);
+            begin_rendering(command_buffer, &info);
+            end_rendering(command_buffer);
         }
     }
 
@@ -739,12 +750,23 @@ impl Snapshot {
             .aspects
             .iter()
             .any(|aspect| *aspect != ImageAspect::Color);
-        if depth && !self.features.supports_depth_resolve() {
-            warnings.push(format!(
-                "image #{} is a multisampled depth or stencil attachment and the device reports no depth and stencil resolve modes",
-                request.id
-            ));
-            return None;
+        if depth {
+            if !self.features.supports_depth_resolve() {
+                warnings.push(format!(
+                    "image #{} is a multisampled depth or stencil attachment and the device reports no depth stencil resolve support",
+                    request.id
+                ));
+                return None;
+            }
+            let needs_depth = group.aspects.contains(&ImageAspect::Depth);
+            let needs_stencil = group.aspects.contains(&ImageAspect::Stencil);
+            if target_modes(self, &group.aspects).empty(needs_depth, needs_stencil) {
+                warnings.push(format!(
+                    "image #{} is a multisampled depth or stencil attachment and the device reports no matching resolve mode",
+                    request.id
+                ));
+                return None;
+            }
         }
         let usage = if depth {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
@@ -1373,6 +1395,7 @@ fn collect(
     let mut captured = Vec::with_capacity(buffers.len() + groups.len());
     for (placement, data) in buffers.iter().zip(buffer_data) {
         captured.push(Captured {
+            complete: data.len() as u64 == placement.size,
             content: Content::Buffer {
                 buffer: placement.request.id,
                 data,
@@ -1382,6 +1405,11 @@ fn collect(
     }
     for (id, group) in groups {
         let request = group.request;
+        let complete = group
+            .placements
+            .iter()
+            .enumerate()
+            .all(|(index, _)| image_data.contains_key(&(*id, index)));
         let mut layers = Vec::with_capacity(group.placements.len());
         for (index, placement) in group.placements.iter().enumerate() {
             let extent = mip_extent(request.extent, placement.mip_level);
@@ -1423,6 +1451,7 @@ fn collect(
                 layers,
             },
             layouts: group.contents(),
+            complete,
         });
     }
     captured
@@ -1452,6 +1481,11 @@ impl ResolveModes {
                 .contains(&ImageAspect::Stencil)
                 .then_some(features.stencil_resolve_modes),
         }
+    }
+
+    fn empty(self, needs_depth: bool, needs_stencil: bool) -> bool {
+        (needs_depth && self.depth.unwrap_or(0) == 0)
+            || (needs_stencil && self.stencil.unwrap_or(0) == 0)
     }
 }
 

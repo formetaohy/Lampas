@@ -86,8 +86,8 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         .map(|boundary| locate(capture, boundary))
         .transpose()?;
     let mut replayer = Replayer {
-        context,
         scene,
+        context,
         warnings,
         bound_layouts: HashMap::new(),
         bind_points: HashMap::new(),
@@ -116,7 +116,6 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         command_buffers: replayer.command_buffer_count,
         boundary: options.boundary.map(|boundary| boundary.event),
     };
-    replayer.scene.destroy(&replayer.context.device);
     Ok(report)
 }
 
@@ -133,8 +132,8 @@ fn locate(capture: &Capture, boundary: Boundary) -> Result<Remaining, Error> {
 }
 
 struct Replayer {
-    context: Context,
     scene: Scene,
+    context: Context,
     warnings: Vec<String>,
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
     bind_points: HashMap<vk::CommandBuffer, vk::PipelineBindPoint>,
@@ -1112,6 +1111,7 @@ impl Replayer {
                 };
             }
             Command::DrawMeshTasks { .. }
+            | Command::DrawMeshTasksNv { .. }
             | Command::DrawMeshTasksIndirect { .. }
             | Command::DrawMeshTasksIndirectCount { .. } => {
                 return Err(Error::UnsupportedCommand("mesh shader draw"));
@@ -1908,6 +1908,15 @@ impl Replayer {
     fn execute(&mut self, capture: &Capture) -> Result<(), Error> {
         let submissions: Vec<&Submission> = capture.submissions().collect();
         let plan = crate::schedule::plan(capture, &submissions)?;
+        for (index, waits) in plan.external.iter().enumerate() {
+            for wait in waits {
+                self.warnings.push(format!(
+                    "submission {} waits on semaphore #{}, which the captured frame never signals; replay does not recreate that wait",
+                    submissions[index].sequence,
+                    wait.semaphore.raw()
+                ));
+            }
+        }
         let mut recorded = Vec::with_capacity(submissions.len());
         for (index, submission) in submissions.iter().enumerate() {
             let count = submission.command_buffers.len() as u32;
@@ -2038,17 +2047,23 @@ impl Replayer {
         };
         let snapshot = capture
             .content_at(image, lampas_model::vulkan::ContentStage::End)
-            .or_else(|| capture.content_at(image, lampas_model::vulkan::ContentStage::Start))
             .ok_or(Error::MissingContent(image))?;
+        if !snapshot.complete {
+            return Err(Error::IncompleteContent(image));
+        }
         let Content::Image {
             format,
             extent,
             layers,
+            samples,
             ..
         } = &snapshot.content
         else {
             return Err(Error::MissingContent(image));
         };
+        if *samples != lampas_model::vulkan::ContentSamples::Single {
+            return Err(Error::MultisampledReadback(image));
+        }
         let comparison_enabled = compare && target.is_none() && self.remaining.is_none();
         let mut offsets = Vec::with_capacity(layers.len());
         let mut total = 0u64;

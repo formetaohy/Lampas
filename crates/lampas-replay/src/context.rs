@@ -63,6 +63,7 @@ pub struct Context {
     pub optional: OptionalCommands,
     pub pipeline_cache: vk::PipelineCache,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub buffer_image_granularity: u64,
     pub name: String,
 }
 
@@ -76,13 +77,7 @@ impl Context {
                 call: "vkEnumerateInstanceExtensionProperties",
                 source,
             })?;
-        if !instance_extensions.iter().any(|extension| {
-            unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_bytes()
-                == b"VK_KHR_surface"
-        }) {
-            return Err(Error::MissingExtension("VK_KHR_surface"));
-        }
-        let mut instance_extension_names: Vec<&std::ffi::CStr> = vec![c"VK_KHR_surface"];
+        let mut instance_extension_names: Vec<&std::ffi::CStr> = Vec::new();
         if validate
             && instance_extensions.iter().any(|extension| {
                 unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_bytes()
@@ -189,6 +184,8 @@ impl Context {
             .map(|name| name.as_ptr())
             .collect();
         let supported = unsafe { instance.get_physical_device_features(physical) };
+        let mut core = supported;
+        core.robust_buffer_access = vk::FALSE;
         let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -216,7 +213,7 @@ impl Context {
         let create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&create_infos)
             .enabled_extension_names(&enabled_extension_pointers)
-            .enabled_features(&supported)
+            .enabled_features(&core)
             .push_next(&mut features11)
             .push_next(&mut features12)
             .push_next(&mut features13);
@@ -308,6 +305,7 @@ impl Context {
         );
         extended!(set_line_stipple, c"vkCmdSetLineStippleEXT");
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let buffer_image_granularity = properties.limits.buffer_image_granularity.max(1);
         Ok(Self {
             entry,
             instance,
@@ -318,6 +316,7 @@ impl Context {
             optional,
             pipeline_cache,
             memory_properties,
+            buffer_image_granularity,
             name,
         })
     }

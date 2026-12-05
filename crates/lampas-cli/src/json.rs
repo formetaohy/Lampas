@@ -368,8 +368,8 @@ pub fn diff(
     left_path: &std::path::Path,
     right: &Capture,
     right_path: &std::path::Path,
+    difference: &crate::report::Difference,
 ) -> DiffJson {
-    let difference = crate::report::difference(left, right);
     let api = SideCountJson {
         left: u64::from(left.api.code()),
         right: u64::from(right.api.code()),
@@ -421,13 +421,19 @@ pub fn diff(
         },
         resources_only_left: difference
             .resources_only_left
-            .into_iter()
-            .map(|(id, kind)| ResourceKeyJson { id, kind })
+            .iter()
+            .map(|(id, kind)| ResourceKeyJson {
+                id: *id,
+                kind: (*kind).to_owned(),
+            })
             .collect(),
         resources_only_right: difference
             .resources_only_right
-            .into_iter()
-            .map(|(id, kind)| ResourceKeyJson { id, kind })
+            .iter()
+            .map(|(id, kind)| ResourceKeyJson {
+                id: *id,
+                kind: (*kind).to_owned(),
+            })
             .collect(),
     }
 }
@@ -555,6 +561,13 @@ pub struct ValidateJson {
     pub stored_bytes: u64,
     pub compressed_chunks: u64,
     pub ratio: f64,
+    pub resources: usize,
+    pub content_bytes: u64,
+    pub content_resources: usize,
+    pub events: usize,
+    pub submissions: usize,
+    pub presents: usize,
+    pub warnings: usize,
     pub categories: Vec<ValidateCategoryJson>,
 }
 
@@ -564,22 +577,32 @@ pub struct ValidateCategoryJson {
     pub chunks: u64,
 }
 
-pub fn validate(capture: &Capture, path: &std::path::Path) -> Result<ValidateJson, crate::Error> {
-    let stats = capture.stats;
+pub fn validate(
+    validation: &crate::report::Validation,
+    path: &std::path::Path,
+) -> Result<ValidateJson, crate::Error> {
     Ok(ValidateJson {
         capture: path.display().to_string(),
         valid: true,
-        api: stats.api.name().to_owned(),
-        chunks: stats.chunks,
-        raw_bytes: stats.stream.raw_bytes,
-        stored_bytes: stats.stream.stored_bytes,
-        compressed_chunks: stats.stream.compressed_chunks,
-        ratio: stats.ratio(),
-        categories: lampas_capture::Category::ALL
-            .into_iter()
-            .map(|category| ValidateCategoryJson {
-                category: category.name(),
-                chunks: stats.category(category),
+        api: validation.api.to_owned(),
+        chunks: validation.chunks,
+        raw_bytes: validation.raw_bytes,
+        stored_bytes: validation.stored_bytes,
+        compressed_chunks: validation.compressed_chunks,
+        ratio: validation.ratio,
+        resources: validation.resources,
+        content_bytes: validation.content_bytes,
+        content_resources: validation.content_resources,
+        events: validation.events,
+        submissions: validation.submissions,
+        presents: validation.presents,
+        warnings: validation.warnings,
+        categories: validation
+            .categories
+            .iter()
+            .map(|(category, chunks)| ValidateCategoryJson {
+                category,
+                chunks: *chunks,
             })
             .collect(),
     })

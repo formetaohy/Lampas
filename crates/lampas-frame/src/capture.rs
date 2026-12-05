@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use lampas_capture::CaptureReader;
+use lampas_capture::{CaptureReader, Verification};
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
@@ -213,12 +213,12 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn load(path: &Path) -> Result<Self, Error> {
-        Self::load_with(path, false)
+    pub fn load_metadata(path: &Path) -> Result<Self, Error> {
+        Self::load_with(path, Verification::Structural)
     }
 
-    pub fn load_metadata(path: &Path) -> Result<Self, Error> {
-        Self::load_with(path, true)
+    pub fn load_verified(path: &Path) -> Result<Self, Error> {
+        Self::load_with(path, Verification::Complete)
     }
 
     pub fn load_content(path: &Path, resources: &BTreeSet<ObjectId>) -> Result<Self, Error> {
@@ -242,7 +242,7 @@ impl Capture {
         path: &Path,
         filter: impl Fn(ObjectId, ContentStage) -> bool,
     ) -> Result<(), Error> {
-        let mut reader = CaptureReader::open_content(path)?;
+        let mut reader = CaptureReader::open(path, Verification::Content)?;
         let locations = reader.collect_content()?.to_vec();
         for location in locations {
             let resource = ObjectId::from_raw(location.resource);
@@ -285,8 +285,8 @@ impl Capture {
         }
     }
 
-    fn load_with(path: &Path, metadata: bool) -> Result<Self, Error> {
-        let mut reader = CaptureReader::open(path)?;
+    fn load_with(path: &Path, verification: Verification) -> Result<Self, Error> {
+        let mut reader = CaptureReader::open(path, verification)?;
         let api = reader.api();
         let statistics = lampas_capture::CaptureStats {
             api,
@@ -325,11 +325,7 @@ impl Capture {
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
         let mut pending_commands: BTreeMap<u32, Vec<Command>> = BTreeMap::new();
-        while let Some(chunk) = if metadata {
-            reader.next_chunk_metadata()?
-        } else {
-            reader.next_chunk()?
-        } {
+        while let Some(chunk) = reader.next_metadata_chunk()? {
             let Some(record) = decode_record(&chunk)? else {
                 continue;
             };
@@ -622,6 +618,15 @@ impl Capture {
         match self.objects.get(view).map(|entry| &entry.object) {
             Some(Object::ImageView(image_view)) if !image_view.image.is_none() => {
                 Some(image_view.image)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn buffer_of_view(&self, view: ObjectId) -> Option<ObjectId> {
+        match self.objects.get(view).map(|entry| &entry.object) {
+            Some(Object::BufferView(buffer_view)) if !buffer_view.buffer.is_none() => {
+                Some(buffer_view.buffer)
             }
             _ => None,
         }

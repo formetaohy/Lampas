@@ -18,6 +18,7 @@ struct ArenaBlock {
     memory: vk::DeviceMemory,
     cursor: u64,
     size: u64,
+    linear: Option<bool>,
 }
 
 #[derive(Default)]
@@ -32,6 +33,7 @@ impl Arena {
         bits: u32,
         size: u64,
         alignment: u64,
+        linear: bool,
     ) -> Result<(vk::DeviceMemory, u64), Error> {
         let memory_type = context
             .find_memory_type(
@@ -40,10 +42,13 @@ impl Arena {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
             .ok_or(Error::MemoryType)?;
-        let alignment = alignment.max(ARENA_ALIGNMENT);
         let blocks = self.blocks.entry(memory_type).or_default();
         let available = match blocks.last() {
             Some(block) => {
+                let mut alignment = alignment.max(ARENA_ALIGNMENT);
+                if block.linear.is_some_and(|previous| previous != linear) {
+                    alignment = alignment.max(context.buffer_image_granularity);
+                }
                 let offset = align_up(block.cursor, alignment);
                 (offset + size <= block.size).then_some(offset)
             }
@@ -53,6 +58,7 @@ impl Arena {
             Some(offset) => {
                 let block = blocks.last_mut().expect("lampas arena block exists");
                 block.cursor = offset + size;
+                block.linear = Some(linear);
                 Ok((block.memory, offset))
             }
             None => {
@@ -60,6 +66,7 @@ impl Arena {
                     memory: vk::DeviceMemory::null(),
                     cursor: 0,
                     size: size.max(ARENA_BLOCK_BYTES),
+                    linear: Some(linear),
                 });
                 let block = blocks.last_mut().expect("lampas arena block exists");
                 allocate_in(context, memory_type, block, size)
@@ -99,6 +106,7 @@ fn align_up(value: u64, alignment: u64) -> u64 {
 }
 
 pub struct Scene {
+    device: ash::Device,
     pub buffers: HashMap<ObjectId, vk::Buffer>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
@@ -131,6 +139,17 @@ pub struct Scene {
     pub framebuffer_views: HashMap<ObjectId, Vec<ObjectId>>,
     memory: HashMap<ObjectId, vk::DeviceMemory>,
     arena: Arena,
+    pub dummy: DummyResources,
+}
+
+#[derive(Default)]
+pub struct DummyResources {
+    pub buffer: vk::Buffer,
+    pub uniform_view: vk::BufferView,
+    pub storage_view: vk::BufferView,
+    pub image: vk::Image,
+    pub image_view: vk::ImageView,
+    pub sampler: vk::Sampler,
 }
 
 impl Scene {
@@ -146,6 +165,7 @@ impl Scene {
             families.push(0);
         }
         let mut scene = Self {
+            device: context.device.clone(),
             buffers: HashMap::new(),
             texel_views: HashMap::new(),
             images: HashMap::new(),
@@ -178,7 +198,9 @@ impl Scene {
             framebuffer_views: HashMap::new(),
             memory: HashMap::new(),
             arena: Arena::default(),
+            dummy: DummyResources::default(),
         };
+        scene.create_dummies(context)?;
         for entry in capture.objects.iter() {
             match &entry.object {
                 Object::Buffer(buffer) => {
@@ -350,6 +372,7 @@ impl Scene {
                 memory_requirements.memory_type_bits,
                 memory_requirements.size.max(1),
                 memory_requirements.alignment,
+                true,
             )?
         };
         check("vkBindBufferMemory", unsafe {
@@ -447,6 +470,7 @@ impl Scene {
                 memory_requirements.memory_type_bits,
                 memory_requirements.size.max(1),
                 memory_requirements.alignment,
+                image.tiling == vk::ImageTiling::LINEAR.as_raw() as u32,
             )?
         };
         check("vkBindImageMemory", unsafe {
@@ -752,7 +776,8 @@ impl Scene {
             .flags(vk::RenderPassCreateFlags::from_raw(render_pass.flags))
             .attachments(&attachments)
             .subpasses(&descriptions)
-            .dependencies(&dependencies);
+            .dependencies(&dependencies)
+            .correlated_view_masks(&render_pass.correlation_masks);
         let handle = check("vkCreateRenderPass2", unsafe {
             context.device.create_render_pass2(&info, None)
         })?;
@@ -953,8 +978,124 @@ impl Scene {
             .ok_or(Error::MissingDescriptorSnapshot(set))
     }
 
+    fn create_dummies(&mut self, context: &Context) -> Result<(), Error> {
+        const SIZE: u64 = 256;
+        let device = &context.device;
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(SIZE)
+            .usage(
+                vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = check("vkCreateBuffer", unsafe {
+            device.create_buffer(&buffer_info, None)
+        })?;
+        self.dummy.buffer = buffer;
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let (memory, offset) = self.arena.allocate(
+            context,
+            requirements.memory_type_bits,
+            requirements.size.max(1),
+            requirements.alignment,
+            true,
+        )?;
+        check("vkBindBufferMemory", unsafe {
+            device.bind_buffer_memory(buffer, memory, offset)
+        })?;
+        let view = |format: vk::Format| {
+            let info = vk::BufferViewCreateInfo::default()
+                .buffer(buffer)
+                .format(format)
+                .offset(0)
+                .range(SIZE);
+            check("vkCreateBufferView", unsafe {
+                device.create_buffer_view(&info, None)
+            })
+        };
+        self.dummy.uniform_view = view(vk::Format::R8G8B8A8_UNORM)?;
+        self.dummy.storage_view = view(vk::Format::R32_UINT)?;
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: 1,
+                height: 1,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = check("vkCreateImage", unsafe {
+            device.create_image(&image_info, None)
+        })?;
+        self.dummy.image = image;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let (memory, offset) = self.arena.allocate(
+            context,
+            requirements.memory_type_bits,
+            requirements.size.max(1),
+            requirements.alignment,
+            false,
+        )?;
+        check("vkBindImageMemory", unsafe {
+            device.bind_image_memory(image, memory, offset)
+        })?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        self.dummy.image_view = check("vkCreateImageView", unsafe {
+            device.create_image_view(&view_info, None)
+        })?;
+        self.dummy.sampler = check("vkCreateSampler", unsafe {
+            device.create_sampler(&vk::SamplerCreateInfo::default(), None)
+        })?;
+        Ok(())
+    }
+
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
+            if self.dummy.sampler != vk::Sampler::null() {
+                device.destroy_sampler(self.dummy.sampler, None);
+                self.dummy.sampler = vk::Sampler::null();
+            }
+            if self.dummy.image_view != vk::ImageView::null() {
+                device.destroy_image_view(self.dummy.image_view, None);
+                self.dummy.image_view = vk::ImageView::null();
+            }
+            if self.dummy.image != vk::Image::null() {
+                device.destroy_image(self.dummy.image, None);
+                self.dummy.image = vk::Image::null();
+            }
+            for view in [self.dummy.uniform_view, self.dummy.storage_view] {
+                if view != vk::BufferView::null() {
+                    device.destroy_buffer_view(view, None);
+                }
+            }
+            self.dummy.uniform_view = vk::BufferView::null();
+            self.dummy.storage_view = vk::BufferView::null();
+            if self.dummy.buffer != vk::Buffer::null() {
+                device.destroy_buffer(self.dummy.buffer, None);
+                self.dummy.buffer = vk::Buffer::null();
+            }
             if let Some(pool) = self.descriptor_pool.take() {
                 device.destroy_descriptor_pool(pool, None);
             }
@@ -1012,6 +1153,13 @@ impl Scene {
         self.descriptor_sequences.clear();
         self.push_sets.clear();
         self.push_bindings.clear();
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let device = self.device.clone();
+        self.destroy(&device);
     }
 }
 

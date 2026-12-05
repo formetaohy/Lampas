@@ -914,7 +914,7 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
                 text.push_str(&format!(
                     "  linear row pitch {} image pitch {} offset {} size {}",
                     first.row_pitch,
-                    first.image_height,
+                    first.array_pitch,
                     first.offset,
                     format_bytes(first.size)
                 ));
@@ -1283,35 +1283,78 @@ pub fn dump_shaders(capture: &Capture, directory: &Path) -> std::io::Result<usiz
     Ok(written)
 }
 
-pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
-    let capture = Capture::load(path)?;
-    let stats = capture.stats;
+pub fn issues(frame: &Frame) {
+    for warning in &frame.warnings {
+        eprintln!("lampas: frame: {warning}");
+    }
+}
+
+pub struct Validation {
+    pub api: &'static str,
+    pub chunks: u64,
+    pub raw_bytes: u64,
+    pub stored_bytes: u64,
+    pub compressed_chunks: u64,
+    pub ratio: f64,
+    pub resources: usize,
+    pub content_bytes: u64,
+    pub content_resources: usize,
+    pub events: usize,
+    pub submissions: usize,
+    pub presents: usize,
+    pub warnings: usize,
+    pub categories: Vec<(&'static str, u64)>,
+}
+
+impl Validation {
+    pub fn of(capture: &Capture, frame: &Frame) -> Self {
+        let stats = capture.stats;
+        Self {
+            api: stats.api.name(),
+            chunks: stats.chunks,
+            raw_bytes: stats.stream.raw_bytes,
+            stored_bytes: stats.stream.stored_bytes,
+            compressed_chunks: stats.stream.compressed_chunks,
+            ratio: stats.ratio(),
+            resources: capture.objects.len(),
+            content_bytes: capture.content_bytes(),
+            content_resources: capture.content_count(),
+            events: frame.events.len(),
+            submissions: capture.submissions().count(),
+            presents: capture.presents().count(),
+            warnings: capture.warnings.len(),
+            categories: lampas_capture::Category::ALL
+                .into_iter()
+                .map(|category| (category.name(), stats.category(category)))
+                .collect(),
+        }
+    }
+}
+
+pub fn validate(validation: &Validation, path: &Path) -> String {
     let mut output = String::new();
     output.push_str(&format!("capture {} is valid\n", path.display()));
-    let content_bytes = capture.content_bytes();
     output.push_str(&format!(
-        "  api             {}\n  chunks          {}\n  payload         {} (ratio {:.1}%)\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n",
-        capture.api.name(),
-        capture.chunks,
-        format_bytes(capture.stored_bytes),
-        stats.ratio() * 100.0,
-        capture.objects.len(),
-        format_bytes(content_bytes),
-        capture.content_count(),
-        Frame::build(&capture).events.len(),
-        capture.submissions().count(),
-        capture.presents().count(),
-        capture.warnings.len()
+        "  api             {}\n  chunks          {}\n  payload         {} (ratio {:.1}%)\n  compressed      {} chunks\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n",
+        validation.api,
+        validation.chunks,
+        format_bytes(validation.stored_bytes),
+        validation.ratio * 100.0,
+        validation.compressed_chunks,
+        validation.resources,
+        format_bytes(validation.content_bytes),
+        validation.content_resources,
+        validation.events,
+        validation.submissions,
+        validation.presents,
+        validation.warnings
     ));
     let mut table = Table::new(&["category", "chunks"]);
-    for category in lampas_capture::Category::ALL {
-        table.row([
-            category.name().to_owned(),
-            stats.category(category).to_string(),
-        ]);
+    for (category, chunks) in &validation.categories {
+        table.row([(*category).to_owned(), chunks.to_string()]);
     }
     output.push_str(&table.render());
-    Ok(output)
+    output
 }
 
 pub struct Difference {
@@ -1375,8 +1418,13 @@ fn only_left(
         .collect()
 }
 
-pub fn diff(left: &Capture, left_path: &Path, right: &Capture, right_path: &Path) -> String {
-    let difference = difference(left, right);
+pub fn diff(
+    left: &Capture,
+    left_path: &Path,
+    right: &Capture,
+    right_path: &Path,
+    difference: &Difference,
+) -> String {
     let mut table = Table::new(&["field", "left", "right", "same"]);
     let mut row = |field: &str, left: String, right: String| {
         let same = left == right;

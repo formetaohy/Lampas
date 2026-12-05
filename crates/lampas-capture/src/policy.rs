@@ -1,7 +1,5 @@
 use std::cell::RefCell;
 
-use crate::chunk::{ChunkId, ids};
-
 pub const LONG_DISTANCE_MIN_BYTES: usize = 1 << 20;
 pub const WINDOW_LOG: u32 = 27;
 
@@ -85,21 +83,6 @@ impl Category {
         Category::Texture,
         Category::Metadata,
     ];
-}
-
-const CONTENT_BUFFER: u8 = 0;
-const CONTENT_IMAGE: u8 = 1;
-
-pub fn classify(id: ChunkId, payload: &[u8]) -> Category {
-    match id {
-        ids::COMMAND | ids::COMMAND_BUFFER => Category::Command,
-        ids::CONTENT => match payload.first() {
-            Some(&CONTENT_IMAGE) => Category::Texture,
-            Some(&CONTENT_BUFFER) => Category::Geometry,
-            _ => Category::Metadata,
-        },
-        _ => Category::Metadata,
-    }
 }
 
 struct Compressor {

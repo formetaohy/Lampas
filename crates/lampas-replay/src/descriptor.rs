@@ -303,19 +303,21 @@ fn fill_unwritten(
             continue;
         }
         let info = vk::DescriptorBufferInfo::default()
-            .buffer(vk::Buffer::null())
+            .buffer(scene.dummy.buffer)
             .offset(0)
-            .range(0);
-        let image = vk::DescriptorImageInfo::default()
+            .range(256);
+        let sampler = vk::DescriptorImageInfo::default()
             .image_view(vk::ImageView::null())
+            .sampler(scene.dummy.sampler)
+            .image_layout(vk::ImageLayout::GENERAL);
+        let image = vk::DescriptorImageInfo::default()
+            .image_view(scene.dummy.image_view)
             .sampler(vk::Sampler::null())
-            .image_layout(image_layout(0));
-        let view = scene
-            .texel_views
-            .values()
-            .next()
-            .copied()
-            .unwrap_or(vk::BufferView::null());
+            .image_layout(vk::ImageLayout::GENERAL);
+        let combined = vk::DescriptorImageInfo::default()
+            .image_view(scene.dummy.image_view)
+            .sampler(scene.dummy.sampler)
+            .image_layout(vk::ImageLayout::GENERAL);
         for element in missing {
             let mut write = vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -324,18 +326,28 @@ fn fill_unwritten(
                 .descriptor_type(descriptor_type)
                 .descriptor_count(1);
             write = match descriptor_type {
-                vk::DescriptorType::SAMPLER
-                | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
-                | vk::DescriptorType::SAMPLED_IMAGE
+                vk::DescriptorType::SAMPLER => write.image_info(std::slice::from_ref(&sampler)),
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
+                    write.image_info(std::slice::from_ref(&combined))
+                }
+                vk::DescriptorType::SAMPLED_IMAGE
                 | vk::DescriptorType::STORAGE_IMAGE
                 | vk::DescriptorType::INPUT_ATTACHMENT => {
                     write.image_info(std::slice::from_ref(&image))
                 }
-                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
-                | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
-                    write.texel_buffer_view(std::slice::from_ref(&view))
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
+                    write.texel_buffer_view(std::slice::from_ref(&scene.dummy.uniform_view))
                 }
-                _ => write.buffer_info(std::slice::from_ref(&info)),
+                vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                    write.texel_buffer_view(std::slice::from_ref(&scene.dummy.storage_view))
+                }
+                vk::DescriptorType::UNIFORM_BUFFER
+                | vk::DescriptorType::STORAGE_BUFFER
+                | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => {
+                    write.buffer_info(std::slice::from_ref(&info))
+                }
+                _ => continue,
             };
             unsafe { context.device.update_descriptor_sets(&[write], &[]) };
         }

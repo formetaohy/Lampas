@@ -2893,6 +2893,31 @@ pub unsafe extern "system" fn draw_mesh_tasks(
     );
 }
 
+pub unsafe extern "system" fn draw_mesh_tasks_nv(
+    command_buffer: vk::CommandBuffer,
+    task_count: u32,
+    first_task: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(draw) = next.cmd_draw_mesh_tasks_nv else {
+        return;
+    };
+    unsafe { draw(command_buffer, task_count, first_task) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.record_command(
+        command_buffer,
+        Command::DrawMeshTasksNv {
+            task_count,
+            first_task,
+        },
+    );
+}
+
 pub unsafe extern "system" fn draw_mesh_tasks_indirect(
     command_buffer: vk::CommandBuffer,
     buffer: vk::Buffer,

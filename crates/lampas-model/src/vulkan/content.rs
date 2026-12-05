@@ -219,6 +219,7 @@ pub struct ContentSnapshot {
     pub stage: ContentStage,
     pub layouts: Vec<LayoutRange>,
     pub content: Content,
+    pub complete: bool,
 }
 
 impl ContentSnapshot {
@@ -236,16 +237,19 @@ impl ContentSnapshot {
             layout.encode(writer);
             Ok(())
         })?;
+        writer.u8(u8::from(self.complete));
         self.content.encode(writer)
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let stage = ContentStage::decode(reader)?;
         let layouts = get_vec(reader, LayoutRange::decode)?;
+        let complete = reader.u8()? != 0;
         Ok(Self {
             stage,
             layouts,
             content: Content::decode(reader)?,
+            complete,
         })
     }
 }

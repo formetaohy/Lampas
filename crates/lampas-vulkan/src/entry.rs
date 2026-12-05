@@ -542,6 +542,7 @@ pub unsafe extern "system" fn create_device(
     let Some(instance) = instance else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    layer.register_physical_devices(instance.instance, std::iter::once(physical_device));
     let patch = if layer.capturing() {
         unsafe {
             crate::translate::with_calibrated_timestamps(
@@ -554,6 +555,7 @@ pub unsafe extern "system" fn create_device(
     } else {
         None
     };
+    let original_info = create_info;
     let create_info = match &patch {
         Some(patched) => patched.as_info(),
         None => create_info,
@@ -561,7 +563,7 @@ pub unsafe extern "system" fn create_device(
     let physical_device_index = layer.physical_device_index(physical_device);
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
-    let extensions = crate::translate::device_extensions(unsafe { &*create_info });
+    let extensions = crate::translate::device_extensions(unsafe { &*original_info });
     let known = layer.physical_device_data(physical_device);
     let needs_properties = known.is_none_or(|data| data.name.is_empty());
     let needs_families = known.is_none_or(|data| data.queue_families.is_empty());
@@ -593,7 +595,7 @@ pub unsafe extern "system" fn create_device(
         }
     }
     let layer = state::layer();
-    let mut features = crate::translate::device_features(unsafe { &*create_info });
+    let mut features = crate::translate::device_features(unsafe { &*original_info });
     if let Some(data) = layer.physical_device_data(physical_device) {
         features.depth_resolve_modes = data.depth_resolve_modes;
         features.stencil_resolve_modes = data.stencil_resolve_modes;

@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_core::GraphicsApi;
 use lampas_core::binary::Writer as PayloadWriter;
@@ -47,10 +48,7 @@ pub fn write(
     let stats = encode(&mut guard.file, api, sections)?;
     guard.file.flush()?;
     guard.file.get_ref().sync_all()?;
-    if destination.exists() {
-        return Err(Error::DestinationExists(destination.to_owned()));
-    }
-    std::fs::rename(&guard.path, destination)?;
+    publish(&guard.path, destination)?;
     guard.committed = true;
     Ok(Written {
         path: destination.to_owned(),
@@ -58,11 +56,25 @@ pub fn write(
     })
 }
 
+fn publish(temporary: &Path, destination: &Path) -> Result<(), Error> {
+    match std::fs::hard_link(temporary, destination) {
+        Ok(()) => std::fs::remove_file(temporary)?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::DestinationExists(destination.to_owned()));
+        }
+        Err(error) => return Err(Error::Io(error)),
+    }
+    Ok(())
+}
+
 fn encode<W: Write>(
     file: &mut W,
     api: GraphicsApi,
     sections: &[Section<'_>],
 ) -> Result<StreamStats, Error> {
+    if sections.is_empty() {
+        return Err(Error::EmptyDirectory);
+    }
     let directory_len = SectionDirectory::encoded_len(sections.len());
     let mut cursor = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64;
     let mut entries = Vec::with_capacity(sections.len());
@@ -77,6 +89,7 @@ fn encode<W: Write>(
         cursor = cursor.saturating_add(length);
     }
     let directory = SectionDirectory::new(entries)?;
+    directory.require_layout(HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64)?;
 
     let mut hasher = Xxh3::new();
     let mut header = Vec::with_capacity(HEADER_LEN);
@@ -140,8 +153,10 @@ fn chunk_record(id: crate::chunk::ChunkId, payload: &[u8]) -> Vec<u8> {
 }
 
 fn temporary_path(destination: &Path) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut temporary = OsString::from(destination.as_os_str());
-    temporary.push(".part");
+    temporary.push(format!(".{}.{sequence}.part", std::process::id()));
     PathBuf::from(temporary)
 }
 

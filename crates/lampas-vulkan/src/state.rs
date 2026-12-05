@@ -47,7 +47,7 @@ pub struct DeviceFeatures {
 
 impl DeviceFeatures {
     pub fn supports_depth_resolve(self) -> bool {
-        self.dynamic_rendering && self.depth_resolve_modes != 0 && self.stencil_resolve_modes != 0
+        self.dynamic_rendering && (self.depth_resolve_modes != 0 || self.stencil_resolve_modes != 0)
     }
 }
 
@@ -168,6 +168,7 @@ pub enum ResourceEntry {
     Buffer {
         device: usize,
         size: u64,
+        readable: bool,
     },
     Image {
         device: usize,
@@ -404,6 +405,9 @@ impl Layer {
             .get(&(physical_device.as_raw() as usize))
         {
             return Some(*instance);
+        }
+        if self.instances.len() != 1 {
+            return None;
         }
         self.instances
             .keys()
@@ -682,7 +686,7 @@ impl Layer {
             .encode()
             .expect("lampas object record encoding must succeed");
         self.objects
-            .push(record.chunk_id(), &payload)
+            .push(record.chunk_id(), record.category(), &payload)
             .expect("lampas object stream append must succeed");
     }
 
@@ -1057,7 +1061,7 @@ impl Layer {
                 offset: layout.offset,
                 size: layout.size,
                 row_pitch: layout.row_pitch,
-                image_height: layout.array_pitch,
+                array_pitch: layout.array_pitch,
                 depth_pitch: layout.depth_pitch,
             });
         };
@@ -1550,7 +1554,7 @@ impl Layer {
             .encode()
             .expect("lampas capture record encoding must succeed");
         self.objects
-            .push(record.chunk_id(), &payload)
+            .push(record.chunk_id(), record.category(), &payload)
             .expect("lampas capture stream append must succeed");
     }
 }
@@ -1636,11 +1640,7 @@ pub fn detach_capture(
         path,
         objects: std::mem::take(&mut layer.objects),
         contents: std::mem::take(&mut layer.contents),
-        recordings: layer
-            .recordings
-            .values()
-            .map(|stream| ChunkStream::adopt(stream.bytes().to_vec()))
-            .collect(),
+        recordings: layer.recordings.values().cloned().collect(),
         frames: std::mem::take(&mut layer.frames),
     };
     layer.release_capture_state();

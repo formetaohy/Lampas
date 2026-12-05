@@ -44,6 +44,8 @@ pub enum Error {
     ImageLayout(ObjectId),
     #[error("image {0} has no captured end content")]
     MissingContent(ObjectId),
+    #[error("image {0} was captured with incomplete content")]
+    IncompleteContent(ObjectId),
     #[error("pipeline {0} has no shader stages")]
     MissingShaderStages(ObjectId),
     #[error("shader {0} has no SPIR-V code")]

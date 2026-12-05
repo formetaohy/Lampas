@@ -1151,10 +1151,87 @@ pub enum DescriptorContent {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DescriptorKind {
+    Sampler,
+    CombinedImageSampler,
+    SampledImage,
+    StorageImage,
+    UniformTexelBuffer,
+    StorageTexelBuffer,
+    UniformBuffer,
+    StorageBuffer,
+    UniformBufferDynamic,
+    StorageBufferDynamic,
+    InputAttachment,
+    InlineUniformBlock,
+    AccelerationStructure,
+    Mutable,
+}
+
+impl DescriptorKind {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Sampler => 0,
+            Self::CombinedImageSampler => 1,
+            Self::SampledImage => 2,
+            Self::StorageImage => 3,
+            Self::UniformTexelBuffer => 4,
+            Self::StorageTexelBuffer => 5,
+            Self::UniformBuffer => 6,
+            Self::StorageBuffer => 7,
+            Self::UniformBufferDynamic => 8,
+            Self::StorageBufferDynamic => 9,
+            Self::InputAttachment => 10,
+            Self::InlineUniformBlock => 11,
+            Self::AccelerationStructure => 12,
+            Self::Mutable => 13,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Sampler),
+            1 => Some(Self::CombinedImageSampler),
+            2 => Some(Self::SampledImage),
+            3 => Some(Self::StorageImage),
+            4 => Some(Self::UniformTexelBuffer),
+            5 => Some(Self::StorageTexelBuffer),
+            6 => Some(Self::UniformBuffer),
+            7 => Some(Self::StorageBuffer),
+            8 => Some(Self::UniformBufferDynamic),
+            9 => Some(Self::StorageBufferDynamic),
+            10 => Some(Self::InputAttachment),
+            11 => Some(Self::InlineUniformBlock),
+            12 => Some(Self::AccelerationStructure),
+            13 => Some(Self::Mutable),
+            _ => None,
+        }
+    }
+
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        if raw > u8::MAX as u32 {
+            return None;
+        }
+        Self::from_code(raw as u8)
+    }
+
+    pub const fn writable(self) -> bool {
+        matches!(
+            self,
+            Self::StorageImage
+                | Self::StorageTexelBuffer
+                | Self::StorageBuffer
+                | Self::StorageBufferDynamic
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DescriptorBindingContent {
     pub binding: u32,
     pub array_index: u32,
+    pub descriptor_type: DescriptorKind,
     pub content: DescriptorContent,
 }
 
@@ -1162,6 +1239,7 @@ impl DescriptorBindingContent {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.binding);
         writer.u32(self.array_index);
+        writer.u8(self.descriptor_type.code());
         match &self.content {
             DescriptorContent::Unused => writer.u8(0),
             DescriptorContent::Buffer {
@@ -1195,6 +1273,11 @@ impl DescriptorBindingContent {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let binding = reader.u32()?;
         let array_index = reader.u32()?;
+        let type_code = reader.u8()?;
+        let descriptor_type = DescriptorKind::from_code(type_code).ok_or(Error::UnknownTag {
+            kind: "descriptor type",
+            value: u32::from(type_code),
+        })?;
         let content = match reader.u8()? {
             0 => DescriptorContent::Unused,
             1 => DescriptorContent::Buffer {
@@ -1220,6 +1303,7 @@ impl DescriptorBindingContent {
         Ok(Self {
             binding,
             array_index,
+            descriptor_type,
             content,
         })
     }

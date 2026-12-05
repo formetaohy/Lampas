@@ -234,9 +234,8 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdDispatchBase" | b"vkCmdDispatchBaseKHR" => {
             entry(crate::command::dispatch_base as *const ())
         }
-        b"vkCmdDrawMeshTasksEXT" | b"vkCmdDrawMeshTasksNV" => {
-            entry(crate::command::draw_mesh_tasks as *const ())
-        }
+        b"vkCmdDrawMeshTasksEXT" => entry(crate::command::draw_mesh_tasks as *const ()),
+        b"vkCmdDrawMeshTasksNV" => entry(crate::command::draw_mesh_tasks_nv as *const ()),
         b"vkCmdDrawMeshTasksIndirectEXT" | b"vkCmdDrawMeshTasksIndirectNV" => {
             entry(crate::command::draw_mesh_tasks_indirect as *const ())
         }

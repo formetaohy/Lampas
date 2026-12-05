@@ -1,8 +1,8 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_model::vulkan::{
-    CommandPool, DescriptorBindingContent, DescriptorContent, DescriptorSet, Memory, Object,
-    QueryKind, Semaphore,
+    CommandPool, DescriptorBindingContent, DescriptorContent, DescriptorKind, DescriptorSet,
+    Memory, Object, QueryKind, Semaphore,
 };
 
 use crate::state::{self, Layer, ResourceEntry};
@@ -66,14 +66,20 @@ pub unsafe extern "system" fn create_buffer(
         return unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
     }
     let patches = with_usage(unsafe { &*create_info });
-    let mut info = create_info;
     let capturing = { state::layer().capturing() };
-    if capturing {
+    let patched = capturing && patches.usage != unsafe { *create_info }.usage;
+    let mut info = create_info;
+    if patched {
         info = &patches;
     }
-    let result = unsafe { (next.create_buffer)(device, info, allocator, buffer) };
+    let mut result = unsafe { (next.create_buffer)(device, info, allocator, buffer) };
     if !capturing {
         return result;
+    }
+    let mut readable = patched;
+    if patched && result != vk::Result::SUCCESS {
+        result = unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
+        readable = false;
     }
     if result != vk::Result::SUCCESS {
         return result;
@@ -84,6 +90,7 @@ pub unsafe extern "system" fn create_buffer(
     let entry = ResourceEntry::Buffer {
         device: device.as_raw() as usize,
         size: patches.size,
+        readable,
     };
     layer.register_object(ObjectKind::Buffer, handle_of(created), object, entry);
     result
@@ -121,20 +128,26 @@ pub unsafe extern "system" fn create_image(
     } else {
         unsafe { *create_info }
     };
+    let patched = capturing && patches.usage != unsafe { *create_info }.usage;
     let mut info = create_info;
-    if capturing {
+    if patched {
         info = &patches;
     }
-    let result = unsafe { (next.create_image)(device, info, allocator, image) };
+    let mut result = unsafe { (next.create_image)(device, info, allocator, image) };
     if !capturing {
         return result;
+    }
+    let mut usage = patches.usage;
+    if patched && result != vk::Result::SUCCESS {
+        result = unsafe { (next.create_image)(device, create_info, allocator, image) };
+        usage = unsafe { *create_info }.usage;
     }
     if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
     let created = unsafe { *image };
-    let readable = patches.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let readable = usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     let original = unsafe { *create_info };
     let pixel_format = translate::pixel_format(patches.format);
     let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
@@ -437,62 +450,6 @@ pub unsafe extern "system" fn destroy_render_pass(
     layer.destroy_object(ObjectKind::RenderPass, handle);
 }
 
-struct PatchedFramebuffer {
-    attachments: Box<vk::FramebufferAttachmentsCreateInfo<'static>>,
-    images: Vec<vk::FramebufferAttachmentImageInfo<'static>>,
-    info: vk::FramebufferCreateInfo<'static>,
-}
-
-enum FramebufferPatch {
-    Untouched,
-    Patched(PatchedFramebuffer),
-    Detached,
-}
-
-fn patch_imageless_framebuffer(info: &vk::FramebufferCreateInfo<'_>) -> FramebufferPatch {
-    if !info.flags.contains(vk::FramebufferCreateFlags::IMAGELESS) {
-        return FramebufferPatch::Untouched;
-    }
-    let Some(pointer) = (unsafe {
-        crate::ffi::chain_find::<vk::FramebufferAttachmentsCreateInfo<'_>>(
-            info.p_next,
-            vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO.as_raw(),
-        )
-    }) else {
-        return FramebufferPatch::Untouched;
-    };
-    if info.p_next != pointer.cast::<std::ffi::c_void>() {
-        return FramebufferPatch::Detached;
-    }
-    let attachments = unsafe { &*pointer };
-    if attachments.p_attachment_image_infos.is_null() {
-        return FramebufferPatch::Untouched;
-    }
-    let mut images: Vec<vk::FramebufferAttachmentImageInfo<'static>> = unsafe {
-        std::slice::from_raw_parts(
-            attachments.p_attachment_image_infos,
-            attachments.attachment_image_info_count as usize,
-        )
-    }
-    .to_vec();
-    for image in &mut images {
-        image.usage |= IMAGE_TRANSFER_USAGE;
-    }
-    let mut patched = Box::new(vk::FramebufferAttachmentsCreateInfo::default());
-    patched.s_type = vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO;
-    patched.p_next = attachments.p_next;
-    patched.attachment_image_info_count = images.len() as u32;
-    patched.p_attachment_image_infos = images.as_ptr();
-    let mut copy: vk::FramebufferCreateInfo<'static> = unsafe { std::mem::transmute(*info) };
-    copy.p_next = patched.as_ref() as *const vk::FramebufferAttachmentsCreateInfo<'_>
-        as *const std::ffi::c_void;
-    FramebufferPatch::Patched(PatchedFramebuffer {
-        attachments: patched,
-        images,
-        info: copy,
-    })
-}
-
 pub unsafe extern "system" fn create_framebuffer(
     device: vk::Device,
     create_info: *const vk::FramebufferCreateInfo<'_>,
@@ -502,30 +459,10 @@ pub unsafe extern "system" fn create_framebuffer(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let capturing = state::layer().capturing();
-    let mut patched = if capturing && !create_info.is_null() {
-        patch_imageless_framebuffer(unsafe { &*create_info })
-    } else {
-        FramebufferPatch::Untouched
-    };
-    if matches!(patched, FramebufferPatch::Detached) {
-        state::layer().warning(
-            "imageless framebuffer keeps the attachments structure behind another chain node and was created unpatched"
-                .to_owned(),
-        );
-    }
-    let info_pointer = match &mut patched {
-        FramebufferPatch::Patched(patched) => {
-            let _ = (&patched.attachments, &patched.images);
-            std::ptr::from_ref(&patched.info)
-        }
-        FramebufferPatch::Untouched | FramebufferPatch::Detached => create_info,
-    };
-    let result = unsafe { (next.create_framebuffer)(device, info_pointer, allocator, framebuffer) };
+    let result = unsafe { (next.create_framebuffer)(device, create_info, allocator, framebuffer) };
     if result != vk::Result::SUCCESS || framebuffer.is_null() || create_info.is_null() {
         return result;
     }
-    drop(patched);
     let mut layer = state::layer();
     if !layer.capturing() {
         return result;
@@ -904,6 +841,13 @@ pub(crate) fn template_bindings(
         for index in 0..entry.count {
             let pointer = unsafe { base.add((entry.offset + stride * u64::from(index)) as usize) };
             let array_index = entry.array_element + index;
+            let Some(kind) = DescriptorKind::from_raw(entry.descriptor_type) else {
+                layer.warning(format!(
+                    "descriptor update template descriptor type {} is not captured",
+                    entry.descriptor_type
+                ));
+                continue;
+            };
             match entry.descriptor_type {
                 0..=3 | 10 => {
                     let info = unsafe { std::ptr::read_unaligned(pointer.cast::<RawImageInfo>()) };
@@ -920,6 +864,7 @@ pub(crate) fn template_bindings(
                     bindings.push(DescriptorBindingContent {
                         binding: entry.binding,
                         array_index,
+                        descriptor_type: kind,
                         content: DescriptorContent::Image {
                             view,
                             sampler,
@@ -933,6 +878,7 @@ pub(crate) fn template_bindings(
                     bindings.push(DescriptorBindingContent {
                         binding: entry.binding,
                         array_index,
+                        descriptor_type: kind,
                         content: DescriptorContent::Buffer {
                             buffer,
                             offset: info.offset,
@@ -945,6 +891,7 @@ pub(crate) fn template_bindings(
                     bindings.push(DescriptorBindingContent {
                         binding: entry.binding,
                         array_index,
+                        descriptor_type: kind,
                         content: DescriptorContent::TexelBuffer {
                             view: layer.object_id(ObjectKind::BufferView, view as usize),
                         },
@@ -1130,6 +1077,7 @@ pub unsafe extern "system" fn update_descriptor_sets(
                     binding: copy.dst_binding,
                     array_index: copy.dst_array_element
                         + (binding.array_index - copy.src_array_element),
+                    descriptor_type: binding.descriptor_type,
                     content: binding.content.clone(),
                 })
                 .collect();
@@ -1150,6 +1098,10 @@ pub(crate) fn descriptor_writes(
 ) -> Vec<DescriptorBindingContent> {
     let descriptor_type = write.descriptor_type.as_raw() as u32;
     let mut bindings = Vec::new();
+    let Some(kind) = DescriptorKind::from_raw(descriptor_type) else {
+        layer.warning(format!("descriptor type {descriptor_type} is not captured"));
+        return bindings;
+    };
     match write.descriptor_type {
         vk::DescriptorType::SAMPLER
         | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
@@ -1172,6 +1124,7 @@ pub(crate) fn descriptor_writes(
                 bindings.push(DescriptorBindingContent {
                     binding: write.dst_binding,
                     array_index: write.dst_array_element + index as u32,
+                    descriptor_type: kind,
                     content: DescriptorContent::Image {
                         view,
                         sampler,
@@ -1195,6 +1148,7 @@ pub(crate) fn descriptor_writes(
                 bindings.push(DescriptorBindingContent {
                     binding: write.dst_binding,
                     array_index: write.dst_array_element + index as u32,
+                    descriptor_type: kind,
                     content: DescriptorContent::Buffer {
                         buffer: buffer_id,
                         offset: buffer.offset,
@@ -1217,6 +1171,7 @@ pub(crate) fn descriptor_writes(
                 bindings.push(DescriptorBindingContent {
                     binding: write.dst_binding,
                     array_index: write.dst_array_element + index as u32,
+                    descriptor_type: kind,
                     content: DescriptorContent::TexelBuffer {
                         view: layer.object_id(ObjectKind::BufferView, handle_of(*view)),
                     },
@@ -1236,20 +1191,24 @@ pub unsafe extern "system" fn create_swapchain(
     allocator: *const vk::AllocationCallbacks<'_>,
     swapchain: *mut vk::SwapchainKHR,
 ) -> vk::Result {
-    let layer = state::layer();
-    let Some(next) = layer.device_next(device) else {
-        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    let (next_create, capturing, physical) = {
+        let layer = state::layer();
+        let Some(next) = layer.device_next(device) else {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        };
+        let Some(next_create) = next.create_swapchain else {
+            return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+        };
+        (
+            next_create,
+            layer.capturing(),
+            layer.physical_device_of(device),
+        )
     };
-    let Some(next_create) = next.create_swapchain else {
-        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
-    };
-    let capturing = layer.capturing();
-    let usage = if capturing {
-        let physical = layer.physical_device_of(device);
-        drop(layer);
+    let mut usage = if capturing && !create_info.is_null() {
         physical
             .map(|physical| safe_swapchain_usage(physical, unsafe { &*create_info }))
-            .unwrap_or_else(|| unsafe { *create_info }.image_usage | IMAGE_TRANSFER_USAGE)
+            .unwrap_or_else(|| unsafe { *create_info }.image_usage)
     } else {
         vk::ImageUsageFlags::empty()
     };
@@ -1260,29 +1219,36 @@ pub unsafe extern "system" fn create_swapchain(
     if let Some(info) = patched.as_mut() {
         info.image_usage = usage;
     }
-    let info = match (&patched, capturing) {
+    let patched_differs = capturing
+        && patched
+            .is_some_and(|patched| patched.image_usage != unsafe { *create_info }.image_usage);
+    let info = match (&patched, patched_differs) {
         (Some(patched), true) => patched as *const vk::SwapchainCreateInfoKHR<'_>,
         _ => create_info,
     };
-    let result = unsafe { next_create(device, info, allocator, swapchain) };
+    let mut result = unsafe { next_create(device, info, allocator, swapchain) };
+    if patched_differs && result != vk::Result::SUCCESS {
+        result = unsafe { next_create(device, create_info, allocator, swapchain) };
+        usage = unsafe { *create_info }.image_usage;
+    }
     if result != vk::Result::SUCCESS && result != vk::Result::SUBOPTIMAL_KHR {
         return result;
     }
-    if swapchain.is_null() {
+    if swapchain.is_null() || create_info.is_null() {
         return result;
     }
     let mut layer = state::layer();
     if !layer.capturing() {
         return result;
     }
-    let info = unsafe { &*info };
+    let info = unsafe { &*create_info };
     let readable = usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     layer.register_swapchain(
         unsafe { *swapchain },
         crate::state::SwapchainTemplate {
             format: info.image_format.as_raw() as u32,
             extent: [info.image_extent.width, info.image_extent.height],
-            usage: info.image_usage.as_raw(),
+            usage: usage.as_raw(),
             readable,
         },
     );
@@ -1310,7 +1276,7 @@ fn safe_swapchain_usage(
             info.image_usage | vk::ImageUsageFlags::TRANSFER_SRC
         }
         Some(_) => info.image_usage,
-        None => wanted,
+        None => info.image_usage,
     }
 }
 

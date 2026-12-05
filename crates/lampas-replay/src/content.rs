@@ -36,6 +36,12 @@ pub fn upload(
     let mut placements = Vec::new();
     let mut cursor = 0u64;
     for (id, snapshot) in &scene.start_contents {
+        if !snapshot.complete {
+            warnings.push(format!(
+                "resource #{id} was captured with incomplete content, so replay starts without it"
+            ));
+            continue;
+        }
         match &snapshot.content {
             Content::Buffer { data, .. } => {
                 if data.is_empty() {

@@ -53,6 +53,8 @@ pub enum Error {
     },
     #[error("resource {0} carries no {1} captured content")]
     MissingContent(u32, lampas_model::vulkan::ContentStage),
+    #[error("resource {0} was captured with incomplete content")]
+    IncompleteContent(u32),
     #[error("{path} has no file extension; use .raw, .png or .exr")]
     MissingExtension { path: PathBuf },
     #[error("content needs either --out or --dir")]
@@ -76,6 +78,8 @@ pub enum Error {
     },
     #[error("capture {path} has no event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
+    #[error("event {event} has no render target to read back; pass --image")]
+    MissingEventTarget { event: u32 },
     #[error("capture {path} has no resource {resource}")]
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replayed image differs from the capture in {differing} of {total} bytes")]
@@ -209,9 +213,19 @@ enum Command {
             help = "Capture stage to export"
         )]
         stage: ContentStageArg,
-        #[arg(long, default_value_t = 0, help = "Mip level to export")]
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Mip level to export",
+            conflicts_with = "dir"
+        )]
         mip: u32,
-        #[arg(long, default_value_t = 0, help = "Array layer to export")]
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Array layer to export",
+            conflicts_with = "dir"
+        )]
         layer: u32,
         #[arg(
             long,
@@ -221,7 +235,8 @@ enum Command {
         aspect: Option<AspectArg>,
         #[arg(
             long,
-            help = "Export every subresource into this directory instead of one file"
+            help = "Export every subresource into this directory instead of one file",
+            conflicts_with = "out"
         )]
         dir: Option<PathBuf>,
         #[arg(
@@ -357,6 +372,7 @@ pub fn run() -> Result<(), Error> {
         } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data);
+            report::issues(&frame);
             if json {
                 json::encode(&json::events(&data, &frame, draws, limit))?
             } else {
@@ -370,6 +386,7 @@ pub fn run() -> Result<(), Error> {
         } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data);
+            report::issues(&frame);
             if json {
                 let encoded = json::event(&data, &frame, event).ok_or(Error::MissingEvent {
                     path: capture,
@@ -393,6 +410,7 @@ pub fn run() -> Result<(), Error> {
             let filter = match used_by {
                 Some(event) => {
                     let frame = Frame::build(&data);
+                    report::issues(&frame);
                     let edges = frame
                         .events
                         .iter()
@@ -424,6 +442,7 @@ pub fn run() -> Result<(), Error> {
         } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data);
+            report::issues(&frame);
             let target = lampas_core::ObjectId::from_raw(resource);
             if data.objects.get(target).is_none() {
                 return Err(Error::MissingResource {
@@ -541,11 +560,16 @@ pub fn run() -> Result<(), Error> {
                 }
                 None => None,
             };
-            let target = boundary
-                .and_then(|boundary| boundary.resource)
-                .or_else(|| image.map(lampas_core::ObjectId::from_raw))
-                .or_else(|| data.presented_image());
-            let target = target.ok_or(Error::NoPresentedImage(capture.clone()))?;
+            let target = match event {
+                Some(event) => image
+                    .map(lampas_core::ObjectId::from_raw)
+                    .or_else(|| boundary.and_then(|boundary| boundary.resource))
+                    .ok_or(Error::MissingEventTarget { event })?,
+                None => image
+                    .map(lampas_core::ObjectId::from_raw)
+                    .or_else(|| data.presented_image())
+                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?,
+            };
             data.attach_content(&capture, |resource, stage| {
                 stage == ContentStage::Start || resource == target
             })?;
@@ -628,11 +652,14 @@ pub fn run() -> Result<(), Error> {
             }
         }
         Command::Validate { capture, json } => {
-            let data = Capture::load(&capture)?;
+            let data = Capture::load_verified(&capture)?;
+            let frame = Frame::build(&data);
+            report::issues(&frame);
+            let validation = report::Validation::of(&data, &frame);
             if json {
-                json::encode(&json::validate(&data, &capture)?)?
+                json::encode(&json::validate(&validation, &capture)?)?
             } else {
-                report::validate(&capture)?
+                report::validate(&validation, &capture)
             }
         }
         Command::Timing { capture, json } => {
@@ -646,11 +673,17 @@ pub fn run() -> Result<(), Error> {
         Command::Diff { left, right, json } => {
             let left_data = Capture::load_metadata(&left)?;
             let right_data = Capture::load_metadata(&right)?;
-            let difference = report::diff(&left_data, &left, &right_data, &right);
+            let difference = report::difference(&left_data, &right_data);
             if json {
-                json::encode(&json::diff(&left_data, &left, &right_data, &right))?
+                json::encode(&json::diff(
+                    &left_data,
+                    &left,
+                    &right_data,
+                    &right,
+                    &difference,
+                ))?
             } else {
-                difference
+                report::diff(&left_data, &left, &right_data, &right, &difference)
             }
         }
         Command::Layer { command } => match command {

@@ -1005,6 +1005,7 @@ pub type FnCmdSetColorWriteEnableEXT =
 pub type FnCmdDispatchBase =
     unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32, u32, u32, u32);
 pub type FnCmdDrawMeshTasks = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
+pub type FnCmdDrawMeshTasksNv = unsafe extern "system" fn(vk::CommandBuffer, u32, u32);
 pub type FnCmdDrawMeshTasksIndirect =
     unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, u32, u32);
 pub type FnCmdDrawMeshTasksIndirectCount = unsafe extern "system" fn(
@@ -1202,6 +1203,7 @@ pub struct DeviceNext {
     pub cmd_set_color_write_enable: Option<FnCmdSetColorWriteEnableEXT>,
     pub cmd_dispatch_base: Option<FnCmdDispatchBase>,
     pub cmd_draw_mesh_tasks: Option<FnCmdDrawMeshTasks>,
+    pub cmd_draw_mesh_tasks_nv: Option<FnCmdDrawMeshTasksNv>,
     pub cmd_draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
     pub cmd_draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
     pub cmd_push_descriptor_set: Option<FnCmdPushDescriptorSet>,
@@ -1481,7 +1483,8 @@ impl DeviceNext {
                 cmd_set_line_width: load_optional!(c"vkCmdSetLineWidth"),
                 cmd_set_color_write_enable: load_optional!(c"vkCmdSetColorWriteEnableEXT"),
                 cmd_dispatch_base: load_alias!(c"vkCmdDispatchBase", c"vkCmdDispatchBaseKHR"),
-                cmd_draw_mesh_tasks: load_alias!(c"vkCmdDrawMeshTasksEXT", c"vkCmdDrawMeshTasksNV"),
+                cmd_draw_mesh_tasks: load_optional!(c"vkCmdDrawMeshTasksEXT"),
+                cmd_draw_mesh_tasks_nv: load_optional!(c"vkCmdDrawMeshTasksNV"),
                 cmd_draw_mesh_tasks_indirect: load_alias!(
                     c"vkCmdDrawMeshTasksIndirectEXT",
                     c"vkCmdDrawMeshTasksIndirectNV"
