@@ -58,10 +58,18 @@ pub struct Report {
     pub aspect: lampas_image::ImageAspect,
     pub pixels: Vec<u8>,
     pub comparison: Option<Comparison>,
+    pub queries: QueryComparison,
     pub warnings: Vec<String>,
     pub submissions: usize,
     pub command_buffers: usize,
     pub boundary: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueryComparison {
+    pub verified: usize,
+    pub mismatched: usize,
+    pub unavailable: usize,
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
@@ -70,7 +78,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     trace("create scene");
     let mut warnings = capture.warnings.clone();
     warnings.extend(context.warnings.iter().cloned());
-    let mut scene = Scene::create(&context, capture)?;
+    let mut scene = Scene::create(&context, capture, &mut warnings)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture, &mut warnings)?;
     trace("upload contents");
@@ -100,6 +108,8 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     };
     trace("execute");
     replayer.execute(capture)?;
+    trace("queries");
+    let queries = replayer.verify_queries(capture)?;
     trace("readback");
     let target = options.boundary.and_then(|boundary| boundary.resource);
     let readback = replayer.readback(capture, options.compare, target)?;
@@ -113,6 +123,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         aspect: readback.aspect,
         pixels: readback.pixels,
         comparison: readback.comparison,
+        queries,
         warnings: std::mem::take(&mut replayer.warnings),
         submissions: capture.submissions().count(),
         command_buffers: replayer.command_buffer_count,
@@ -181,7 +192,7 @@ impl Replayer {
         let info = capture
             .recordings
             .get(&recording)
-            .copied()
+            .cloned()
             .ok_or(Error::MissingObject(recording))?;
         if info.level != vk::CommandBufferLevel::PRIMARY.as_raw() as u32 {
             return Err(Error::UnsupportedCommand(
@@ -300,44 +311,103 @@ impl Replayer {
         let mut rendering = vk::CommandBufferInheritanceRenderingInfo::default();
         let mut inheritance = vk::CommandBufferInheritanceInfo::default();
         let mut flags = vk::CommandBufferUsageFlags::empty();
-        match passes.last().cloned() {
-            Some(PassState::RenderPass {
-                render_pass,
-                framebuffer,
-                subpass,
-                ..
-            }) => {
+        let recorded = capture
+            .recording_begin(recording)
+            .and_then(|begin| begin.inheritance);
+        match recorded {
+            Some(recorded) => {
+                if recorded.render_pass.raw() != 0 {
+                    let render_pass = self
+                        .scene
+                        .render_passes
+                        .get(&recorded.render_pass)
+                        .copied()
+                        .ok_or(Error::MissingObject(recorded.render_pass.raw()))?;
+                    inheritance = inheritance
+                        .render_pass(render_pass)
+                        .subpass(recorded.subpass);
+                    if recorded.framebuffer.raw() != 0 {
+                        let framebuffer = self
+                            .scene
+                            .framebuffers
+                            .get(&recorded.framebuffer)
+                            .copied()
+                            .ok_or(Error::MissingObject(recorded.framebuffer.raw()))?;
+                        inheritance = inheritance.framebuffer(framebuffer);
+                    }
+                    flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+                } else if let Some(recorded) = &recorded.rendering {
+                    colors.extend(
+                        recorded
+                            .color_formats
+                            .iter()
+                            .map(|format| vk::Format::from_raw(*format as i32)),
+                    );
+                    rendering = rendering
+                        .flags(
+                            vk::RenderingFlags::from_raw(recorded.flags)
+                                & !(vk::RenderingFlags::SUSPENDING
+                                    | vk::RenderingFlags::RESUMING
+                                    | vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS),
+                        )
+                        .view_mask(recorded.view_mask)
+                        .color_attachment_formats(&colors)
+                        .depth_attachment_format(vk::Format::from_raw(recorded.depth_format as i32))
+                        .stencil_attachment_format(vk::Format::from_raw(
+                            recorded.stencil_format as i32,
+                        ))
+                        .rasterization_samples(vk::SampleCountFlags::from_raw(
+                            recorded.rasterization_samples,
+                        ));
+                    inheritance = inheritance.push_next(&mut rendering);
+                    flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+                }
                 inheritance = inheritance
-                    .render_pass(render_pass)
-                    .subpass(subpass)
-                    .framebuffer(framebuffer);
-                flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+                    .occlusion_query_enable(recorded.occlusion_query)
+                    .query_flags(vk::QueryControlFlags::from_raw(recorded.query_flags))
+                    .pipeline_statistics(vk::QueryPipelineStatisticFlags::from_raw(
+                        recorded.pipeline_statistics,
+                    ));
             }
-            Some(PassState::DynamicRendering {
-                flags: rendering_flags,
-                view_mask,
-                colors: formats,
-                depth,
-                stencil,
-                samples,
-            }) => {
-                colors.extend(formats);
-                rendering = rendering
-                    .flags(
-                        rendering_flags
-                            & !(vk::RenderingFlags::SUSPENDING
-                                | vk::RenderingFlags::RESUMING
-                                | vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS),
-                    )
-                    .view_mask(view_mask)
-                    .color_attachment_formats(&colors)
-                    .depth_attachment_format(depth)
-                    .stencil_attachment_format(stencil)
-                    .rasterization_samples(samples);
-                inheritance = inheritance.push_next(&mut rendering);
-                flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
-            }
-            None => {}
+            None => match passes.last().cloned() {
+                Some(PassState::RenderPass {
+                    render_pass,
+                    framebuffer,
+                    subpass,
+                    ..
+                }) => {
+                    inheritance = inheritance
+                        .render_pass(render_pass)
+                        .subpass(subpass)
+                        .framebuffer(framebuffer);
+                    flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+                }
+                Some(PassState::DynamicRendering {
+                    flags: rendering_flags,
+                    view_mask,
+                    colors: formats,
+                    depth,
+                    stencil,
+                    samples,
+                }) => {
+                    colors.extend(formats);
+                    rendering = rendering
+                        .flags(
+                            rendering_flags
+                                & !(vk::RenderingFlags::SUSPENDING
+                                    | vk::RenderingFlags::RESUMING
+                                    | vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS),
+                        )
+                        .view_mask(view_mask)
+                        .color_attachment_formats(&colors)
+                        .depth_attachment_format(depth)
+                        .stencil_attachment_format(stencil)
+                        .rasterization_samples(samples);
+                    inheritance = inheritance.push_next(&mut rendering);
+                    flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
+                }
+                None => {}
+            },
         }
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(flags)
@@ -761,6 +831,84 @@ impl Replayer {
                     };
                 }
             }
+            Command::DrawMulti {
+                draws,
+                instances,
+                first_instance,
+            } => {
+                let Some(call) = self.context.optional.draw_multi else {
+                    return Err(Error::UnsupportedCommand("multi draw"));
+                };
+                let values: Vec<vk::MultiDrawInfoEXT> = draws
+                    .iter()
+                    .map(|draw| vk::MultiDrawInfoEXT {
+                        first_vertex: draw.first,
+                        vertex_count: draw.count,
+                    })
+                    .collect();
+                unsafe {
+                    call(
+                        buffer,
+                        values.len() as u32,
+                        values.as_ptr(),
+                        *instances,
+                        *first_instance,
+                        std::mem::size_of::<vk::MultiDrawInfoEXT>() as u32,
+                    )
+                };
+            }
+            Command::DrawMultiIndexed {
+                draws,
+                instances,
+                first_instance,
+                vertex_offset,
+            } => {
+                let Some(call) = self.context.optional.draw_multi_indexed else {
+                    return Err(Error::UnsupportedCommand("multi draw indexed"));
+                };
+                let values: Vec<vk::MultiDrawIndexedInfoEXT> = draws
+                    .iter()
+                    .map(|draw| vk::MultiDrawIndexedInfoEXT {
+                        first_index: draw.first_index,
+                        index_count: draw.index_count,
+                        vertex_offset: draw.vertex_offset,
+                    })
+                    .collect();
+                let offset = vertex_offset
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref);
+                unsafe {
+                    call(
+                        buffer,
+                        values.len() as u32,
+                        values.as_ptr(),
+                        *instances,
+                        *first_instance,
+                        std::mem::size_of::<vk::MultiDrawIndexedInfoEXT>() as u32,
+                        offset,
+                    )
+                };
+            }
+            Command::WriteBufferMarker {
+                stage,
+                buffer: target,
+                offset,
+                marker,
+            } => {
+                let Some(call) = self.context.optional.write_buffer_marker else {
+                    return Err(Error::UnsupportedCommand("buffer marker"));
+                };
+                let handle = self.scene.buffer(*target)?;
+                unsafe {
+                    call(
+                        buffer,
+                        vk::PipelineStageFlags::from_raw(*stage),
+                        handle,
+                        *offset,
+                        *marker,
+                    )
+                };
+            }
             Command::DrawIndirectCount {
                 buffer: args,
                 offset,
@@ -1158,7 +1306,9 @@ impl Replayer {
                 return Err(Error::UnsupportedCommand("ray tracing dispatch"));
             }
             Command::ResetQueryPool { pool, first, count } => {
-                let handle = self.scene.query_pool(*pool)?;
+                let Some(handle) = self.scene.query_pool(*pool)? else {
+                    return Ok(());
+                };
                 unsafe {
                     self.context
                         .device
@@ -1168,7 +1318,9 @@ impl Replayer {
             Command::BeginQuery {
                 pool, query, flags, ..
             } => {
-                let handle = self.scene.query_pool(*pool)?;
+                let Some(handle) = self.scene.query_pool(*pool)? else {
+                    return Ok(());
+                };
                 unsafe {
                     self.context.device.cmd_begin_query(
                         buffer,
@@ -1179,11 +1331,15 @@ impl Replayer {
                 };
             }
             Command::EndQuery { pool, query } => {
-                let handle = self.scene.query_pool(*pool)?;
+                let Some(handle) = self.scene.query_pool(*pool)? else {
+                    return Ok(());
+                };
                 unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
             }
             Command::WriteTimestamp { stage, pool, query } => {
-                let handle = self.scene.query_pool(*pool)?;
+                let Some(handle) = self.scene.query_pool(*pool)? else {
+                    return Ok(());
+                };
                 unsafe {
                     self.context.device.cmd_write_timestamp2(
                         buffer,
@@ -1202,7 +1358,9 @@ impl Replayer {
                 stride,
                 flags,
             } => {
-                let handle = self.scene.query_pool(*pool)?;
+                let Some(handle) = self.scene.query_pool(*pool)? else {
+                    return Ok(());
+                };
                 let target = *self
                     .scene
                     .buffers
@@ -1636,13 +1794,152 @@ impl Replayer {
                     };
                     set(buffer, factor, pattern);
                 }
-                DynamicState::SampleLocations { .. } => {
-                    return Err(Error::UnsupportedCommand("dynamic sample locations"));
+                DynamicState::SampleLocations {
+                    samples,
+                    grid,
+                    locations,
+                } => {
+                    let Some(set) = self.context.optional.set_sample_locations else {
+                        return Err(Error::UnsupportedCommand("dynamic sample locations"));
+                    };
+                    let entries: Vec<vk::SampleLocationEXT> = locations
+                        .iter()
+                        .map(|location| {
+                            vk::SampleLocationEXT::default().x(location.x).y(location.y)
+                        })
+                        .collect();
+                    let info = vk::SampleLocationsInfoEXT::default()
+                        .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(samples))
+                        .sample_location_grid_size(vk::Extent2D {
+                            width: grid[0],
+                            height: grid[1],
+                        })
+                        .sample_locations(&entries);
+                    set(buffer, &info);
                 }
-                DynamicState::RenderingAttachmentLocations(_) => {
-                    return Err(Error::UnsupportedCommand(
-                        "dynamic rendering attachment locations",
-                    ));
+                DynamicState::RenderingAttachmentLocations(locations) => {
+                    let Some(set) = self.context.optional.set_rendering_attachment_locations else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic rendering attachment locations",
+                        ));
+                    };
+                    let info = vk::RenderingAttachmentLocationInfoKHR::default()
+                        .color_attachment_locations(locations.as_slice());
+                    set(buffer, &info);
+                }
+                DynamicState::PolygonMode(value) => {
+                    let Some(set) = self.context.optional.set_polygon_mode else {
+                        return Err(Error::UnsupportedCommand("dynamic polygon mode"));
+                    };
+                    set(buffer, vk::PolygonMode::from_raw(value as i32));
+                }
+                DynamicState::RasterizationSamples(value) => {
+                    let Some(set) = self.context.optional.set_rasterization_samples else {
+                        return Err(Error::UnsupportedCommand("dynamic rasterization samples"));
+                    };
+                    set(buffer, vk::SampleCountFlags::from_raw(value));
+                }
+                DynamicState::SampleMask { samples, masks } => {
+                    let Some(set) = self.context.optional.set_sample_mask else {
+                        return Err(Error::UnsupportedCommand("dynamic sample mask"));
+                    };
+                    set(
+                        buffer,
+                        vk::SampleCountFlags::from_raw(samples),
+                        masks.as_ptr(),
+                    );
+                }
+                DynamicState::ColorWriteMask { first, masks } => {
+                    let Some(set) = self.context.optional.set_color_write_mask else {
+                        return Err(Error::UnsupportedCommand("dynamic color write mask"));
+                    };
+                    let flags: Vec<vk::ColorComponentFlags> = masks
+                        .iter()
+                        .map(|mask| vk::ColorComponentFlags::from_raw(*mask))
+                        .collect();
+                    set(buffer, first, flags.len() as u32, flags.as_ptr());
+                }
+                DynamicState::AlphaToOneEnable(value) => {
+                    let Some(set) = self.context.optional.set_alpha_to_one_enable else {
+                        return Err(Error::UnsupportedCommand("dynamic alpha to one enable"));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::VertexInput {
+                    bindings,
+                    attributes,
+                } => {
+                    let Some(set) = self.context.optional.set_vertex_input else {
+                        return Err(Error::UnsupportedCommand("dynamic vertex input"));
+                    };
+                    let binding_values: Vec<vk::VertexInputBindingDescription2EXT> = bindings
+                        .iter()
+                        .map(|binding| {
+                            vk::VertexInputBindingDescription2EXT::default()
+                                .binding(binding.binding)
+                                .stride(binding.stride)
+                                .input_rate(vk::VertexInputRate::from_raw(
+                                    binding.input_rate as i32,
+                                ))
+                                .divisor(binding.divisor.max(1))
+                        })
+                        .collect();
+                    let attribute_values: Vec<vk::VertexInputAttributeDescription2EXT> = attributes
+                        .iter()
+                        .map(|attribute| {
+                            vk::VertexInputAttributeDescription2EXT::default()
+                                .location(attribute.location)
+                                .binding(attribute.binding)
+                                .format(vk::Format::from_raw(attribute.format as i32))
+                                .offset(attribute.offset)
+                        })
+                        .collect();
+                    set(
+                        buffer,
+                        binding_values.len() as u32,
+                        binding_values.as_ptr(),
+                        attribute_values.len() as u32,
+                        attribute_values.as_ptr(),
+                    );
+                }
+                DynamicState::ProvokingVertexMode(value) => {
+                    let Some(set) = self.context.optional.set_provoking_vertex_mode else {
+                        return Err(Error::UnsupportedCommand("dynamic provoking vertex mode"));
+                    };
+                    set(buffer, vk::ProvokingVertexModeEXT::from_raw(value as i32));
+                }
+                DynamicState::LineRasterizationMode(value) => {
+                    let Some(set) = self.context.optional.set_line_rasterization_mode else {
+                        return Err(Error::UnsupportedCommand("dynamic line rasterization mode"));
+                    };
+                    set(buffer, vk::LineRasterizationModeKHR::from_raw(value as i32));
+                }
+                DynamicState::LineStippleEnable(value) => {
+                    let Some(set) = self.context.optional.set_line_stipple_enable else {
+                        return Err(Error::UnsupportedCommand("dynamic line stipple enable"));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::RenderingInputAttachmentIndices {
+                    color,
+                    depth,
+                    stencil,
+                } => {
+                    let Some(set) = self.context.optional.set_rendering_input_attachment_indices
+                    else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic rendering input attachment indices",
+                        ));
+                    };
+                    let mut info = vk::RenderingInputAttachmentIndexInfoKHR::default()
+                        .color_attachment_input_indices(color.as_slice());
+                    if let Some(depth) = depth.as_ref() {
+                        info = info.depth_input_attachment_index(depth);
+                    }
+                    if let Some(stencil) = stencil.as_ref() {
+                        info = info.stencil_input_attachment_index(stencil);
+                    }
+                    set(buffer, &info);
                 }
             }
         }
@@ -2031,6 +2328,91 @@ impl Replayer {
         }
         trace("submissions complete");
         Ok(())
+    }
+
+    fn verify_queries(&mut self, capture: &Capture) -> Result<QueryComparison, Error> {
+        let mut comparison = QueryComparison::default();
+        for result in &capture.query_results {
+            let Some(entry) = capture.objects.get(result.pool) else {
+                continue;
+            };
+            let Object::QueryPool(pool) = &entry.object else {
+                continue;
+            };
+            let comparable = matches!(
+                pool.kind,
+                lampas_model::vulkan::QueryKind::Occlusion
+                    | lampas_model::vulkan::QueryKind::TransformFeedback
+                    | lampas_model::vulkan::QueryKind::PipelineStatistics
+            );
+            if !comparable {
+                continue;
+            }
+            let Some(handle) = self.scene.query_pool(result.pool)? else {
+                comparison.unavailable += result.count as usize;
+                continue;
+            };
+            let counters = result.counters.max(1) as usize;
+            let slot = counters + 1;
+            let stride = slot * 8;
+            let mut data = vec![0u64; result.count as usize * slot];
+            let read = self.context.device.fp_v1_0().get_query_pool_results;
+            let status = unsafe {
+                read(
+                    self.context.device.handle(),
+                    handle,
+                    result.first,
+                    result.count,
+                    data.len() * 8,
+                    data.as_mut_ptr().cast(),
+                    stride as u64,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                )
+            };
+            if status != vk::Result::SUCCESS && status != vk::Result::NOT_READY {
+                return Err(Error::Vulkan {
+                    call: "vkGetQueryPoolResults",
+                    source: status,
+                });
+            }
+            let mask = result.mask();
+            for offset in 0..result.count {
+                let query = result.first + offset;
+                if !result.available(query) {
+                    continue;
+                }
+                let base = offset as usize * slot;
+                if data[base + counters] == 0 {
+                    comparison.unavailable += 1;
+                    continue;
+                }
+                let mut recorded = None;
+                for counter in 0..counters {
+                    let replayed = data[base + counter] & mask;
+                    let Some(expected) = result
+                        .value(query, counter as u32)
+                        .map(|value| value & mask)
+                    else {
+                        continue;
+                    };
+                    if replayed != expected {
+                        recorded = Some((counter, expected, replayed));
+                        break;
+                    }
+                }
+                match recorded {
+                    Some((counter, expected, replayed)) => {
+                        comparison.mismatched += 1;
+                        self.warnings.push(format!(
+                            "query {query} counter {counter} of pool #{} replayed {replayed} but the capture recorded {expected}",
+                            result.pool.raw()
+                        ));
+                    }
+                    None => comparison.verified += 1,
+                }
+            }
+        }
+        Ok(comparison)
     }
 
     fn family_of(&self, capture: &Capture, queue: u32) -> Result<u32, Error> {

@@ -4176,3 +4176,475 @@ pub unsafe extern "system" fn end_conditional_rendering(command_buffer: vk::Comm
     }
     layer.record_command(command_buffer, Command::ConditionalRenderingEnd);
 }
+
+pub unsafe extern "system" fn set_polygon_mode(
+    command_buffer: vk::CommandBuffer,
+    mode: vk::PolygonMode,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_polygon_mode else {
+        return;
+    };
+    unsafe { set(command_buffer, mode) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::PolygonMode(mode.as_raw() as u32),
+    );
+}
+
+pub unsafe extern "system" fn set_rasterization_samples(
+    command_buffer: vk::CommandBuffer,
+    samples: vk::SampleCountFlags,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_rasterization_samples else {
+        return;
+    };
+    unsafe { set(command_buffer, samples) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::RasterizationSamples(samples.as_raw()),
+    );
+}
+
+pub unsafe extern "system" fn set_sample_mask(
+    command_buffer: vk::CommandBuffer,
+    samples: vk::SampleCountFlags,
+    sample_mask: *const vk::SampleMask,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_sample_mask else {
+        return;
+    };
+    unsafe { set(command_buffer, samples, sample_mask) };
+    let count = samples.as_raw().div_ceil(32) as usize;
+    let masks = if sample_mask.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(sample_mask, count) }.to_vec()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::SampleMask {
+            samples: samples.as_raw(),
+            masks,
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_color_write_mask(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    masks: *const vk::ColorComponentFlags,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_color_write_mask else {
+        return;
+    };
+    unsafe { set(command_buffer, first, count, masks) };
+    let masks = if masks.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(masks, count as usize) }
+            .iter()
+            .map(|mask| mask.as_raw())
+            .collect()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ColorWriteMask { first, masks },
+    );
+}
+
+pub unsafe extern "system" fn set_alpha_to_one_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_alpha_to_one_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::AlphaToOneEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_vertex_input(
+    command_buffer: vk::CommandBuffer,
+    binding_count: u32,
+    bindings: *const vk::VertexInputBindingDescription2EXT<'_>,
+    attribute_count: u32,
+    attributes: *const vk::VertexInputAttributeDescription2EXT<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_vertex_input else {
+        return;
+    };
+    unsafe {
+        set(
+            command_buffer,
+            binding_count,
+            bindings,
+            attribute_count,
+            attributes,
+        )
+    };
+    let bindings = if bindings.is_null() || binding_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(bindings, binding_count as usize) }
+            .iter()
+            .map(|binding| lampas_model::vulkan::VertexBinding {
+                binding: binding.binding,
+                stride: binding.stride,
+                input_rate: binding.input_rate.as_raw() as u32,
+                divisor: binding.divisor,
+            })
+            .collect()
+    };
+    let attributes = if attributes.is_null() || attribute_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(attributes, attribute_count as usize) }
+            .iter()
+            .map(|attribute| lampas_model::vulkan::VertexAttribute {
+                location: attribute.location,
+                binding: attribute.binding,
+                format: attribute.format.as_raw() as u32,
+                offset: attribute.offset,
+            })
+            .collect()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::VertexInput {
+            bindings,
+            attributes,
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_provoking_vertex_mode(
+    command_buffer: vk::CommandBuffer,
+    mode: vk::ProvokingVertexModeEXT,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_provoking_vertex_mode else {
+        return;
+    };
+    unsafe { set(command_buffer, mode) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ProvokingVertexMode(mode.as_raw() as u32),
+    );
+}
+
+pub unsafe extern "system" fn set_line_rasterization_mode(
+    command_buffer: vk::CommandBuffer,
+    mode: vk::LineRasterizationModeKHR,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_line_rasterization_mode else {
+        return;
+    };
+    unsafe { set(command_buffer, mode) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::LineRasterizationMode(mode.as_raw() as u32),
+    );
+}
+
+pub unsafe extern "system" fn set_line_stipple_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_line_stipple_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::LineStippleEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_sample_locations(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::SampleLocationsInfoEXT<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_sample_locations else {
+        return;
+    };
+    unsafe { set(command_buffer, info) };
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    let locations = if info.p_sample_locations.is_null() || info.sample_locations_count == 0 {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_sample_locations,
+                info.sample_locations_count as usize,
+            )
+        }
+        .iter()
+        .map(|location| lampas_model::vulkan::SampleLocation {
+            x: location.x,
+            y: location.y,
+        })
+        .collect()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::SampleLocations {
+            samples: info.sample_locations_per_pixel.as_raw(),
+            grid: [
+                info.sample_location_grid_size.width,
+                info.sample_location_grid_size.height,
+            ],
+            locations,
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_rendering_attachment_locations(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::RenderingAttachmentLocationInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_rendering_attachment_locations else {
+        return;
+    };
+    unsafe { set(command_buffer, info) };
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    let locations = if info.p_color_attachment_locations.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_color_attachment_locations,
+                info.color_attachment_count as usize,
+            )
+        }
+        .to_vec()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::RenderingAttachmentLocations(locations),
+    );
+}
+
+pub unsafe extern "system" fn set_rendering_input_attachment_indices(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::RenderingInputAttachmentIndexInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_rendering_input_attachment_indices else {
+        return;
+    };
+    unsafe { set(command_buffer, info) };
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    let color = if info.p_color_attachment_input_indices.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_color_attachment_input_indices,
+                info.color_attachment_count as usize,
+            )
+        }
+        .to_vec()
+    };
+    let depth = unsafe { info.p_depth_input_attachment_index.as_ref() }.copied();
+    let stencil = unsafe { info.p_stencil_input_attachment_index.as_ref() }.copied();
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::RenderingInputAttachmentIndices {
+            color,
+            depth,
+            stencil,
+        },
+    );
+}
+
+pub unsafe extern "system" fn draw_multi(
+    command_buffer: vk::CommandBuffer,
+    draw_count: u32,
+    vertex_info: *const vk::MultiDrawInfoEXT,
+    instance_count: u32,
+    first_instance: u32,
+    stride: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_draw_multi else {
+        return;
+    };
+    unsafe {
+        call(
+            command_buffer,
+            draw_count,
+            vertex_info,
+            instance_count,
+            first_instance,
+            stride,
+        )
+    };
+    if vertex_info.is_null() || draw_count == 0 {
+        return;
+    }
+    let step = if stride == 0 {
+        std::mem::size_of::<vk::MultiDrawInfoEXT>()
+    } else {
+        stride as usize
+    };
+    let base = vertex_info.cast::<u8>();
+    let mut draws = Vec::with_capacity(draw_count as usize);
+    for index in 0..draw_count as usize {
+        let element = unsafe { &*base.add(index * step).cast::<vk::MultiDrawInfoEXT>() };
+        draws.push(lampas_model::vulkan::MultiDraw {
+            first: element.first_vertex,
+            count: element.vertex_count,
+        });
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.record_command(
+        command_buffer,
+        Command::DrawMulti {
+            draws,
+            instances: instance_count,
+            first_instance,
+        },
+    );
+}
+
+pub unsafe extern "system" fn draw_multi_indexed(
+    command_buffer: vk::CommandBuffer,
+    draw_count: u32,
+    index_info: *const vk::MultiDrawIndexedInfoEXT,
+    instance_count: u32,
+    first_instance: u32,
+    stride: u32,
+    vertex_offset: *const i32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_draw_multi_indexed else {
+        return;
+    };
+    unsafe {
+        call(
+            command_buffer,
+            draw_count,
+            index_info,
+            instance_count,
+            first_instance,
+            stride,
+            vertex_offset,
+        )
+    };
+    if index_info.is_null() || draw_count == 0 {
+        return;
+    }
+    let step = if stride == 0 {
+        std::mem::size_of::<vk::MultiDrawIndexedInfoEXT>()
+    } else {
+        stride as usize
+    };
+    let base = index_info.cast::<u8>();
+    let mut draws = Vec::with_capacity(draw_count as usize);
+    for index in 0..draw_count as usize {
+        let element = unsafe { &*base.add(index * step).cast::<vk::MultiDrawIndexedInfoEXT>() };
+        draws.push(lampas_model::vulkan::MultiDrawIndexed {
+            first_index: element.first_index,
+            index_count: element.index_count,
+            vertex_offset: element.vertex_offset,
+        });
+    }
+    let vertex_offset = unsafe { vertex_offset.as_ref() }.copied();
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.record_command(
+        command_buffer,
+        Command::DrawMultiIndexed {
+            draws,
+            instances: instance_count,
+            first_instance,
+            vertex_offset,
+        },
+    );
+}
+
+pub unsafe extern "system" fn write_buffer_marker(
+    command_buffer: vk::CommandBuffer,
+    stage: vk::PipelineStageFlags,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    marker: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(call) = next.cmd_write_buffer_marker else {
+        return;
+    };
+    unsafe { call(command_buffer, stage, buffer, offset, marker) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
+    layer.record_command(
+        command_buffer,
+        Command::WriteBufferMarker {
+            stage: stage.as_raw(),
+            buffer,
+            offset,
+            marker,
+        },
+    );
+}

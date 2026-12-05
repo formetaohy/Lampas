@@ -297,6 +297,33 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::set_depth_clip_negative_one_to_one as *const ())
         }
         b"vkCmdSetLineStippleEXT" => entry(crate::command::set_line_stipple as *const ()),
+        b"vkCmdDrawMultiEXT" => entry(crate::command::draw_multi as *const ()),
+        b"vkCmdDrawMultiIndexedEXT" => entry(crate::command::draw_multi_indexed as *const ()),
+        b"vkCmdWriteBufferMarkerAMD" => entry(crate::command::write_buffer_marker as *const ()),
+        b"vkCmdSetPolygonModeEXT" => entry(crate::command::set_polygon_mode as *const ()),
+        b"vkCmdSetRasterizationSamplesEXT" => {
+            entry(crate::command::set_rasterization_samples as *const ())
+        }
+        b"vkCmdSetSampleMaskEXT" => entry(crate::command::set_sample_mask as *const ()),
+        b"vkCmdSetColorWriteMaskEXT" => entry(crate::command::set_color_write_mask as *const ()),
+        b"vkCmdSetVertexInputEXT" => entry(crate::command::set_vertex_input as *const ()),
+        b"vkCmdSetProvokingVertexModeEXT" => {
+            entry(crate::command::set_provoking_vertex_mode as *const ())
+        }
+        b"vkCmdSetLineRasterizationModeEXT" => {
+            entry(crate::command::set_line_rasterization_mode as *const ())
+        }
+        b"vkCmdSetLineStippleEnableEXT" => {
+            entry(crate::command::set_line_stipple_enable as *const ())
+        }
+        b"vkCmdSetSampleLocationsEXT" => entry(crate::command::set_sample_locations as *const ()),
+        b"vkCmdSetRenderingAttachmentLocationsKHR" | b"vkCmdSetRenderingAttachmentLocations" => {
+            entry(crate::command::set_rendering_attachment_locations as *const ())
+        }
+        b"vkCmdSetRenderingInputAttachmentIndicesKHR"
+        | b"vkCmdSetRenderingInputAttachmentIndices" => {
+            entry(crate::command::set_rendering_input_attachment_indices as *const ())
+        }
         b"vkCmdBeginConditionalRenderingEXT" => {
             entry(crate::command::begin_conditional_rendering as *const ())
         }

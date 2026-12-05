@@ -11,8 +11,8 @@ pub mod submit;
 
 pub use command::{
     Attachment, BufferBarrier, BufferCopy, BufferImageCopy, ClearAttachment, ClearRect, Command,
-    ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers,
-    SubresourceRange, Viewport,
+    ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, MultiDraw, MultiDrawIndexed,
+    Rect, SubresourceLayers, SubresourceRange, Viewport,
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,
@@ -26,11 +26,12 @@ pub use metadata::{
 };
 pub use object::{
     AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool, ComputePipeline,
-    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorKind, DescriptorSet,
-    DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView, Memory, MemoryBinding,
-    Object, PipelineLayout, PipelineStage, PushConstantRange, RenderPass, RenderPassAttachment,
-    RenderPassSubpass, Sampler, Semaphore, Shader, Specialization, SpecializationConstant,
-    SubpassDependency, Swapchain, VertexAttribute, VertexBinding,
+    DedicatedMemory, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
+    DescriptorKind, DescriptorSet, DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image,
+    ImageView, Memory, MemoryBinding, Object, PipelineLayout, PipelineStage, PushConstantRange,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, Semaphore, Shader,
+    Specialization, SpecializationConstant, SubpassDependency, Swapchain, VertexAttribute,
+    VertexBinding,
 };
 pub use query::{
     EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,
@@ -43,5 +44,5 @@ pub use state::{
 pub use stats::CaptureOverhead;
 pub use submit::{
     Acquire, Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance,
-    SemaphoreSignal, Submission,
+    RenderingInheritance, SemaphoreSignal, Submission,
 };

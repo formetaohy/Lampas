@@ -5,14 +5,10 @@ struct Unmodeled {
     consequence: &'static str,
 }
 
-const UNMODELED: [Unmodeled; 24] = [
+const UNMODELED: [Unmodeled; 19] = [
     Unmodeled {
         extension: "VK_EXT_transform_feedback",
         consequence: "transform feedback buffers, draw parameters and queries",
-    },
-    Unmodeled {
-        extension: "VK_EXT_vertex_input_dynamic_state",
-        consequence: "dynamic vertex input bindings and attributes",
     },
     Unmodeled {
         extension: "VK_EXT_descriptor_buffer",
@@ -21,10 +17,6 @@ const UNMODELED: [Unmodeled; 24] = [
     Unmodeled {
         extension: "VK_EXT_shader_object",
         consequence: "shader objects, so its draws carry no shader state",
-    },
-    Unmodeled {
-        extension: "VK_EXT_multi_draw",
-        consequence: "multi draw commands",
     },
     Unmodeled {
         extension: "VK_KHR_fragment_shading_rate",
@@ -63,10 +55,6 @@ const UNMODELED: [Unmodeled; 24] = [
         consequence: "mesh shader draws during replay",
     },
     Unmodeled {
-        extension: "VK_AMD_buffer_marker",
-        consequence: "buffer markers",
-    },
-    Unmodeled {
         extension: "VK_EXT_host_image_copy",
         consequence: "host image copy operations and the layouts they set",
     },
@@ -93,14 +81,6 @@ const UNMODELED: [Unmodeled; 24] = [
     Unmodeled {
         extension: "VK_EXT_extended_dynamic_state3",
         consequence: "part of the extended dynamic state 3 set",
-    },
-    Unmodeled {
-        extension: "VK_EXT_provoking_vertex",
-        consequence: "the dynamic provoking vertex mode",
-    },
-    Unmodeled {
-        extension: "VK_EXT_line_rasterization",
-        consequence: "the dynamic line rasterization mode",
     },
 ];
 

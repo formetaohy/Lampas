@@ -544,19 +544,56 @@ impl PipelineStage {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VertexBinding {
     pub binding: u32,
     pub stride: u32,
     pub input_rate: u32,
+    pub divisor: u32,
 }
 
-#[derive(Clone, Debug)]
+impl VertexBinding {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.binding);
+        writer.u32(self.stride);
+        writer.u32(self.input_rate);
+        writer.u32(self.divisor);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            binding: reader.u32()?,
+            stride: reader.u32()?,
+            input_rate: reader.u32()?,
+            divisor: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VertexAttribute {
     pub location: u32,
     pub binding: u32,
     pub format: u32,
     pub offset: u32,
+}
+
+impl VertexAttribute {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.location);
+        writer.u32(self.binding);
+        writer.u32(self.format);
+        writer.u32(self.offset);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            location: reader.u32()?,
+            binding: reader.u32()?,
+            format: reader.u32()?,
+            offset: reader.u32()?,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -600,6 +637,12 @@ pub struct GraphicsPipeline {
     pub dynamic_states: Vec<u32>,
     pub vertex_bindings: Vec<VertexBinding>,
     pub vertex_attributes: Vec<VertexAttribute>,
+    pub rendering_view_mask: u32,
+    pub provoking_vertex_mode: u32,
+    pub line_rasterization_mode: u32,
+    pub line_stipple_enable: bool,
+    pub line_stipple_factor: u32,
+    pub line_stipple_pattern: u32,
 }
 
 impl GraphicsPipeline {
@@ -684,18 +727,20 @@ impl GraphicsPipeline {
             Ok(())
         })?;
         put_vec(writer, &self.vertex_bindings, |writer, binding| {
-            writer.u32(binding.binding);
-            writer.u32(binding.stride);
-            writer.u32(binding.input_rate);
+            binding.encode(writer);
             Ok(())
         })?;
         put_vec(writer, &self.vertex_attributes, |writer, attribute| {
-            writer.u32(attribute.location);
-            writer.u32(attribute.binding);
-            writer.u32(attribute.format);
-            writer.u32(attribute.offset);
+            attribute.encode(writer);
             Ok(())
-        })
+        })?;
+        writer.u32(self.rendering_view_mask);
+        writer.u32(self.provoking_vertex_mode);
+        writer.u32(self.line_rasterization_mode);
+        writer.bool(self.line_stipple_enable);
+        writer.u32(self.line_stipple_factor);
+        writer.u32(self.line_stipple_pattern);
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -761,21 +806,14 @@ impl GraphicsPipeline {
             })
         })?;
         let dynamic_states = get_vec(reader, |reader| Ok(reader.u32()?))?;
-        let vertex_bindings = get_vec(reader, |reader| {
-            Ok(VertexBinding {
-                binding: reader.u32()?,
-                stride: reader.u32()?,
-                input_rate: reader.u32()?,
-            })
-        })?;
-        let vertex_attributes = get_vec(reader, |reader| {
-            Ok(VertexAttribute {
-                location: reader.u32()?,
-                binding: reader.u32()?,
-                format: reader.u32()?,
-                offset: reader.u32()?,
-            })
-        })?;
+        let vertex_bindings = get_vec(reader, VertexBinding::decode)?;
+        let vertex_attributes = get_vec(reader, VertexAttribute::decode)?;
+        let rendering_view_mask = reader.u32()?;
+        let provoking_vertex_mode = reader.u32()?;
+        let line_rasterization_mode = reader.u32()?;
+        let line_stipple_enable = reader.bool()?;
+        let line_stipple_factor = reader.u32()?;
+        let line_stipple_pattern = reader.u32()?;
         Ok(Self {
             layout,
             stages,
@@ -816,6 +854,12 @@ impl GraphicsPipeline {
             dynamic_states,
             vertex_bindings,
             vertex_attributes,
+            rendering_view_mask,
+            provoking_vertex_mode,
+            line_rasterization_mode,
+            line_stipple_enable,
+            line_stipple_factor,
+            line_stipple_pattern,
         })
     }
 }
@@ -857,6 +901,7 @@ pub struct RenderPassAttachment {
 pub struct AttachmentReference {
     pub attachment: u32,
     pub layout: u32,
+    pub aspect: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -979,12 +1024,14 @@ impl RenderPass {
 fn put_reference(writer: &mut Writer, reference: &AttachmentReference) {
     writer.u32(reference.attachment);
     writer.u32(reference.layout);
+    writer.u32(reference.aspect);
 }
 
 fn get_reference(reader: &mut Reader<'_>) -> Result<AttachmentReference> {
     Ok(AttachmentReference {
         attachment: reader.u32()?,
         layout: reader.u32()?,
+        aspect: reader.u32()?,
     })
 }
 
@@ -1357,16 +1404,68 @@ impl DescriptorSet {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DedicatedMemory {
+    Buffer(ObjectId),
+    Image(ObjectId),
+}
+
+impl DedicatedMemory {
+    pub const fn resource(self) -> ObjectId {
+        match self {
+            Self::Buffer(id) | Self::Image(id) => id,
+        }
+    }
+
+    fn encode(self, writer: &mut Writer) {
+        match self {
+            Self::Buffer(id) => {
+                writer.u8(1);
+                writer.u32(id.raw());
+            }
+            Self::Image(id) => {
+                writer.u8(2);
+                writer.u32(id.raw());
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Option<Self>> {
+        Ok(match reader.u8()? {
+            0 => None,
+            tag @ (1 | 2) => {
+                let id = ObjectId::from_raw(reader.u32()?);
+                Some(if tag == 1 {
+                    Self::Buffer(id)
+                } else {
+                    Self::Image(id)
+                })
+            }
+            value => {
+                return Err(Error::UnknownTag {
+                    kind: "dedicated memory resource",
+                    value: u32::from(value),
+                });
+            }
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Memory {
     pub allocation_size: u64,
     pub memory_type_index: u32,
+    pub dedicated: Option<DedicatedMemory>,
 }
 
 impl Memory {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.allocation_size);
         writer.u32(self.memory_type_index);
+        match self.dedicated {
+            Some(dedicated) => dedicated.encode(writer),
+            None => writer.u8(0),
+        }
         Ok(())
     }
 
@@ -1374,6 +1473,7 @@ impl Memory {
         Ok(Self {
             allocation_size: reader.u64()?,
             memory_type_index: reader.u32()?,
+            dedicated: DedicatedMemory::decode(reader)?,
         })
     }
 }

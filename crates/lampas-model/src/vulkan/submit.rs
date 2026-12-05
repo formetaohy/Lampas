@@ -12,20 +12,68 @@ fn get_option_object(reader: &mut Reader<'_>) -> Result<Option<ObjectId>> {
     Ok(get_option_u32(reader)?.map(ObjectId::from_raw))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
+pub struct RenderingInheritance {
+    pub flags: u32,
+    pub view_mask: u32,
+    pub color_formats: Vec<u32>,
+    pub depth_format: u32,
+    pub stencil_format: u32,
+    pub rasterization_samples: u32,
+}
+
+impl RenderingInheritance {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
+        writer.u32(self.view_mask);
+        writer.u32(self.depth_format);
+        writer.u32(self.stencil_format);
+        writer.u32(self.rasterization_samples);
+        put_vec(writer, &self.color_formats, |writer, format| {
+            writer.u32(*format);
+            Ok(())
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u32()?,
+            view_mask: reader.u32()?,
+            depth_format: reader.u32()?,
+            stencil_format: reader.u32()?,
+            rasterization_samples: reader.u32()?,
+            color_formats: get_vec(reader, |reader| Ok(reader.u32()?))?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct RecordingInheritance {
     pub render_pass: ObjectId,
     pub subpass: u32,
     pub framebuffer: ObjectId,
     pub occlusion_query: bool,
+    pub query_flags: u32,
+    pub pipeline_statistics: u32,
+    pub rendering: Option<RenderingInheritance>,
 }
 
 impl RecordingInheritance {
-    fn encode(&self, writer: &mut Writer) {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.render_pass.raw());
         writer.u32(self.subpass);
         writer.u32(self.framebuffer.raw());
         writer.bool(self.occlusion_query);
+        writer.u32(self.query_flags);
+        writer.u32(self.pipeline_statistics);
+        match &self.rendering {
+            Some(rendering) => {
+                writer.bool(true);
+                rendering.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -34,26 +82,34 @@ impl RecordingInheritance {
             subpass: reader.u32()?,
             framebuffer: ObjectId::from_raw(reader.u32()?),
             occlusion_query: reader.bool()?,
+            query_flags: reader.u32()?,
+            pipeline_statistics: reader.u32()?,
+            rendering: if reader.bool()? {
+                Some(RenderingInheritance::decode(reader)?)
+            } else {
+                None
+            },
         })
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RecordingBegin {
     pub usage: u32,
     pub inheritance: Option<RecordingInheritance>,
 }
 
 impl RecordingBegin {
-    pub fn encode(&self, writer: &mut Writer) {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.usage);
-        match self.inheritance {
+        match &self.inheritance {
             Some(inheritance) => {
                 writer.bool(true);
-                inheritance.encode(writer);
+                inheritance.encode(writer)?;
             }
             None => writer.bool(false),
         }
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {

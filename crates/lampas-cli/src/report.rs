@@ -362,12 +362,46 @@ pub fn dynamic_label(state: DynamicState) -> String {
         DynamicState::LineStipple { factor, pattern } => {
             format!("line stipple factor {factor} pattern {pattern:#06x}")
         }
-        DynamicState::SampleLocations { locations } => {
-            format!("sample locations {} samples", locations.len())
-        }
+        DynamicState::SampleLocations {
+            samples,
+            grid,
+            locations,
+        } => format!(
+            "sample locations {} of {samples} on a {}x{} grid",
+            locations.len(),
+            grid[0],
+            grid[1]
+        ),
         DynamicState::RenderingAttachmentLocations(value) => {
-            format!("rendering attachment locations {}, {}", value[0], value[1])
+            format!("rendering attachment locations {value:?}")
         }
+        DynamicState::PolygonMode(value) => format!("polygon mode {value}"),
+        DynamicState::RasterizationSamples(value) => format!("rasterization samples {value}"),
+        DynamicState::SampleMask { samples, masks } => {
+            format!("sample mask for {samples} samples {masks:?}")
+        }
+        DynamicState::ColorWriteMask { first, masks } => {
+            format!("color write mask from {first}: {masks:?}")
+        }
+        DynamicState::AlphaToOneEnable(value) => format!("alpha to one {value}"),
+        DynamicState::VertexInput {
+            bindings,
+            attributes,
+        } => format!(
+            "vertex input {} bindings and {} attributes",
+            bindings.len(),
+            attributes.len()
+        ),
+        DynamicState::ProvokingVertexMode(value) => format!("provoking vertex mode {value}"),
+        DynamicState::LineRasterizationMode(value) => format!("line rasterization mode {value}"),
+        DynamicState::LineStippleEnable(value) => format!("line stipple enable {value}"),
+        DynamicState::RenderingInputAttachmentIndices {
+            color,
+            depth,
+            stencil,
+        } => format!(
+            "rendering input attachment indices color {color:?} depth {depth:?} stencil {stencil:?}"
+        ),
     }
 }
 
@@ -1618,6 +1652,13 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
     if let Some(boundary) = report.boundary {
         text.push_str(&format!(
             "boundary        replayed up to event {boundary}\n"
+        ));
+    }
+    let queries = report.queries;
+    if queries.verified + queries.mismatched + queries.unavailable > 0 {
+        text.push_str(&format!(
+            "queries         {} verified, {} unavailable, {} mismatched\n",
+            queries.verified, queries.unavailable, queries.mismatched
         ));
     }
     if let Some(path) = output {

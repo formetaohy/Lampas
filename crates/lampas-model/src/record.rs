@@ -173,7 +173,7 @@ impl Record {
                 writer.u32(id.raw());
                 writer.u32(*recording);
                 writer.u32(*level);
-                begin.encode(&mut writer);
+                begin.encode(&mut writer)?;
             }
             Self::Command { recording, command } => {
                 writer.u32(*recording);

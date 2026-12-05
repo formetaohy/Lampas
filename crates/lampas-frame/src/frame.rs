@@ -1291,6 +1291,41 @@ impl<'a> Walker<'a> {
                     ],
                 );
             }
+            Command::DrawMulti {
+                draws,
+                instances,
+                first_instance,
+            } => {
+                let label = format!(
+                    "DrawMulti({} draws, {instances} instances, base {first_instance})",
+                    draws.len()
+                );
+                self.push_draw(label);
+            }
+            Command::DrawMultiIndexed {
+                draws,
+                instances,
+                first_instance,
+                ..
+            } => {
+                let label = format!(
+                    "DrawMultiIndexed({} draws, {instances} instances, base {first_instance})",
+                    draws.len()
+                );
+                self.push_draw(label);
+            }
+            Command::WriteBufferMarker {
+                stage,
+                buffer,
+                offset,
+                marker,
+            } => {
+                let label = format!(
+                    "WriteBufferMarker({}, offset {offset}, marker {marker}, stage {stage})",
+                    self.capture.object_label(*buffer)
+                );
+                self.push_leaf_with(EventKind::Marker, label, vec![ResourceEdge::write(*buffer)]);
+            }
             Command::DrawMeshTasks {
                 group_count_x,
                 group_count_y,

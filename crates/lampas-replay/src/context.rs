@@ -22,6 +22,8 @@ pub struct OptionalCommands {
     pub bind_index_buffer2: Option<FnCmdBindIndexBuffer2>,
     pub set_depth_bias2: Option<FnCmdSetDepthBias2>,
     pub set_alpha_to_coverage_enable: Option<FnCmdSetBool>,
+    pub set_alpha_to_one_enable: Option<FnCmdSetBool>,
+    pub set_line_stipple_enable: Option<FnCmdSetBool>,
     pub set_color_blend_enable: Option<FnCmdSetColorBlendEnable>,
     pub set_color_blend_equation: Option<FnCmdSetColorBlendEquation>,
     pub set_logic_op_enable: Option<FnCmdSetBool>,
@@ -35,7 +37,62 @@ pub struct OptionalCommands {
     pub set_scissor_with_count: Option<FnCmdSetScissorWithCount>,
     pub begin_conditional_rendering: Option<FnCmdBeginConditionalRendering>,
     pub end_conditional_rendering: Option<FnCmdEndConditionalRendering>,
+    pub draw_multi: Option<FnCmdDrawMulti>,
+    pub draw_multi_indexed: Option<FnCmdDrawMultiIndexed>,
+    pub write_buffer_marker: Option<FnCmdWriteBufferMarker>,
+    pub set_polygon_mode: Option<FnCmdSetPolygonMode>,
+    pub set_rasterization_samples: Option<FnCmdSetRasterizationSamples>,
+    pub set_sample_mask: Option<FnCmdSetSampleMask>,
+    pub set_color_write_mask: Option<FnCmdSetColorWriteMask>,
+    pub set_vertex_input: Option<FnCmdSetVertexInput>,
+    pub set_provoking_vertex_mode: Option<FnCmdSetProvokingVertexMode>,
+    pub set_line_rasterization_mode: Option<FnCmdSetLineRasterizationMode>,
+    pub set_sample_locations: Option<FnCmdSetSampleLocations>,
+    pub set_rendering_attachment_locations: Option<FnCmdSetRenderingAttachmentLocations>,
+    pub set_rendering_input_attachment_indices: Option<FnCmdSetRenderingInputAttachmentIndices>,
 }
+
+pub type FnCmdDrawMulti =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::MultiDrawInfoEXT, u32, u32, u32);
+pub type FnCmdDrawMultiIndexed = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::MultiDrawIndexedInfoEXT,
+    u32,
+    u32,
+    u32,
+    *const i32,
+);
+pub type FnCmdWriteBufferMarker =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags, vk::Buffer, u64, u32);
+pub type FnCmdSetPolygonMode = unsafe extern "system" fn(vk::CommandBuffer, vk::PolygonMode);
+pub type FnCmdSetRasterizationSamples =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::SampleCountFlags);
+pub type FnCmdSetSampleMask =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::SampleCountFlags, *const vk::SampleMask);
+pub type FnCmdSetColorWriteMask =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorComponentFlags);
+pub type FnCmdSetVertexInput = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::VertexInputBindingDescription2EXT<'_>,
+    u32,
+    *const vk::VertexInputAttributeDescription2EXT<'_>,
+);
+pub type FnCmdSetProvokingVertexMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::ProvokingVertexModeEXT);
+pub type FnCmdSetLineRasterizationMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::LineRasterizationModeKHR);
+pub type FnCmdSetSampleLocations =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::SampleLocationsInfoEXT<'a>);
+pub type FnCmdSetRenderingAttachmentLocations = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::RenderingAttachmentLocationInfoKHR<'a>,
+);
+pub type FnCmdSetRenderingInputAttachmentIndices = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::RenderingInputAttachmentIndexInfoKHR<'a>,
+);
 
 pub type FnCmdBeginConditionalRendering = for<'a> unsafe extern "system" fn(
     vk::CommandBuffer,
@@ -311,6 +368,8 @@ impl Context {
                 .map(|pointer| unsafe { std::mem::transmute(pointer) }),
             set_depth_bias2: None,
             set_alpha_to_coverage_enable: None,
+            set_alpha_to_one_enable: None,
+            set_line_stipple_enable: None,
             set_color_blend_enable: None,
             set_color_blend_equation: None,
             set_logic_op_enable: None,
@@ -326,6 +385,19 @@ impl Context {
             set_scissor_with_count: None,
             begin_conditional_rendering: None,
             end_conditional_rendering: None,
+            draw_multi: None,
+            draw_multi_indexed: None,
+            write_buffer_marker: None,
+            set_polygon_mode: None,
+            set_rasterization_samples: None,
+            set_sample_mask: None,
+            set_color_write_mask: None,
+            set_vertex_input: None,
+            set_provoking_vertex_mode: None,
+            set_line_rasterization_mode: None,
+            set_sample_locations: None,
+            set_rendering_attachment_locations: None,
+            set_rendering_input_attachment_indices: None,
         };
         macro_rules! extended {
             ($field:ident, $name:literal) => {
@@ -352,6 +424,45 @@ impl Context {
             c"vkCmdSetDepthClipNegativeOneToOneEXT"
         );
         extended!(set_line_stipple, c"vkCmdSetLineStippleEXT");
+        extended!(set_alpha_to_one_enable, c"vkCmdSetAlphaToOneEnableEXT");
+        extended!(set_line_stipple_enable, c"vkCmdSetLineStippleEnableEXT");
+        extended!(draw_multi, c"vkCmdDrawMultiEXT");
+        extended!(draw_multi_indexed, c"vkCmdDrawMultiIndexedEXT");
+        extended!(write_buffer_marker, c"vkCmdWriteBufferMarkerAMD");
+        extended!(set_polygon_mode, c"vkCmdSetPolygonModeEXT");
+        extended!(
+            set_rasterization_samples,
+            c"vkCmdSetRasterizationSamplesEXT"
+        );
+        extended!(set_sample_mask, c"vkCmdSetSampleMaskEXT");
+        extended!(set_color_write_mask, c"vkCmdSetColorWriteMaskEXT");
+        extended!(set_vertex_input, c"vkCmdSetVertexInputEXT");
+        extended!(set_provoking_vertex_mode, c"vkCmdSetProvokingVertexModeEXT");
+        extended!(
+            set_line_rasterization_mode,
+            c"vkCmdSetLineRasterizationModeEXT"
+        );
+        extended!(set_sample_locations, c"vkCmdSetSampleLocationsEXT");
+        optional.set_rendering_attachment_locations = command_pointer(
+            &instance,
+            handle,
+            c"vkCmdSetRenderingAttachmentLocationsKHR",
+        )
+        .or_else(|| command_pointer(&instance, handle, c"vkCmdSetRenderingAttachmentLocations"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        optional.set_rendering_input_attachment_indices = command_pointer(
+            &instance,
+            handle,
+            c"vkCmdSetRenderingInputAttachmentIndicesKHR",
+        )
+        .or_else(|| {
+            command_pointer(
+                &instance,
+                handle,
+                c"vkCmdSetRenderingInputAttachmentIndices",
+            )
+        })
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
         optional.set_viewport_with_count =
             command_pointer(&instance, handle, c"vkCmdSetViewportWithCount")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdSetViewportWithCountEXT"))

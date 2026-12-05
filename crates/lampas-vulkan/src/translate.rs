@@ -455,7 +455,10 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
         attachments,
         subpasses,
         dependencies,
-        correlation_masks: Vec::new(),
+        correlation_masks: u32_list(
+            info.p_correlated_view_masks,
+            info.correlated_view_mask_count,
+        ),
     }
 }
 
@@ -485,6 +488,7 @@ fn attachment_references2(
         .map(|reference| AttachmentReference {
             attachment: reference.attachment,
             layout: reference.layout.as_raw() as u32,
+            aspect: reference.aspect_mask.as_raw(),
         })
         .collect()
 }
@@ -499,6 +503,7 @@ fn optional_attachment_reference2(
     Some(AttachmentReference {
         attachment: reference.attachment,
         layout: reference.layout.as_raw() as u32,
+        aspect: reference.aspect_mask.as_raw(),
     })
 }
 
@@ -514,6 +519,7 @@ fn attachment_references(
         .map(|reference| AttachmentReference {
             attachment: reference.attachment,
             layout: reference.layout.as_raw() as u32,
+            aspect: 0,
         })
         .collect()
 }
@@ -528,6 +534,7 @@ fn optional_attachment_reference(
     Some(AttachmentReference {
         attachment: reference.attachment,
         layout: reference.layout.as_raw() as u32,
+        aspect: 0,
     })
 }
 
@@ -697,8 +704,12 @@ pub fn graphics_pipeline(
     let depth_stencil = depth_stencil_state(info);
     let color_blend = color_blend_state(info);
     let dynamic_states = dynamic_states(info);
-    let (rendering_color_formats, rendering_depth_format, rendering_stencil_format) =
-        rendering_formats(info);
+    let (
+        rendering_color_formats,
+        rendering_depth_format,
+        rendering_stencil_format,
+        rendering_view_mask,
+    ) = rendering_formats(info);
     let render_pass = if info.render_pass.as_raw() == 0 {
         None
     } else {
@@ -744,6 +755,12 @@ pub fn graphics_pipeline(
         dynamic_states,
         vertex_bindings,
         vertex_attributes,
+        rendering_view_mask,
+        provoking_vertex_mode: rasterization.provoking_vertex_mode,
+        line_rasterization_mode: rasterization.line_rasterization_mode,
+        line_stipple_enable: rasterization.line_stipple_enable,
+        line_stipple_factor: rasterization.line_stipple_factor,
+        line_stipple_pattern: rasterization.line_stipple_pattern,
     }
 }
 
@@ -753,6 +770,22 @@ fn vertex_input(
     let Some(state) = (unsafe { info.p_vertex_input_state.as_ref() }) else {
         return (Vec::new(), Vec::new());
     };
+    let divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = unsafe {
+        crate::ffi::chain_find::<vk::PipelineVertexInputDivisorStateCreateInfoKHR<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { *pointer })
+    .filter(|divisor| !divisor.p_vertex_binding_divisors.is_null())
+    .map(|divisor| unsafe {
+        std::slice::from_raw_parts(
+            divisor.p_vertex_binding_divisors,
+            divisor.vertex_binding_divisor_count as usize,
+        )
+        .to_vec()
+    })
+    .unwrap_or_default();
     let bindings = if state.p_vertex_binding_descriptions.is_null() {
         Vec::new()
     } else {
@@ -767,6 +800,11 @@ fn vertex_input(
             binding: binding.binding,
             stride: binding.stride,
             input_rate: binding.input_rate.as_raw() as u32,
+            divisor: divisors
+                .iter()
+                .find(|divisor| divisor.binding == binding.binding)
+                .map(|divisor| divisor.divisor)
+                .unwrap_or(1),
         })
         .collect()
     };
@@ -853,6 +891,11 @@ struct RasterizationState {
     depth_bias_enable: bool,
     rasterizer_discard: bool,
     depth_clamp: bool,
+    provoking_vertex_mode: u32,
+    line_rasterization_mode: u32,
+    line_stipple_enable: bool,
+    line_stipple_factor: u32,
+    line_stipple_pattern: u32,
 }
 
 fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> RasterizationState {
@@ -866,8 +909,29 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
             depth_bias_enable: false,
             rasterizer_discard: false,
             depth_clamp: false,
+            provoking_vertex_mode: 0,
+            line_rasterization_mode: 0,
+            line_stipple_enable: false,
+            line_stipple_factor: 1,
+            line_stipple_pattern: 0,
         };
     };
+    let provoking_vertex_mode = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
+                .as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { *pointer }.provoking_vertex_mode.as_raw() as u32)
+    .unwrap_or(0);
+    let line = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRasterizationLineStateCreateInfoKHR<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { *pointer });
     RasterizationState {
         polygon_mode: state.polygon_mode.as_raw() as u32,
         cull_mode: state.cull_mode.as_raw(),
@@ -881,6 +945,15 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         depth_bias_enable: state.depth_bias_enable != 0,
         rasterizer_discard: state.rasterizer_discard_enable != 0,
         depth_clamp: state.depth_clamp_enable != 0,
+        provoking_vertex_mode,
+        line_rasterization_mode: line
+            .map(|line| line.line_rasterization_mode.as_raw() as u32)
+            .unwrap_or(0),
+        line_stipple_enable: line.is_some_and(|line| line.stippled_line_enable != 0),
+        line_stipple_factor: line.map(|line| line.line_stipple_factor).unwrap_or(1),
+        line_stipple_pattern: line
+            .map(|line| u32::from(line.line_stipple_pattern))
+            .unwrap_or(0),
     }
 }
 
@@ -1012,7 +1085,7 @@ fn dynamic_states(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Vec<u32> {
     .collect()
 }
 
-fn rendering_formats(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (Vec<u32>, u32, u32) {
+fn rendering_formats(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (Vec<u32>, u32, u32, u32) {
     let pointer = unsafe {
         crate::ffi::chain_find::<vk::PipelineRenderingCreateInfo<'_>>(
             info.p_next,
@@ -1020,7 +1093,7 @@ fn rendering_formats(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (Vec<u32>, u3
         )
     };
     let Some(pointer) = pointer else {
-        return (Vec::new(), 0, 0);
+        return (Vec::new(), 0, 0, 0);
     };
     let state = unsafe { &*pointer };
     let formats = if state.p_color_attachment_formats.is_null() {
@@ -1040,6 +1113,7 @@ fn rendering_formats(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (Vec<u32>, u3
         formats,
         state.depth_attachment_format.as_raw() as u32,
         state.stencil_attachment_format.as_raw() as u32,
+        state.view_mask,
     )
 }
 

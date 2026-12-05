@@ -191,9 +191,23 @@ impl Scene {
                     .offset(attribute.offset)
             })
             .collect();
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        let divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = pipeline
+            .vertex_bindings
+            .iter()
+            .filter(|binding| binding.divisor != 1)
+            .map(|binding| vk::VertexInputBindingDivisorDescriptionKHR {
+                binding: binding.binding,
+                divisor: binding.divisor.max(1),
+            })
+            .collect();
+        let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+            .vertex_binding_divisors(&divisors);
+        let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attributes);
+        if !divisors.is_empty() {
+            vertex_input = vertex_input.push_next(&mut divisor_state);
+        }
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::from_raw(pipeline.topology as i32))
             .primitive_restart_enable(pipeline.primitive_restart);
@@ -251,7 +265,18 @@ impl Scene {
         let viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewports(&viewports)
             .scissors(&scissors);
-        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
+            .provoking_vertex_mode(vk::ProvokingVertexModeEXT::from_raw(
+                pipeline.provoking_vertex_mode as i32,
+            ));
+        let mut line_state = vk::PipelineRasterizationLineStateCreateInfoKHR::default()
+            .line_rasterization_mode(vk::LineRasterizationModeKHR::from_raw(
+                pipeline.line_rasterization_mode as i32,
+            ))
+            .stippled_line_enable(pipeline.line_stipple_enable)
+            .line_stipple_factor(pipeline.line_stipple_factor.max(1))
+            .line_stipple_pattern(pipeline.line_stipple_pattern as u16);
+        let mut rasterization = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(pipeline.depth_clamp)
             .rasterizer_discard_enable(pipeline.rasterizer_discard)
             .polygon_mode(vk::PolygonMode::from_raw(pipeline.polygon_mode as i32))
@@ -262,6 +287,16 @@ impl Scene {
             .depth_bias_clamp(pipeline.depth_bias[1])
             .depth_bias_slope_factor(pipeline.depth_bias[2])
             .line_width(pipeline.line_width);
+        if pipeline.provoking_vertex_mode != 0 {
+            rasterization = rasterization.push_next(&mut provoking);
+        }
+        if pipeline.line_rasterization_mode != 0
+            || pipeline.line_stipple_enable
+            || pipeline.line_stipple_factor > 1
+            || pipeline.line_stipple_pattern != 0
+        {
+            rasterization = rasterization.push_next(&mut line_state);
+        }
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::from_raw(pipeline.samples))
             .sample_shading_enable(pipeline.sample_shading)
@@ -330,6 +365,7 @@ impl Scene {
             .map(|format| vk::Format::from_raw(*format as i32))
             .collect();
         let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+            .view_mask(pipeline.rendering_view_mask)
             .color_attachment_formats(&color_formats)
             .depth_attachment_format(vk::Format::from_raw(pipeline.rendering_depth_format as i32))
             .stencil_attachment_format(vk::Format::from_raw(

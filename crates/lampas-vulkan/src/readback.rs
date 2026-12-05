@@ -65,6 +65,7 @@ impl ImageRequest {
 
 pub struct Snapshot {
     pub device: vk::Device,
+    pub ash: Arc<ash::Device>,
     pub next: Arc<DeviceNext>,
     pub instance: InstanceNext,
     pub physical_device: vk::PhysicalDevice,
@@ -171,15 +172,7 @@ impl Snapshot {
         if total == 0 {
             return Vec::new();
         }
-        let device = unsafe {
-            ash::Device::load_with(
-                |name| {
-                    let pointer = (self.next.get_device_proc_addr)(self.device, name.as_ptr());
-                    pointer.map_or(std::ptr::null(), |function| function as *const c_void)
-                },
-                self.device,
-            )
-        };
+        let device = &*self.ash;
         let mut packer = Packer::default();
         packer.assign(buffers.iter_mut());
         packer.assign(
@@ -193,7 +186,7 @@ impl Snapshot {
             if group.request.samples <= 1 || !group.has_device() {
                 continue;
             }
-            match self.create_resolve_target(&device, group, warnings) {
+            match self.create_resolve_target(device, group, warnings) {
                 Some(target) => {
                     targets.insert(*id, target);
                 }
@@ -208,7 +201,7 @@ impl Snapshot {
         let mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>> = BTreeMap::new();
         let mut recorded = BTreeSet::new();
         let Some(buffer_data) = self.device_content(
-            &device,
+            device,
             &packer.blocks,
             &buffers,
             &groups,
@@ -218,11 +211,11 @@ impl Snapshot {
             warnings,
         ) else {
             for target in targets.into_values() {
-                self.destroy_resolve_target(&device, target);
+                self.destroy_resolve_target(device, target);
             }
             return Vec::new();
         };
-        self.host_content(&device, &groups, &mut image_data, warnings);
+        self.host_content(device, &groups, &mut image_data, warnings);
         let captured = collect(
             buffer_data,
             image_data,
@@ -232,7 +225,7 @@ impl Snapshot {
             self.features,
         );
         for target in targets.into_values() {
-            self.destroy_resolve_target(&device, target);
+            self.destroy_resolve_target(device, target);
         }
         captured
     }

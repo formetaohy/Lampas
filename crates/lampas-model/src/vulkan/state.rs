@@ -1,6 +1,8 @@
 use lampas_core::binary::{Reader, Writer};
 
+use crate::codec::{get_option_u32, put_option_u32};
 use crate::error::{Error, Result};
+use crate::vulkan::object::{VertexAttribute, VertexBinding};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StencilOpState {
@@ -110,6 +112,16 @@ pub enum DynamicKind {
     LineStipple,
     SampleLocations,
     RenderingAttachmentLocations,
+    PolygonMode,
+    RasterizationSamples,
+    SampleMask,
+    ColorWriteMask,
+    AlphaToOneEnable,
+    VertexInput,
+    ProvokingVertexMode,
+    LineRasterizationMode,
+    LineStippleEnable,
+    RenderingInputAttachmentIndices,
 }
 
 impl DynamicKind {
@@ -148,6 +160,16 @@ impl DynamicKind {
             Self::LineStipple => 30,
             Self::SampleLocations => 31,
             Self::RenderingAttachmentLocations => 32,
+            Self::PolygonMode => 33,
+            Self::RasterizationSamples => 34,
+            Self::SampleMask => 35,
+            Self::ColorWriteMask => 36,
+            Self::AlphaToOneEnable => 37,
+            Self::VertexInput => 38,
+            Self::ProvokingVertexMode => 39,
+            Self::LineRasterizationMode => 40,
+            Self::LineStippleEnable => 41,
+            Self::RenderingInputAttachmentIndices => 42,
         }
     }
 
@@ -186,6 +208,16 @@ impl DynamicKind {
             Self::LineStipple => "line stipple",
             Self::SampleLocations => "sample locations",
             Self::RenderingAttachmentLocations => "rendering attachment locations",
+            Self::PolygonMode => "polygon mode",
+            Self::RasterizationSamples => "rasterization samples",
+            Self::SampleMask => "sample mask",
+            Self::ColorWriteMask => "color write mask",
+            Self::AlphaToOneEnable => "alpha to one",
+            Self::VertexInput => "vertex input",
+            Self::ProvokingVertexMode => "provoking vertex mode",
+            Self::LineRasterizationMode => "line rasterization mode",
+            Self::LineStippleEnable => "line stipple enable",
+            Self::RenderingInputAttachmentIndices => "rendering input attachment indices",
         }
     }
 }
@@ -264,9 +296,34 @@ pub enum DynamicState {
         pattern: u16,
     },
     SampleLocations {
+        samples: u32,
+        grid: [u32; 2],
         locations: Vec<SampleLocation>,
     },
-    RenderingAttachmentLocations([i32; 2]),
+    RenderingAttachmentLocations(Vec<u32>),
+    PolygonMode(u32),
+    RasterizationSamples(u32),
+    SampleMask {
+        samples: u32,
+        masks: Vec<u32>,
+    },
+    ColorWriteMask {
+        first: u32,
+        masks: Vec<u32>,
+    },
+    AlphaToOneEnable(bool),
+    VertexInput {
+        bindings: Vec<VertexBinding>,
+        attributes: Vec<VertexAttribute>,
+    },
+    ProvokingVertexMode(u32),
+    LineRasterizationMode(u32),
+    LineStippleEnable(bool),
+    RenderingInputAttachmentIndices {
+        color: Vec<u32>,
+        depth: Option<u32>,
+        stencil: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -321,6 +378,18 @@ impl DynamicState {
             Self::LineStipple { .. } => DynamicKind::LineStipple,
             Self::SampleLocations { .. } => DynamicKind::SampleLocations,
             Self::RenderingAttachmentLocations(_) => DynamicKind::RenderingAttachmentLocations,
+            Self::PolygonMode(_) => DynamicKind::PolygonMode,
+            Self::RasterizationSamples(_) => DynamicKind::RasterizationSamples,
+            Self::SampleMask { .. } => DynamicKind::SampleMask,
+            Self::ColorWriteMask { .. } => DynamicKind::ColorWriteMask,
+            Self::AlphaToOneEnable(_) => DynamicKind::AlphaToOneEnable,
+            Self::VertexInput { .. } => DynamicKind::VertexInput,
+            Self::ProvokingVertexMode(_) => DynamicKind::ProvokingVertexMode,
+            Self::LineRasterizationMode(_) => DynamicKind::LineRasterizationMode,
+            Self::LineStippleEnable(_) => DynamicKind::LineStippleEnable,
+            Self::RenderingInputAttachmentIndices { .. } => {
+                DynamicKind::RenderingInputAttachmentIndices
+            }
         }
     }
 
@@ -423,11 +492,18 @@ impl DynamicState {
             Self::AlphaToCoverageEnable(value)
             | Self::LogicOpEnable(value)
             | Self::DepthClipEnable(value)
-            | Self::DepthClipNegativeOneToOne(value) => {
+            | Self::DepthClipNegativeOneToOne(value)
+            | Self::AlphaToOneEnable(value)
+            | Self::LineStippleEnable(value) => {
                 writer.u8(state_tag(self.kind()));
                 writer.bool(*value);
             }
-            Self::PatchControlPoints(value) | Self::TessellationDomainOrigin(value) => {
+            Self::PatchControlPoints(value)
+            | Self::TessellationDomainOrigin(value)
+            | Self::PolygonMode(value)
+            | Self::RasterizationSamples(value)
+            | Self::ProvokingVertexMode(value)
+            | Self::LineRasterizationMode(value) => {
                 writer.u8(state_tag(self.kind()));
                 writer.u32(*value);
             }
@@ -457,18 +533,70 @@ impl DynamicState {
                 writer.u32(*factor);
                 writer.u16(*pattern);
             }
-            Self::SampleLocations { locations } => {
+            Self::SampleLocations {
+                samples,
+                grid,
+                locations,
+            } => {
                 writer.u8(state_tag(self.kind()));
+                writer.u32(*samples);
+                writer.u32(grid[0]);
+                writer.u32(grid[1]);
                 writer.count(locations.len())?;
                 for location in locations {
                     writer.f32(location.x);
                     writer.f32(location.y);
                 }
             }
-            Self::RenderingAttachmentLocations(value) => {
+            Self::RenderingAttachmentLocations(values) => {
                 writer.u8(state_tag(self.kind()));
-                writer.i32(value[0]);
-                writer.i32(value[1]);
+                writer.count(values.len())?;
+                for value in values {
+                    writer.u32(*value);
+                }
+            }
+            Self::SampleMask { samples, masks } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*samples);
+                writer.count(masks.len())?;
+                for mask in masks {
+                    writer.u32(*mask);
+                }
+            }
+            Self::ColorWriteMask { first, masks } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer.count(masks.len())?;
+                for mask in masks {
+                    writer.u32(*mask);
+                }
+            }
+            Self::VertexInput {
+                bindings,
+                attributes,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.count(bindings.len())?;
+                for binding in bindings {
+                    binding.encode(writer);
+                }
+                writer.count(attributes.len())?;
+                for attribute in attributes {
+                    attribute.encode(writer);
+                }
+            }
+            Self::RenderingInputAttachmentIndices {
+                color,
+                depth,
+                stencil,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.count(color.len())?;
+                for index in color {
+                    writer.u32(*index);
+                }
+                put_option_u32(writer, *depth);
+                put_option_u32(writer, *stencil);
             }
         }
         Ok(())
@@ -567,6 +695,8 @@ impl DynamicState {
                 pattern: reader.u16()?,
             },
             31 => {
+                let samples = reader.u32()?;
+                let grid = [reader.u32()?, reader.u32()?];
                 let count = reader.count()?;
                 let mut locations = Vec::with_capacity(count.min(64));
                 for _ in 0..count {
@@ -575,9 +705,72 @@ impl DynamicState {
                         y: reader.f32()?,
                     });
                 }
-                Self::SampleLocations { locations }
+                Self::SampleLocations {
+                    samples,
+                    grid,
+                    locations,
+                }
             }
-            32 => Self::RenderingAttachmentLocations([reader.i32()?, reader.i32()?]),
+            32 => {
+                let count = reader.count()?;
+                let mut values = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    values.push(reader.u32()?);
+                }
+                Self::RenderingAttachmentLocations(values)
+            }
+            33 => Self::PolygonMode(reader.u32()?),
+            34 => Self::RasterizationSamples(reader.u32()?),
+            35 => {
+                let samples = reader.u32()?;
+                let count = reader.count()?;
+                let mut masks = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    masks.push(reader.u32()?);
+                }
+                Self::SampleMask { samples, masks }
+            }
+            36 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut masks = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    masks.push(reader.u32()?);
+                }
+                Self::ColorWriteMask { first, masks }
+            }
+            37 => Self::AlphaToOneEnable(reader.bool()?),
+            38 => {
+                let binding_count = reader.count()?;
+                let mut bindings = Vec::with_capacity(binding_count.min(64));
+                for _ in 0..binding_count {
+                    bindings.push(VertexBinding::decode(reader)?);
+                }
+                let attribute_count = reader.count()?;
+                let mut attributes = Vec::with_capacity(attribute_count.min(256));
+                for _ in 0..attribute_count {
+                    attributes.push(VertexAttribute::decode(reader)?);
+                }
+                Self::VertexInput {
+                    bindings,
+                    attributes,
+                }
+            }
+            39 => Self::ProvokingVertexMode(reader.u32()?),
+            40 => Self::LineRasterizationMode(reader.u32()?),
+            41 => Self::LineStippleEnable(reader.bool()?),
+            42 => {
+                let count = reader.count()?;
+                let mut color = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    color.push(reader.u32()?);
+                }
+                Self::RenderingInputAttachmentIndices {
+                    color,
+                    depth: get_option_u32(reader)?,
+                    stencil: get_option_u32(reader)?,
+                }
+            }
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",

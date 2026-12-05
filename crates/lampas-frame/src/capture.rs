@@ -68,7 +68,7 @@ pub struct ObjectEntry {
     pub destroyed: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RecordingInfo {
     pub buffer: ObjectId,
     pub level: u32,
@@ -539,7 +539,9 @@ impl Capture {
     }
 
     pub fn recording_begin(&self, recording: u32) -> Option<RecordingBegin> {
-        self.recordings.get(&recording).map(|info| info.begin)
+        self.recordings
+            .get(&recording)
+            .map(|info| info.begin.clone())
     }
 
     pub fn content(&self, id: ObjectId) -> Option<&Content> {

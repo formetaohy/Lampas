@@ -10,7 +10,8 @@ use lampas_model::vulkan::layout::{
 };
 use lampas_model::vulkan::{
     Command, ContentSnapshot, ContentStage, ImageLayout, Object, Present, Recording,
-    RecordingBegin, RecordingInheritance, SemaphoreSignal, Submission, SubresourceRange,
+    RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission,
+    SubresourceRange,
 };
 
 use crate::readback::{BufferRequest, CaptureJob, Captured, ImageRequest, Snapshot};
@@ -20,6 +21,37 @@ pub enum PresentOutcome {
     Ignored,
     RecordOnly,
     Boundary(CaptureJob),
+}
+
+fn rendering_inheritance(p_next: *const std::ffi::c_void) -> Option<RenderingInheritance> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::CommandBufferInheritanceRenderingInfo<'_>>(
+            p_next,
+            vk::StructureType::COMMAND_BUFFER_INHERITANCE_RENDERING_INFO.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let color_formats = if info.p_color_attachment_formats.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_color_attachment_formats,
+                info.color_attachment_count as usize,
+            )
+        }
+        .iter()
+        .map(|format| format.as_raw() as u32)
+        .collect()
+    };
+    Some(RenderingInheritance {
+        flags: info.flags.as_raw(),
+        view_mask: info.view_mask,
+        color_formats,
+        depth_format: info.depth_attachment_format.as_raw() as u32,
+        stencil_format: info.stencil_attachment_format.as_raw() as u32,
+        rasterization_samples: info.rasterization_samples.as_raw(),
+    })
 }
 
 pub struct SubmitCapture {
@@ -140,6 +172,9 @@ impl Layer {
                         )
                     },
                     occlusion_query: inheritance.occlusion_query_enable != 0,
+                    query_flags: inheritance.query_flags.as_raw(),
+                    pipeline_statistics: inheritance.pipeline_statistics.as_raw(),
+                    rendering: rendering_inheritance(inheritance.p_next),
                 }
             }),
         });
@@ -542,7 +577,10 @@ impl Layer {
                 | Command::SetEvent { .. }
                 | Command::ResetEvent { .. }
                 | Command::ConditionalRenderingBegin { .. }
-                | Command::ConditionalRenderingEnd => {}
+                | Command::ConditionalRenderingEnd
+                | Command::DrawMulti { .. }
+                | Command::DrawMultiIndexed { .. }
+                | Command::WriteBufferMarker { .. } => {}
             }
         }
     }
@@ -749,7 +787,12 @@ impl Layer {
             | Command::WriteTimestamp { .. }
             | Command::SetEvent { .. }
             | Command::ResetEvent { .. }
-            | Command::ConditionalRenderingEnd => {}
+            | Command::ConditionalRenderingEnd
+            | Command::DrawMulti { .. }
+            | Command::DrawMultiIndexed { .. } => {}
+            Command::WriteBufferMarker { buffer, .. } => {
+                used.insert(*buffer);
+            }
         }
     }
 
@@ -1029,6 +1072,7 @@ impl Layer {
                 family,
                 set_device_loader_data: device_data.set_device_loader_data,
                 features: device_data.features,
+                ash: Arc::clone(&device_data.ash),
                 buffers,
                 images,
             });

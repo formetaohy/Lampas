@@ -58,6 +58,7 @@ pub struct DeviceData {
     pub physical_device: vk::PhysicalDevice,
     pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
     pub features: DeviceFeatures,
+    pub ash: Arc<ash::Device>,
 }
 
 pub struct QueueData {

@@ -68,6 +68,10 @@ pub enum Error {
     UnsupportedDescriptorType(u32),
     #[error("no compatible memory type for a replay resource")]
     MemoryType,
+    #[error(
+        "the captured memory type {index} does not exist on this device, which has {available} types"
+    )]
+    MemoryTypeIndex { index: u32, available: u32 },
     #[error("image {0} is multisampled and replay cannot read it back")]
     MultisampledReadback(ObjectId),
     #[error("replay cannot emulate push descriptors because descriptor set {0} is missing")]

@@ -422,6 +422,36 @@ pub enum Command {
         flags: u32,
     },
     ConditionalRenderingEnd,
+    DrawMulti {
+        draws: Vec<MultiDraw>,
+        instances: u32,
+        first_instance: u32,
+    },
+    DrawMultiIndexed {
+        draws: Vec<MultiDrawIndexed>,
+        instances: u32,
+        first_instance: u32,
+        vertex_offset: Option<i32>,
+    },
+    WriteBufferMarker {
+        stage: u32,
+        buffer: ObjectId,
+        offset: u64,
+        marker: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MultiDraw {
+    pub first: u32,
+    pub count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MultiDrawIndexed {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub vertex_offset: i32,
 }
 
 fn put_object(writer: &mut Writer, id: ObjectId) {
@@ -1324,6 +1354,55 @@ impl Command {
                 writer.u32(*flags);
             }
             Self::ConditionalRenderingEnd => writer.u8(50),
+            Self::DrawMulti {
+                draws,
+                instances,
+                first_instance,
+            } => {
+                writer.u8(51);
+                writer.u32(*instances);
+                writer.u32(*first_instance);
+                writer.count(draws.len())?;
+                for draw in draws {
+                    writer.u32(draw.first);
+                    writer.u32(draw.count);
+                }
+            }
+            Self::DrawMultiIndexed {
+                draws,
+                instances,
+                first_instance,
+                vertex_offset,
+            } => {
+                writer.u8(52);
+                writer.u32(*instances);
+                writer.u32(*first_instance);
+                match vertex_offset {
+                    Some(offset) => {
+                        writer.bool(true);
+                        writer.i32(*offset);
+                    }
+                    None => writer.bool(false),
+                }
+                writer.count(draws.len())?;
+                for draw in draws {
+                    writer.u32(draw.first_index);
+                    writer.u32(draw.index_count);
+                    writer.i32(draw.vertex_offset);
+                }
+            }
+            Self::WriteBufferMarker {
+                stage,
+                buffer,
+                offset,
+                marker,
+            } => {
+                writer.u8(53);
+                writer.u32(*stage);
+                writer.u32(buffer.raw());
+                writer.u64(*offset);
+                writer.u32(*marker);
+            }
         }
         Ok(())
     }
@@ -1609,6 +1688,53 @@ impl Command {
                 flags: reader.u32()?,
             },
             50 => Self::ConditionalRenderingEnd,
+            51 => {
+                let instances = reader.u32()?;
+                let first_instance = reader.u32()?;
+                let count = reader.count()?;
+                let mut draws = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    draws.push(MultiDraw {
+                        first: reader.u32()?,
+                        count: reader.u32()?,
+                    });
+                }
+                Self::DrawMulti {
+                    draws,
+                    instances,
+                    first_instance,
+                }
+            }
+            52 => {
+                let instances = reader.u32()?;
+                let first_instance = reader.u32()?;
+                let vertex_offset = if reader.bool()? {
+                    Some(reader.i32()?)
+                } else {
+                    None
+                };
+                let count = reader.count()?;
+                let mut draws = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    draws.push(MultiDrawIndexed {
+                        first_index: reader.u32()?,
+                        index_count: reader.u32()?,
+                        vertex_offset: reader.i32()?,
+                    });
+                }
+                Self::DrawMultiIndexed {
+                    draws,
+                    instances,
+                    first_instance,
+                    vertex_offset,
+                }
+            }
+            53 => Self::WriteBufferMarker {
+                stage: reader.u32()?,
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                marker: reader.u32()?,
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "command",

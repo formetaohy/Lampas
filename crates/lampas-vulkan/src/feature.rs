@@ -80,6 +80,7 @@ feature_structs! {
     PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR => vk::PhysicalDevicePresentWaitFeaturesKHR,
     PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT => vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
     PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT => vk::PhysicalDeviceProvokingVertexFeaturesEXT,
+    PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT => vk::PhysicalDeviceMultiDrawFeaturesEXT,
     PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT => vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT,
     PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT => vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
     PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT => vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT,

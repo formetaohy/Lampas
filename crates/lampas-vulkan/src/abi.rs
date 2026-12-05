@@ -215,6 +215,26 @@ pub fn verify() {
         let _: vk::PFN_vkCmdSetDepthClipNegativeOneToOneEXT =
             same(crate::command::set_depth_clip_negative_one_to_one);
         let _: vk::PFN_vkCmdSetLineStippleKHR = same(crate::command::set_line_stipple);
+        let _: vk::PFN_vkCmdDrawMultiEXT = same(crate::command::draw_multi);
+        let _: vk::PFN_vkCmdDrawMultiIndexedEXT = same(crate::command::draw_multi_indexed);
+        let _: vk::PFN_vkCmdWriteBufferMarkerAMD = same(crate::command::write_buffer_marker);
+        let _: vk::PFN_vkCmdSetPolygonModeEXT = same(crate::command::set_polygon_mode);
+        let _: vk::PFN_vkCmdSetRasterizationSamplesEXT =
+            same(crate::command::set_rasterization_samples);
+        let _: vk::PFN_vkCmdSetSampleMaskEXT = same(crate::command::set_sample_mask);
+        let _: vk::PFN_vkCmdSetColorWriteMaskEXT = same(crate::command::set_color_write_mask);
+        let _: vk::PFN_vkCmdSetAlphaToOneEnableEXT = same(crate::command::set_alpha_to_one_enable);
+        let _: vk::PFN_vkCmdSetVertexInputEXT = same(crate::command::set_vertex_input);
+        let _: vk::PFN_vkCmdSetProvokingVertexModeEXT =
+            same(crate::command::set_provoking_vertex_mode);
+        let _: vk::PFN_vkCmdSetLineRasterizationModeEXT =
+            same(crate::command::set_line_rasterization_mode);
+        let _: vk::PFN_vkCmdSetLineStippleEnableEXT = same(crate::command::set_line_stipple_enable);
+        let _: vk::PFN_vkCmdSetSampleLocationsEXT = same(crate::command::set_sample_locations);
+        let _: vk::PFN_vkCmdSetRenderingAttachmentLocationsKHR =
+            same(crate::command::set_rendering_attachment_locations);
+        let _: vk::PFN_vkCmdSetRenderingInputAttachmentIndicesKHR =
+            same(crate::command::set_rendering_input_attachment_indices);
         let _: vk::PFN_vkCmdBeginConditionalRenderingEXT =
             same(crate::command::begin_conditional_rendering);
         let _: vk::PFN_vkCmdEndConditionalRenderingEXT =

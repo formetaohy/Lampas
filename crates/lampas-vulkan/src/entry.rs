@@ -647,14 +647,27 @@ pub unsafe extern "system" fn create_device(
     let created = unsafe { *device };
     let next = unsafe { crate::ffi::DeviceNext::load(next_get_device_proc_addr, created) };
     let mut layer = state::layer();
+    let next = std::sync::Arc::new(next);
+    let ash = std::sync::Arc::new(unsafe {
+        ash::Device::load_with(
+            |name| {
+                let pointer = (next.get_device_proc_addr)(created, name.as_ptr());
+                pointer.map_or(std::ptr::null(), |function| {
+                    function as *const std::ffi::c_void
+                })
+            },
+            created,
+        )
+    });
     layer.register_device(
         created,
         DeviceData {
-            next: std::sync::Arc::new(next),
+            next,
             instance,
             physical_device,
             set_device_loader_data,
             features,
+            ash,
         },
     );
     layer.record_device_info(DeviceInfo {
@@ -685,12 +698,16 @@ pub unsafe extern "system" fn destroy_device(
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
         layer.complete(job.stage, contents, warnings);
-        drop(layer);
-        crate::io::drain();
     }
     unsafe { (next.destroy_device)(device, allocator) };
-    let mut layer = state::layer();
-    layer.unregister_device(device);
+    let remaining = {
+        let mut layer = state::layer();
+        layer.unregister_device(device);
+        layer.devices.len()
+    };
+    if remaining == 0 {
+        crate::io::drain();
+    }
 }
 
 #[unsafe(export_name = "vkEnumerateInstanceExtensionProperties")]

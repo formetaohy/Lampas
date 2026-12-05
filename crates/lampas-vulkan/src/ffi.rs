@@ -894,6 +894,47 @@ pub type FnCmdSetColorBlendEquation =
 pub type FnCmdSetTessellationDomainOrigin =
     unsafe extern "system" fn(vk::CommandBuffer, vk::TessellationDomainOrigin);
 pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16);
+pub type FnCmdDrawMulti =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::MultiDrawInfoEXT, u32, u32, u32);
+pub type FnCmdDrawMultiIndexed = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::MultiDrawIndexedInfoEXT,
+    u32,
+    u32,
+    u32,
+    *const i32,
+);
+pub type FnCmdWriteBufferMarker =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags, vk::Buffer, u64, u32);
+pub type FnCmdSetPolygonMode = unsafe extern "system" fn(vk::CommandBuffer, vk::PolygonMode);
+pub type FnCmdSetRasterizationSamples =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::SampleCountFlags);
+pub type FnCmdSetSampleMask =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::SampleCountFlags, *const vk::SampleMask);
+pub type FnCmdSetColorWriteMask =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorComponentFlags);
+pub type FnCmdSetVertexInput = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::VertexInputBindingDescription2EXT<'_>,
+    u32,
+    *const vk::VertexInputAttributeDescription2EXT<'_>,
+);
+pub type FnCmdSetProvokingVertexMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::ProvokingVertexModeEXT);
+pub type FnCmdSetLineRasterizationMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::LineRasterizationModeKHR);
+pub type FnCmdSetSampleLocations =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::SampleLocationsInfoEXT<'a>);
+pub type FnCmdSetRenderingAttachmentLocations = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::RenderingAttachmentLocationInfoKHR<'a>,
+);
+pub type FnCmdSetRenderingInputAttachmentIndices = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::RenderingInputAttachmentIndexInfoKHR<'a>,
+);
 pub type FnEnumerateDeviceExtensionProperties = for<'a> unsafe extern "system" fn(
     vk::PhysicalDevice,
     *const c_char,
@@ -1255,6 +1296,21 @@ pub struct DeviceNext {
     pub cmd_set_depth_clip_enable: Option<FnCmdSetBool>,
     pub cmd_set_depth_clip_negative_one_to_one: Option<FnCmdSetBool>,
     pub cmd_set_line_stipple: Option<FnCmdSetLineStipple>,
+    pub cmd_set_alpha_to_one_enable: Option<FnCmdSetBool>,
+    pub cmd_set_line_stipple_enable: Option<FnCmdSetBool>,
+    pub cmd_draw_multi: Option<FnCmdDrawMulti>,
+    pub cmd_draw_multi_indexed: Option<FnCmdDrawMultiIndexed>,
+    pub cmd_write_buffer_marker: Option<FnCmdWriteBufferMarker>,
+    pub cmd_set_polygon_mode: Option<FnCmdSetPolygonMode>,
+    pub cmd_set_rasterization_samples: Option<FnCmdSetRasterizationSamples>,
+    pub cmd_set_sample_mask: Option<FnCmdSetSampleMask>,
+    pub cmd_set_color_write_mask: Option<FnCmdSetColorWriteMask>,
+    pub cmd_set_vertex_input: Option<FnCmdSetVertexInput>,
+    pub cmd_set_provoking_vertex_mode: Option<FnCmdSetProvokingVertexMode>,
+    pub cmd_set_line_rasterization_mode: Option<FnCmdSetLineRasterizationMode>,
+    pub cmd_set_sample_locations: Option<FnCmdSetSampleLocations>,
+    pub cmd_set_rendering_attachment_locations: Option<FnCmdSetRenderingAttachmentLocations>,
+    pub cmd_set_rendering_input_attachment_indices: Option<FnCmdSetRenderingInputAttachmentIndices>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -1563,6 +1619,29 @@ impl DeviceNext {
                     c"vkCmdSetDepthClipNegativeOneToOneEXT"
                 ),
                 cmd_set_line_stipple: load_optional!(c"vkCmdSetLineStippleEXT"),
+                cmd_set_alpha_to_one_enable: load_optional!(c"vkCmdSetAlphaToOneEnableEXT"),
+                cmd_set_line_stipple_enable: load_optional!(c"vkCmdSetLineStippleEnableEXT"),
+                cmd_draw_multi: load_optional!(c"vkCmdDrawMultiEXT"),
+                cmd_draw_multi_indexed: load_optional!(c"vkCmdDrawMultiIndexedEXT"),
+                cmd_write_buffer_marker: load_optional!(c"vkCmdWriteBufferMarkerAMD"),
+                cmd_set_polygon_mode: load_optional!(c"vkCmdSetPolygonModeEXT"),
+                cmd_set_rasterization_samples: load_optional!(c"vkCmdSetRasterizationSamplesEXT"),
+                cmd_set_sample_mask: load_optional!(c"vkCmdSetSampleMaskEXT"),
+                cmd_set_color_write_mask: load_optional!(c"vkCmdSetColorWriteMaskEXT"),
+                cmd_set_vertex_input: load_optional!(c"vkCmdSetVertexInputEXT"),
+                cmd_set_provoking_vertex_mode: load_optional!(c"vkCmdSetProvokingVertexModeEXT"),
+                cmd_set_line_rasterization_mode: load_optional!(
+                    c"vkCmdSetLineRasterizationModeEXT"
+                ),
+                cmd_set_sample_locations: load_optional!(c"vkCmdSetSampleLocationsEXT"),
+                cmd_set_rendering_attachment_locations: load_alias!(
+                    c"vkCmdSetRenderingAttachmentLocationsKHR",
+                    c"vkCmdSetRenderingAttachmentLocations"
+                ),
+                cmd_set_rendering_input_attachment_indices: load_alias!(
+                    c"vkCmdSetRenderingInputAttachmentIndicesKHR",
+                    c"vkCmdSetRenderingInputAttachmentIndices"
+                ),
                 get_calibrated_timestamps: load_alias!(
                     c"vkGetCalibratedTimestampsKHR",
                     c"vkGetCalibratedTimestampsEXT"

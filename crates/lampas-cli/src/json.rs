@@ -892,6 +892,13 @@ pub struct ReplayComparisonJson {
 }
 
 #[derive(Serialize)]
+pub struct ReplayQueryJson {
+    pub verified: usize,
+    pub mismatched: usize,
+    pub unavailable: usize,
+}
+
+#[derive(Serialize)]
 pub struct ReplayJson {
     pub capture: String,
     pub device: String,
@@ -904,6 +911,7 @@ pub struct ReplayJson {
     pub boundary: Option<u32>,
     pub output: Option<String>,
     pub comparison: Option<ReplayComparisonJson>,
+    pub queries: ReplayQueryJson,
     pub warnings: Vec<String>,
 }
 
@@ -933,6 +941,11 @@ pub fn replay(
                 max_difference: comparison.max_difference,
                 first_difference: comparison.first_difference,
             }),
+        queries: ReplayQueryJson {
+            verified: report.queries.verified,
+            mismatched: report.queries.mismatched,
+            unavailable: report.queries.unavailable,
+        },
         warnings: report.warnings.clone(),
     }
 }

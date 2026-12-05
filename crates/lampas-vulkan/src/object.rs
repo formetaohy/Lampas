@@ -1,8 +1,8 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_model::vulkan::{
-    CommandPool, DescriptorBindingContent, DescriptorContent, DescriptorKind, DescriptorSet,
-    Memory, Object, QueryKind, Semaphore,
+    CommandPool, DedicatedMemory, DescriptorBindingContent, DescriptorContent, DescriptorKind,
+    DescriptorSet, Memory, Object, QueryKind, Semaphore,
 };
 
 use crate::state::{self, Layer, ResourceEntry};
@@ -1634,6 +1634,7 @@ pub unsafe extern "system" fn allocate_memory(
     let object = Object::Memory(Memory {
         allocation_size: info.allocation_size,
         memory_type_index: info.memory_type_index,
+        dedicated: dedicated_target(&mut layer, info.p_next),
     });
     layer.register_object(
         ObjectKind::Memory,
@@ -1642,6 +1643,31 @@ pub unsafe extern "system" fn allocate_memory(
         ResourceEntry::Other,
     );
     result
+}
+
+fn dedicated_target(layer: &mut Layer, p_next: *const std::ffi::c_void) -> Option<DedicatedMemory> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::MemoryDedicatedAllocateInfo<'_>>(
+            p_next,
+            vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO.as_raw(),
+        )
+    }?;
+    let dedicated = unsafe { &*pointer };
+    let candidate = if dedicated.buffer.as_raw() != 0 {
+        Some((ObjectKind::Buffer, handle_of(dedicated.buffer)))
+    } else if dedicated.image.as_raw() != 0 {
+        Some((ObjectKind::Image, handle_of(dedicated.image)))
+    } else {
+        None
+    }?;
+    layer
+        .object_known(candidate.0, candidate.1)
+        .then(|| match candidate.0 {
+            ObjectKind::Buffer => {
+                DedicatedMemory::Buffer(layer.object_id(candidate.0, candidate.1))
+            }
+            _ => DedicatedMemory::Image(layer.object_id(candidate.0, candidate.1)),
+        })
 }
 
 pub unsafe extern "system" fn free_memory(
