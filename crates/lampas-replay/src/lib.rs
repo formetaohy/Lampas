@@ -8,4 +8,4 @@ pub mod replay;
 pub mod schedule;
 
 pub use error::Error;
-pub use replay::{Comparison, Options, Report, replay};
+pub use replay::{Boundary, Comparison, Options, Report, replay};

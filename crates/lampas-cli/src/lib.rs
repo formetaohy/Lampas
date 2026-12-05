@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lampas_frame::{Capture, Frame};
@@ -77,8 +77,6 @@ pub enum Error {
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replayed image differs from the capture in {differing} of {total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
-    #[error("migration failure: {0}")]
-    Migrate(#[from] lampas_frame::migrate::Error),
 }
 
 impl Error {
@@ -249,6 +247,16 @@ enum Command {
         skip_compare: bool,
         #[arg(long, help = "Enable the Vulkan validation layer during replay")]
         validate: bool,
+        #[arg(
+            long,
+            help = "Replay only up to this event and read back the image it targets"
+        )]
+        event: Option<u32>,
+        #[arg(
+            long,
+            help = "Image to read back; defaults to the presented image, or the event target"
+        )]
+        image: Option<u32>,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -280,16 +288,7 @@ enum Command {
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
-    #[command(about = "Upgrade an older capture file to the current format")]
-    Migrate {
-        capture: PathBuf,
-        #[arg(
-            long,
-            help = "Destination file; defaults to the source name with .lcap"
-        )]
-        out: Option<PathBuf>,
-    },
-    #[command(about = "List GPU query timestamps captured in the frame")]
+    #[command(about = "Decode GPU queries captured in the frame")]
     Timing {
         capture: PathBuf,
         #[arg(long, help = "Emit machine readable json")]
@@ -507,20 +506,48 @@ pub fn run() -> Result<(), Error> {
             out,
             skip_compare,
             validate,
+            event,
+            image,
             json,
         } => {
             let mut data = Capture::load_metadata(&capture)?;
-            let image = data
-                .presented_image()
-                .ok_or(Error::NoPresentedImage(capture.clone()))?;
+            let frame = Frame::build(&data);
+            let boundary = match event {
+                Some(event) => {
+                    let entry = frame
+                        .events
+                        .iter()
+                        .find(|candidate| candidate.id.raw() == event)
+                        .ok_or(Error::MissingEvent {
+                            path: capture.clone(),
+                            event,
+                        })?;
+                    let resource = image
+                        .map(lampas_core::ObjectId::from_raw)
+                        .or_else(|| entry.targets.first().copied().or(entry.depth_target))
+                        .filter(|id| !id.is_none());
+                    Some(lampas_replay::Boundary {
+                        event,
+                        depth: entry.depth,
+                        resource,
+                    })
+                }
+                None => None,
+            };
+            let target = boundary
+                .and_then(|boundary| boundary.resource)
+                .or_else(|| image.map(lampas_core::ObjectId::from_raw))
+                .or_else(|| data.presented_image());
+            let target = target.ok_or(Error::NoPresentedImage(capture.clone()))?;
             data.attach_content(&capture, |resource, stage| {
-                stage == ContentStage::Start || resource == image
+                stage == ContentStage::Start || resource == target
             })?;
             let report = lampas_replay::replay(
                 &data,
                 &lampas_replay::Options {
                     compare: !skip_compare,
                     validate,
+                    boundary,
                 },
             )?;
             if let Some(path) = out.as_ref() {
@@ -602,18 +629,6 @@ pub fn run() -> Result<(), Error> {
                 report::validate(&capture)?
             }
         }
-        Command::Migrate { capture, out } => {
-            let destination = out.unwrap_or_else(|| migrated_name(&capture));
-            let migration = lampas_frame::migrate::migrate(&capture, &destination)?;
-            format!(
-                "migrated format {} to {} across {} sections and {} chunks: {}\n",
-                migration.source_version,
-                lampas_core::FORMAT_VERSION,
-                migration.sections,
-                migration.chunks,
-                migration.path.display()
-            )
-        }
         Command::Timing { capture, json } => {
             let data = Capture::load_metadata(&capture)?;
             if json {
@@ -654,12 +669,4 @@ pub fn run() -> Result<(), Error> {
     };
     print!("{output}");
     Ok(())
-}
-
-fn migrated_name(source: &Path) -> PathBuf {
-    let stem = source
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "capture".to_owned());
-    source.with_file_name(format!("{stem}-v{}.lcap", lampas_core::FORMAT_VERSION))
 }

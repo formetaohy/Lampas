@@ -418,17 +418,35 @@ pub fn diff(
 }
 
 #[derive(Serialize)]
-pub struct TimingEventJson {
+pub struct TimingSpanJson {
     pub event: u32,
     pub label: String,
     pub pool: u32,
-    pub first_query: u32,
-    pub last_query: u32,
+    pub depth: u32,
+    pub begin: u32,
+    pub end: u32,
     pub nanoseconds: f64,
 }
 
 #[derive(Serialize)]
-pub struct TimingUnpairedJson {
+pub struct TimingCounterJson {
+    pub event: u32,
+    pub label: String,
+    pub pool: u32,
+    pub query: u32,
+    pub statistics: Vec<TimingStatisticJson>,
+}
+
+#[derive(Serialize)]
+pub struct TimingStatisticJson {
+    pub name: &'static str,
+    pub value: u64,
+}
+
+#[derive(Serialize)]
+pub struct TimingMarkerJson {
+    pub event: u32,
+    pub label: String,
     pub pool: u32,
     pub query: u32,
 }
@@ -438,10 +456,13 @@ pub struct TimingJson {
     pub device: u32,
     pub period: f32,
     pub valid_bits: u32,
+    pub wall_clock_offset_nanoseconds: Option<i64>,
+    pub max_deviation: Option<u64>,
     pub total_nanoseconds: f64,
-    pub events: Vec<TimingEventJson>,
-    pub unpaired: Vec<TimingUnpairedJson>,
-    pub unclocked: Vec<TimingUnpairedJson>,
+    pub spans: Vec<TimingSpanJson>,
+    pub counters: Vec<TimingCounterJson>,
+    pub unpaired: Vec<TimingMarkerJson>,
+    pub unavailable: Vec<TimingMarkerJson>,
 }
 
 pub fn timing(capture: &Capture) -> TimingJson {
@@ -451,13 +472,18 @@ pub fn timing(capture: &Capture) -> TimingJson {
             device: 0,
             period: 0.0,
             valid_bits: 64,
+            wall_clock_offset_nanoseconds: None,
+            max_deviation: None,
             total_nanoseconds: 0.0,
-            events: Vec::new(),
+            spans: Vec::new(),
+            counters: Vec::new(),
             unpaired: Vec::new(),
-            unclocked: Vec::new(),
+            unavailable: Vec::new(),
         };
     };
-    let describe = |entry: &lampas_frame::RawTimestamp| TimingUnpairedJson {
+    let describe = |entry: &lampas_frame::Marker| TimingMarkerJson {
+        event: entry.event,
+        label: entry.label.clone(),
         pool: entry.pool.raw(),
         query: entry.query,
     };
@@ -465,21 +491,42 @@ pub fn timing(capture: &Capture) -> TimingJson {
         device: timing.device,
         period: timing.period,
         valid_bits: timing.valid_bits,
+        wall_clock_offset_nanoseconds: timing.wall_clock_offset_nanoseconds,
+        max_deviation: timing.max_deviation,
         total_nanoseconds: timing.total_nanoseconds(),
-        events: timing
-            .events
+        spans: timing
+            .spans
             .iter()
-            .map(|event| TimingEventJson {
-                event: event.event,
-                label: event.label.clone(),
-                pool: event.pool.raw(),
-                first_query: event.first_query,
-                last_query: event.last_query,
-                nanoseconds: event.nanoseconds,
+            .map(|span| TimingSpanJson {
+                event: span.event,
+                label: span.label.clone(),
+                pool: span.pool.raw(),
+                depth: span.depth,
+                begin: span.begin,
+                end: span.end,
+                nanoseconds: span.nanoseconds,
+            })
+            .collect(),
+        counters: timing
+            .counters
+            .iter()
+            .map(|counter| TimingCounterJson {
+                event: counter.event,
+                label: counter.label.clone(),
+                pool: counter.pool.raw(),
+                query: counter.query,
+                statistics: counter
+                    .statistics
+                    .iter()
+                    .map(|(name, value)| TimingStatisticJson {
+                        name,
+                        value: *value,
+                    })
+                    .collect(),
             })
             .collect(),
         unpaired: timing.unpaired.iter().map(describe).collect(),
-        unclocked: timing.unclocked.iter().map(describe).collect(),
+        unavailable: timing.unavailable.iter().map(describe).collect(),
     }
 }
 
@@ -492,6 +539,14 @@ pub struct ValidateJson {
     pub raw_bytes: u64,
     pub stored_bytes: u64,
     pub compressed_chunks: u64,
+    pub ratio: f64,
+    pub categories: Vec<ValidateCategoryJson>,
+}
+
+#[derive(Serialize)]
+pub struct ValidateCategoryJson {
+    pub category: &'static str,
+    pub chunks: u64,
 }
 
 pub fn validate(path: &std::path::Path) -> Result<ValidateJson, crate::Error> {
@@ -501,9 +556,17 @@ pub fn validate(path: &std::path::Path) -> Result<ValidateJson, crate::Error> {
         valid: true,
         api: stats.api.name().to_owned(),
         chunks: stats.chunks,
-        raw_bytes: stats.raw_bytes,
-        stored_bytes: stats.stored_bytes,
-        compressed_chunks: stats.compressed_chunks,
+        raw_bytes: stats.stream.raw_bytes,
+        stored_bytes: stats.stream.stored_bytes,
+        compressed_chunks: stats.stream.compressed_chunks,
+        ratio: stats.ratio(),
+        categories: lampas_capture::Category::ALL
+            .into_iter()
+            .map(|category| ValidateCategoryJson {
+                category: category.name(),
+                chunks: stats.category(category),
+            })
+            .collect(),
     })
 }
 
@@ -765,6 +828,7 @@ pub struct ReplayJson {
     pub format: String,
     pub submissions: usize,
     pub command_buffers: usize,
+    pub boundary: Option<u32>,
     pub output: Option<String>,
     pub comparison: Option<ReplayComparisonJson>,
     pub warnings: Vec<String>,
@@ -784,6 +848,7 @@ pub fn replay(
         format: report.format.name().to_owned(),
         submissions: report.submissions,
         command_buffers: report.command_buffers,
+        boundary: report.boundary,
         output: output.map(|path| path.display().to_string()),
         comparison: report
             .comparison

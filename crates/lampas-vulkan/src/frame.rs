@@ -317,6 +317,12 @@ impl Layer {
         });
         let descriptor_sequence = self.snapshot_descriptors_for(&recordings);
         let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        if captures_frame
+            && let Some(device) = self.queue_data(queue).map(|data| data.device)
+            && self.clock_devices.insert(device)
+        {
+            self.record_query_clock(vk::Device::from_raw(device as u64));
+        }
         let mut sequences = Vec::with_capacity(submits.len());
         for _ in submits {
             sequences.push(self.next_sequence());
@@ -1098,6 +1104,7 @@ impl Layer {
                             layouts,
                             source_layouts,
                             restore_layouts,
+                            subresources: self.linear_memory.get(&id).cloned(),
                         });
                     }
                 }
@@ -1258,10 +1265,10 @@ impl Layer {
         self.frame_mark = self.frames.mark();
         self.frame_index = self.present_count + 1;
         self.frame_used.clear();
+        self.clock_devices.clear();
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
     }
-
     fn extend_frame_stream(&mut self, record: Record) {
         Self::push_into(
             &mut self.frames,

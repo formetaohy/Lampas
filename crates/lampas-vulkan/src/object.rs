@@ -1597,7 +1597,7 @@ pub unsafe extern "system" fn acquire_next_image(
     } else {
         Some(layer.object_id(ObjectKind::Semaphore, handle_of(semaphore)))
     };
-    layer.record_acquire(swapchain, index, semaphore, false);
+    layer.record_acquire(swapchain, index, semaphore, false, None);
     result
 }
 
@@ -1635,6 +1635,7 @@ pub unsafe extern "system" fn acquire_next_image2(
         index,
         semaphore,
         info.device_mask != 0 && info.device_mask != 1,
+        None,
     );
     result
 }
@@ -1733,6 +1734,7 @@ pub unsafe extern "system" fn bind_image_memory(
     let image = layer.object_id(ObjectKind::Image, handle_of(image));
     let memory = layer.object_id(ObjectKind::Memory, handle_of(memory));
     layer.bind_memory(image, memory, offset);
+    layer.probe_linear_image(device, image);
     result
 }
 
@@ -1788,6 +1790,7 @@ pub unsafe extern "system" fn bind_image_memory2(
         let image = layer.object_id(ObjectKind::Image, handle_of(bind.image));
         let memory = layer.object_id(ObjectKind::Memory, handle_of(bind.memory));
         layer.bind_memory(image, memory, bind.memory_offset);
+        layer.probe_linear_image(device, image);
     }
     result
 }

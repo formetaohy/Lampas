@@ -667,7 +667,7 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
         .iter()
         .filter(|event| !only_draws || matches!(event.kind, EventKind::Draw | EventKind::Dispatch))
         .count();
-    for event in &frame.events {
+    for (position, event) in frame.events.iter().enumerate() {
         if only_draws && !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
             continue;
         }
@@ -689,8 +689,27 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
             Some(queue) => format!("q{}", queue.id),
             None => format!("q{}", event.queue),
         };
+        let dependency = match event.kind {
+            EventKind::Queue => frame
+                .queue_of(position)
+                .map(|tree| {
+                    tree.dependencies
+                        .iter()
+                        .map(|dependency| {
+                            format!(
+                                "  [waits q{} semaphore {} value {}]",
+                                dependency.producer,
+                                capture.object_label(dependency.semaphore),
+                                dependency.value
+                            )
+                        })
+                        .collect::<String>()
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
         output.push_str(&format!(
-            "{:>5}  {:9}  {:>3}  {:12}  {indent}{}{pipeline}\n",
+            "{:>5}  {:9}  {:>3}  {:12}  {indent}{}{pipeline}{dependency}\n",
             event.id.raw(),
             queue,
             event.submission,
@@ -863,19 +882,33 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             view.offset,
             format_bytes(view.size)
         ),
-        Object::Image(image) => format!(
-            "{}x{}x{}  {}  {} mips  {} layers  {} samples  {}  {}  memory {}",
-            image.extent[0],
-            image.extent[1],
-            image.extent[2],
-            names::format(image.format).unwrap_or("unknown"),
-            image.mip_levels,
-            image.array_layers,
-            image.samples,
-            names::image_usage(image.usage),
-            names::image_tiling(image.tiling).unwrap_or("unknown"),
-            memory_label(capture, &image.memory)
-        ),
+        Object::Image(image) => {
+            let mut text = format!(
+                "{}x{}x{}  {}  {} mips  {} layers  {} samples  {}  {}  memory {}",
+                image.extent[0],
+                image.extent[1],
+                image.extent[2],
+                names::format(image.format).unwrap_or("unknown"),
+                image.mip_levels,
+                image.array_layers,
+                image.samples,
+                names::image_usage(image.usage),
+                names::image_tiling(image.tiling).unwrap_or("unknown"),
+                memory_label(capture, &image.memory)
+            );
+            if let Some(memory) = capture.linear_image(entry.id)
+                && let Some(first) = memory.subresources.first()
+            {
+                text.push_str(&format!(
+                    "  linear row pitch {} image pitch {} offset {} size {}",
+                    first.row_pitch,
+                    first.image_height,
+                    first.offset,
+                    format_bytes(first.size)
+                ));
+            }
+            text
+        }
         Object::ImageView(view) => format!(
             "{}  {}  {} base mip {} levels {} layers {}",
             capture.object_label(view.image),
@@ -1240,14 +1273,16 @@ pub fn dump_shaders(capture: &Capture, directory: &Path) -> std::io::Result<usiz
 
 pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
     let capture = Capture::load(path)?;
+    let stats = lampas_capture::validate(path)?;
     let mut output = String::new();
     output.push_str(&format!("capture {} is valid\n", path.display()));
     let content_bytes = capture.content_bytes();
     output.push_str(&format!(
-        "  api             {}\n  chunks          {}\n  payload         {}\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n",
+        "  api             {}\n  chunks          {}\n  payload         {} (ratio {:.1}%)\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n",
         capture.api.name(),
         capture.chunks,
         format_bytes(capture.stored_bytes),
+        stats.ratio() * 100.0,
         capture.objects.len(),
         format_bytes(content_bytes),
         capture.content_count(),
@@ -1256,6 +1291,14 @@ pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
         capture.presents().count(),
         capture.warnings.len()
     ));
+    let mut table = Table::new(&["category", "chunks"]);
+    for category in lampas_capture::Category::ALL {
+        table.row([
+            category.name().to_owned(),
+            stats.category(category).to_string(),
+        ]);
+    }
+    output.push_str(&table.render());
     Ok(output)
 }
 
@@ -1394,44 +1437,74 @@ pub fn diff(left: &Capture, left_path: &Path, right: &Capture, right_path: &Path
 pub fn timing(capture: &Capture) -> String {
     let frame = Frame::build(capture);
     let Some(timing) = lampas_frame::Timing::measure(capture, &frame) else {
-        return "no query timestamps were captured in this frame\n".to_owned();
+        return "no query results were captured in this frame\n".to_owned();
     };
     let mut output = format!(
         "device {}  period {} ns  valid bits {}\n",
         timing.device, timing.period, timing.valid_bits
     );
-    if timing.events.is_empty() {
+    if let Some(offset) = timing.wall_clock_offset_nanoseconds {
+        let deviation = timing
+            .max_deviation
+            .map(|value| format!("{value} ns"))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        output.push_str(&format!(
+            "clock           device timeline minus cpu timeline {offset} ns, calibrated within {deviation}\n"
+        ));
+    }
+    if timing.spans.is_empty() {
         output.push_str("no timestamp pair formed a measurable span\n");
     } else {
         let total = timing.total_nanoseconds();
         let mut table = Table::new(&["event", "pool", "queries", "nanoseconds", "share"]);
-        for event in &timing.events {
+        for span in &timing.spans {
             let share = if total > 0.0 {
-                event.nanoseconds / total * 100.0
+                span.nanoseconds / total * 100.0
             } else {
                 0.0
             };
             table.row([
-                format!("{} {}", event.event, event.label),
-                event.pool.to_string(),
-                format!("{}..{}", event.first_query, event.last_query),
-                format!("{:.3}", event.nanoseconds),
+                format!("{} {}", span.event, span.label),
+                span.pool.to_string(),
+                format!("{}..{}", span.begin, span.end),
+                format!("{:.3}", span.nanoseconds),
                 format!("{share:.1}%"),
             ]);
         }
         output.push_str(&table.render());
         output.push_str(&format!("total {total:.3} ns\n"));
     }
+    if !timing.counters.is_empty() {
+        output.push_str("counters\n");
+        for counter in &timing.counters {
+            let values = counter
+                .statistics
+                .iter()
+                .map(|(name, value)| format!("{name} {value}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            output.push_str(&format!(
+                "  {} {} pool {} query {}: {values}\n",
+                counter.event, counter.label, counter.pool, counter.query
+            ));
+        }
+    }
     if !timing.unpaired.is_empty() {
         output.push_str("unpaired timestamps\n");
         for entry in &timing.unpaired {
-            output.push_str(&format!("  pool {} query {}\n", entry.pool, entry.query));
+            output.push_str(&format!(
+                "  event {} pool {} query {}\n",
+                entry.event, entry.pool, entry.query
+            ));
         }
     }
-    if !timing.unclocked.is_empty() {
-        output.push_str("timestamps without a calibrated value\n");
-        for entry in &timing.unclocked {
-            output.push_str(&format!("  pool {} query {}\n", entry.pool, entry.query));
+    if !timing.unavailable.is_empty() {
+        output.push_str("queries without captured results\n");
+        for entry in &timing.unavailable {
+            output.push_str(&format!(
+                "  event {} pool {} query {}\n",
+                entry.event, entry.pool, entry.query
+            ));
         }
     }
     output
@@ -1460,6 +1533,11 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
                 comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
             ));
         }
+    }
+    if let Some(boundary) = report.boundary {
+        text.push_str(&format!(
+            "boundary        replayed up to event {boundary}\n"
+        ));
     }
     if let Some(path) = output {
         text.push_str(&format!("output          {}\n", path.display()));

@@ -35,6 +35,14 @@ pub enum Error {
     Checksum { id: ChunkId },
     #[error("chunk {id} carries invalid flags")]
     ChunkFlags { id: ChunkId },
+    #[error(
+        "chunk {id} uses compression policy version {found}; this build reads version {expected}"
+    )]
+    PolicyVersion {
+        id: ChunkId,
+        found: u8,
+        expected: u8,
+    },
     #[error("chunk {id} is too large: {size} bytes")]
     ChunkTooLarge { id: ChunkId, size: u64 },
     #[error("record {id} spans {size} bytes, which exceeds the {limit} byte record limit")]
@@ -57,12 +65,6 @@ pub enum Error {
     TrailingData,
     #[error("capture destination already exists: {0}")]
     DestinationExists(std::path::PathBuf),
-    #[error("capture stores format version {0}, which this build cannot migrate from")]
-    MigrationSource(u32),
-    #[error("capture already uses format version {0}")]
-    AlreadyCurrent(u32),
-    #[error("capture uses format version {0}, which this build cannot read; run lampas migrate")]
-    NeedsMigration(u32),
     #[error("binary encoding failure: {0}")]
     Binary(#[from] lampas_core::binary::Error),
 }

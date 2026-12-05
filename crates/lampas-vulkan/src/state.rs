@@ -8,9 +8,16 @@ use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     Acquire, CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, LayoutRange,
-    MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueryTimestamp,
-    QueueFamilyInfo, QueueInfo, Recording, SubresourceLayouts, SubresourceRange,
+    LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo,
+    QueryCalibration, QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo, Recording,
+    SubresourceLayouts, SubresourceMemory, SubresourceRange,
 };
+
+struct ImageAspectSet {
+    color: bool,
+    depth: bool,
+    stencil: bool,
+}
 
 use crate::ffi::{DeviceNext, InstanceNext};
 use crate::host::CaptureRequest;
@@ -218,6 +225,7 @@ pub struct Layer {
     pub framebuffer_images: HashMap<ObjectId, Vec<ObjectId>>,
     pub render_pass_final_layouts: HashMap<ObjectId, Vec<u32>>,
     pub resources: HashMap<ObjectId, ResourceEntry>,
+    pub linear_memory: HashMap<ObjectId, Arc<lampas_model::vulkan::LinearImageMemory>>,
     pub pending: BTreeMap<ObjectId, PendingObject>,
     pub descriptor_sets: BTreeMap<ObjectId, DescriptorSetState>,
     pub update_templates: HashMap<usize, UpdateTemplateData>,
@@ -229,6 +237,7 @@ pub struct Layer {
     pub referenced: HashSet<ObjectId>,
     pub last_referenced: HashSet<ObjectId>,
     pub frame_used: BTreeSet<ObjectId>,
+    pub clock_devices: HashSet<usize>,
     pub allocator: ObjectAllocator,
     pub warnings: HashSet<String>,
 }
@@ -274,6 +283,7 @@ impl Layer {
             framebuffer_images: HashMap::new(),
             render_pass_final_layouts: HashMap::new(),
             resources: HashMap::new(),
+            linear_memory: HashMap::new(),
             pending: BTreeMap::new(),
             descriptor_sets: BTreeMap::new(),
             update_templates: HashMap::new(),
@@ -285,6 +295,7 @@ impl Layer {
             referenced: HashSet::new(),
             last_referenced: HashSet::new(),
             frame_used: BTreeSet::new(),
+            clock_devices: HashSet::new(),
             allocator: ObjectAllocator::default(),
             warnings: HashSet::new(),
         }
@@ -443,6 +454,7 @@ impl Layer {
         image_index: u32,
         semaphore: Option<ObjectId>,
         device_group: bool,
+        queue: Option<vk::Queue>,
     ) {
         if !self.capturing() {
             return;
@@ -468,6 +480,10 @@ impl Layer {
         }
         self.record(Record::Acquire(Acquire {
             sequence,
+            queue: queue
+                .and_then(|queue| self.queue_info(queue))
+                .map(|info| info.id)
+                .unwrap_or(0),
             swapchain: swapchain_id,
             image: image.unwrap_or(ObjectId::NONE),
             image_index,
@@ -708,7 +724,13 @@ impl Layer {
         else {
             return;
         };
-        let kind = query_pool.kind;
+        if !self.capturing() || count == 0 {
+            return;
+        }
+        let counters = query_pool.counters();
+        if counters == 0 {
+            return;
+        }
         let physical = self.devices.get(&device).map(|data| data.physical_device);
         let index = physical
             .and_then(|physical| {
@@ -722,9 +744,11 @@ impl Layer {
         } else {
             4u64
         };
-        let with_availability = flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
-        let element = if with_availability { width * 2 } else { width };
-        let step = stride.max(element);
+        let availability = flags.intersects(
+            vk::QueryResultFlags::WITH_AVAILABILITY | vk::QueryResultFlags::WITH_STATUS_KHR,
+        );
+        let slot = width * u64::from(counters) + if availability { width } else { 0 };
+        let stride = stride.max(slot);
         let base = data.cast::<u8>();
         let read = |offset: u64| -> u64 {
             unsafe {
@@ -737,44 +761,35 @@ impl Layer {
                 }
             }
         };
-        let mut values = Vec::with_capacity(count as usize);
+        let mut values = Vec::with_capacity(count as usize * counters as usize);
+        let mut available = Vec::with_capacity(count as usize);
         for position in 0..count {
-            let offset = u64::from(position) * step;
-            if with_availability {
-                let available = unsafe { std::ptr::read_unaligned(base.add(offset as usize)) };
-                if available == 0 {
-                    continue;
-                }
-                values.push((u64::from(first + position), read(offset + width)));
-            } else {
-                values.push((u64::from(first + position), read(offset)));
+            let offset = u64::from(position) * stride;
+            for counter in 0..counters {
+                values.push(read(offset + width * u64::from(counter)));
+            }
+            if availability {
+                available.push(
+                    unsafe { std::ptr::read_unaligned(base.add(offset as usize).cast::<i32>()) }
+                        >= 0,
+                );
             }
         }
-        if values.is_empty() {
-            return;
-        }
-        let valid_bits = self.query_valid_bits(index);
-        let mask = if valid_bits == 0 || valid_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << valid_bits) - 1
-        };
-        let ticks = values
-            .iter()
-            .map(|(_, value)| *value & mask)
-            .min()
-            .unwrap_or(0);
-        let timestamp = QueryTimestamp {
-            device: index,
-            calibration: 0.0,
-            ticks,
-            period: self.query_period(index),
-            valid_bits,
+        let origin = QueryOrigin::Application;
+        let sequence = self.reserve_sequence();
+        self.record(Record::QueryResult(QueryResult::new(
+            pool,
+            index,
+            first,
+            count,
+            counters,
+            self.query_period(index),
+            self.query_valid_bits(index),
+            origin,
             values,
-        };
-        if kind == lampas_model::vulkan::QueryKind::Timestamp {
-            self.record(Record::QueryTimestamp { pool, timestamp });
-        }
+            availability.then_some(available),
+            sequence,
+        )));
     }
 
     fn query_period(&self, device: u32) -> f32 {
@@ -783,6 +798,96 @@ impl Layer {
             .find(|data| data.index == device)
             .map(|data| data.query_period)
             .unwrap_or(0.0)
+    }
+
+    pub fn record_query_clock(&mut self, device: vk::Device) {
+        if !self.capturing() {
+            return;
+        }
+        let handle = device.as_raw() as usize;
+        let Some(device_data) = self.devices.get(&handle) else {
+            return;
+        };
+        let calibrate = device_data.next.get_calibrated_timestamps;
+        let physical_device = device_data.physical_device;
+        let instance = self.instance_for_physical_device(physical_device);
+        let index = self
+            .physical_devices
+            .get(&(physical_device.as_raw() as usize))
+            .map(|data| data.index);
+        let period = index.map(|index| self.query_period(index)).unwrap_or(0.0);
+        let valid_bits = index
+            .map(|index| self.query_valid_bits(index))
+            .unwrap_or(64);
+        let Some(calibrate) = calibrate else {
+            return;
+        };
+        let Some(index) = index else {
+            return;
+        };
+        let Some(instance) = instance else {
+            return;
+        };
+        let Some(enumerator) = self
+            .instance_next(instance)
+            .and_then(|next| next.get_physical_device_calibrateable_time_domains)
+        else {
+            return;
+        };
+        let mut count = 0u32;
+        if unsafe { enumerator(physical_device, &mut count, std::ptr::null_mut()) }
+            != vk::Result::SUCCESS
+            || count == 0
+        {
+            return;
+        }
+        let mut domains = vec![0i32; count as usize];
+        if unsafe { enumerator(physical_device, &mut count, domains.as_mut_ptr()) }
+            != vk::Result::SUCCESS
+        {
+            return;
+        }
+        domains.truncate(count as usize);
+        let wanted: Vec<lampas_model::vulkan::TimeDomain> = domains
+            .iter()
+            .filter_map(|code| lampas_model::vulkan::TimeDomain::from_vulkan(*code))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let infos: Vec<vk::CalibratedTimestampInfoKHR<'_>> = wanted
+            .iter()
+            .map(|domain| {
+                vk::CalibratedTimestampInfoKHR::default()
+                    .time_domain(vk::TimeDomainKHR::from_raw(domain.vulkan_code()))
+            })
+            .collect();
+        let mut readings = vec![0u64; infos.len()];
+        let mut deviation = 0u64;
+        if unsafe {
+            calibrate(
+                device,
+                infos.len() as u32,
+                infos.as_ptr(),
+                readings.as_mut_ptr(),
+                &mut deviation,
+            )
+        } != vk::Result::SUCCESS
+        {
+            return;
+        }
+        let clock = QueryClock {
+            device: index,
+            period,
+            valid_bits,
+            max_deviation: deviation,
+            calibrations: wanted
+                .into_iter()
+                .zip(readings)
+                .map(|(domain, reading)| QueryCalibration { domain, reading })
+                .collect(),
+        };
+        self.record(Record::QueryClock(clock));
     }
 
     fn query_valid_bits(&self, device: u32) -> u32 {
@@ -795,6 +900,132 @@ impl Layer {
 
     pub fn record_device_info(&mut self, info: DeviceInfo) {
         self.record(Record::Device(info));
+    }
+
+    pub fn probe_linear_image(&mut self, device: vk::Device, id: ObjectId) {
+        let Some(ResourceEntry::Image {
+            linear,
+            mip_levels,
+            array_layers,
+            ..
+        }) = self.resources.get(&id)
+        else {
+            return;
+        };
+        if !*linear {
+            return;
+        }
+        let (mip_levels, array_layers) = (*mip_levels, *array_layers);
+        let Some(handle) = self.handles.get(&id).copied() else {
+            return;
+        };
+        self.probe_image_subresource_layout(
+            device,
+            vk::Image::from_raw(handle as u64),
+            mip_levels,
+            array_layers,
+        );
+    }
+
+    pub fn probe_image_subresource_layout(
+        &mut self,
+        device: vk::Device,
+        image: vk::Image,
+        mip_levels: u32,
+        array_layers: u32,
+    ) {
+        let Some(id) = self
+            .object_ids
+            .get(&(ObjectKind::Image, image.as_raw() as usize))
+            .copied()
+        else {
+            return;
+        };
+        let Some(data) = self.devices.get(&(device.as_raw() as usize)) else {
+            return;
+        };
+        let next = Arc::clone(&data.next);
+        let Some(query) = next.get_image_subresource_layout else {
+            return;
+        };
+        let Some(ImageAspectSet {
+            color,
+            depth,
+            stencil,
+        }) = self.asset_aspects(id)
+        else {
+            return;
+        };
+        let mut entries = Vec::new();
+        let mut record = |aspect: u32, mip_level: u32, array_layer: u32| {
+            let subresource = vk::ImageSubresource::default()
+                .aspect_mask(vk::ImageAspectFlags::from_raw(aspect))
+                .mip_level(mip_level)
+                .array_layer(array_layer);
+            let mut layout = vk::SubresourceLayout::default();
+            unsafe { query(device, image, &subresource, &mut layout) };
+            entries.push(SubresourceMemory {
+                aspect,
+                mip_level,
+                array_layer,
+                offset: layout.offset,
+                size: layout.size,
+                row_pitch: layout.row_pitch,
+                image_height: layout.array_pitch,
+                depth_pitch: layout.depth_pitch,
+            });
+        };
+        let aspects = [
+            (
+                lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Color),
+                color,
+            ),
+            (
+                lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Depth),
+                depth,
+            ),
+            (
+                lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Stencil),
+                stencil,
+            ),
+        ];
+        for (aspect, present) in aspects {
+            if !present {
+                continue;
+            }
+            for mip_level in 0..mip_levels {
+                for array_layer in 0..array_layers {
+                    record(aspect, mip_level, array_layer);
+                }
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let memory = LinearImageMemory {
+            image: id,
+            subresources: entries,
+        };
+        self.linear_memory.insert(id, Arc::new(memory.clone()));
+        self.record(Record::LinearImageMemory(memory));
+    }
+
+    fn asset_aspects(&self, id: ObjectId) -> Option<ImageAspectSet> {
+        let format = match self.resources.get(&id) {
+            Some(ResourceEntry::Image { pixel_format, .. }) => (*pixel_format)?,
+            _ => return None,
+        };
+        Some(ImageAspectSet {
+            color: format
+                .aspect_bytes(lampas_image::ImageAspect::Color)
+                .is_some(),
+            depth: format
+                .aspect_bytes(lampas_image::ImageAspect::Depth)
+                .is_some(),
+            stencil: format
+                .aspect_bytes(lampas_image::ImageAspect::Stencil)
+                .is_some(),
+        })
     }
 
     pub fn set_image_layouts(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {

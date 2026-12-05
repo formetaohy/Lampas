@@ -53,6 +53,80 @@ impl LayoutRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubresourceMemory {
+    pub aspect: u32,
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub row_pitch: u64,
+    pub image_height: u64,
+    pub depth_pitch: u64,
+}
+
+impl SubresourceMemory {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.aspect);
+        writer.u32(self.mip_level);
+        writer.u32(self.array_layer);
+        writer.u64(self.offset);
+        writer.u64(self.size);
+        writer.u64(self.row_pitch);
+        writer.u64(self.image_height);
+        writer.u64(self.depth_pitch);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            aspect: reader.u32()?,
+            mip_level: reader.u32()?,
+            array_layer: reader.u32()?,
+            offset: reader.u64()?,
+            size: reader.u64()?,
+            row_pitch: reader.u64()?,
+            image_height: reader.u64()?,
+            depth_pitch: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LinearImageMemory {
+    pub image: ObjectId,
+    pub subresources: Vec<SubresourceMemory>,
+}
+
+impl LinearImageMemory {
+    pub fn find(
+        &self,
+        aspect: u32,
+        mip_level: u32,
+        array_layer: u32,
+    ) -> Option<&SubresourceMemory> {
+        self.subresources.iter().find(|entry| {
+            entry.aspect == aspect
+                && entry.mip_level == mip_level
+                && entry.array_layer == array_layer
+        })
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.image.raw());
+        put_vec(writer, &self.subresources, |writer, entry| {
+            entry.encode(writer);
+            Ok(())
+        })
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            image: ObjectId::from_raw(reader.u32()?),
+            subresources: get_vec(reader, SubresourceMemory::decode)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ImageLayout {
     pub image: ObjectId,

@@ -19,6 +19,14 @@ use crate::object::Scene;
 pub struct Options {
     pub compare: bool,
     pub validate: bool,
+    pub boundary: Option<Boundary>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Boundary {
+    pub event: u32,
+    pub depth: u32,
+    pub resource: Option<ObjectId>,
 }
 
 impl Default for Options {
@@ -26,6 +34,7 @@ impl Default for Options {
         Self {
             compare: true,
             validate: false,
+            boundary: None,
         }
     }
 }
@@ -51,6 +60,7 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub submissions: usize,
     pub command_buffers: usize,
+    pub boundary: Option<u32>,
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
@@ -70,6 +80,10 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         upload_family,
         &mut warnings,
     )?;
+    let remaining = options
+        .boundary
+        .map(|boundary| locate(capture, boundary))
+        .transpose()?;
     let mut replayer = Replayer {
         context,
         scene,
@@ -79,11 +93,13 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         secondaries: Vec::new(),
         command_buffer_count: 0,
         descriptor_sequence: 0,
+        remaining,
     };
     trace("execute");
     replayer.execute(capture)?;
     trace("readback");
-    let readback = replayer.readback(capture, options.compare)?;
+    let target = options.boundary.and_then(|boundary| boundary.resource);
+    let readback = replayer.readback(capture, options.compare, target)?;
     trace("report");
     let report = Report {
         device: replayer.context.name.clone(),
@@ -96,9 +112,26 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         warnings: std::mem::take(&mut replayer.warnings),
         submissions: capture.submissions().count(),
         command_buffers: replayer.command_buffer_count,
+        boundary: options.boundary.map(|boundary| boundary.event),
     };
     replayer.scene.destroy(&replayer.context.device);
     Ok(report)
+}
+
+fn locate(capture: &Capture, boundary: Boundary) -> Result<Remaining, Error> {
+    let frame = lampas_frame::Frame::build(capture);
+    let event = frame
+        .events
+        .iter()
+        .find(|event| event.id.raw() == boundary.event)
+        .ok_or(Error::MissingEvent(boundary.event))?;
+    let ordinal = event
+        .ordinal
+        .ok_or(Error::BoundaryNotRecorded(boundary.event))?;
+    let _ = capture;
+    Ok(Remaining {
+        commands: ordinal as usize + 1,
+    })
 }
 
 struct Replayer {
@@ -110,18 +143,24 @@ struct Replayer {
     secondaries: Vec<(u32, vk::CommandBuffer)>,
     command_buffer_count: usize,
     descriptor_sequence: u64,
+    remaining: Option<Remaining>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Remaining {
+    commands: usize,
 }
 
 #[derive(Clone)]
 enum PassState {
-    Legacy {
+    RenderPass {
         render_pass: vk::RenderPass,
         framebuffer: vk::Framebuffer,
         subpass: u32,
         render_pass_id: ObjectId,
         framebuffer_id: ObjectId,
     },
-    Dynamic {
+    DynamicRendering {
         flags: vk::RenderingFlags,
         view_mask: u32,
         colors: Vec<vk::Format>,
@@ -188,13 +227,56 @@ impl Replayer {
             return Ok(());
         }
         let commands = capture.commands_arc(recording).unwrap_or_default();
+        let mut cut = false;
         for (index, command) in commands.iter().enumerate() {
+            if self
+                .remaining
+                .is_some_and(|remaining| remaining.commands == 0)
+            {
+                cut = true;
+                break;
+            }
             self.record_command(
                 capture, buffer, recording, index, command, visited, passes, family,
             )?;
+            if let Some(remaining) = self.remaining.as_mut()
+                && remaining.commands > 0
+            {
+                remaining.commands -= 1;
+            }
+        }
+        if cut
+            || self
+                .remaining
+                .is_some_and(|remaining| remaining.commands == 0)
+        {
+            self.close_passes(capture, &buffer, passes);
         }
         visited.remove(&recording);
         Ok(())
+    }
+
+    fn close_passes(
+        &mut self,
+        capture: &Capture,
+        buffer: &vk::CommandBuffer,
+        passes: &mut Vec<PassState>,
+    ) {
+        while let Some(state) = passes.pop() {
+            match state {
+                PassState::RenderPass {
+                    render_pass_id,
+                    framebuffer_id,
+                    ..
+                } => {
+                    unsafe { self.context.device.cmd_end_render_pass(*buffer) };
+                    self.finish_render_pass_layouts(capture, render_pass_id, framebuffer_id);
+                }
+                PassState::DynamicRendering { .. } => unsafe {
+                    self.context.device.cmd_end_rendering(*buffer)
+                },
+            }
+        }
     }
 
     fn record_secondary(
@@ -221,7 +303,7 @@ impl Replayer {
         let mut inheritance = vk::CommandBufferInheritanceInfo::default();
         let mut flags = vk::CommandBufferUsageFlags::empty();
         match passes.last().cloned() {
-            Some(PassState::Legacy {
+            Some(PassState::RenderPass {
                 render_pass,
                 framebuffer,
                 subpass,
@@ -233,7 +315,7 @@ impl Replayer {
                     .framebuffer(framebuffer);
                 flags |= vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE;
             }
-            Some(PassState::Dynamic {
+            Some(PassState::DynamicRendering {
                 flags: rendering_flags,
                 view_mask,
                 colors: formats,
@@ -350,7 +432,7 @@ impl Replayer {
                         vk::SubpassContents::from_raw(*subpass_contents as i32),
                     )
                 };
-                passes.push(PassState::Legacy {
+                passes.push(PassState::RenderPass {
                     render_pass: render_pass_handle,
                     framebuffer: framebuffer_handle,
                     subpass: 0,
@@ -365,13 +447,13 @@ impl Replayer {
                         vk::SubpassContents::from_raw(*subpass_contents as i32),
                     )
                 };
-                if let Some(PassState::Legacy { subpass, .. }) = passes.last_mut() {
+                if let Some(PassState::RenderPass { subpass, .. }) = passes.last_mut() {
                     *subpass = subpass.saturating_add(1);
                 }
             }
             Command::EndRenderPass => {
                 unsafe { self.context.device.cmd_end_render_pass(buffer) };
-                if let Some(PassState::Legacy {
+                if let Some(PassState::RenderPass {
                     render_pass_id,
                     framebuffer_id,
                     ..
@@ -421,7 +503,7 @@ impl Replayer {
             }
             Command::EndRendering => {
                 unsafe { self.context.device.cmd_end_rendering(buffer) };
-                if let Some(PassState::Dynamic { .. }) = passes.pop() {}
+                if let Some(PassState::DynamicRendering { .. }) = passes.pop() {}
             }
             Command::BindPipeline {
                 bind_point,
@@ -1260,7 +1342,7 @@ impl Replayer {
             .as_ref()
             .and_then(|attachment| self.scene.view_formats.get(&attachment.view).copied())
             .unwrap_or(vk::Format::UNDEFINED);
-        PassState::Dynamic {
+        PassState::DynamicRendering {
             flags: vk::RenderingFlags::from_raw(flags),
             view_mask,
             colors: formats,
@@ -1946,10 +2028,19 @@ impl Replayer {
             .stage_mask(vk::PipelineStageFlags2::from_raw(signal.stage_mask)))
     }
 
-    fn readback(&mut self, capture: &Capture, compare: bool) -> Result<Readback, Error> {
-        let image = capture.presented_image().ok_or(Error::NoPresentedImage)?;
+    fn readback(
+        &mut self,
+        capture: &Capture,
+        compare: bool,
+        target: Option<ObjectId>,
+    ) -> Result<Readback, Error> {
+        let image = match target {
+            Some(image) => image,
+            None => capture.presented_image().ok_or(Error::NoPresentedImage)?,
+        };
         let snapshot = capture
             .content_at(image, lampas_model::vulkan::ContentStage::End)
+            .or_else(|| capture.content_at(image, lampas_model::vulkan::ContentStage::Start))
             .ok_or(Error::MissingContent(image))?;
         let Content::Image {
             format,
@@ -1960,6 +2051,7 @@ impl Replayer {
         else {
             return Err(Error::MissingContent(image));
         };
+        let comparison_enabled = compare && target.is_none();
         let mut offsets = Vec::with_capacity(layers.len());
         let mut total = 0u64;
         let mut expected_total = 0u64;
@@ -2067,7 +2159,7 @@ impl Replayer {
             self.context.device.free_memory(buffer.memory, None);
         }
         let mut comparison = None;
-        if compare {
+        if comparison_enabled {
             let mut differing = 0u64;
             let mut max_difference = 0u8;
             let mut first_difference = None;

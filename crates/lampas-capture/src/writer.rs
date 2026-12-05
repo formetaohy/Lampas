@@ -9,8 +9,9 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{END_PAYLOAD_LEN, ids};
 use crate::error::Error;
+use crate::policy::VERSION as POLICY_VERSION;
 use crate::section::{SectionDirectory, SectionEntry, SectionKind};
-use crate::stream::{CHUNK_HEADER_LEN, ChunkStream};
+use crate::stream::{CHUNK_HEADER_LEN, ChunkStream, POLICY_VERSION_SHIFT, StreamStats};
 
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
 pub const HEADER_LEN: usize = 32;
@@ -20,11 +21,16 @@ pub struct Section<'a> {
     pub stream: &'a ChunkStream,
 }
 
+pub struct Written {
+    pub path: PathBuf,
+    pub stats: StreamStats,
+}
+
 pub fn write(
     destination: &Path,
     api: GraphicsApi,
     sections: &[Section<'_>],
-) -> Result<PathBuf, Error> {
+) -> Result<Written, Error> {
     if destination.exists() {
         return Err(Error::DestinationExists(destination.to_owned()));
     }
@@ -38,7 +44,7 @@ pub fn write(
         path: temporary,
         committed: false,
     };
-    encode(&mut guard.file, api, sections)?;
+    let stats = encode(&mut guard.file, api, sections)?;
     guard.file.flush()?;
     guard.file.get_ref().sync_all()?;
     if destination.exists() {
@@ -46,10 +52,17 @@ pub fn write(
     }
     std::fs::rename(&guard.path, destination)?;
     guard.committed = true;
-    Ok(destination.to_owned())
+    Ok(Written {
+        path: destination.to_owned(),
+        stats,
+    })
 }
 
-fn encode<W: Write>(file: &mut W, api: GraphicsApi, sections: &[Section<'_>]) -> Result<(), Error> {
+fn encode<W: Write>(
+    file: &mut W,
+    api: GraphicsApi,
+    sections: &[Section<'_>],
+) -> Result<StreamStats, Error> {
     let directory_len = SectionDirectory::encoded_len(sections.len());
     let mut cursor = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64;
     let mut entries = Vec::with_capacity(sections.len());
@@ -88,9 +101,16 @@ fn encode<W: Write>(file: &mut W, api: GraphicsApi, sections: &[Section<'_>]) ->
     )?;
 
     let mut chunks = 1u64;
+    let mut stats = StreamStats {
+        chunks: 1,
+        raw_bytes: directory_len as u64,
+        stored_bytes: (CHUNK_HEADER_LEN + directory_len) as u64,
+        ..StreamStats::default()
+    };
     for section in sections {
         write_hashed(file, &mut hasher, section.stream.bytes())?;
         chunks = chunks.saturating_add(u64::from(section.stream.chunk_count()));
+        stats.merge(section.stream.stats());
     }
 
     let mut end = PayloadWriter::new();
@@ -99,7 +119,7 @@ fn encode<W: Write>(file: &mut W, api: GraphicsApi, sections: &[Section<'_>]) ->
     let end = end.finish();
     debug_assert_eq!(end.len(), END_PAYLOAD_LEN as usize);
     file.write_all(&chunk_record(ids::END, &end))?;
-    Ok(())
+    Ok(stats)
 }
 
 fn write_hashed<W: Write>(file: &mut W, hasher: &mut Xxh3, bytes: &[u8]) -> Result<(), Error> {
@@ -112,7 +132,7 @@ fn chunk_record(id: crate::chunk::ChunkId, payload: &[u8]) -> Vec<u8> {
     let stored_len = u32::try_from(payload.len()).expect("chunk payload fits a chunk");
     let mut record = Vec::with_capacity(CHUNK_HEADER_LEN + payload.len());
     record.extend_from_slice(&id.raw().to_le_bytes());
-    record.push(0);
+    record.push(POLICY_VERSION << POLICY_VERSION_SHIFT);
     record.extend_from_slice(&[0, 0, 0]);
     record.extend_from_slice(&stored_len.to_le_bytes());
     record.extend_from_slice(&stored_len.to_le_bytes());

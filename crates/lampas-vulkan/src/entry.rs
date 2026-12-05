@@ -516,6 +516,22 @@ pub unsafe extern "system" fn create_device(
     let Some(instance) = instance else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    let patch = if layer.capturing() {
+        unsafe {
+            crate::translate::with_calibrated_timestamps(
+                instance.get_instance_proc_addr,
+                instance.instance,
+                physical_device,
+                &*create_info,
+            )
+        }
+    } else {
+        None
+    };
+    let create_info = match &patch {
+        Some(patched) => patched.as_info(),
+        None => create_info,
+    };
     let physical_device_index = layer.physical_device_index(physical_device);
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };

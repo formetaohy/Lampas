@@ -15,7 +15,7 @@ pub struct CapturePayload {
 }
 
 impl CapturePayload {
-    fn write(self) -> Result<PathBuf, lampas_capture::Error> {
+    fn write(&self) -> Result<PathBuf, lampas_capture::Error> {
         let mut recordings = ChunkStream::new();
         for stream in &self.recordings {
             recordings.push_bytes(stream.bytes())?;
@@ -39,11 +39,12 @@ impl CapturePayload {
             },
         ];
         lampas_capture::write(&self.path, GraphicsApi::Vulkan, &sections)
+            .map(|written| written.path)
     }
 }
 
 enum Message {
-    Write(CapturePayload),
+    Write(Box<CapturePayload>),
     Stop,
 }
 
@@ -74,7 +75,6 @@ fn serve(receiver: &Receiver<Message>) {
         }
     }
 }
-
 fn report(result: Result<PathBuf, lampas_capture::Error>) {
     match result {
         Ok(path) => eprintln!("lampas: capture written to {}", path.display()),
@@ -87,7 +87,11 @@ pub fn submit(payload: CapturePayload) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let worker = slot.get_or_insert_with(start);
-    if worker.sender.send(Message::Write(payload)).is_err() {
+    if worker
+        .sender
+        .send(Message::Write(Box::new(payload)))
+        .is_err()
+    {
         let finished = slot.take().expect("lampas capture writer is present");
         let _ = finished.handle.join();
         let restarted = start();

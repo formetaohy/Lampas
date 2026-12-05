@@ -51,6 +51,7 @@ pub mod ids {
     pub const OBJECT_MEMORY: ChunkId = chunk_id(b"OBJM");
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
     pub const IMAGE_STATE: ChunkId = chunk_id(b"IMGS");
+    pub const IMAGE_MEMORY: ChunkId = chunk_id(b"IMMM");
     pub const CONTENT: ChunkId = chunk_id(b"CONT");
     pub const CONTENT_HEADER: ChunkId = chunk_id(b"CNTH");
     pub const CONTENT_SUMMARY: ChunkId = chunk_id(b"CNTS");
@@ -63,11 +64,12 @@ pub mod ids {
     pub const PRESENT: ChunkId = chunk_id(b"PRES");
     pub const FRAME_BEGIN: ChunkId = chunk_id(b"FRMB");
     pub const FRAME_END: ChunkId = chunk_id(b"FRME");
-    pub const QUERY_TIMESTAMP: ChunkId = chunk_id(b"QTSM");
+    pub const QUERY_RESULT: ChunkId = chunk_id(b"QRES");
+    pub const QUERY_CLOCK: ChunkId = chunk_id(b"QCLK");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 25] = [
+    pub const KNOWN: [ChunkId; 27] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -78,6 +80,7 @@ pub mod ids {
         OBJECT_MEMORY,
         DESCRIPTOR_WRITE,
         IMAGE_STATE,
+        IMAGE_MEMORY,
         CONTENT,
         CONTENT_HEADER,
         CONTENT_SUMMARY,
@@ -90,7 +93,8 @@ pub mod ids {
         PRESENT,
         FRAME_BEGIN,
         FRAME_END,
-        QUERY_TIMESTAMP,
+        QUERY_RESULT,
+        QUERY_CLOCK,
         SECTION_DIRECTORY,
         END,
     ];

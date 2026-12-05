@@ -39,6 +39,7 @@ pub enum Record {
         bindings: Vec<DescriptorBindingContent>,
     },
     ImageLayout(ImageLayout),
+    LinearImageMemory(crate::vulkan::layout::LinearImageMemory),
     Content(ContentSnapshot),
     ContentHeader {
         resource: ObjectId,
@@ -64,10 +65,8 @@ pub enum Record {
     Present(Present),
     FrameBegin(u32),
     FrameEnd(u32),
-    QueryTimestamp {
-        pool: ObjectId,
-        timestamp: crate::vulkan::query::QueryTimestamp,
-    },
+    QueryResult(crate::vulkan::query::QueryResult),
+    QueryClock(crate::vulkan::query::QueryClock),
     Warning(String),
 }
 
@@ -93,6 +92,7 @@ impl Record {
             Self::ObjectMemory { .. } => ids::OBJECT_MEMORY,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
+            Self::LinearImageMemory(_) => ids::IMAGE_MEMORY,
             Self::Content(_) => ids::CONTENT,
             Self::ContentHeader { .. } => ids::CONTENT_HEADER,
             Self::ContentSummary { .. } => ids::CONTENT_SUMMARY,
@@ -103,7 +103,8 @@ impl Record {
             Self::Present(_) => ids::PRESENT,
             Self::FrameBegin(_) => ids::FRAME_BEGIN,
             Self::FrameEnd(_) => ids::FRAME_END,
-            Self::QueryTimestamp { .. } => ids::QUERY_TIMESTAMP,
+            Self::QueryResult(_) => ids::QUERY_RESULT,
+            Self::QueryClock(_) => ids::QUERY_CLOCK,
             Self::Warning(_) => ids::WARNING,
         }
     }
@@ -142,6 +143,7 @@ impl Record {
                 })?;
             }
             Self::ImageLayout(layout) => layout.encode(&mut writer)?,
+            Self::LinearImageMemory(memory) => memory.encode(&mut writer)?,
             Self::Content(content) => content.encode(&mut writer)?,
             Self::ContentHeader { resource, stage } => {
                 writer.u32(resource.raw());
@@ -175,10 +177,8 @@ impl Record {
             Self::Acquire(acquire) => acquire.encode(&mut writer)?,
             Self::Present(present) => present.encode(&mut writer)?,
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
-            Self::QueryTimestamp { pool, timestamp } => {
-                writer.u32(pool.raw());
-                timestamp.encode(&mut writer)?;
-            }
+            Self::QueryResult(result) => result.encode(&mut writer)?,
+            Self::QueryClock(clock) => clock.encode(&mut writer)?,
             Self::Warning(message) => writer.string(message)?,
         }
         Ok(writer.finish())
@@ -222,6 +222,10 @@ impl Record {
             }
         } else if id == ids::IMAGE_STATE {
             Self::ImageLayout(ImageLayout::decode(&mut reader)?)
+        } else if id == ids::IMAGE_MEMORY {
+            Self::LinearImageMemory(crate::vulkan::layout::LinearImageMemory::decode(
+                &mut reader,
+            )?)
         } else if id == ids::CONTENT {
             Self::Content(ContentSnapshot::decode(&mut reader)?)
         } else if id == ids::CONTENT_HEADER {
@@ -257,11 +261,10 @@ impl Record {
             Self::FrameBegin(reader.u32()?)
         } else if id == ids::FRAME_END {
             Self::FrameEnd(reader.u32()?)
-        } else if id == ids::QUERY_TIMESTAMP {
-            Self::QueryTimestamp {
-                pool: ObjectId::from_raw(reader.u32()?),
-                timestamp: crate::vulkan::query::QueryTimestamp::decode(&mut reader)?,
-            }
+        } else if id == ids::QUERY_RESULT {
+            Self::QueryResult(crate::vulkan::query::QueryResult::decode(&mut reader)?)
+        } else if id == ids::QUERY_CLOCK {
+            Self::QueryClock(crate::vulkan::query::QueryClock::decode(&mut reader)?)
         } else if id == ids::WARNING {
             Self::Warning(reader.string()?)
         } else {

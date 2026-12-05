@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lampas_core::{EventId, ObjectId};
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, Command, DescriptorBindingContent, DescriptorContent,
@@ -7,9 +9,11 @@ use lampas_model::vulkan::{
 const GRAPHICS_BIND_POINT: u32 = 0;
 
 use crate::capture::{Capture, FrameOp};
+use crate::timing::{QueryAnnotation, QueryPhase};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EventKind {
+    Queue,
     Marker,
     Pass,
     Draw,
@@ -27,6 +31,7 @@ pub enum EventKind {
 impl EventKind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Queue => "queue",
             Self::Marker => "marker",
             Self::Pass => "pass",
             Self::Draw => "draw",
@@ -347,13 +352,8 @@ pub struct Event {
     pub render_area: [u32; 4],
     pub edges: Vec<ResourceEdge>,
     pub state: Option<std::sync::Arc<DrawState>>,
-    pub timestamp: Option<TimestampWrite>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct TimestampWrite {
-    pub pool: ObjectId,
-    pub query: u32,
+    pub query: Option<QueryAnnotation>,
+    pub ordinal: Option<u32>,
 }
 
 const fn carries_pass(kind: EventKind) -> bool {
@@ -398,30 +398,110 @@ pub struct FrameStats {
     pub clears: usize,
     pub barriers: usize,
     pub queries: usize,
+    pub queues: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueDependency {
+    pub producer: u32,
+    pub semaphore: ObjectId,
+    pub value: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueTree {
+    pub queue: u32,
+    pub label: String,
+    pub depth: u32,
+    pub family: u32,
+    pub index: u32,
+    pub dependencies: Vec<QueueDependency>,
+}
+
+fn link_dependencies(
+    capture: &Capture,
+    events: &[Event],
+    roots: &[usize],
+    queues: &mut [QueueTree],
+) {
+    let mut producers: BTreeMap<ObjectId, Vec<(u32, u64)>> = BTreeMap::new();
+    for submission in capture.submissions() {
+        for signal in &submission.signals {
+            producers
+                .entry(signal.semaphore)
+                .or_default()
+                .push((submission.queue, signal.value));
+        }
+    }
+    let _ = roots;
+    for submission in capture.submissions() {
+        let Some(tree) = queues
+            .iter_mut()
+            .find(|tree| tree.queue == submission.queue)
+        else {
+            continue;
+        };
+        for wait in &submission.waits {
+            let producer = match producers.get(&wait.semaphore) {
+                Some(candidates) if wait.value > 0 => candidates
+                    .iter()
+                    .filter(|(_, value)| *value >= wait.value)
+                    .min_by_key(|(_, value)| *value)
+                    .map(|(queue, _)| *queue),
+                Some(candidates) => candidates
+                    .iter()
+                    .map(|(queue, _)| *queue)
+                    .find(|queue| *queue != submission.queue),
+                None => None,
+            };
+            let Some(producer) = producer else {
+                continue;
+            };
+            if producer == submission.queue
+                || tree
+                    .dependencies
+                    .iter()
+                    .any(|entry| entry.semaphore == wait.semaphore && entry.value == wait.value)
+            {
+                continue;
+            }
+            tree.dependencies.push(QueueDependency {
+                producer,
+                semaphore: wait.semaphore,
+                value: wait.value,
+            });
+        }
+    }
+    let _ = events;
 }
 
 pub struct Frame {
     pub events: Vec<Event>,
     pub roots: Vec<usize>,
     pub draws: Vec<usize>,
+    pub queues: Vec<QueueTree>,
 }
 
 impl Frame {
     pub fn build(capture: &Capture) -> Self {
         let mut walker = Walker::new(capture);
         for operation in &capture.frame_ops {
+            let (queue, submission) = match operation {
+                FrameOp::Submit(submission) => (submission.queue, submission.sequence),
+                FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
+                FrameOp::Present(present) => (present.queue, present.sequence),
+            };
+            walker.command_ordinal = None;
+            walker.enter_queue(queue, submission);
             match operation {
                 FrameOp::Submit(submission) => {
-                    walker.queue = submission.queue;
-                    walker.submission = submission.sequence;
                     for recording in &submission.command_buffers {
                         walker.begin_command_buffer();
                         walker.walk_recording(recording.recording);
                     }
                 }
                 FrameOp::Acquire(acquire) => {
-                    walker.queue = 0;
-                    walker.submission = acquire.sequence;
+                    walker.begin_command_buffer();
                     let label = format!(
                         "Acquire {} image {}",
                         capture.object_label(acquire.swapchain),
@@ -430,8 +510,7 @@ impl Frame {
                     walker.push_leaf(EventKind::Acquire, label);
                 }
                 FrameOp::Present(present) => {
-                    walker.queue = present.queue;
-                    walker.submission = present.sequence;
+                    walker.begin_command_buffer();
                     let label = if present.swapchains.len() == 1 {
                         let entry = present.swapchains[0];
                         format!(
@@ -446,10 +525,29 @@ impl Frame {
                 }
             }
         }
+        let mut queues = walker.queues;
+        link_dependencies(capture, &walker.events, &walker.roots, &mut queues);
         Self {
             events: walker.events,
             roots: walker.roots,
             draws: walker.draws,
+            queues,
+        }
+    }
+
+    pub fn queue_of(&self, event: usize) -> Option<&QueueTree> {
+        let queue = self.events.get(event)?.queue;
+        self.queues.iter().find(|tree| tree.queue == queue)
+    }
+
+    pub fn root_of(&self, event: usize) -> Option<usize> {
+        let mut cursor = event;
+        loop {
+            let parent = self.events.get(cursor)?.parent;
+            match parent {
+                Some(parent) => cursor = parent,
+                None => return Some(cursor),
+            }
         }
     }
 
@@ -466,6 +564,7 @@ impl Frame {
                 EventKind::Clear => stats.clears += 1,
                 EventKind::Barrier => stats.barriers += 1,
                 EventKind::Query => stats.queries += 1,
+                EventKind::Queue => stats.queues += 1,
                 EventKind::Execute | EventKind::Label | EventKind::Acquire | EventKind::Present => {
                 }
             }
@@ -506,6 +605,10 @@ struct Walker<'a> {
     visiting: Vec<u32>,
     queue: u32,
     submission: u64,
+    queue_roots: BTreeMap<u32, usize>,
+    queues: Vec<QueueTree>,
+    command_ordinal: Option<u32>,
+    ordinal_count: u32,
 }
 
 impl<'a> Walker<'a> {
@@ -533,6 +636,10 @@ impl<'a> Walker<'a> {
             visiting: Vec::new(),
             queue: 0,
             submission: 0,
+            queue_roots: BTreeMap::new(),
+            queues: Vec::new(),
+            command_ordinal: None,
+            ordinal_count: 0,
         }
     }
 
@@ -544,8 +651,39 @@ impl<'a> Walker<'a> {
         self.stack.clear();
     }
 
+    fn enter_queue(&mut self, queue: u32, submission: u64) {
+        self.queue = queue;
+        self.submission = submission;
+        if self.queue_roots.contains_key(&queue) {
+            return;
+        }
+        let info = self.capture.queues.get(&queue);
+        let label = match info {
+            Some(info) => format!(
+                "queue {} (family {}, index {})",
+                queue, info.family, info.index
+            ),
+            None => format!("queue {queue}"),
+        };
+        let tree = QueueTree {
+            queue,
+            label: label.clone(),
+            depth: 0,
+            family: info.map(|info| info.family).unwrap_or(0),
+            index: info.map(|info| info.index).unwrap_or(0),
+            dependencies: Vec::new(),
+        };
+        let index = self.push_event(EventKind::Queue, label);
+        self.queue_roots.insert(queue, index);
+        self.queues.push(tree);
+    }
+
     fn push_event(&mut self, kind: EventKind, label: String) -> usize {
-        let parent = self.stack.last().map(|(index, _)| *index);
+        let parent = self
+            .stack
+            .last()
+            .map(|(index, _)| *index)
+            .or_else(|| self.queue_roots.get(&self.queue).copied());
         let depth = self.stack.len() as u32;
         let index = self.events.len();
         self.events.push(Event {
@@ -578,7 +716,8 @@ impl<'a> Walker<'a> {
             render_area: self.render_area,
             edges: Vec::new(),
             state: None,
-            timestamp: None,
+            query: None,
+            ordinal: self.command_ordinal,
         });
         self.next_event += 1;
         if parent.is_none() {
@@ -650,6 +789,7 @@ impl<'a> Walker<'a> {
             return;
         }
         let Some(commands) = self.capture.commands(recording) else {
+            self.command_ordinal = None;
             self.push_leaf(
                 EventKind::Label,
                 format!("missing command stream for recording {recording}"),
@@ -661,9 +801,12 @@ impl<'a> Walker<'a> {
             self.walk_command(command);
         }
         self.visiting.pop();
+        self.command_ordinal = None;
     }
 
     fn walk_command(&mut self, command: &Command) {
+        self.command_ordinal = Some(self.ordinal_count);
+        self.ordinal_count = self.ordinal_count.saturating_add(1);
         if mutates_state(command) {
             self.state_serial = self.state_serial.wrapping_add(1);
         }
@@ -1246,32 +1389,27 @@ impl<'a> Walker<'a> {
                     "BeginQuery({}, query {query})",
                     self.capture.object_label(*pool)
                 );
-                self.push_leaf(EventKind::Query, label);
+                let index = self.push_leaf(EventKind::Query, label);
+                self.annotate_query(index, *pool, *query, QueryPhase::Begin);
             }
             Command::EndQuery { pool, query } => {
                 let label = format!(
                     "EndQuery({}, query {query})",
                     self.capture.object_label(*pool)
                 );
-                self.push_leaf(EventKind::Query, label);
+                let index = self.push_leaf(EventKind::Query, label);
+                self.annotate_query(index, *pool, *query, QueryPhase::End);
             }
             Command::WriteTimestamp { stage, pool, query } => {
                 let mut label = format!(
                     "WriteTimestamp({}, query {query}, stage {stage:#x})",
                     self.capture.object_label(*pool)
                 );
-                if let Some(nanoseconds) = self
-                    .capture
-                    .query_timestamp(*pool)
-                    .and_then(|timestamp| timestamp.nanoseconds(u64::from(*query)))
-                {
-                    label.push_str(&format!(" = {nanoseconds:.3} ns"));
+                if let Some(elapsed) = self.capture.query_elapsed(*pool, *query) {
+                    label.push_str(&format!(" at {elapsed:.3} ns"));
                 }
                 let index = self.push_leaf(EventKind::Query, label);
-                self.events[index].timestamp = Some(TimestampWrite {
-                    pool: *pool,
-                    query: *query,
-                });
+                self.annotate_query(index, *pool, *query, QueryPhase::Point);
             }
             Command::CopyQueryPoolResults {
                 pool,
@@ -1332,6 +1470,15 @@ impl<'a> Walker<'a> {
                 self.push_leaf_with(EventKind::Barrier, label, edges);
             }
         }
+    }
+
+    fn annotate_query(&mut self, index: usize, pool: ObjectId, query: u32, phase: QueryPhase) {
+        self.events[index].query = self.capture.query_kind(pool).map(|kind| QueryAnnotation {
+            pool,
+            query,
+            kind,
+            phase,
+        });
     }
 
     fn attachment_format(&self, view: ObjectId) -> Option<lampas_image::PixelFormat> {

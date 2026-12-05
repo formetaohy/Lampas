@@ -1,25 +1,38 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
-use lampas_model::vulkan::QueryKind;
+use lampas_model::vulkan::{QueryKind, QueryResult};
 
 use crate::capture::Capture;
-use crate::frame::Frame;
+use crate::frame::{Event, EventKind, Frame};
 
 #[derive(Clone, Debug)]
-pub struct EventTiming {
+pub struct Span {
     pub event: u32,
     pub label: String,
     pub pool: ObjectId,
-    pub first_query: u32,
-    pub last_query: u32,
+    pub depth: u32,
+    pub begin: u32,
+    pub end: u32,
     pub nanoseconds: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RawTimestamp {
+#[derive(Clone, Debug)]
+pub struct Marker {
+    pub event: u32,
+    pub label: String,
     pub pool: ObjectId,
     pub query: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Counter {
+    pub event: u32,
+    pub label: String,
+    pub pool: ObjectId,
+    pub query: u32,
+    pub depth: u32,
+    pub statistics: Vec<(&'static str, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -27,23 +40,26 @@ pub struct Timing {
     pub device: u32,
     pub period: f32,
     pub valid_bits: u32,
-    pub events: Vec<EventTiming>,
-    pub unpaired: Vec<RawTimestamp>,
-    pub unclocked: Vec<RawTimestamp>,
+    pub wall_clock_offset_nanoseconds: Option<i64>,
+    pub max_deviation: Option<u64>,
+    pub spans: Vec<Span>,
+    pub counters: Vec<Counter>,
+    pub unpaired: Vec<Marker>,
+    pub unavailable: Vec<Marker>,
 }
 
 impl Timing {
     pub fn total_nanoseconds(&self) -> f64 {
-        self.events.iter().map(|event| event.nanoseconds).sum()
+        self.spans.iter().map(|span| span.nanoseconds).sum()
     }
 
-    pub fn slowest(&self) -> Option<&EventTiming> {
-        self.events
+    pub fn slowest(&self) -> Option<&Span> {
+        self.spans
             .iter()
-            .filter(|event| event.nanoseconds.is_finite())
-            .reduce(|slowest, event| {
-                if event.nanoseconds > slowest.nanoseconds {
-                    event
+            .filter(|span| span.nanoseconds.is_finite())
+            .reduce(|slowest, span| {
+                if span.nanoseconds > slowest.nanoseconds {
+                    span
                 } else {
                     slowest
                 }
@@ -51,51 +67,183 @@ impl Timing {
     }
 
     pub fn measure(capture: &Capture, frame: &Frame) -> Option<Self> {
-        let (_, anchor) = capture.query_timestamps.first()?;
-        let mut pending: BTreeMap<ObjectId, (u32, usize)> = BTreeMap::new();
-        let mut events = Vec::new();
-        let mut unclocked = Vec::new();
+        let anchor = capture.query_results.first();
+        let clock = anchor.and_then(|anchor| capture.query_clock(anchor.device));
+        if anchor.is_none() && capture.query_clocks.is_empty() {
+            return None;
+        }
+        let device = anchor
+            .map(|anchor| anchor.device)
+            .or_else(|| capture.query_clocks.first().map(|clock| clock.device))
+            .unwrap_or(0);
+        let clock = clock.or_else(|| capture.query_clock(device));
+        let period = anchor
+            .map(|anchor| anchor.period)
+            .or_else(|| clock.map(|clock| clock.period))
+            .unwrap_or(0.0);
+        let valid_bits = anchor
+            .map(|anchor| anchor.valid_bits)
+            .or_else(|| clock.map(|clock| clock.valid_bits))
+            .unwrap_or(64);
+        let mut pending: BTreeMap<ObjectId, Begin> = BTreeMap::new();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut counters: Vec<Counter> = Vec::new();
+        let mut unpaired: Vec<Marker> = Vec::new();
+        let mut unavailable: Vec<Marker> = Vec::new();
         for (index, event) in frame.events.iter().enumerate() {
-            let Some(write) = event.timestamp else {
+            let Some(annotation) = event.query.as_ref() else {
                 continue;
             };
-            let Some((first, position)) = pending.remove(&write.pool) else {
-                pending.insert(write.pool, (write.query, index));
+            if event.kind != EventKind::Query {
                 continue;
-            };
-            match anchor.span(u64::from(first), u64::from(write.query)) {
-                Some(nanoseconds) => events.push(EventTiming {
-                    event: position as u32,
-                    label: frame.events[position].label.clone(),
-                    pool: write.pool,
-                    first_query: first,
-                    last_query: write.query,
-                    nanoseconds,
-                }),
-                None => unclocked.push(RawTimestamp {
-                    pool: write.pool,
-                    query: write.query,
-                }),
+            }
+            match annotation.kind {
+                QueryKind::Timestamp => {
+                    let key = annotation.pool;
+                    match pending.remove(&key) {
+                        Some(begin) => {
+                            let span =
+                                capture.query_span(annotation.pool, begin.query, annotation.query);
+                            match span {
+                                Some(nanoseconds) => spans.push(Span {
+                                    event: begin.event,
+                                    label: begin.label,
+                                    pool: annotation.pool,
+                                    depth: frame.events[begin.event as usize].depth,
+                                    begin: begin.query,
+                                    end: annotation.query,
+                                    nanoseconds,
+                                }),
+                                None => {
+                                    unavailable.push(Marker {
+                                        event: index as u32,
+                                        label: annotation.label(),
+                                        pool: annotation.pool,
+                                        query: annotation.query,
+                                    });
+                                    unpaired.push(Marker {
+                                        event: begin.event,
+                                        label: begin.label,
+                                        pool: annotation.pool,
+                                        query: begin.query,
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            pending.insert(
+                                key,
+                                Begin {
+                                    query: annotation.query,
+                                    label: annotation.label(),
+                                    event: index as u32,
+                                },
+                            );
+                        }
+                    }
+                }
+                QueryKind::Occlusion | QueryKind::PipelineStatistics => {
+                    if annotation.phase != QueryPhase::End {
+                        continue;
+                    }
+                    let values = capture
+                        .query_result_of(annotation.pool, annotation.query)
+                        .and_then(|result| statistics(capture, result, annotation.query));
+                    match values {
+                        Some(statistics) => counters.push(Counter {
+                            event: index as u32,
+                            label: annotation.label(),
+                            pool: annotation.pool,
+                            query: annotation.query,
+                            depth: event.depth,
+                            statistics,
+                        }),
+                        None => unavailable.push(Marker {
+                            event: index as u32,
+                            label: annotation.label(),
+                            pool: annotation.pool,
+                            query: annotation.query,
+                        }),
+                    }
+                }
             }
         }
-        let unpaired = pending
-            .into_iter()
-            .map(|(pool, (query, _))| RawTimestamp { pool, query })
-            .collect();
+        unpaired.extend(pending.into_iter().map(|(pool, begin)| Marker {
+            event: begin.event,
+            label: begin.label,
+            pool,
+            query: begin.query,
+        }));
         Some(Self {
-            device: anchor.device,
-            period: anchor.period,
-            valid_bits: anchor.valid_bits,
-            events,
+            device,
+            period,
+            valid_bits,
+            wall_clock_offset_nanoseconds: clock.and_then(|clock| {
+                <lampas_model::vulkan::QueryClock>::wall_clock_offset_nanoseconds(clock)
+            }),
+            max_deviation: clock.map(|clock| clock.max_deviation),
+            spans,
+            counters,
             unpaired,
-            unclocked,
+            unavailable,
         })
     }
+}
+
+struct Begin {
+    query: u32,
+    label: String,
+    event: u32,
+}
+
+fn statistics(
+    capture: &Capture,
+    result: &QueryResult,
+    query: u32,
+) -> Option<Vec<(&'static str, u64)>> {
+    let names = capture
+        .objects
+        .get(result.pool)
+        .and_then(|entry| match &entry.object {
+            lampas_model::vulkan::Object::QueryPool(pool) => Some(pool.counter_names()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut values = Vec::with_capacity(names.len());
+    for (counter, name) in names.into_iter().enumerate() {
+        values.push((name, result.value(query, counter as u32)?));
+    }
+    (!values.is_empty()).then_some(values)
 }
 
 pub fn query_kind(capture: &Capture, pool: ObjectId) -> Option<QueryKind> {
     match &capture.objects.get(pool)?.object {
         lampas_model::vulkan::Object::QueryPool(query) => Some(query.kind),
         _ => None,
+    }
+}
+
+pub fn annotate(event: &Event) -> Option<&QueryAnnotation> {
+    event.query.as_ref()
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryAnnotation {
+    pub pool: ObjectId,
+    pub query: u32,
+    pub kind: QueryKind,
+    pub phase: QueryPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryPhase {
+    Point,
+    Begin,
+    End,
+}
+
+impl QueryAnnotation {
+    pub fn label(&self) -> String {
+        format!("#{} query {}", self.pool.raw(), self.query)
     }
 }

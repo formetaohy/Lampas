@@ -237,6 +237,7 @@ pub type FnGetPhysicalDeviceQueueFamilyProperties2 =
 
 #[derive(Clone, Copy)]
 pub struct InstanceNext {
+    pub instance: vk::Instance,
     pub destroy_instance: FnDestroyInstance,
     pub enumerate_physical_devices: FnEnumeratePhysicalDevices,
     pub get_physical_device_properties: FnGetPhysicalDeviceProperties,
@@ -250,6 +251,8 @@ pub struct InstanceNext {
     pub get_physical_device_image_format_properties2:
         Option<FnGetPhysicalDeviceImageFormatProperties2>,
     pub get_physical_device_surface_capabilities: Option<FnGetPhysicalDeviceSurfaceCapabilities>,
+    pub get_physical_device_calibrateable_time_domains:
+        Option<FnGetPhysicalDeviceCalibrateableTimeDomains>,
     pub get_instance_proc_addr: GetInstanceProcAddr,
     pub get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
 }
@@ -271,6 +274,7 @@ impl InstanceNext {
                 }};
             }
             Self {
+                instance,
                 get_physical_device_proc_addr,
                 destroy_instance: instance_function(
                     get_instance_proc_addr,
@@ -320,6 +324,10 @@ impl InstanceNext {
                 ),
                 get_physical_device_surface_capabilities: load_alias!(
                     c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+                ),
+                get_physical_device_calibrateable_time_domains: load_alias!(
+                    c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
+                    c"vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"
                 ),
                 get_instance_proc_addr,
             }
@@ -858,6 +866,27 @@ pub type FnCmdSetColorBlendEquation =
 pub type FnCmdSetTessellationDomainOrigin =
     unsafe extern "system" fn(vk::CommandBuffer, vk::TessellationDomainOrigin);
 pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16);
+pub type FnEnumerateDeviceExtensionProperties = for<'a> unsafe extern "system" fn(
+    vk::PhysicalDevice,
+    *const c_char,
+    *mut u32,
+    *mut vk::ExtensionProperties,
+) -> vk::Result;
+pub type FnGetPhysicalDeviceCalibrateableTimeDomains =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut i32) -> vk::Result;
+pub type FnGetImageSubresourceLayout = unsafe extern "system" fn(
+    vk::Device,
+    vk::Image,
+    *const vk::ImageSubresource,
+    *mut vk::SubresourceLayout,
+);
+pub type FnGetCalibratedTimestamps = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::CalibratedTimestampInfoKHR<'_>,
+    *mut u64,
+    *mut u64,
+) -> vk::Result;
 pub type FnGetPhysicalDeviceFormatProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, vk::Format, *mut vk::FormatProperties);
 pub type FnGetPhysicalDeviceImageFormatProperties2 =
@@ -1191,6 +1220,8 @@ pub struct DeviceNext {
     pub cmd_set_depth_clip_negative_one_to_one: Option<FnCmdSetBool>,
     pub cmd_set_line_stipple: Option<FnCmdSetLineStipple>,
     pub get_device_proc_addr: GetDeviceProcAddr,
+    pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
+    pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
 }
 
 impl DeviceNext {
@@ -1486,6 +1517,11 @@ impl DeviceNext {
                     c"vkCmdSetDepthClipNegativeOneToOneEXT"
                 ),
                 cmd_set_line_stipple: load_optional!(c"vkCmdSetLineStippleEXT"),
+                get_calibrated_timestamps: load_alias!(
+                    c"vkGetCalibratedTimestampsKHR",
+                    c"vkGetCalibratedTimestampsEXT"
+                ),
+                get_image_subresource_layout: load_optional!(c"vkGetImageSubresourceLayout"),
                 get_device_proc_addr,
             }
         }

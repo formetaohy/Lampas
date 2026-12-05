@@ -1,5 +1,6 @@
 pub mod chunk;
 pub mod error;
+pub mod policy;
 pub mod reader;
 pub mod section;
 pub mod stream;
@@ -8,13 +9,15 @@ pub mod writer;
 
 pub use chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, chunk_id, ids};
 pub use error::Error;
+pub use policy::{Category, Policy};
 pub use reader::{CaptureReader, Chunk, ContentLocation};
 pub use section::{SectionDirectory, SectionEntry, SectionKind};
 pub use stream::{
     CHUNK_HEADER_LEN, ChunkStream, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_RECORD_BYTES, Mark,
+    StreamStats,
 };
 pub use validate::{CaptureStats, validate};
-pub use writer::{MAGIC, Section, write};
+pub use writer::{MAGIC, Section, Written, write};
 
 pub fn decode_payload(record: &[u8]) -> Result<Vec<u8>, Error> {
     let id = ChunkId::from_raw(u32::from_le_bytes(
@@ -40,7 +43,11 @@ pub fn decode_payload(record: &[u8]) -> Result<Vec<u8>, Error> {
         .get(CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + stored_len)
         .ok_or(Error::MissingEnd)?;
     let data = if flags & FLAG_COMPRESSED != 0 {
-        zstd::bulk::decompress(stored, raw_len)?
+        let decompressed = zstd::bulk::decompress(stored, raw_len)?;
+        if decompressed.len() != raw_len {
+            return Err(Error::PayloadOverflow { id });
+        }
+        decompressed
     } else {
         stored.to_vec()
     };

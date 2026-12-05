@@ -47,6 +47,7 @@ pub struct ImageRequest {
     pub layouts: Vec<LayoutRange>,
     pub source_layouts: Vec<LayoutRange>,
     pub restore_layouts: Vec<LayoutRange>,
+    pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
 }
 
 pub struct Snapshot {
@@ -1139,15 +1140,28 @@ fn collect(
         let mut layers = Vec::with_capacity(group.placements.len());
         for (index, placement) in group.placements.iter().enumerate() {
             let extent = mip_extent(request.extent, placement.mip_level);
+            let recorded = request.subresources.as_ref().and_then(|memory| {
+                memory
+                    .find(
+                        aspect_flag(placement.request.aspect),
+                        placement.mip_level,
+                        placement.array_layer,
+                    )
+                    .map(|entry| entry.row_pitch)
+            });
             layers.push(ContentLayer {
                 mip_level: placement.mip_level,
                 array_layer: placement.array_layer,
                 aspect: placement.request.aspect,
-                row_pitch: placement
-                    .request
-                    .format
-                    .aspect_row_pitch(extent[0], placement.request.aspect)
-                    .expect("lampas image request uses a supported aspect"),
+                row_pitch: recorded
+                    .and_then(|pitch| u32::try_from(pitch).ok())
+                    .unwrap_or_else(|| {
+                        placement
+                            .request
+                            .format
+                            .aspect_row_pitch(extent[0], placement.request.aspect)
+                            .expect("lampas image request uses a supported aspect")
+                    }),
                 data: image_data.get(&(*id, index)).cloned().unwrap_or_default(),
             });
         }

@@ -8,8 +8,12 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
+use crate::policy::{self, Category};
 use crate::section::{SectionDirectory, SectionKind};
-use crate::stream::{CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_RECORD_BYTES};
+use crate::stream::{
+    CATEGORY_MASK, CATEGORY_SHIFT, CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT,
+    MAX_RECORD_BYTES, POLICY_VERSION_SHIFT, StreamStats,
+};
 use crate::validate::CaptureStats;
 use crate::writer::{HEADER_LEN, MAGIC};
 
@@ -29,6 +33,7 @@ pub struct ContentLocation {
 struct RawHeader {
     id: ChunkId,
     flags: u8,
+    category: Category,
     part: u16,
     last: bool,
     stored_len: u32,
@@ -52,9 +57,7 @@ pub struct CaptureReader {
     pending: Option<Fragment>,
     chunk_count: u64,
     chunks: u64,
-    raw_bytes: u64,
-    stored_bytes: u64,
-    compressed_chunks: u64,
+    stats: StreamStats,
     finished: bool,
     whole: bool,
     locations: Vec<ContentLocation>,
@@ -101,9 +104,7 @@ impl CaptureReader {
             pending: None,
             chunk_count: 0,
             chunks: 0,
-            raw_bytes: 0,
-            stored_bytes: 0,
-            compressed_chunks: 0,
+            stats: StreamStats::default(),
             finished: false,
             whole: false,
             locations: Vec::new(),
@@ -130,9 +131,7 @@ impl CaptureReader {
         CaptureStats {
             api: self.api,
             chunks: self.chunks,
-            raw_bytes: self.raw_bytes,
-            stored_bytes: self.stored_bytes,
-            compressed_chunks: self.compressed_chunks,
+            stream: self.stats,
         }
     }
 
@@ -354,12 +353,20 @@ impl CaptureReader {
             raw_header[3],
         ]));
         let flags = raw_header[4];
-        if flags & !(FLAG_COMPRESSED | FLAG_FRAGMENT) != 0 {
-            return Err(Error::ChunkFlags { id });
+        let payload_flags = flags & (FLAG_COMPRESSED | FLAG_FRAGMENT);
+        let category = Category::from_code((flags & CATEGORY_MASK) >> CATEGORY_SHIFT)
+            .ok_or(Error::ChunkFlags { id })?;
+        let version = flags >> POLICY_VERSION_SHIFT;
+        if version != policy::VERSION {
+            return Err(Error::PolicyVersion {
+                id,
+                found: version,
+                expected: policy::VERSION,
+            });
         }
         let part = u16::from_le_bytes([raw_header[5], raw_header[6]]);
         let last = raw_header[7];
-        if flags & FLAG_FRAGMENT == 0 && (part != 0 || last != 0) {
+        if payload_flags & FLAG_FRAGMENT == 0 && (part != 0 || last != 0) {
             return Err(Error::ChunkFlags { id });
         }
         if last > 1 {
@@ -384,7 +391,7 @@ impl CaptureReader {
             raw_header[23],
         ]);
         if id == ids::END {
-            if flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
+            if payload_flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
                 return Err(Error::PayloadOverflow { id });
             }
         } else if u64::from(stored_len) > MAX_CHUNK_BYTES || u64::from(raw_len) > MAX_CHUNK_BYTES {
@@ -400,7 +407,8 @@ impl CaptureReader {
         }
         Ok(Some(RawHeader {
             id,
-            flags,
+            flags: payload_flags,
+            category,
             part,
             last: last == 1,
             stored_len,
@@ -411,11 +419,12 @@ impl CaptureReader {
 
     fn account(&mut self, header: &RawHeader) {
         self.chunk_count += 1;
-        self.raw_bytes += u64::from(header.raw_len);
-        self.stored_bytes += u64::from(header.stored_len);
-        if header.flags & FLAG_COMPRESSED != 0 {
-            self.compressed_chunks += 1;
-        }
+        self.stats.account(
+            header.category,
+            u64::from(header.raw_len),
+            u64::from(header.stored_len),
+            header.flags & FLAG_COMPRESSED != 0,
+        );
         if header.id != ids::END {
             self.chunks += 1;
         }
@@ -488,8 +497,16 @@ fn read_directory(
     if id != ids::SECTION_DIRECTORY {
         return Err(Error::ChunkFlags { id });
     }
-    if raw[4] != 0 {
+    let flags = raw[4];
+    if flags & (FLAG_COMPRESSED | FLAG_FRAGMENT) != 0 {
         return Err(Error::ChunkFlags { id });
+    }
+    if flags >> POLICY_VERSION_SHIFT != policy::VERSION {
+        return Err(Error::PolicyVersion {
+            id,
+            found: flags >> POLICY_VERSION_SHIFT,
+            expected: policy::VERSION,
+        });
     }
     let stored_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
     let raw_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);

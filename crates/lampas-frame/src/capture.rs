@@ -195,7 +195,9 @@ pub struct Capture {
     pub content_sizes: BTreeMap<(ObjectId, ContentStage), u64>,
     pub content_resources: BTreeSet<ObjectId>,
     pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
-    pub query_timestamps: Vec<(ObjectId, crate::QueryTimestamp)>,
+    pub linear_images: BTreeMap<ObjectId, lampas_model::vulkan::LinearImageMemory>,
+    pub query_results: Vec<crate::QueryResult>,
+    pub query_clocks: Vec<crate::QueryClock>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
@@ -286,7 +288,9 @@ impl Capture {
             content_sizes: BTreeMap::new(),
             content_resources: BTreeSet::new(),
             image_layouts: BTreeMap::new(),
-            query_timestamps: Vec::new(),
+            linear_images: BTreeMap::new(),
+            query_results: Vec::new(),
+            query_clocks: Vec::new(),
             frame_ops: Vec::new(),
             warnings: Vec::new(),
             frame_begin: None,
@@ -339,6 +343,9 @@ impl Capture {
                 }
                 Record::ImageLayout(layout) => {
                     capture.image_layouts.insert(layout.image, layout.ranges);
+                }
+                Record::LinearImageMemory(memory) => {
+                    capture.linear_images.insert(memory.image, memory);
                 }
                 Record::Content(content) => {
                     capture
@@ -394,16 +401,15 @@ impl Capture {
                 Record::Present(present) => {
                     capture.frame_ops.push(FrameOp::Present(present));
                 }
-                Record::QueryTimestamp { pool, timestamp } => {
-                    capture.query_timestamps.push((pool, timestamp));
-                }
+                Record::QueryResult(result) => capture.query_results.push(result),
+                Record::QueryClock(clock) => capture.query_clocks.push(clock),
                 Record::FrameBegin(index) => capture.frame_begin = Some(index),
                 Record::FrameEnd(index) => capture.frame_end = Some(index),
                 Record::Warning(message) => capture.warnings.push(message),
             }
         }
         let stats = reader.stats();
-        capture.stored_bytes = stats.stored_bytes;
+        capture.stored_bytes = stats.stream.stored_bytes;
         capture.chunks = stats.chunks;
         capture.commands = pending_commands
             .into_iter()
@@ -530,6 +536,10 @@ impl Capture {
             .get(&id)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    pub fn linear_image(&self, id: ObjectId) -> Option<&lampas_model::vulkan::LinearImageMemory> {
+        self.linear_images.get(&id)
     }
 
     pub fn object_label(&self, id: ObjectId) -> String {
@@ -676,11 +686,64 @@ impl Capture {
             .unwrap_or_default()
     }
 
-    pub fn query_timestamp(&self, pool: ObjectId) -> Option<&crate::QueryTimestamp> {
-        self.query_timestamps
+    pub fn query_kind(&self, pool: ObjectId) -> Option<crate::QueryKind> {
+        match self.objects.get(pool).map(|entry| &entry.object) {
+            Some(Object::QueryPool(query)) => Some(query.kind),
+            _ => None,
+        }
+    }
+
+    pub fn query_result_of(&self, pool: ObjectId, query: u32) -> Option<&crate::QueryResult> {
+        self.query_results
             .iter()
-            .find(|(resource, _)| *resource == pool)
-            .map(|(_, timestamp)| timestamp)
+            .filter(|result| result.pool == pool && result.contains(query))
+            .max_by_key(|result| (result.available(query), result.sequence))
+    }
+
+    pub fn query_ticks(&self, pool: ObjectId, query: u32) -> Option<u64> {
+        self.query_result_of(pool, query)?.ticks(query)
+    }
+
+    pub fn query_mask(&self, pool: ObjectId, query: u32) -> Option<u64> {
+        Some(self.query_result_of(pool, query)?.mask())
+    }
+
+    pub fn query_period(&self, pool: ObjectId, query: u32) -> Option<f32> {
+        Some(self.query_result_of(pool, query)?.period)
+    }
+
+    pub fn query_span(&self, pool: ObjectId, first: u32, last: u32) -> Option<f64> {
+        let period = f64::from(self.query_period(pool, last)?);
+        let mask = self.query_mask(pool, last)?;
+        let start = self.query_ticks(pool, first)?;
+        let end = self.query_ticks(pool, last)?;
+        let delta = if end >= start {
+            end - start
+        } else {
+            mask.wrapping_sub(start).wrapping_add(end).wrapping_add(1)
+        };
+        Some(delta as f64 * period)
+    }
+
+    pub fn query_elapsed(&self, pool: ObjectId, query: u32) -> Option<f64> {
+        let period = f64::from(self.query_period(pool, query)?);
+        let mask = self.query_mask(pool, query)?;
+        let base = self
+            .query_results
+            .iter()
+            .filter(|candidate| candidate.pool == pool)
+            .flat_map(|candidate| candidate.first..candidate.end())
+            .filter_map(|candidate| self.query_ticks(pool, candidate))
+            .min()?;
+        let ticks = self.query_ticks(pool, query)?;
+        let delta = ticks.wrapping_sub(base) & mask;
+        Some(delta as f64 * period)
+    }
+
+    pub fn query_clock(&self, device: u32) -> Option<&crate::QueryClock> {
+        self.query_clocks
+            .iter()
+            .find(|clock| clock.device == device)
     }
 
     pub fn recording_label(&self, recording: Recording) -> String {
@@ -710,6 +773,7 @@ fn is_known_chunk(id: lampas_capture::ChunkId) -> bool {
         ids::OBJECT_MEMORY,
         ids::DESCRIPTOR_WRITE,
         ids::IMAGE_STATE,
+        ids::IMAGE_MEMORY,
         ids::CONTENT,
         ids::CONTENT_HEADER,
         ids::CONTENT_SUMMARY,
@@ -722,7 +786,8 @@ fn is_known_chunk(id: lampas_capture::ChunkId) -> bool {
         ids::PRESENT,
         ids::FRAME_BEGIN,
         ids::FRAME_END,
-        ids::QUERY_TIMESTAMP,
+        ids::QUERY_RESULT,
+        ids::QUERY_CLOCK,
     ]
     .contains(&id)
 }

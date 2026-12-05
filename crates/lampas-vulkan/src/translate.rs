@@ -88,6 +88,102 @@ pub fn device_features(
     }
     features
 }
+pub struct DeviceCreatePatch {
+    names: Vec<std::ffi::CString>,
+    pointers: Vec<*const std::ffi::c_char>,
+    info: vk::DeviceCreateInfo<'static>,
+}
+
+impl DeviceCreatePatch {
+    pub fn as_info(&self) -> *const vk::DeviceCreateInfo<'_> {
+        debug_assert_eq!(self.pointers.len(), self.names.len());
+        debug_assert_eq!(
+            self.info.enabled_extension_count as usize,
+            self.pointers.len()
+        );
+        &self.info
+    }
+}
+
+pub fn with_calibrated_timestamps(
+    get_instance_proc_addr: crate::ffi::GetInstanceProcAddr,
+    instance: vk::Instance,
+    physical_device: vk::PhysicalDevice,
+    info: &vk::DeviceCreateInfo<'_>,
+) -> Option<DeviceCreatePatch> {
+    const NAME: &std::ffi::CStr = c"VK_KHR_calibrated_timestamps";
+    let enumerate = unsafe {
+        crate::ffi::instance_function_optional::<crate::ffi::FnEnumerateDeviceExtensionProperties>(
+            get_instance_proc_addr,
+            instance,
+            c"vkEnumerateDeviceExtensionProperties",
+        )?
+    };
+    let mut count = 0u32;
+    if unsafe {
+        enumerate(
+            physical_device,
+            std::ptr::null(),
+            &mut count,
+            std::ptr::null_mut(),
+        )
+    } != vk::Result::SUCCESS
+    {
+        return None;
+    }
+    let mut properties = vec![vk::ExtensionProperties::default(); count as usize];
+    if unsafe {
+        enumerate(
+            physical_device,
+            std::ptr::null(),
+            &mut count,
+            properties.as_mut_ptr(),
+        )
+    } != vk::Result::SUCCESS
+    {
+        return None;
+    }
+    properties.truncate(count as usize);
+    let supported = properties.iter().any(|entry| {
+        unsafe { CStr::from_ptr(entry.extension_name.as_ptr()) }.to_bytes() == NAME.to_bytes()
+    });
+    if !supported {
+        return None;
+    }
+    let existing = if info.pp_enabled_extension_names.is_null() {
+        &[][..]
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.pp_enabled_extension_names,
+                info.enabled_extension_count as usize,
+            )
+        }
+    };
+    if existing
+        .iter()
+        .any(|pointer| unsafe { CStr::from_ptr(*pointer) }.to_bytes() == NAME.to_bytes())
+    {
+        return None;
+    }
+    let mut names: Vec<std::ffi::CString> = existing
+        .iter()
+        .map(|pointer| unsafe { CStr::from_ptr(*pointer) }.to_owned())
+        .collect();
+    names.push(NAME.to_owned());
+    let pointers: Vec<*const std::ffi::c_char> = names.iter().map(|name| name.as_ptr()).collect();
+    let mut patched = unsafe {
+        std::mem::transmute::<vk::DeviceCreateInfo<'_>, vk::DeviceCreateInfo<'static>>(*info)
+    };
+    patched.enabled_extension_count = pointers.len() as u32;
+    patched.pp_enabled_extension_names = pointers.as_ptr();
+    Some(DeviceCreatePatch {
+        names,
+        pointers,
+        info: patched,
+    })
+}
+
 pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
     PixelFormat::from_vulkan_raw(format.as_raw() as u32)
 }

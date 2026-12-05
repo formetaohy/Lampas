@@ -16,7 +16,9 @@ pub use command::{
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,
 };
-pub use layout::{ImageLayout, LayoutRange, SubresourceLayouts};
+pub use layout::{
+    ImageLayout, LayoutRange, LinearImageMemory, SubresourceLayouts, SubresourceMemory,
+};
 pub use metadata::{
     CaptureInfo, DeviceInfo, InstanceInfo, MemoryHeap, MemoryType, PhysicalDeviceInfo,
     QueueFamilyInfo, QueueInfo,
@@ -29,7 +31,10 @@ pub use object::{
     RenderPassSubpass, Sampler, Semaphore, Shader, Specialization, SpecializationConstant,
     SubpassDependency, Swapchain, VertexAttribute, VertexBinding,
 };
-pub use query::{EventObject, QueryKind, QueryPool, QueryRange, QueryTimestamp};
+pub use query::{
+    EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,
+    QueryResult, TimeDomain, statistics_names,
+};
 pub use state::{
     ColorBlendAttachment, ColorBlendEquation, DynamicKind, DynamicState, SampleLocation,
     StencilOpState,
