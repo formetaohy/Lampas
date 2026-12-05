@@ -1,4 +1,4 @@
-﻿use lampas_capture::ChunkId;
+use lampas_capture::ChunkId;
 use lampas_capture::ids;
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
@@ -64,7 +64,10 @@ pub enum Record {
     Present(Present),
     FrameBegin(u32),
     FrameEnd(u32),
-    QueryTimestamp(crate::vulkan::query::QueryTimestamp),
+    QueryTimestamp {
+        pool: ObjectId,
+        timestamp: crate::vulkan::query::QueryTimestamp,
+    },
     Warning(String),
 }
 
@@ -100,7 +103,7 @@ impl Record {
             Self::Present(_) => ids::PRESENT,
             Self::FrameBegin(_) => ids::FRAME_BEGIN,
             Self::FrameEnd(_) => ids::FRAME_END,
-            Self::QueryTimestamp(_) => ids::QUERY_TIMESTAMP,
+            Self::QueryTimestamp { .. } => ids::QUERY_TIMESTAMP,
             Self::Warning(_) => ids::WARNING,
         }
     }
@@ -172,7 +175,10 @@ impl Record {
             Self::Acquire(acquire) => acquire.encode(&mut writer)?,
             Self::Present(present) => present.encode(&mut writer)?,
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
-            Self::QueryTimestamp(timestamp) => timestamp.encode(&mut writer)?,
+            Self::QueryTimestamp { pool, timestamp } => {
+                writer.u32(pool.raw());
+                timestamp.encode(&mut writer)?;
+            }
             Self::Warning(message) => writer.string(message)?,
         }
         Ok(writer.finish())
@@ -252,7 +258,10 @@ impl Record {
         } else if id == ids::FRAME_END {
             Self::FrameEnd(reader.u32()?)
         } else if id == ids::QUERY_TIMESTAMP {
-            Self::QueryTimestamp(crate::vulkan::query::QueryTimestamp::decode(&mut reader)?)
+            Self::QueryTimestamp {
+                pool: ObjectId::from_raw(reader.u32()?),
+                timestamp: crate::vulkan::query::QueryTimestamp::decode(&mut reader)?,
+            }
         } else if id == ids::WARNING {
             Self::Warning(reader.string()?)
         } else {

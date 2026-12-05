@@ -46,12 +46,12 @@ pub type FnCmdSetDepthBias2 =
 pub type FnCmdSetBool = unsafe extern "system" fn(vk::CommandBuffer, vk::Bool32);
 pub type FnCmdSetUint = unsafe extern "system" fn(vk::CommandBuffer, u32);
 pub type FnCmdSetColorBlendEnable =
-    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Bool32);
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Bool32);
 pub type FnCmdSetColorBlendEquation =
-    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::ColorBlendEquationEXT);
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorBlendEquationEXT);
 pub type FnCmdSetTessellationDomainOrigin =
     unsafe extern "system" fn(vk::CommandBuffer, vk::TessellationDomainOrigin);
-pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16, u32);
+pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16);
 
 pub struct Context {
     entry: ash::Entry,

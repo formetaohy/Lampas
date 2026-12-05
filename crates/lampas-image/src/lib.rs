@@ -1,8 +1,10 @@
+pub mod block;
 pub mod clear;
 pub mod encode;
 pub mod error;
 pub mod pixel;
 
+pub use block::BlockCodec;
 pub use clear::{ClearValue, NumericClass};
 pub use encode::{encode_exr, encode_png};
 pub use error::{Error, Result};

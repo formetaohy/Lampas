@@ -1,14 +1,15 @@
-use crate::pixel::PixelFormat;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("pixel format {0} cannot be decoded")]
-    Undecodable(PixelFormat),
+    #[error("{format} has no {aspect} aspect to decode")]
+    MissingAspect {
+        format: &'static str,
+        aspect: &'static str,
+    },
     #[error(
         "{format} data is too small: need {needed} bytes for {width}x{height} rows of {pitch} bytes, got {available}"
     )]
     Truncated {
-        format: PixelFormat,
+        format: &'static str,
         width: u32,
         height: u32,
         pitch: u32,
@@ -19,7 +20,7 @@ pub enum Error {
         "image row pitch {pitch} is smaller than the {minimum} bytes of a {width} wide row of {format}"
     )]
     RowPitch {
-        format: PixelFormat,
+        format: &'static str,
         width: u32,
         pitch: u32,
         minimum: u32,

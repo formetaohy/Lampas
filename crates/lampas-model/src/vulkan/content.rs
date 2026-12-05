@@ -210,7 +210,7 @@ impl Content {
             } => {
                 writer.u8(1);
                 writer.u32(image.raw());
-                writer.u16(format.code());
+                writer.u32(format.vulkan_code());
                 put_uints(writer, extent);
                 writer.u32(*samples);
                 writer.u32(*resolve);
@@ -228,9 +228,9 @@ impl Content {
             },
             1 => {
                 let image = ObjectId::from_raw(reader.u32()?);
-                let code = reader.u16()?;
-                let format =
-                    PixelFormat::from_code(code).ok_or(Error::UnknownPixelFormat { code })?;
+                let code = reader.u32()?;
+                let format = PixelFormat::from_vulkan_code(code)
+                    .ok_or(Error::UnknownPixelFormat { code })?;
                 let extent = get_uints(reader)?;
                 let samples = reader.u32()?;
                 let resolve = reader.u32()?;

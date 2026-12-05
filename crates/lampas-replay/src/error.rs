@@ -60,6 +60,10 @@ pub enum Error {
     MultisampledReadback(ObjectId),
     #[error("replay cannot emulate push descriptors because descriptor set {0} is missing")]
     MissingPushDescriptorSet(u32),
+    #[error("semaphore {semaphore} waited by submission {sequence} has no producer in the capture")]
+    MissingSemaphoreProducer { semaphore: u32, sequence: u64 },
+    #[error("the captured submissions wait on each other in a cycle")]
+    SubmissionCycle,
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
     #[error("image encoding failure: {0}")]

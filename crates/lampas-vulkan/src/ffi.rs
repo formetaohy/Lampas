@@ -247,6 +247,9 @@ pub struct InstanceNext {
     pub get_physical_device_queue_family_properties2:
         Option<FnGetPhysicalDeviceQueueFamilyProperties2>,
     pub get_physical_device_format_properties: FnGetPhysicalDeviceFormatProperties,
+    pub get_physical_device_image_format_properties2:
+        Option<FnGetPhysicalDeviceImageFormatProperties2>,
+    pub get_physical_device_surface_capabilities: Option<FnGetPhysicalDeviceSurfaceCapabilities>,
     pub get_instance_proc_addr: GetInstanceProcAddr,
     pub get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
 }
@@ -310,6 +313,13 @@ impl InstanceNext {
                     get_instance_proc_addr,
                     instance,
                     c"vkGetPhysicalDeviceFormatProperties",
+                ),
+                get_physical_device_image_format_properties2: load_alias!(
+                    c"vkGetPhysicalDeviceImageFormatProperties2",
+                    c"vkGetPhysicalDeviceImageFormatProperties2KHR"
+                ),
+                get_physical_device_surface_capabilities: load_alias!(
+                    c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
                 ),
                 get_instance_proc_addr,
             }
@@ -841,14 +851,22 @@ pub type FnCmdSetDepthBias2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DepthBiasInfoEXT<'a>);
 pub type FnCmdSetBool = unsafe extern "system" fn(vk::CommandBuffer, vk::Bool32);
 pub type FnCmdSetUint = unsafe extern "system" fn(vk::CommandBuffer, u32);
-pub type FnCmdSetBoolArray = unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::Bool32);
+pub type FnCmdSetColorBlendEnable =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Bool32);
 pub type FnCmdSetColorBlendEquation =
-    unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::ColorBlendEquationEXT);
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorBlendEquationEXT);
 pub type FnCmdSetTessellationDomainOrigin =
     unsafe extern "system" fn(vk::CommandBuffer, vk::TessellationDomainOrigin);
-pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16, vk::Bool32);
+pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16);
 pub type FnGetPhysicalDeviceFormatProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, vk::Format, *mut vk::FormatProperties);
+pub type FnGetPhysicalDeviceImageFormatProperties2 =
+    unsafe extern "system" fn(vk::PhysicalDevice, *const c_void, *mut c_void) -> vk::Result;
+pub type FnGetPhysicalDeviceSurfaceCapabilities = for<'a> unsafe extern "system" fn(
+    vk::PhysicalDevice,
+    vk::SurfaceKHR,
+    *mut vk::SurfaceCapabilitiesKHR,
+) -> vk::Result;
 pub type FnCmdBeginDebugUtilsLabel =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DebugUtilsLabelEXT<'a>);
 pub type FnCmdEndDebugUtilsLabel = unsafe extern "system" fn(vk::CommandBuffer);
@@ -1164,7 +1182,7 @@ pub struct DeviceNext {
     pub destroy_event: FnDestroyEvent,
     pub cmd_set_depth_bias2: Option<FnCmdSetDepthBias2>,
     pub cmd_set_alpha_to_coverage_enable: Option<FnCmdSetBool>,
-    pub cmd_set_color_blend_enable: Option<FnCmdSetBoolArray>,
+    pub cmd_set_color_blend_enable: Option<FnCmdSetColorBlendEnable>,
     pub cmd_set_color_blend_equation: Option<FnCmdSetColorBlendEquation>,
     pub cmd_set_logic_op_enable: Option<FnCmdSetBool>,
     pub cmd_set_patch_control_points: Option<FnCmdSetUint>,

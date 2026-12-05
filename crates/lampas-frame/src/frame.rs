@@ -20,6 +20,7 @@ pub enum EventKind {
     Query,
     Execute,
     Label,
+    Acquire,
     Present,
 }
 
@@ -36,6 +37,7 @@ impl EventKind {
             Self::Query => "query",
             Self::Execute => "execute",
             Self::Label => "label",
+            Self::Acquire => "acquire",
             Self::Present => "present",
         }
     }
@@ -344,7 +346,29 @@ pub struct Event {
     pub attachments: Vec<EventAttachment>,
     pub render_area: [u32; 4],
     pub edges: Vec<ResourceEdge>,
-    pub state: Option<DrawState>,
+    pub state: Option<std::sync::Arc<DrawState>>,
+}
+
+const fn carries_pass(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Pass | EventKind::Draw | EventKind::Dispatch
+    )
+}
+
+const fn mutates_state(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::BindPipeline { .. }
+            | Command::BindDescriptorSets { .. }
+            | Command::PushDescriptorSet { .. }
+            | Command::BindVertexBuffer { .. }
+            | Command::BindIndexBuffer { .. }
+            | Command::PushConstants { .. }
+            | Command::SetViewport { .. }
+            | Command::SetScissor { .. }
+            | Command::SetDynamic(_)
+    )
 }
 
 impl Event {
@@ -396,7 +420,7 @@ impl Frame {
                         capture.object_label(acquire.swapchain),
                         acquire.image_index
                     );
-                    walker.push_leaf(EventKind::Present, label);
+                    walker.push_leaf(EventKind::Acquire, label);
                 }
                 FrameOp::Present(present) => {
                     walker.queue = present.queue;
@@ -435,7 +459,8 @@ impl Frame {
                 EventKind::Clear => stats.clears += 1,
                 EventKind::Barrier => stats.barriers += 1,
                 EventKind::Query => stats.queries += 1,
-                EventKind::Execute | EventKind::Label | EventKind::Present => {}
+                EventKind::Execute | EventKind::Label | EventKind::Acquire | EventKind::Present => {
+                }
             }
         }
         stats
@@ -446,6 +471,11 @@ impl Frame {
     }
 }
 
+struct CachedState {
+    serial: u64,
+    state: std::sync::Arc<DrawState>,
+}
+
 struct Walker<'a> {
     capture: &'a Capture,
     events: Vec<Event>,
@@ -453,6 +483,8 @@ struct Walker<'a> {
     draws: Vec<usize>,
     stack: Vec<(usize, EventKind)>,
     state: DrawState,
+    state_serial: u64,
+    cached_state: Option<CachedState>,
     saved: Vec<DrawState>,
     targets: Vec<ObjectId>,
     depth_target: Option<ObjectId>,
@@ -478,6 +510,8 @@ impl<'a> Walker<'a> {
             draws: Vec::new(),
             stack: Vec::new(),
             state: DrawState::default(),
+            state_serial: 0,
+            cached_state: None,
             saved: Vec::new(),
             targets: Vec::new(),
             depth_target: None,
@@ -496,6 +530,7 @@ impl<'a> Walker<'a> {
     }
 
     fn begin_command_buffer(&mut self) {
+        self.state_serial = self.state_serial.wrapping_add(1);
         self.state = DrawState::default();
         self.saved.clear();
         self.clear_pass();
@@ -518,9 +553,21 @@ impl<'a> Walker<'a> {
                 EventKind::Dispatch => self.state.compute_pipeline,
                 _ => self.state.pipeline,
             },
-            targets: self.targets.clone(),
-            depth_target: self.depth_target,
-            attachments: self.attachments.clone(),
+            targets: if carries_pass(kind) {
+                self.targets.clone()
+            } else {
+                Vec::new()
+            },
+            depth_target: if carries_pass(kind) {
+                self.depth_target
+            } else {
+                None
+            },
+            attachments: if carries_pass(kind) {
+                self.attachments.clone()
+            } else {
+                Vec::new()
+            },
             render_area: self.render_area,
             edges: Vec::new(),
             state: None,
@@ -536,9 +583,24 @@ impl<'a> Walker<'a> {
         let index = self.push_event(kind, label);
         if kind == EventKind::Draw || kind == EventKind::Dispatch {
             self.draws.push(index);
-            self.events[index].state = Some(self.state.clone());
+            let snapshot = self.snapshot();
+            self.events[index].state = Some(snapshot);
         }
         index
+    }
+
+    fn snapshot(&mut self) -> std::sync::Arc<DrawState> {
+        if let Some(cached) = self.cached_state.as_ref()
+            && cached.serial == self.state_serial
+        {
+            return std::sync::Arc::clone(&cached.state);
+        }
+        let state = std::sync::Arc::new(self.state.clone());
+        self.cached_state = Some(CachedState {
+            serial: self.state_serial,
+            state: std::sync::Arc::clone(&state),
+        });
+        state
     }
 
     fn push_leaf_with(
@@ -594,6 +656,9 @@ impl<'a> Walker<'a> {
     }
 
     fn walk_command(&mut self, command: &Command) {
+        if mutates_state(command) {
+            self.state_serial = self.state_serial.wrapping_add(1);
+        }
         match command {
             Command::MarkerBegin { name, .. } => {
                 let name = name.clone();
@@ -869,17 +934,13 @@ impl<'a> Walker<'a> {
                 }
                 self.state.scissors[first..first + scissors.len()].copy_from_slice(scissors);
             }
-            Command::SetDynamic(state) => self.state.apply_dynamic(state.clone()),
+            Command::SetDynamic(state) => {
+                self.state.apply_dynamic(state.clone());
+            }
             Command::ClearAttachments { attachments, .. } => {
                 let mut edges = Vec::new();
                 for clear in attachments {
-                    let image = self
-                        .attachments
-                        .iter()
-                        .find(|attachment| attachment.index == clear.color_attachment)
-                        .map(|attachment| attachment.image)
-                        .filter(|image| !image.is_none());
-                    if let Some(image) = image {
+                    if let Some(image) = self.cleared_image(clear) {
                         edges.push(ResourceEdge::write(image));
                     }
                 }
@@ -1269,6 +1330,23 @@ impl<'a> Walker<'a> {
         }
     }
 
+    fn cleared_image(&self, clear: &lampas_model::vulkan::ClearAttachment) -> Option<ObjectId> {
+        const DEPTH: u32 = 0x2;
+        const STENCIL: u32 = 0x4;
+        let depth_stencil = clear.aspect & (DEPTH | STENCIL) != 0;
+        let target = if depth_stencil {
+            self.attachments
+                .iter()
+                .find(|attachment| attachment.usage == AttachmentUsage::DepthStencil)
+        } else {
+            self.attachments
+                .iter()
+                .filter(|attachment| attachment.usage == AttachmentUsage::Color)
+                .nth(clear.color_attachment as usize)
+        }?;
+        (!target.image.is_none()).then_some(target.image)
+    }
+
     fn push_draw(&mut self, label: String) {
         self.push_draw_with(label, Vec::new());
     }
@@ -1316,11 +1394,6 @@ impl<'a> Walker<'a> {
         for attachment in &self.attachments {
             if attachment.usage == AttachmentUsage::Input && !attachment.image.is_none() {
                 edges.push(ResourceEdge::read(attachment.image));
-            }
-            if let Some(resolve) = attachment.resolve
-                && !resolve.is_none()
-            {
-                edges.push(ResourceEdge::write(resolve));
             }
         }
         for vertex in &self.state.vertex_buffers {
@@ -1476,6 +1549,7 @@ impl<'a> Walker<'a> {
                     .iter()
                     .chain(subpass.colors.iter())
                     .chain(subpass.depth_stencil.iter())
+                    .chain(subpass.resolves.iter())
                     .find(|reference| reference.attachment == index)
                     .map(|reference| reference.layout);
                 let resolve = resolve_attachment(&subpass, index).and_then(|reference| {

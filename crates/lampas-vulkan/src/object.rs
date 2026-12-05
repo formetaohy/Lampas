@@ -25,12 +25,6 @@ fn with_usage<'a>(info: &vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
     patched
 }
 
-fn with_image_usage<'a>(info: &vk::ImageCreateInfo<'a>) -> vk::ImageCreateInfo<'a> {
-    let mut patched = *info;
-    patched.usage |= IMAGE_TRANSFER_USAGE;
-    patched
-}
-
 fn transient_attachment(usage: vk::ImageUsageFlags) -> bool {
     usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
 }
@@ -40,13 +34,22 @@ fn safe_image_usage<'a>(
     device: vk::Device,
     info: &vk::ImageCreateInfo<'a>,
 ) -> vk::ImageCreateInfo<'a> {
-    let mut patched = with_image_usage(info);
+    let mut patched = *info;
     if transient_attachment(patched.usage) {
-        patched.usage &= !vk::ImageUsageFlags::TRANSFER_DST;
+        return patched;
     }
-    if !layer.format_supports_transfer(device, patched.format) {
-        patched.usage &= !IMAGE_TRANSFER_USAGE;
-    }
+    let wanted = patched.usage | IMAGE_TRANSFER_USAGE;
+    patched.usage = if layer.image_format_supports(device, info, wanted) {
+        wanted
+    } else if layer.image_format_supports(
+        device,
+        info,
+        patched.usage | vk::ImageUsageFlags::TRANSFER_SRC,
+    ) {
+        patched.usage | vk::ImageUsageFlags::TRANSFER_SRC
+    } else {
+        patched.usage
+    };
     patched
 }
 
@@ -446,9 +449,7 @@ fn patch_imageless_framebuffer(info: &vk::FramebufferCreateInfo<'_>) -> Option<P
         )
     }?;
     let attachments = unsafe { &*pointer };
-    if attachments.p_attachment_image_infos.is_null()
-        || info.p_next != pointer.cast::<std::ffi::c_void>()
-    {
+    if attachments.p_attachment_image_infos.is_null() {
         return None;
     }
     let mut images: Vec<vk::FramebufferAttachmentImageInfo<'static>> = unsafe {
@@ -467,12 +468,39 @@ fn patch_imageless_framebuffer(info: &vk::FramebufferCreateInfo<'_>) -> Option<P
     patched.attachment_image_info_count = images.len() as u32;
     patched.p_attachment_image_infos = images.as_ptr();
     let mut copy: vk::FramebufferCreateInfo<'static> = unsafe { std::mem::transmute(*info) };
-    copy.p_next = std::ptr::from_ref(patched.as_ref()).cast::<std::ffi::c_void>();
+    if info.p_next == pointer.cast::<std::ffi::c_void>() {
+        copy.p_next = std::ptr::from_ref(patched.as_ref()).cast::<std::ffi::c_void>();
+    } else {
+        copy.p_next = replace_chain_node(info.p_next, pointer, patched.as_ref());
+    }
     Some(PatchedFramebuffer {
         attachments: patched,
         images,
         info: copy,
     })
+}
+
+fn replace_chain_node(
+    head: *const std::ffi::c_void,
+    target: *const vk::FramebufferAttachmentsCreateInfo<'_>,
+    replacement: &vk::FramebufferAttachmentsCreateInfo<'_>,
+) -> *const std::ffi::c_void {
+    let mut previous: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut current = head as *mut std::ffi::c_void;
+    let target = target.cast::<std::ffi::c_void>() as *mut std::ffi::c_void;
+    let replacement = std::ptr::from_ref(replacement).cast::<std::ffi::c_void>();
+    while !current.is_null() {
+        if current == target {
+            if previous.is_null() {
+                return replacement;
+            }
+            unsafe { (*previous.cast::<vk::BaseOutStructure>()).p_next = replacement as *mut _ };
+            return head;
+        }
+        previous = current;
+        current = unsafe { (*current.cast::<vk::BaseOutStructure>()).p_next as *mut _ };
+    }
+    head
 }
 
 pub unsafe extern "system" fn create_framebuffer(
@@ -1220,20 +1248,31 @@ pub unsafe extern "system" fn create_swapchain(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let capturing = layer.capturing();
-    drop(layer);
+    let usage = if capturing {
+        let physical = layer.physical_device_of(device);
+        drop(layer);
+        physical
+            .map(|physical| safe_swapchain_usage(physical, unsafe { &*create_info }))
+            .unwrap_or_else(|| unsafe { *create_info }.image_usage | IMAGE_TRANSFER_USAGE)
+    } else {
+        vk::ImageUsageFlags::empty()
+    };
     let mut patched = match create_info.is_null() {
         true => None,
         false => Some(unsafe { *create_info }),
     };
     if let Some(info) = patched.as_mut() {
-        info.image_usage |= IMAGE_TRANSFER_USAGE;
+        info.image_usage = usage;
     }
     let info = match (&patched, capturing) {
         (Some(patched), true) => patched as *const vk::SwapchainCreateInfoKHR<'_>,
         _ => create_info,
     };
     let result = unsafe { next_create(device, info, allocator, swapchain) };
-    if result != vk::Result::SUCCESS || swapchain.is_null() {
+    if result != vk::Result::SUCCESS && result != vk::Result::SUBOPTIMAL_KHR {
+        return result;
+    }
+    if swapchain.is_null() {
         return result;
     }
     let mut layer = state::layer();
@@ -1241,12 +1280,14 @@ pub unsafe extern "system" fn create_swapchain(
         return result;
     }
     let info = unsafe { &*info };
+    let readable = usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     layer.register_swapchain(
         unsafe { *swapchain },
         crate::state::SwapchainTemplate {
             format: info.image_format.as_raw() as u32,
             extent: [info.image_extent.width, info.image_extent.height],
             usage: info.image_usage.as_raw(),
+            readable,
         },
     );
     let object = Object::Swapchain(translate::swapchain(info));
@@ -1257,6 +1298,24 @@ pub unsafe extern "system" fn create_swapchain(
         ResourceEntry::Other,
     );
     result
+}
+
+fn safe_swapchain_usage(
+    physical: vk::PhysicalDevice,
+    info: &vk::SwapchainCreateInfoKHR<'_>,
+) -> vk::ImageUsageFlags {
+    let layer = state::layer();
+    let supported = layer.surface_supported_usage(physical, info.surface);
+    drop(layer);
+    let wanted = info.image_usage | IMAGE_TRANSFER_USAGE;
+    match supported {
+        Some(supported) if supported.contains(IMAGE_TRANSFER_USAGE) => wanted,
+        Some(supported) if supported.contains(vk::ImageUsageFlags::TRANSFER_SRC) => {
+            info.image_usage | vk::ImageUsageFlags::TRANSFER_SRC
+        }
+        Some(_) => info.image_usage,
+        None => wanted,
+    }
 }
 
 pub unsafe extern "system" fn destroy_swapchain(
@@ -1499,7 +1558,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             linear: false,
             layouts: lampas_model::vulkan::SubresourceLayouts::new(1, 1),
             swapchain: true,
-            readable: template.usage & vk::ImageUsageFlags::TRANSFER_SRC.as_raw() != 0,
+            readable: template.readable,
         };
         let id = layer.register_object(ObjectKind::Image, handle, object, entry);
         layer.register_swapchain_image(swapchain, id);

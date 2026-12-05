@@ -15,6 +15,7 @@ use crate::writer::{HEADER_LEN, MAGIC};
 pub struct Chunk {
     pub id: ChunkId,
     pub data: Vec<u8>,
+    pub offset: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +54,7 @@ pub struct CaptureReader {
     stored_bytes: u64,
     compressed_chunks: u64,
     finished: bool,
+    locations: Vec<ContentLocation>,
 }
 impl CaptureReader {
     pub fn open(path: &Path) -> Result<Self, Error> {
@@ -86,11 +88,22 @@ impl CaptureReader {
             stored_bytes: 0,
             compressed_chunks: 0,
             finished: false,
+            locations: Vec::new(),
         })
+    }
+
+    pub fn open_content(path: &Path) -> Result<Self, Error> {
+        let mut reader = Self::open(path)?;
+        reader.verifying = false;
+        Ok(reader)
     }
 
     pub fn api(&self) -> GraphicsApi {
         self.api
+    }
+
+    pub fn locations(&self) -> &[ContentLocation] {
+        &self.locations
     }
 
     pub fn stats(&self) -> CaptureStats {
@@ -148,12 +161,62 @@ impl CaptureReader {
         }
     }
 
+    pub fn collect_content(&mut self) -> Result<&[ContentLocation], Error> {
+        if self.finished {
+            return Ok(&self.locations);
+        }
+        self.verifying = false;
+        let mut pending_resource = None;
+        let mut pending_stage = 0u8;
+        loop {
+            let Some(header) = self.read_header()? else {
+                return Err(Error::MissingEnd);
+            };
+            if header.id == ids::END {
+                let checksum = header.checksum;
+                let mut payload = [0u8; END_PAYLOAD_LEN as usize];
+                read_exact(&mut self.file, &mut payload)?;
+                self.position += END_PAYLOAD_LEN as u64;
+                if xxhash_rust::xxh3::xxh3_64(&payload) != checksum {
+                    return Err(Error::Checksum { id: ids::END });
+                }
+                self.finished = true;
+                return Ok(&self.locations);
+            }
+            self.account(&header);
+            let offset = self.position - CHUNK_HEADER_LEN as u64;
+            if header.id == ids::CONTENT_HEADER {
+                let data = self.read_payload(&header)?;
+                let mut payload = PayloadReader::new(&data);
+                pending_resource = Some(payload.u32()?);
+                pending_stage = payload.u8()?;
+                payload.finish()?;
+                continue;
+            }
+            if header.id == ids::CONTENT && (header.flags & FLAG_FRAGMENT == 0 || header.part == 0)
+            {
+                if let Some(resource) = pending_resource {
+                    self.locations.push(ContentLocation {
+                        resource,
+                        stage: pending_stage,
+                        offset,
+                    });
+                    pending_resource = None;
+                }
+                self.skip_payload(&header)?;
+                continue;
+            }
+            self.skip_payload(&header)?;
+        }
+    }
+
     pub fn read_record_at(&mut self, offset: u64) -> Result<Chunk, Error> {
         if !self.finished {
             return Err(Error::UnverifiedAccess);
         }
         self.verifying = false;
         self.seek_to(offset)?;
+        let start = offset;
         loop {
             let header = self.read_header()?.ok_or(Error::MissingEnd)?;
             if header.id == ids::END {
@@ -162,8 +225,9 @@ impl CaptureReader {
             self.account(&header);
             let data = self.read_payload(&header)?;
             let complete = header.flags & FLAG_FRAGMENT == 0 || header.last;
-            let assembled = self.assemble(&header, data)?;
+            let mut assembled = self.assemble(&header, data)?;
             if complete {
+                assembled.offset = start;
                 return Ok(assembled);
             }
         }
@@ -181,14 +245,17 @@ impl CaptureReader {
                 return self.finish(header.checksum);
             }
             self.account(&header);
-            if metadata && header.id == ids::CONTENT {
+            if metadata && (header.id == ids::CONTENT || header.id == ids::CONTENT_HEADER) {
                 self.skip_payload(&header)?;
                 continue;
             }
+            let offset = self.position - CHUNK_HEADER_LEN as u64;
             let data = self.read_payload(&header)?;
             let complete = header.flags & FLAG_FRAGMENT == 0 || header.last;
             let assembled = self.assemble(&header, data)?;
             if complete {
+                let mut assembled = assembled;
+                assembled.offset = offset;
                 return Ok(Some(assembled));
             }
         }
@@ -202,6 +269,7 @@ impl CaptureReader {
             return Ok(Chunk {
                 id: header.id,
                 data,
+                offset: 0,
             });
         }
         match self.pending.as_mut() {
@@ -230,6 +298,7 @@ impl CaptureReader {
             return Ok(Chunk {
                 id: header.id,
                 data: Vec::new(),
+                offset: 0,
             });
         }
         let pending = self
@@ -239,6 +308,7 @@ impl CaptureReader {
         Ok(Chunk {
             id: pending.id,
             data: pending.data,
+            offset: 0,
         })
     }
 

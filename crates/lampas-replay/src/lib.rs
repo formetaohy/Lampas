@@ -5,6 +5,7 @@ pub mod error;
 pub mod object;
 pub mod pipeline;
 pub mod replay;
+pub mod schedule;
 
 pub use error::Error;
 pub use replay::{Comparison, Options, Report, replay};

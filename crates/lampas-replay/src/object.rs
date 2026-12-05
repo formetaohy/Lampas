@@ -134,11 +134,7 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub fn create(
-        context: &Context,
-        capture: &Capture,
-        warnings: &mut Vec<String>,
-    ) -> Result<Self, Error> {
+    pub fn create(context: &Context, capture: &Capture) -> Result<Self, Error> {
         let mut families: Vec<u32> = capture
             .queues
             .values()
@@ -197,6 +193,9 @@ impl Scene {
                 Object::QueryPool(pool) => {
                     scene.create_query_pool(context, entry.id, pool)?;
                 }
+                Object::Event(event) => {
+                    scene.create_event(context, entry.id, event)?;
+                }
                 _ => {}
             }
         }
@@ -244,7 +243,7 @@ impl Scene {
                 scene.create_pipeline_layout(context, entry.id, layout)?;
             }
         }
-        crate::pipeline::create_pipelines(&mut scene, context, capture, warnings)?;
+        crate::pipeline::create_pipelines(&mut scene, context, capture)?;
         for id in capture.contents.keys().copied() {
             if let Some(content) = capture.resource_content(id)
                 && let Some(start) = content.start.as_ref()
@@ -589,6 +588,21 @@ impl Scene {
             })?
         };
         self.semaphores.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_event(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        event: &lampas_model::vulkan::EventObject,
+    ) -> Result<(), Error> {
+        let info =
+            vk::EventCreateInfo::default().flags(vk::EventCreateFlags::from_raw(event.flags));
+        let handle = check("vkCreateEvent", unsafe {
+            context.device.create_event(&info, None)
+        })?;
+        self.events.insert(id, handle);
         Ok(())
     }
 

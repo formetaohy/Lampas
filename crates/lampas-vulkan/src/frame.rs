@@ -16,6 +16,12 @@ use lampas_model::vulkan::{
 use crate::readback::{BufferRequest, CaptureJob, Captured, ImageRequest, Snapshot};
 use crate::state::{CommandBufferData, Layer, ResourceEntry};
 
+pub enum PresentOutcome {
+    Ignored,
+    RecordOnly,
+    Boundary(CaptureJob),
+}
+
 impl Layer {
     pub fn register_command_buffer(
         &mut self,
@@ -222,28 +228,50 @@ impl Layer {
         }));
     }
 
-    pub fn prepare_present(&mut self, present: Present, queue: vk::Queue) -> Option<CaptureJob> {
+    pub fn begin_present(&mut self, present: &Present, queue: vk::Queue) -> PresentOutcome {
         if !self.capturing() || self.boundary_taken {
-            return None;
+            return PresentOutcome::Ignored;
         }
         self.ensure_frame_open();
         for entry in &present.swapchains {
             self.referenced.insert(entry.image);
         }
-        self.presented_image = present.presented();
-        self.extend_frame_stream(Record::Present(present));
-        self.present_count += 1;
         let target = self
             .request
             .as_ref()
             .map(|request| request.frame)
             .unwrap_or(1);
-        if self.present_count < target {
-            self.rotate_frame();
-            return None;
+        if self.present_count + 1 < target {
+            return PresentOutcome::RecordOnly;
         }
-        self.boundary_taken = true;
-        Some(self.build_job(Some(queue), false))
+        PresentOutcome::Boundary(self.build_job(Some(queue), false, present.presented()))
+    }
+    pub fn finish_present(&mut self, present: Present) {
+        if !self.capturing() {
+            return;
+        }
+        for entry in &present.swapchains {
+            if !entry.image.is_none() {
+                self.set_image_layouts(
+                    entry.image,
+                    &crate::state::present_range(),
+                    vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
+                );
+            }
+        }
+        self.presented_image = present.presented();
+        self.present_count = self.present_count.saturating_add(1);
+        let target = self
+            .request
+            .as_ref()
+            .map(|request| request.frame)
+            .unwrap_or(1);
+        self.extend_frame_stream(Record::Present(present));
+        if self.present_count >= target {
+            self.boundary_taken = true;
+        } else {
+            self.rotate_frame();
+        }
     }
 
     pub fn prepare_submit(
@@ -316,7 +344,20 @@ impl Layer {
                     render_pass,
                     attachments,
                     ..
-                } => render_passes.push((framebuffer, render_pass, attachments.clone())),
+                } => {
+                    let views = self.framebuffer_views(framebuffer, &attachments);
+                    if let Some(pass) = self.render_pass(render_pass).cloned() {
+                        for (index, view) in views.iter().enumerate() {
+                            let Some(attachment) = pass.attachments.get(index) else {
+                                continue;
+                            };
+                            if let Some((image, range)) = self.view_range(*view) {
+                                self.set_image_layouts(image, &range, attachment.initial_layout);
+                            }
+                        }
+                    }
+                    render_passes.push((framebuffer, render_pass, attachments.clone()));
+                }
                 Command::EndRenderPass => {
                     if let Some((framebuffer, render_pass, attachments)) = render_passes.pop() {
                         let attachments = self.framebuffer_view_ranges(framebuffer, &attachments);
@@ -344,9 +385,29 @@ impl Layer {
                         }
                     }
                 }
+                Command::BeginRendering {
+                    colors,
+                    depth,
+                    stencil,
+                    ..
+                } => {
+                    for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
+                        if let Some(range) = self.view_range(attachment.view) {
+                            self.set_image_layouts(range.0, &range.1, attachment.layout);
+                        }
+                        if let Some(resolve) = attachment.resolve_view
+                            && let Some(range) = self.view_range(resolve)
+                        {
+                            self.set_image_layouts(
+                                range.0,
+                                &range.1,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
+                            );
+                        }
+                    }
+                }
                 Command::NextSubpass { .. }
                 | Command::EndRendering
-                | Command::BeginRendering { .. }
                 | Command::BindPipeline { .. }
                 | Command::BindDescriptorSets { .. }
                 | Command::BindVertexBuffer { .. }
@@ -396,14 +457,20 @@ impl Layer {
         framebuffer: ObjectId,
         attachments: &[ObjectId],
     ) -> Vec<Option<(ObjectId, SubresourceRange)>> {
-        let views: Vec<ObjectId> = if attachments.is_empty() {
+        self.framebuffer_views(framebuffer, attachments)
+            .iter()
+            .map(|view| self.view_range(*view))
+            .collect()
+    }
+
+    fn framebuffer_views(&self, framebuffer: ObjectId, attachments: &[ObjectId]) -> Vec<ObjectId> {
+        if attachments.is_empty() {
             self.framebuffer(framebuffer)
                 .map(|framebuffer| framebuffer.attachments.clone())
                 .unwrap_or_default()
         } else {
             attachments.to_vec()
-        };
-        views.iter().map(|view| self.view_range(*view)).collect()
+        }
     }
 
     fn open_frame_start(&mut self) {
@@ -797,7 +864,7 @@ impl Layer {
             self.frame_open = true;
         }
         self.boundary_taken = true;
-        Some(self.build_job(queue, true))
+        Some(self.build_job(queue, true, self.presented_image))
     }
 
     fn rotate_frame(&mut self) {
@@ -810,37 +877,15 @@ impl Layer {
     }
 
     fn prune_recordings(&mut self) {
-        let mut keep: BTreeSet<u32> = BTreeSet::new();
-        for data in self.command_buffers.values() {
-            if data.recording != 0 {
-                keep.insert(data.recording);
-            }
-        }
-        keep.extend(self.frame_recordings.iter().copied());
-        keep.extend(self.last_frame_recordings.iter().copied());
-        let mut pending: Vec<u32> = keep.iter().copied().collect();
-        while let Some(recording) = pending.pop() {
-            if let Some(children) = self.recording_children.get(&recording) {
-                for child in children {
-                    if keep.insert(*child) {
-                        pending.push(*child);
-                    }
-                }
-            }
-        }
-        self.recordings
-            .retain(|recording, _| keep.contains(recording));
-        self.recorded_commands
-            .retain(|recording, _| keep.contains(recording));
-        self.recording_children
-            .retain(|recording, _| keep.contains(recording));
-        self.referenced_descriptor_sets
-            .retain(|recording, _| keep.contains(recording));
-        self.submitted_recordings
-            .retain(|recording| keep.contains(recording));
+        self.retain_recordings();
     }
 
-    fn build_job(&mut self, trigger: Option<vk::Queue>, flush: bool) -> CaptureJob {
+    fn build_job(
+        &mut self,
+        trigger: Option<vk::Queue>,
+        flush: bool,
+        presented: Option<ObjectId>,
+    ) -> CaptureJob {
         let mut warnings = Vec::new();
         if flush {
             warnings.push(
@@ -876,7 +921,9 @@ impl Layer {
                 }
             }
         }
-        if let Some(presented) = self.presented_image {
+        if let Some(presented) = presented
+            && !presented.is_none()
+        {
             targets.insert(presented);
         }
         self.snapshot_job(
@@ -1245,7 +1292,7 @@ fn content_fingerprint(content: &lampas_model::vulkan::Content) -> u64 {
             ..
         } => {
             hasher.update(&[1]);
-            hasher.update(&format.code().to_le_bytes());
+            hasher.update(&format.vulkan_code().to_le_bytes());
             for value in extent {
                 hasher.update(&value.to_le_bytes());
             }

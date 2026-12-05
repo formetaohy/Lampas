@@ -100,6 +100,8 @@ pub struct ImageResolve {
     pub extent: [u32; 3],
 }
 
+pub const UNSPECIFIED_BIND_POINT: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryBarrier {
     pub source_stage: u64,

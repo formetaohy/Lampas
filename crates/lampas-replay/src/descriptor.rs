@@ -9,11 +9,31 @@ use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
+const SUPPORTED: [vk::DescriptorType; 11] = [
+    vk::DescriptorType::SAMPLER,
+    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::STORAGE_IMAGE,
+    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+    vk::DescriptorType::UNIFORM_BUFFER,
+    vk::DescriptorType::STORAGE_BUFFER,
+    vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+    vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+    vk::DescriptorType::INPUT_ATTACHMENT,
+];
+
+fn descriptor_type(raw: u32) -> Result<vk::DescriptorType, Error> {
+    SUPPORTED
+        .into_iter()
+        .find(|candidate| candidate.as_raw() as u32 == raw)
+        .ok_or(Error::UnsupportedDescriptorType(raw))
+}
+
 pub fn create_descriptors(
     scene: &mut Scene,
     context: &Context,
     capture: &Capture,
-    warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
     let mut max_sets = 0u32;
@@ -25,13 +45,13 @@ pub fn create_descriptors(
             _ => return Err(Error::MissingObject(set.raw())),
         };
         max_sets += 1;
-        mutable |= count_sizes(&mut sizes, capture, layout_id, warnings)?;
+        mutable |= count_sizes(&mut sizes, capture, layout_id)?;
         snapshots.push(((*set, *sequence), layout_id, bindings.as_slice()));
     }
-    let push_entries = push_entries(capture, warnings)?;
+    let push_entries = push_entries(capture)?;
     for (_, layout_id, _) in &push_entries {
         max_sets += 1;
-        mutable |= count_sizes(&mut sizes, capture, *layout_id, warnings)?;
+        mutable |= count_sizes(&mut sizes, capture, *layout_id)?;
     }
     if max_sets == 0 {
         return Ok(());
@@ -75,9 +95,7 @@ pub fn create_descriptors(
         sequences.sort_unstable();
     }
     for (handle, layout_id, bindings) in allocated {
-        write_set(
-            context, scene, capture, handle, layout_id, &bindings, warnings,
-        )?;
+        write_set(context, scene, capture, handle, layout_id, &bindings)?;
     }
     Ok(())
 }
@@ -106,7 +124,6 @@ fn count_sizes(
     sizes: &mut BTreeMap<u32, u32>,
     capture: &Capture,
     layout_id: ObjectId,
-    warnings: &mut Vec<String>,
 ) -> Result<bool, Error> {
     let layout = descriptor_layout(capture, layout_id)?;
     let mut mutable = false;
@@ -114,15 +131,7 @@ fn count_sizes(
         if binding.flags & vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_raw() != 0 {
             mutable = true;
         }
-        if binding.descriptor_type > vk::DescriptorType::INPUT_ATTACHMENT.as_raw() as u32 {
-            warnings.push(format!(
-                "descriptor set layout #{} binding {} uses descriptor type {} which replay does not create",
-                layout_id.raw(),
-                binding.binding,
-                binding.descriptor_type
-            ));
-            continue;
-        }
+        descriptor_type(binding.descriptor_type)?;
         *sizes.entry(binding.descriptor_type).or_default() += binding.count.max(1);
     }
     Ok(mutable)
@@ -130,13 +139,12 @@ fn count_sizes(
 
 type PushEntry = ((u32, usize), ObjectId, Vec<DescriptorBindingContent>);
 
-fn push_entries(capture: &Capture, warnings: &mut Vec<String>) -> Result<Vec<PushEntry>, Error> {
-    let mut entries = Vec::new();
+fn push_entries(capture: &Capture) -> Result<Vec<PushEntry>, Error> {
+    let mut entries: Vec<PushEntry> = Vec::new();
     for recording in capture.recordings.keys() {
         let Some(commands) = capture.commands(*recording) else {
             continue;
         };
-        let mut states: BTreeMap<u32, Vec<DescriptorBindingContent>> = BTreeMap::new();
         for (index, command) in commands.iter().enumerate() {
             let Command::PushDescriptorSet {
                 layout,
@@ -152,22 +160,12 @@ fn push_entries(capture: &Capture, warnings: &mut Vec<String>) -> Result<Vec<Pus
             else {
                 return Err(Error::MissingObject(layout.raw()));
             };
-            let Some(layout_id) = layout.set_layouts.get(*set_index as usize).copied() else {
-                warnings.push(format!(
-                    "push descriptor set {set_index} has no pipeline layout entry and was skipped"
-                ));
-                continue;
-            };
-            let state = states.entry(*set_index).or_default();
-            for write in bindings {
-                match state.iter_mut().find(|existing| {
-                    existing.binding == write.binding && existing.array_index == write.array_index
-                }) {
-                    Some(existing) => existing.content = write.content.clone(),
-                    None => state.push(write.clone()),
-                }
-            }
-            entries.push(((*recording, index), layout_id, state.clone()));
+            let layout_id = layout
+                .set_layouts
+                .get(*set_index as usize)
+                .copied()
+                .ok_or(Error::MissingPushDescriptorSet(*set_index))?;
+            entries.push(((*recording, index), layout_id, bindings.clone()));
         }
     }
     Ok(entries)
@@ -190,29 +188,24 @@ fn write_set(
     set: vk::DescriptorSet,
     layout_id: ObjectId,
     bindings: &[DescriptorBindingContent],
-    warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let layout = descriptor_layout(capture, layout_id)?;
     let mut produced: Vec<(u32, u32)> = Vec::new();
     for binding in bindings {
-        let Some(descriptor) = layout
+        let descriptor = layout
             .bindings
             .iter()
             .find(|candidate| candidate.binding == binding.binding)
-        else {
-            warnings.push(format!(
-                "descriptor set layout #{} has no binding {}",
-                layout_id.raw(),
-                binding.binding
-            ));
-            continue;
-        };
+            .ok_or(Error::MissingObject(layout_id.raw()))?;
         if !descriptor.immutable_samplers.is_empty()
             && !matches!(&binding.content, DescriptorContent::Image { .. })
         {
             continue;
         }
-        let descriptor_type = vk::DescriptorType::from_raw(descriptor.descriptor_type as i32);
+        if binding.array_index >= descriptor.count.max(1) {
+            return Err(Error::MissingObject(binding.binding));
+        }
+        let descriptor_type = descriptor_type(descriptor.descriptor_type)?;
         produced.push((binding.binding, binding.array_index));
         match &binding.content {
             DescriptorContent::Unused => {}
@@ -291,7 +284,6 @@ fn write_set(
     fill_unwritten(context, scene, layout, set, &produced)?;
     Ok(())
 }
-
 fn fill_unwritten(
     context: &Context,
     scene: &Scene,
@@ -303,10 +295,7 @@ fn fill_unwritten(
         if !descriptor.immutable_samplers.is_empty() {
             continue;
         }
-        if descriptor.descriptor_type > vk::DescriptorType::INPUT_ATTACHMENT.as_raw() as u32 {
-            continue;
-        }
-        let descriptor_type = vk::DescriptorType::from_raw(descriptor.descriptor_type as i32);
+        let descriptor_type = descriptor_type(descriptor.descriptor_type)?;
         let missing: Vec<u32> = (0..descriptor.count.max(1))
             .filter(|index| !produced.contains(&(descriptor.binding, *index)))
             .collect();

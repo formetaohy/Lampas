@@ -67,7 +67,9 @@ pub unsafe extern "system" fn get_instance_proc_addr(
     let next = state::instance_next(instance)?;
     let next_pointer = unsafe { (next.get_instance_proc_addr)(instance, name) };
     next_pointer?;
-    instance_entry(name).or(next_pointer)
+    instance_entry(name)
+        .or_else(|| crate::dispatch::device_entry(name))
+        .or(next_pointer)
 }
 
 fn pre_instance_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {

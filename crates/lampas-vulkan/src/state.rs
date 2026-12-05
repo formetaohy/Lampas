@@ -143,6 +143,7 @@ pub struct SwapchainTemplate {
     pub format: u32,
     pub extent: [u32; 2],
     pub usage: u32,
+    pub readable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -623,28 +624,44 @@ impl Layer {
     }
 
     pub fn reset_command_pool(&mut self, pool: usize) {
-        let recordings: Vec<u32> = self
-            .command_buffers
-            .values()
-            .filter(|data| data.pool == pool && data.recording != 0)
-            .map(|data| data.recording)
-            .collect();
         for data in self.command_buffers.values_mut() {
             if data.pool == pool {
                 data.recording = 0;
             }
         }
-        for recording in recordings {
-            if self.submitted_recordings.contains(&recording) {
-                continue;
+        self.retain_recordings();
+    }
+
+    pub fn retain_recordings(&mut self) {
+        let mut keep: BTreeSet<u32> = BTreeSet::new();
+        for data in self.command_buffers.values() {
+            if data.recording != 0 {
+                keep.insert(data.recording);
             }
-            self.recordings.remove(&recording);
-            self.recorded_commands.remove(&recording);
-            self.recording_children.remove(&recording);
-            self.referenced_descriptor_sets.remove(&recording);
-            self.frame_recordings.remove(&recording);
-            self.last_frame_recordings.remove(&recording);
         }
+        keep.extend(self.frame_recordings.iter().copied());
+        keep.extend(self.last_frame_recordings.iter().copied());
+        keep.extend(self.submitted_recordings.iter().copied());
+        let mut pending: Vec<u32> = keep.iter().copied().collect();
+        while let Some(recording) = pending.pop() {
+            if let Some(children) = self.recording_children.get(&recording) {
+                for child in children {
+                    if keep.insert(*child) {
+                        pending.push(*child);
+                    }
+                }
+            }
+        }
+        self.recordings
+            .retain(|recording, _| keep.contains(recording));
+        self.recorded_commands
+            .retain(|recording, _| keep.contains(recording));
+        self.recording_children
+            .retain(|recording, _| keep.contains(recording));
+        self.referenced_descriptor_sets
+            .retain(|recording, _| keep.contains(recording));
+        self.submitted_recordings
+            .retain(|recording| keep.contains(recording));
     }
 
     pub fn destroy_command_pool(&mut self, pool: usize) {
@@ -758,8 +775,9 @@ impl Layer {
             valid_bits,
             values,
         };
-        let _ = kind;
-        self.record(Record::QueryTimestamp(timestamp));
+        if kind == lampas_model::vulkan::QueryKind::Timestamp {
+            self.record(Record::QueryTimestamp { pool, timestamp });
+        }
     }
 
     fn query_period(&self, device: u32) -> f32 {
@@ -823,7 +841,28 @@ impl Layer {
             .map(|data| data.physical_device)
     }
 
-    pub fn format_supports_transfer(&self, device: vk::Device, format: vk::Format) -> bool {
+    pub fn surface_supported_usage(
+        &self,
+        physical: vk::PhysicalDevice,
+        surface: vk::SurfaceKHR,
+    ) -> Option<vk::ImageUsageFlags> {
+        if surface.as_raw() == 0 {
+            return None;
+        }
+        let instance = self.instance_for_physical_device(physical)?;
+        let next = self.instance_next(instance)?;
+        let query = next.get_physical_device_surface_capabilities?;
+        let mut capabilities = vk::SurfaceCapabilitiesKHR::default();
+        let result = unsafe { query(physical, surface, &mut capabilities) };
+        (result == vk::Result::SUCCESS).then_some(capabilities.supported_usage_flags)
+    }
+
+    pub fn format_supports_transfer(
+        &self,
+        device: vk::Device,
+        format: vk::Format,
+        tiling: vk::ImageTiling,
+    ) -> bool {
         let Some(physical) = self.physical_device_of(device) else {
             return false;
         };
@@ -835,12 +874,53 @@ impl Layer {
         };
         let mut properties = vk::FormatProperties::default();
         unsafe { (next.get_physical_device_format_properties)(physical, format, &mut properties) };
-        properties
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::TRANSFER_SRC)
-            && properties
-                .optimal_tiling_features
-                .contains(vk::FormatFeatureFlags::TRANSFER_DST)
+        let features = match tiling {
+            vk::ImageTiling::LINEAR => properties.linear_tiling_features,
+            _ => properties.optimal_tiling_features,
+        };
+        features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+            && features.contains(vk::FormatFeatureFlags::TRANSFER_DST)
+    }
+
+    pub fn image_format_supports(
+        &self,
+        device: vk::Device,
+        info: &vk::ImageCreateInfo<'_>,
+        usage: vk::ImageUsageFlags,
+    ) -> bool {
+        let Some(physical) = self.physical_device_of(device) else {
+            return false;
+        };
+        let Some(instance) = self.instance_for_physical_device(physical) else {
+            return false;
+        };
+        let Some(next) = self.instance_next(instance) else {
+            return false;
+        };
+        let Some(query) = next.get_physical_device_image_format_properties2 else {
+            return self.format_supports_transfer(device, info.format, info.tiling);
+        };
+        let mut probe = *info;
+        probe.usage = usage;
+        probe.initial_layout = vk::ImageLayout::UNDEFINED;
+        let mut properties = vk::ImageFormatProperties2::default();
+        let mut query_info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(probe.format)
+            .ty(probe.image_type)
+            .tiling(probe.tiling)
+            .usage(probe.usage)
+            .flags(probe.flags);
+        if !probe.p_next.is_null() {
+            query_info.p_next = probe.p_next;
+        }
+        let result = unsafe {
+            query(
+                physical,
+                (&raw const query_info).cast(),
+                (&raw mut properties).cast(),
+            )
+        };
+        result == vk::Result::SUCCESS
     }
 
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {

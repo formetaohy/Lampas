@@ -214,8 +214,9 @@ impl Capture {
         path: &Path,
         filter: impl Fn(ObjectId, ContentStage) -> bool,
     ) -> Result<(), Error> {
-        let mut reader = CaptureReader::open(path)?;
-        for location in reader.scan_content()? {
+        let mut reader = CaptureReader::open_content(path)?;
+        let locations = reader.collect_content()?.to_vec();
+        for location in locations {
             let resource = ObjectId::from_raw(location.resource);
             let Some(stage) = ContentStage::from_code(location.stage) else {
                 continue;
@@ -383,8 +384,8 @@ impl Capture {
                 Record::Present(present) => {
                     capture.frame_ops.push(FrameOp::Present(present));
                 }
-                Record::QueryTimestamp(timestamp) => {
-                    capture.query_timestamps.push((ObjectId::NONE, timestamp));
+                Record::QueryTimestamp { pool, timestamp } => {
+                    capture.query_timestamps.push((pool, timestamp));
                 }
                 Record::FrameBegin(index) => capture.frame_begin = Some(index),
                 Record::FrameEnd(index) => capture.frame_end = Some(index),
@@ -665,21 +666,10 @@ impl Capture {
     }
 
     pub fn query_timestamp(&self, pool: ObjectId) -> Option<&crate::QueryTimestamp> {
-        if pool.is_none() {
-            return self
-                .query_timestamps
-                .first()
-                .map(|(_, timestamp)| timestamp);
-        }
         self.query_timestamps
             .iter()
             .find(|(resource, _)| *resource == pool)
             .map(|(_, timestamp)| timestamp)
-            .or_else(|| {
-                self.query_timestamps
-                    .first()
-                    .map(|(_, timestamp)| timestamp)
-            })
     }
 
     pub fn recording_label(&self, recording: Recording) -> String {

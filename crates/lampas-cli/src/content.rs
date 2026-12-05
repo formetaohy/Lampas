@@ -206,6 +206,7 @@ fn write_content(
                     })?;
             let width = (extent[0] >> mip).max(1);
             let height = (extent[1] >> mip).max(1);
+            let slice = extent[2].max(1);
             match extension.as_str() {
                 "raw" => {
                     std::fs::write(out, &subresource.data)?;
@@ -214,6 +215,11 @@ fn write_content(
                         format: "image",
                     })
                 }
+                _ if slice > 1 => Err(Error::MultiSlice {
+                    path: out.to_path_buf(),
+                    slices: slice,
+                    id: id.raw(),
+                }),
                 "png" => {
                     let rgba = format.to_rgba8_aspect(
                         chosen,

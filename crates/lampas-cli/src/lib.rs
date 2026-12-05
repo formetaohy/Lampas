@@ -59,6 +59,10 @@ pub enum Error {
     NoPresentedImage(PathBuf),
     #[error("mip level {mip} layer {layer} is not captured for resource {id}")]
     MissingSubresource { id: u32, mip: u32, layer: u32 },
+    #[error(
+        "resource {id} is a {slices} slice volume and cannot be written to {path} as a single image; use --dir or .raw"
+    )]
+    MultiSlice { id: u32, slices: u32, path: PathBuf },
     #[error("shader {id} could not be decoded: {source}")]
     Shader {
         id: u32,

@@ -3,17 +3,18 @@ use std::io::Cursor;
 use exr::prelude::{Image, SpecificChannels, Vec2, WritableImage};
 
 use crate::error::{Error, Result};
-use crate::pixel::{PixelFormat, validate_extent};
+use crate::pixel::validate_extent;
+
+const ENCODE_FORMAT: &str = "RGBA8";
 
 pub fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>> {
     validate_extent(width, height)?;
-    let format = PixelFormat::Rgba8Unorm;
-    let pitch = format.row_pitch(width);
+    let pitch = width.saturating_mul(4);
     let needed = u64::from(pitch).saturating_mul(u64::from(height));
     let available = rgba8.len() as u64;
     if available < needed {
         return Err(Error::Truncated {
-            format,
+            format: ENCODE_FORMAT,
             width,
             height,
             pitch,
@@ -38,13 +39,12 @@ pub fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>> {
 
 pub fn encode_exr(width: u32, height: u32, rgba32f: &[f32]) -> Result<Vec<u8>> {
     validate_extent(width, height)?;
-    let format = PixelFormat::Rgba32Float;
-    let pitch = format.row_pitch(width);
+    let pitch = width.saturating_mul(16);
     let needed = u64::from(pitch).saturating_mul(u64::from(height));
     let available = (rgba32f.len() as u64).saturating_mul(4);
     if available < needed {
         return Err(Error::Truncated {
-            format,
+            format: "RGBA32F",
             width,
             height,
             pitch,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use ash::vk;
 use lampas_core::ObjectId;
@@ -7,15 +7,13 @@ use lampas_image::PixelFormat;
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     Attachment, BufferBarrier, Command, Content, DescriptorBindingContent, DynamicState,
-    ImageBarrier, MemoryBarrier, Object, SemaphoreSignal, Submission, SubresourceRange,
+    ImageBarrier, MemoryBarrier, SemaphoreSignal, Submission, SubresourceRange,
 };
 
 use crate::context::{Context, image_layout, raw_clear};
 use crate::descriptor;
 use crate::error::{Error, check};
 use crate::object::Scene;
-
-const SUBMISSION_TIMEOUT_NANOSECONDS: u64 = 30_000_000_000;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -60,9 +58,9 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let context = Context::create(capture, options.validate)?;
     trace("create scene");
     let mut warnings = capture.warnings.clone();
-    let mut scene = Scene::create(&context, capture, &mut warnings)?;
+    let mut scene = Scene::create(&context, capture)?;
     trace("create descriptors");
-    descriptor::create_descriptors(&mut scene, &context, capture, &mut warnings)?;
+    descriptor::create_descriptors(&mut scene, &context, capture)?;
     trace("upload contents");
     let (upload_queue, upload_family) = context.upload_queue(capture)?;
     crate::content::upload(
@@ -77,6 +75,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         scene,
         warnings,
         bound_layouts: HashMap::new(),
+        bind_points: HashMap::new(),
         secondaries: Vec::new(),
         command_buffer_count: 0,
         descriptor_sequence: 0,
@@ -107,6 +106,7 @@ struct Replayer {
     scene: Scene,
     warnings: Vec<String>,
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
+    bind_points: HashMap<vk::CommandBuffer, vk::PipelineBindPoint>,
     secondaries: Vec<(u32, vk::CommandBuffer)>,
     command_buffer_count: usize,
     descriptor_sequence: u64,
@@ -444,6 +444,8 @@ impl Replayer {
                 };
                 let layout = self.pipeline_layout_of(capture, *pipeline)?;
                 self.bound_layouts.insert(buffer, layout);
+                self.bind_points
+                    .insert(buffer, vk::PipelineBindPoint::from_raw(*bind_point as i32));
                 unsafe {
                     self.context.device.cmd_bind_pipeline(
                         buffer,
@@ -504,10 +506,15 @@ impl Replayer {
                     .pipeline_layouts
                     .get(layout)
                     .ok_or(Error::MissingObject(layout.raw()))?;
+                let point = if *bind_point == lampas_model::vulkan::UNSPECIFIED_BIND_POINT {
+                    self.active_bind_point(buffer)
+                } else {
+                    vk::PipelineBindPoint::from_raw(*bind_point as i32)
+                };
                 unsafe {
                     self.context.device.cmd_bind_descriptor_sets(
                         buffer,
-                        vk::PipelineBindPoint::from_raw(*bind_point as i32),
+                        point,
                         layout,
                         *set,
                         &[set_handle],
@@ -1406,7 +1413,7 @@ impl Replayer {
                         .iter()
                         .map(|mask| vk::Bool32::from(*mask != 0))
                         .collect();
-                    set(buffer, first, enables.as_ptr());
+                    set(buffer, first, enables.len() as u32, enables.as_ptr());
                 }
                 DynamicState::ColorBlendEquation { first, equations } => {
                     let Some(set) = self.context.optional.set_color_blend_equation else {
@@ -1432,7 +1439,7 @@ impl Replayer {
                                 .alpha_blend_op(vk::BlendOp::from_raw(equation.alpha_op as i32))
                         })
                         .collect();
-                    set(buffer, first, values.as_ptr());
+                    set(buffer, first, values.len() as u32, values.as_ptr());
                 }
                 DynamicState::LogicOpEnable(value) => {
                     let Some(set) = self.context.optional.set_logic_op_enable else {
@@ -1472,7 +1479,7 @@ impl Replayer {
                     let Some(set) = self.context.optional.set_line_stipple else {
                         return Err(Error::UnsupportedCommand("dynamic line stipple"));
                     };
-                    set(buffer, u32::from(factor), pattern, 0);
+                    set(buffer, u32::from(factor), pattern);
                 }
                 DynamicState::SampleLocations { .. } => {
                     return Err(Error::UnsupportedCommand("dynamic sample locations"));
@@ -1487,6 +1494,12 @@ impl Replayer {
         Ok(())
     }
 
+    fn active_bind_point(&self, buffer: vk::CommandBuffer) -> vk::PipelineBindPoint {
+        self.bind_points
+            .get(&buffer)
+            .copied()
+            .unwrap_or(vk::PipelineBindPoint::GRAPHICS)
+    }
     fn ensure_descriptor_layouts(
         &mut self,
         capture: &Capture,
@@ -1810,9 +1823,9 @@ impl Replayer {
 
     fn execute(&mut self, capture: &Capture) -> Result<(), Error> {
         let submissions: Vec<&Submission> = capture.submissions().collect();
-        let plans = submit_plan(capture, &submissions);
+        let plan = crate::schedule::plan(capture, &submissions)?;
         let mut recorded = Vec::with_capacity(submissions.len());
-        for (submission, plan) in submissions.iter().zip(plans) {
+        for (index, submission) in submissions.iter().enumerate() {
             let count = submission.command_buffers.len() as u32;
             let family = self.family_of(capture, submission.queue)?;
             let pool = self.context.pool(family)?;
@@ -1839,12 +1852,13 @@ impl Replayer {
                     pool,
                     buffers,
                 },
-                plan,
+                index,
             ));
             trace(&format!("recorded {count} command buffers"));
         }
-        for (item, plan) in recorded.iter() {
-            self.submit(item, plan)?;
+        for index in &plan.order {
+            let (item, _) = &recorded[*index];
+            self.submit(item, &plan.waits[*index])?;
         }
         check("vkDeviceWaitIdle", unsafe {
             self.context.device.device_wait_idle()
@@ -1876,15 +1890,14 @@ impl Replayer {
             .ok_or(Error::MissingQueue(queue))
     }
 
-    fn submit(&self, item: &Recorded<'_>, plan: &SubmissionPlan) -> Result<(), Error> {
+    fn submit(&self, item: &Recorded<'_>, waits: &[SemaphoreSignal]) -> Result<(), Error> {
         let submission = item.submission;
         let queue = self.context.queue(submission.queue)?;
-        let wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = plan
-            .waits
+        let wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
             .iter()
             .map(|wait| self.semaphore_submit(wait))
             .collect::<Result<_, _>>()?;
-        let signal_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = plan
+        let signal_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = submission
             .signals
             .iter()
             .map(|signal| self.semaphore_submit(signal))
@@ -1898,31 +1911,18 @@ impl Replayer {
             .command_buffer_infos(&buffers)
             .wait_semaphore_infos(&wait_infos)
             .signal_semaphore_infos(&signal_infos);
-        let fence = check("vkCreateFence", unsafe {
+        let result = unsafe {
             self.context
                 .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        })?;
-        let result = unsafe { self.context.device.queue_submit2(queue, &[info], fence) };
+                .queue_submit2(queue, &[info], vk::Fence::null())
+        };
         if let Err(source) = result {
-            unsafe { self.context.device.destroy_fence(fence, None) };
             return Err(Error::Submission {
                 sequence: submission.sequence,
                 queue: submission.queue,
                 source,
             });
         }
-        let waited = unsafe {
-            self.context
-                .device
-                .wait_for_fences(&[fence], true, SUBMISSION_TIMEOUT_NANOSECONDS)
-        };
-        unsafe { self.context.device.destroy_fence(fence, None) };
-        waited.map_err(|source| Error::Submission {
-            sequence: submission.sequence,
-            queue: submission.queue,
-            source,
-        })?;
         trace(&format!("submitted {} command buffers", buffers.len()));
         Ok(())
     }
@@ -2105,53 +2105,6 @@ struct Recorded<'a> {
     submission: &'a Submission,
     pool: vk::CommandPool,
     buffers: Vec<vk::CommandBuffer>,
-}
-
-struct SubmissionPlan {
-    waits: Vec<SemaphoreSignal>,
-    signals: Vec<SemaphoreSignal>,
-}
-
-fn submit_plan(capture: &Capture, submissions: &[&Submission]) -> Vec<SubmissionPlan> {
-    let mut timeline: HashSet<ObjectId> = HashSet::new();
-    for entry in capture.objects.iter() {
-        if let Object::Semaphore(semaphore) = &entry.object
-            && semaphore.timeline
-        {
-            timeline.insert(entry.id);
-        }
-    }
-    let mut binary_signaled: HashSet<ObjectId> = HashSet::new();
-    let mut timeline_value: std::collections::HashMap<ObjectId, u64> =
-        std::collections::HashMap::new();
-    let mut plans = Vec::with_capacity(submissions.len());
-    for submission in submissions {
-        let mut waits = Vec::new();
-        for wait in &submission.waits {
-            let available = if timeline.contains(&wait.semaphore) {
-                timeline_value
-                    .get(&wait.semaphore)
-                    .is_some_and(|value| *value >= wait.value)
-            } else {
-                binary_signaled.contains(&wait.semaphore)
-            };
-            if available {
-                waits.push(*wait);
-            }
-        }
-        let mut signals = Vec::new();
-        for signal in &submission.signals {
-            if timeline.contains(&signal.semaphore) {
-                let entry = timeline_value.entry(signal.semaphore).or_insert(0);
-                *entry = (*entry).max(signal.value);
-            } else {
-                binary_signaled.insert(signal.semaphore);
-            }
-            signals.push(*signal);
-        }
-        plans.push(SubmissionPlan { waits, signals });
-    }
-    plans
 }
 
 struct Readback {

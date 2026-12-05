@@ -11,7 +11,7 @@ pub mod submit;
 pub use command::{
     Attachment, BufferBarrier, BufferCopy, BufferImageCopy, ClearAttachment, ClearRect, Command,
     ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers,
-    SubresourceRange, Viewport,
+    SubresourceRange, UNSPECIFIED_BIND_POINT, Viewport,
 };
 pub use content::{Content, ContentLayer, ContentSnapshot, ContentStage};
 pub use layout::{ImageLayout, LayoutRange, SubresourceLayouts};

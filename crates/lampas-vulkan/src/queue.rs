@@ -1,8 +1,6 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
-use lampas_model::vulkan::{
-    Present, PresentSwapchain, Recording, SemaphoreSignal, SubresourceRange,
-};
+use lampas_model::vulkan::{Present, PresentSwapchain, Recording, SemaphoreSignal};
 
 use crate::state;
 
@@ -362,10 +360,6 @@ fn semaphore_submits(
         .collect()
 }
 
-fn present_range() -> SubresourceRange {
-    crate::state::present_range()
-}
-
 fn present_id(info: &vk::PresentInfoKHR<'_>) -> u64 {
     let Some(pointer) = (unsafe {
         crate::ffi::chain_find::<vk::PresentIdKHR<'_>>(
@@ -396,7 +390,7 @@ pub unsafe extern "system" fn present(
         return unsafe { next_present(queue, present_info) };
     }
     let info = unsafe { &*present_info };
-    let job = {
+    let pending = {
         let mut layer = state::layer();
         if !layer.capturing() || info.p_swapchains.is_null() || info.swapchain_count == 0 {
             None
@@ -417,14 +411,7 @@ pub unsafe extern "system" fn present(
                 let swapchain_id =
                     layer.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
                 let image = match layer.swapchain_image(*swapchain, image_index) {
-                    Some(image) => {
-                        layer.set_image_layouts(
-                            image,
-                            &present_range(),
-                            vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
-                        );
-                        image
-                    }
+                    Some(image) => image,
                     None => {
                         layer.warning(format!(
                             "the presented image {image_index} of swapchain #{} was never enumerated",
@@ -456,14 +443,32 @@ pub unsafe extern "system" fn present(
                 swapchains,
                 waits,
             };
-            layer.prepare_present(present, queue)
+            let outcome = layer.begin_present(&present, queue);
+            Some((present, outcome))
         }
     };
-    if let Some(mut job) = job {
-        drain_job_devices(&mut job, queue);
-        let (contents, warnings) = job.execute();
-        let mut layer = state::layer();
-        layer.complete(job.stage, contents, warnings);
+    let result = unsafe { next_present(queue, present_info) };
+    if let Some((present, outcome)) = pending {
+        let job = match outcome {
+            crate::frame::PresentOutcome::Ignored => None,
+            crate::frame::PresentOutcome::RecordOnly => {
+                let mut layer = state::layer();
+                layer.finish_present(present);
+                None
+            }
+            crate::frame::PresentOutcome::Boundary(mut job) => {
+                let mut layer = state::layer();
+                layer.finish_present(present);
+                drop(layer);
+                drain_job_devices(&mut job, queue);
+                Some(job)
+            }
+        };
+        if let Some(job) = job {
+            let (contents, warnings) = job.execute();
+            let mut layer = state::layer();
+            layer.complete(job.stage, contents, warnings);
+        }
     }
-    unsafe { next_present(queue, present_info) }
+    result
 }

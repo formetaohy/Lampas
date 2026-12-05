@@ -55,60 +55,55 @@ fn rect(offset: [i32; 2], extent: [u32; 2]) -> Rect {
     Rect { offset, extent }
 }
 
-fn memory_barriers_one(count: u32, barriers: *const vk::MemoryBarrier) -> Vec<MemoryBarrier> {
+fn memory_barriers_one(
+    count: u32,
+    barriers: *const vk::MemoryBarrier,
+    source_stage: u64,
+    destination_stage: u64,
+) -> Vec<MemoryBarrier> {
     if barriers.is_null() || count == 0 {
         return Vec::new();
     }
     unsafe { std::slice::from_raw_parts(barriers, count as usize) }
         .iter()
         .map(|barrier| MemoryBarrier {
-            source_stage: u64::from(barrier.src_access_mask.as_raw()),
+            source_stage,
             source_access: u64::from(barrier.src_access_mask.as_raw()),
-            destination_stage: u64::from(barrier.dst_access_mask.as_raw()),
+            destination_stage,
             destination_access: u64::from(barrier.dst_access_mask.as_raw()),
         })
         .collect()
 }
 
-fn buffer_barriers_one(
+fn buffer_barriers_one_staged(
     layer: &mut Layer,
     count: u32,
     barriers: *const vk::BufferMemoryBarrier,
+    source_stage: u64,
+    destination_stage: u64,
 ) -> Vec<BufferBarrier> {
     if barriers.is_null() || count == 0 {
         return Vec::new();
     }
     unsafe { std::slice::from_raw_parts(barriers, count as usize) }
         .iter()
-        .map(|barrier| BufferBarrier {
-            buffer: if barrier.buffer.is_null() {
-                None
-            } else {
-                Some(layer.object_id(ObjectKind::Buffer, handle_of(barrier.buffer)))
-            },
-            offset: barrier.offset,
-            size: barrier.size,
-            source_stage: u64::from(barrier.src_access_mask.as_raw()),
-            source_access: u64::from(barrier.src_access_mask.as_raw()),
-            destination_stage: u64::from(barrier.dst_access_mask.as_raw()),
-            destination_access: u64::from(barrier.dst_access_mask.as_raw()),
-            source_queue_family: barrier.src_queue_family_index,
-            destination_queue_family: barrier.dst_queue_family_index,
-        })
+        .map(|barrier| buffer_barrier_one(layer, barrier, source_stage, destination_stage))
         .collect()
 }
 
-fn image_barriers_one(
+fn image_barriers_one_staged(
     layer: &mut Layer,
     count: u32,
     barriers: *const vk::ImageMemoryBarrier,
+    source_stage: u64,
+    destination_stage: u64,
 ) -> Vec<ImageBarrier> {
     if barriers.is_null() || count == 0 {
         return Vec::new();
     }
     unsafe { std::slice::from_raw_parts(barriers, count as usize) }
         .iter()
-        .map(|barrier| image_barrier_one(layer, barrier, 0, 0))
+        .map(|barrier| image_barrier_one(layer, barrier, source_stage, destination_stage))
         .collect()
 }
 
@@ -802,7 +797,7 @@ pub unsafe extern "system" fn push_descriptor_set_with_template(
     layer.record_command(
         command_buffer,
         Command::PushDescriptorSet {
-            bind_point: vk::PipelineBindPoint::GRAPHICS.as_raw() as u32,
+            bind_point: lampas_model::vulkan::UNSPECIFIED_BIND_POINT,
             layout,
             set,
             bindings,
@@ -3568,7 +3563,44 @@ pub unsafe extern "system" fn set_event2(
         return;
     };
     unsafe { call(command_buffer, event, dependency) };
-    record_event(command_buffer, event, 0, false);
+    let stage = if dependency.is_null() {
+        0
+    } else {
+        let mut stage = 0u64;
+        let info = unsafe { &*dependency };
+        if !info.p_image_memory_barriers.is_null() {
+            for barrier in unsafe {
+                std::slice::from_raw_parts(
+                    info.p_image_memory_barriers,
+                    info.image_memory_barrier_count as usize,
+                )
+            } {
+                stage |= barrier.dst_stage_mask.as_raw();
+            }
+        }
+        if !info.p_buffer_memory_barriers.is_null() {
+            for barrier in unsafe {
+                std::slice::from_raw_parts(
+                    info.p_buffer_memory_barriers,
+                    info.buffer_memory_barrier_count as usize,
+                )
+            } {
+                stage |= barrier.dst_stage_mask.as_raw();
+            }
+        }
+        if !info.p_memory_barriers.is_null() {
+            for barrier in unsafe {
+                std::slice::from_raw_parts(
+                    info.p_memory_barriers,
+                    info.memory_barrier_count as usize,
+                )
+            } {
+                stage |= barrier.dst_stage_mask.as_raw();
+            }
+        }
+        stage
+    };
+    record_event(command_buffer, event, stage, false);
 }
 
 pub unsafe extern "system" fn reset_event(
@@ -3663,9 +3695,24 @@ pub unsafe extern "system" fn wait_events(
             .map(|event| layer.object_id(ObjectKind::Event, handle_of(*event)))
             .collect()
     };
-    let memory_barriers = memory_barriers_one(memory_barrier_count, memory_barriers);
-    let buffer_barriers = buffer_barriers_one(&mut layer, buffer_barrier_count, buffer_barriers);
-    let image_barriers = image_barriers_one(&mut layer, image_barrier_count, image_barriers);
+    let source = source_stage.as_raw() as u64;
+    let destination = destination_stage.as_raw() as u64;
+    let memory_barriers =
+        memory_barriers_one(memory_barrier_count, memory_barriers, source, destination);
+    let buffer_barriers = buffer_barriers_one_staged(
+        &mut layer,
+        buffer_barrier_count,
+        buffer_barriers,
+        source,
+        destination,
+    );
+    let image_barriers = image_barriers_one_staged(
+        &mut layer,
+        image_barrier_count,
+        image_barriers,
+        source,
+        destination,
+    );
     layer.record_command(
         command_buffer,
         Command::WaitEvents {
@@ -3693,7 +3740,7 @@ pub unsafe extern "system" fn wait_events2(
     };
     unsafe { call(command_buffer, event_count, events, dependencies) };
     let mut layer = state::layer();
-    if !layer.capturing() || events.is_null() || event_count == 0 {
+    if !layer.capturing() || events.is_null() || event_count == 0 || dependencies.is_null() {
         return;
     }
     let events: Vec<lampas_core::ObjectId> =
@@ -3701,15 +3748,60 @@ pub unsafe extern "system" fn wait_events2(
             .iter()
             .map(|event| layer.object_id(ObjectKind::Event, handle_of(*event)))
             .collect();
+    let dependencies = unsafe { &*dependencies };
+    let memories: Vec<MemoryBarrier> = if dependencies.p_memory_barriers.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                dependencies.p_memory_barriers,
+                dependencies.memory_barrier_count as usize,
+            )
+        }
+        .iter()
+        .map(|barrier| MemoryBarrier {
+            source_stage: barrier.src_stage_mask.as_raw(),
+            source_access: barrier.src_access_mask.as_raw(),
+            destination_stage: barrier.dst_stage_mask.as_raw(),
+            destination_access: barrier.dst_access_mask.as_raw(),
+        })
+        .collect()
+    };
+    let buffers: Vec<BufferBarrier> = if dependencies.p_buffer_memory_barriers.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                dependencies.p_buffer_memory_barriers,
+                dependencies.buffer_memory_barrier_count as usize,
+            )
+        }
+        .iter()
+        .map(|barrier| buffer_barrier_two(&mut layer, barrier))
+        .collect()
+    };
+    let images: Vec<ImageBarrier> = if dependencies.p_image_memory_barriers.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                dependencies.p_image_memory_barriers,
+                dependencies.image_memory_barrier_count as usize,
+            )
+        }
+        .iter()
+        .map(|barrier| image_barrier_two(&mut layer, barrier))
+        .collect()
+    };
     layer.record_command(
         command_buffer,
         Command::WaitEvents {
             events,
             source_stage: 0,
             destination_stage: 0,
-            memory_barriers: Vec::new(),
-            buffer_barriers: Vec::new(),
-            image_barriers: Vec::new(),
+            memory_barriers: memories,
+            buffer_barriers: buffers,
+            image_barriers: images,
         },
     );
 }
@@ -3780,6 +3872,7 @@ pub unsafe extern "system" fn set_alpha_to_coverage_enable(
 pub unsafe extern "system" fn set_color_blend_enable(
     command_buffer: vk::CommandBuffer,
     first: u32,
+    count: u32,
     enables: *const vk::Bool32,
 ) {
     let Some(next) = state::command_buffer_next(command_buffer) else {
@@ -3788,11 +3881,11 @@ pub unsafe extern "system" fn set_color_blend_enable(
     let Some(set) = next.cmd_set_color_blend_enable else {
         return;
     };
-    unsafe { set(command_buffer, first, enables) };
-    if enables.is_null() {
+    unsafe { set(command_buffer, first, count, enables) };
+    if enables.is_null() || count == 0 {
         return;
     }
-    let masks = unsafe { std::slice::from_raw_parts(enables, 8) }
+    let masks = unsafe { std::slice::from_raw_parts(enables, count as usize) }
         .iter()
         .map(|value| u32::from(*value != 0))
         .collect();
@@ -3805,6 +3898,7 @@ pub unsafe extern "system" fn set_color_blend_enable(
 pub unsafe extern "system" fn set_color_blend_equation(
     command_buffer: vk::CommandBuffer,
     first: u32,
+    count: u32,
     equations: *const vk::ColorBlendEquationEXT,
 ) {
     let Some(next) = state::command_buffer_next(command_buffer) else {
@@ -3813,11 +3907,11 @@ pub unsafe extern "system" fn set_color_blend_equation(
     let Some(set) = next.cmd_set_color_blend_equation else {
         return;
     };
-    unsafe { set(command_buffer, first, equations) };
-    if equations.is_null() {
+    unsafe { set(command_buffer, first, count, equations) };
+    if equations.is_null() || count == 0 {
         return;
     }
-    let values = unsafe { std::slice::from_raw_parts(equations, 8) }
+    let values = unsafe { std::slice::from_raw_parts(equations, count as usize) }
         .iter()
         .map(|equation| lampas_model::vulkan::ColorBlendEquation {
             source_color: equation.src_color_blend_factor.as_raw() as u32,
@@ -3926,7 +4020,6 @@ pub unsafe extern "system" fn set_line_stipple(
     command_buffer: vk::CommandBuffer,
     factor: u32,
     pattern: u16,
-    line_stipple_enable: vk::Bool32,
 ) {
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
@@ -3934,7 +4027,7 @@ pub unsafe extern "system" fn set_line_stipple(
     let Some(set) = next.cmd_set_line_stipple else {
         return;
     };
-    unsafe { set(command_buffer, factor, pattern, line_stipple_enable) };
+    unsafe { set(command_buffer, factor, pattern) };
     record_dynamic(
         command_buffer,
         lampas_model::vulkan::DynamicState::LineStipple {

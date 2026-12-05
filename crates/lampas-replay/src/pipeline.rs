@@ -15,23 +15,16 @@ pub fn create_pipelines(
     scene: &mut Scene,
     context: &Context,
     capture: &Capture,
-    warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     for entry in capture.objects.iter() {
-        let result = match &entry.object {
+        match &entry.object {
             Object::GraphicsPipeline(pipeline) => {
-                scene.create_graphics_pipeline(context, entry.id, pipeline)
+                scene.create_graphics_pipeline(context, entry.id, pipeline)?;
             }
             Object::ComputePipeline(pipeline) => {
-                scene.create_compute_pipeline(context, entry.id, pipeline)
+                scene.create_compute_pipeline(context, entry.id, pipeline)?;
             }
-            _ => continue,
-        };
-        if let Err(error) = result {
-            warnings.push(format!(
-                "pipeline #{} could not be created for replay: {error}",
-                entry.id.raw()
-            ));
+            _ => {}
         }
     }
     Ok(())
