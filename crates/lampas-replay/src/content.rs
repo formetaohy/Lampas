@@ -50,21 +50,16 @@ pub fn upload(
             }
             Content::Image {
                 extent,
+                source_samples,
                 samples,
-                resolve,
                 layers,
                 ..
             } => {
-                if *samples > 1 {
-                    if *resolve == 0 {
-                        warnings.push(format!(
-                            "image #{id} is multisampled and its captured content carries no resolve mode"
-                        ));
-                    } else {
-                        warnings.push(format!(
-                            "image #{id} is multisampled and its captured content cannot be restored as samples"
-                        ));
-                    }
+                if *source_samples > 1 {
+                    warnings.push(format!(
+                        "image #{id} is multisampled and its captured content holds {} instead of the original {source_samples} samples",
+                        samples.describe(*source_samples)
+                    ));
                     continue;
                 }
                 let mut offset = cursor;

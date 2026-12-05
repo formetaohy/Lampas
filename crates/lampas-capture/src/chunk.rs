@@ -64,5 +64,34 @@ pub mod ids {
     pub const FRAME_BEGIN: ChunkId = chunk_id(b"FRMB");
     pub const FRAME_END: ChunkId = chunk_id(b"FRME");
     pub const QUERY_TIMESTAMP: ChunkId = chunk_id(b"QTSM");
+    pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
+
+    pub const KNOWN: [ChunkId; 25] = [
+        CAPTURE_INFO,
+        INSTANCE,
+        PHYSICAL_DEVICE,
+        DEVICE,
+        OBJECT_CREATED,
+        OBJECT_DESTROYED,
+        OBJECT_NAMED,
+        OBJECT_MEMORY,
+        DESCRIPTOR_WRITE,
+        IMAGE_STATE,
+        CONTENT,
+        CONTENT_HEADER,
+        CONTENT_SUMMARY,
+        QUEUE,
+        WARNING,
+        COMMAND_BUFFER,
+        COMMAND,
+        SUBMIT,
+        ACQUIRE,
+        PRESENT,
+        FRAME_BEGIN,
+        FRAME_END,
+        QUERY_TIMESTAMP,
+        SECTION_DIRECTORY,
+        END,
+    ];
 }

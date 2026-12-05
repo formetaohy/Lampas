@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use ash::vk::{self, Handle};
-use lampas_capture::{CaptureWriter, ChunkStream, Mark};
-use lampas_core::{GraphicsApi, ObjectAllocator, ObjectId, ObjectKind};
+use lampas_capture::{ChunkStream, Mark};
+use lampas_core::{ObjectAllocator, ObjectId, ObjectKind};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
@@ -200,7 +200,6 @@ pub struct Layer {
     pub sequence: u64,
     pub recording_sequence: u32,
     pub queue_sequence: u32,
-    pub acquire_sequence: u64,
     pub finished: bool,
     pub boundary_taken: bool,
     pub instances: HashMap<usize, InstanceData>,
@@ -257,7 +256,6 @@ impl Layer {
             sequence: 0,
             recording_sequence: 0,
             queue_sequence: 0,
-            acquire_sequence: 0,
             finished: false,
             boundary_taken: false,
             instances: HashMap::new(),
@@ -456,8 +454,7 @@ impl Layer {
                 swapchain.as_raw()
             ));
         }
-        self.acquire_sequence = self.acquire_sequence.saturating_add(1);
-        let sequence = self.acquire_sequence;
+        let sequence = self.reserve_sequence();
         let swapchain_id = self.object_id(ObjectKind::Swapchain, swapchain.as_raw() as usize);
         if let Some(image) = image {
             self.set_image_layouts(
@@ -819,6 +816,11 @@ impl Layer {
         self.image_layouts(image)
             .map(SubresourceLayouts::ranges)
             .unwrap_or_default()
+    }
+
+    pub fn reserve_sequence(&mut self) -> u64 {
+        self.sequence = self.sequence.saturating_add(1);
+        self.sequence
     }
 
     pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
@@ -1226,19 +1228,24 @@ pub fn instance_for_physical_device(physical_device: vk::PhysicalDevice) -> Opti
     instance
 }
 
-pub fn write_capture(
+pub fn detach_capture(
     layer: &mut Layer,
-) -> Result<Option<std::path::PathBuf>, lampas_capture::Error> {
+) -> Result<Option<crate::io::CapturePayload>, lampas_capture::Error> {
     let Some(path) = layer.request.as_ref().map(|request| request.path.clone()) else {
+        layer.release_capture_state();
         return Ok(None);
     };
-    layer.flush_objects();
-    let mut writer = CaptureWriter::create(&path, GraphicsApi::Vulkan)?;
-    writer.append(&layer.objects)?;
-    writer.append(&layer.contents)?;
-    for stream in layer.recordings.values() {
-        writer.append(stream)?;
-    }
-    writer.append(&layer.frames)?;
-    writer.finish().map(Some)
+    let payload = crate::io::CapturePayload {
+        path,
+        objects: std::mem::take(&mut layer.objects),
+        contents: std::mem::take(&mut layer.contents),
+        recordings: layer
+            .recordings
+            .values()
+            .map(|stream| ChunkStream::adopt(stream.bytes().to_vec()))
+            .collect(),
+        frames: std::mem::take(&mut layer.frames),
+    };
+    layer.release_capture_state();
+    Ok(Some(payload))
 }

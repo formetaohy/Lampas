@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lampas_frame::{Capture, Frame};
@@ -12,6 +12,7 @@ pub mod content;
 pub mod json;
 pub mod report;
 pub mod shader;
+pub mod slice;
 pub mod table;
 
 #[derive(Debug, Error)]
@@ -60,9 +61,11 @@ pub enum Error {
     #[error("mip level {mip} layer {layer} is not captured for resource {id}")]
     MissingSubresource { id: u32, mip: u32, layer: u32 },
     #[error(
-        "resource {id} is a {slices} slice volume and cannot be written to {path} as a single image; use --dir or .raw"
+        "resource {id} is a {slices} slice volume and cannot be written to {path} as a single image; use --dir, --slice or .raw"
     )]
     MultiSlice { id: u32, slices: u32, path: PathBuf },
+    #[error("depth slice failure: {0}")]
+    Slice(#[from] slice::Error),
     #[error("shader {id} could not be decoded: {source}")]
     Shader {
         id: u32,
@@ -74,6 +77,8 @@ pub enum Error {
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replayed image differs from the capture in {differing} of {total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
+    #[error("migration failure: {0}")]
+    Migrate(#[from] lampas_frame::migrate::Error),
 }
 
 impl Error {
@@ -218,6 +223,11 @@ enum Command {
             help = "Export every subresource into this directory instead of one file"
         )]
         dir: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Zero based depth slice of a 3D image to export instead of the whole volume"
+        )]
+        slice: Option<u32>,
         #[arg(long, help = "Destination file; .raw, .png and .exr are supported")]
         out: Option<PathBuf>,
     },
@@ -269,6 +279,15 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
+    },
+    #[command(about = "Upgrade an older capture file to the current format")]
+    Migrate {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Destination file; defaults to the source name with .lcap"
+        )]
+        out: Option<PathBuf>,
     },
     #[command(about = "List GPU query timestamps captured in the frame")]
     Timing {
@@ -424,6 +443,7 @@ pub fn run() -> Result<(), Error> {
             layer,
             aspect,
             dir,
+            slice,
             out,
         } => {
             let metadata = Capture::load_metadata(&capture)?;
@@ -436,6 +456,7 @@ pub fn run() -> Result<(), Error> {
                     Some(target.raw()),
                     stage.into(),
                     aspect.map(Into::into),
+                    slice,
                     &directory,
                 )?;
                 format!(
@@ -453,9 +474,12 @@ pub fn run() -> Result<(), Error> {
                     &capture,
                     Some(target.raw()),
                     stage.into(),
-                    mip,
-                    layer,
-                    aspect.map(Into::into),
+                    content::Selection {
+                        mip_level: mip,
+                        array_layer: layer,
+                        aspect: aspect.map(Into::into),
+                        depth_slice: slice,
+                    },
                     &out,
                 )?;
                 format!(
@@ -578,6 +602,18 @@ pub fn run() -> Result<(), Error> {
                 report::validate(&capture)?
             }
         }
+        Command::Migrate { capture, out } => {
+            let destination = out.unwrap_or_else(|| migrated_name(&capture));
+            let migration = lampas_frame::migrate::migrate(&capture, &destination)?;
+            format!(
+                "migrated format {} to {} across {} sections and {} chunks: {}\n",
+                migration.source_version,
+                lampas_core::FORMAT_VERSION,
+                migration.sections,
+                migration.chunks,
+                migration.path.display()
+            )
+        }
         Command::Timing { capture, json } => {
             let data = Capture::load_metadata(&capture)?;
             if json {
@@ -618,4 +654,12 @@ pub fn run() -> Result<(), Error> {
     };
     print!("{output}");
     Ok(())
+}
+
+fn migrated_name(source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "capture".to_owned());
+    source.with_file_name(format!("{stem}-v{}.lcap", lampas_core::FORMAT_VERSION))
 }

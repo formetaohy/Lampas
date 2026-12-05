@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod frame;
+pub mod migrate;
 
 pub use capture::{Capture, Error, FrameOp, ObjectEntry, ObjectTable, RecordingInfo};
 pub use frame::{

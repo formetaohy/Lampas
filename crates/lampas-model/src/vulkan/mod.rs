@@ -13,7 +13,9 @@ pub use command::{
     ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers,
     SubresourceRange, UNSPECIFIED_BIND_POINT, Viewport,
 };
-pub use content::{Content, ContentLayer, ContentSnapshot, ContentStage};
+pub use content::{
+    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,
+};
 pub use layout::{ImageLayout, LayoutRange, SubresourceLayouts};
 pub use metadata::{
     CaptureInfo, DeviceInfo, InstanceInfo, MemoryHeap, MemoryType, PhysicalDeviceInfo,

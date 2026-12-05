@@ -90,6 +90,83 @@ impl std::fmt::Display for ContentStage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum ContentSamples {
+    Single,
+    Resolved(ResolveMode),
+    Sampled { samples: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum ResolveMode {
+    SampleZero,
+    Average,
+    Minimum,
+    Maximum,
+    External,
+}
+
+impl ResolveMode {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::SampleZero => 1,
+            Self::Average => 2,
+            Self::Minimum => 4,
+            Self::Maximum => 8,
+            Self::External => 16,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::SampleZero),
+            2 => Some(Self::Average),
+            4 => Some(Self::Minimum),
+            8 => Some(Self::Maximum),
+            16 => Some(Self::External),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SampleZero => "sample zero",
+            Self::Average => "average",
+            Self::Minimum => "minimum",
+            Self::Maximum => "maximum",
+            Self::External => "external",
+        }
+    }
+}
+
+impl ContentSamples {
+    pub const fn stored_samples(self) -> u32 {
+        match self {
+            Self::Single => 1,
+            Self::Resolved(_) => 1,
+            Self::Sampled { samples } => samples,
+        }
+    }
+
+    pub const fn resolve_mode(self) -> Option<ResolveMode> {
+        match self {
+            Self::Resolved(mode) => Some(mode),
+            Self::Single | Self::Sampled { .. } => None,
+        }
+    }
+
+    pub fn describe(self, source_samples: u32) -> String {
+        match self {
+            Self::Single => format!("{source_samples} sample image"),
+            Self::Resolved(mode) => format!(
+                "{source_samples} samples resolved with {} into one sample",
+                mode.name()
+            ),
+            Self::Sampled { samples } => format!("{samples} of {source_samples} samples"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ContentSnapshot {
     pub stage: ContentStage,
@@ -136,8 +213,8 @@ pub enum Content {
         image: ObjectId,
         format: PixelFormat,
         extent: [u32; 3],
-        samples: u32,
-        resolve: u32,
+        source_samples: u32,
+        samples: ContentSamples,
         layers: Vec<ContentLayer>,
     },
 }
@@ -148,6 +225,24 @@ impl Content {
             Self::Buffer { buffer, .. } => *buffer,
             Self::Image { image, .. } => *image,
         }
+    }
+
+    pub fn source_samples(&self) -> u32 {
+        match self {
+            Self::Buffer { .. } => 1,
+            Self::Image { source_samples, .. } => *source_samples,
+        }
+    }
+
+    pub fn samples(&self) -> ContentSamples {
+        match self {
+            Self::Buffer { .. } => ContentSamples::Single,
+            Self::Image { samples, .. } => *samples,
+        }
+    }
+
+    pub fn lossy(&self) -> bool {
+        matches!(self.samples(), ContentSamples::Resolved(_))
     }
 
     pub fn byte_len(&self) -> u64 {
@@ -204,16 +299,16 @@ impl Content {
                 image,
                 format,
                 extent,
+                source_samples,
                 samples,
-                resolve,
                 layers,
             } => {
                 writer.u8(1);
                 writer.u32(image.raw());
                 writer.u32(format.vulkan_code());
                 put_uints(writer, extent);
-                writer.u32(*samples);
-                writer.u32(*resolve);
+                writer.u32(*source_samples);
+                writer.u8(samples.resolve_mode().map_or(0, ResolveMode::code));
                 put_vec(writer, layers, |writer, layer| layer.encode(writer))?;
             }
         }
@@ -232,15 +327,28 @@ impl Content {
                 let format = PixelFormat::from_vulkan_code(code)
                     .ok_or(Error::UnknownPixelFormat { code })?;
                 let extent = get_uints(reader)?;
-                let samples = reader.u32()?;
-                let resolve = reader.u32()?;
+                let source_samples = reader.u32()?;
+                let resolve = reader.u8()?;
+                let samples = match ResolveMode::from_code(resolve) {
+                    Some(mode) => ContentSamples::Resolved(mode),
+                    None if resolve == 0 && source_samples <= 1 => ContentSamples::Single,
+                    None if resolve == 0 => ContentSamples::Sampled {
+                        samples: source_samples,
+                    },
+                    None => {
+                        return Err(Error::UnknownTag {
+                            kind: "resolve mode",
+                            value: u32::from(resolve),
+                        });
+                    }
+                };
                 let layers = get_vec(reader, ContentLayer::decode)?;
                 Self::Image {
                     image,
                     format,
                     extent,
+                    source_samples,
                     samples,
-                    resolve,
                     layers,
                 }
             }
@@ -255,11 +363,13 @@ impl Content {
 }
 
 impl Content {
-    pub fn multi(&self) -> Option<(u32, u32)> {
+    pub fn multi(&self) -> Option<(u32, ContentSamples)> {
         match self {
             Self::Image {
-                samples, resolve, ..
-            } if *samples > 1 => Some((*samples, *resolve)),
+                source_samples,
+                samples,
+                ..
+            } if *source_samples > 1 => Some((*source_samples, *samples)),
             _ => None,
         }
     }

@@ -1,15 +1,9 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
-use lampas_model::vulkan::{Present, PresentSwapchain, Recording, SemaphoreSignal};
+use lampas_model::vulkan::{Present, PresentSwapchain, SemaphoreSignal};
 
+use crate::frame::SubmitCapture;
 use crate::state;
-
-#[derive(Default)]
-struct PendingSubmit {
-    recordings: Vec<Recording>,
-    waits: Vec<SemaphoreSignal>,
-    signals: Vec<SemaphoreSignal>,
-}
 
 fn semaphore_signal(
     layer: &mut state::Layer,
@@ -137,6 +131,108 @@ fn drain_job_devices(job: &mut crate::readback::CaptureJob, trigger: vk::Queue) 
     }
 }
 
+fn capture_submits(layer: &mut state::Layer, submits: &[vk::SubmitInfo<'_>]) -> Vec<SubmitCapture> {
+    let mut captures = Vec::with_capacity(submits.len());
+    for submit in submits {
+        let command_buffers = if submit.p_command_buffers.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    submit.p_command_buffers,
+                    submit.command_buffer_count as usize,
+                )
+            }
+            .to_vec()
+        };
+        let mut recordings = Vec::with_capacity(command_buffers.len());
+        for command_buffer in command_buffers {
+            match layer.recording_of(command_buffer) {
+                Some(recording) => recordings.push(recording),
+                None => layer.warning(
+                    "capture submitted a command buffer that was never recorded".to_owned(),
+                ),
+            }
+        }
+        let timeline = timeline_values(submit);
+        let waits = binary_signals(
+            layer,
+            submit.wait_semaphore_count,
+            submit.p_wait_semaphores,
+            &timeline.waits,
+            &wait_stage_masks(submit),
+        );
+        let signals = binary_signals(
+            layer,
+            submit.signal_semaphore_count,
+            submit.p_signal_semaphores,
+            &timeline.signals,
+            &[],
+        );
+        captures.push(SubmitCapture {
+            recordings,
+            waits,
+            signals,
+        });
+    }
+    captures
+}
+
+fn capture_semaphore_submits(
+    layer: &mut state::Layer,
+    submits: &[vk::SubmitInfo2<'_>],
+) -> Vec<SubmitCapture> {
+    let mut captures = Vec::with_capacity(submits.len());
+    for submit in submits {
+        let mut recordings = Vec::new();
+        if !submit.p_command_buffer_infos.is_null() {
+            let infos = unsafe {
+                std::slice::from_raw_parts(
+                    submit.p_command_buffer_infos,
+                    submit.command_buffer_info_count as usize,
+                )
+            };
+            for info in infos {
+                if info.command_buffer.is_null() {
+                    continue;
+                }
+                match layer.recording_of(info.command_buffer) {
+                    Some(recording) => recordings.push(recording),
+                    None => layer.warning(
+                        "capture submitted a command buffer that was never recorded".to_owned(),
+                    ),
+                }
+            }
+        }
+        let waits = semaphore_submits(
+            layer,
+            submit.wait_semaphore_info_count,
+            submit.p_wait_semaphore_infos,
+        );
+        let signals = semaphore_submits(
+            layer,
+            submit.signal_semaphore_info_count,
+            submit.p_signal_semaphore_infos,
+        );
+        captures.push(SubmitCapture {
+            recordings,
+            waits,
+            signals,
+        });
+    }
+    captures
+}
+
+fn execute_job(job: Option<crate::readback::CaptureJob>, queue: vk::Queue) {
+    let Some(mut job) = job else {
+        return;
+    };
+    drain_job_devices(&mut job, queue);
+    let (contents, warnings) = job.execute();
+    let mut layer = state::layer();
+    layer.complete_start(job.stage, contents, warnings);
+}
+
 pub unsafe extern "system" fn submit(
     queue: vk::Queue,
     submit_count: u32,
@@ -149,93 +245,24 @@ pub unsafe extern "system" fn submit(
     if submits.is_null() || submit_count == 0 {
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     }
-    let pending = {
+    let (plan, captures) = {
         let mut layer = state::layer();
         if !layer.capturing() {
             return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
         }
         let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
-        let mut pending = Vec::with_capacity(submits.len());
-        for submit in submits {
-            let command_buffers = if submit.p_command_buffers.is_null() {
-                Vec::new()
-            } else {
-                unsafe {
-                    std::slice::from_raw_parts(
-                        submit.p_command_buffers,
-                        submit.command_buffer_count as usize,
-                    )
-                }
-                .to_vec()
-            };
-            let mut recordings = Vec::with_capacity(command_buffers.len());
-            for command_buffer in command_buffers {
-                match layer.recording_of(command_buffer) {
-                    Some(recording) => recordings.push(recording),
-                    None => layer.warning(
-                        "capture submitted a command buffer that was never recorded".to_owned(),
-                    ),
-                }
-            }
-            let timeline = timeline_values(submit);
-            let waits = binary_signals(
-                &mut layer,
-                submit.wait_semaphore_count,
-                submit.p_wait_semaphores,
-                &timeline.waits,
-                &wait_stage_masks(submit),
-            );
-            let signals = binary_signals(
-                &mut layer,
-                submit.signal_semaphore_count,
-                submit.p_signal_semaphores,
-                &timeline.signals,
-                &[],
-            );
-            pending.push(PendingSubmit {
-                recordings,
-                waits,
-                signals,
-            });
-        }
-        pending
+        let captures = capture_submits(&mut layer, submits);
+        let plan = layer.plan_submit(queue, &captures);
+        (plan, captures)
     };
-    let recordings: Vec<Recording> = pending
-        .iter()
-        .flat_map(|submit| submit.recordings.iter().copied())
-        .collect();
-    let job = {
-        let mut layer = state::layer();
-        layer.prepare_submit(queue, &recordings)
-    };
-    if let Some(mut job) = job {
-        drain_job_devices(&mut job, queue);
-        let (contents, warnings) = job.execute();
-        let mut layer = state::layer();
-        layer.complete_start(job.stage, contents, warnings);
-    }
-    let descriptor_sequence = {
-        let mut layer = state::layer();
-        layer.snapshot_descriptors_for(&recordings)
-    };
+    let mut plan = plan;
+    execute_job(plan.take_job(), queue);
     let result = unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
-    if !layer.capturing() {
-        return result;
-    }
-    for submit in pending {
-        layer.record_submit(
-            queue,
-            submit.recordings,
-            submit.waits,
-            submit.signals,
-            descriptor_sequence,
-        );
-    }
-    layer.commit_submit(&recordings);
+    layer.record_submit(&mut plan, captures);
     result
 }
 
@@ -259,88 +286,24 @@ pub unsafe extern "system" fn submit2(
     if submits.is_null() || submit_count == 0 {
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     }
-    let pending = {
+    let (plan, captures) = {
         let mut layer = state::layer();
         if !layer.capturing() {
             return unsafe { next_submit(queue, submit_count, submits, fence) };
         }
         let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
-        let mut pending = Vec::with_capacity(submits.len());
-        for submit in submits {
-            let mut recordings = Vec::new();
-            if !submit.p_command_buffer_infos.is_null() {
-                let infos = unsafe {
-                    std::slice::from_raw_parts(
-                        submit.p_command_buffer_infos,
-                        submit.command_buffer_info_count as usize,
-                    )
-                };
-                for info in infos {
-                    if info.command_buffer.is_null() {
-                        continue;
-                    }
-                    match layer.recording_of(info.command_buffer) {
-                        Some(recording) => recordings.push(recording),
-                        None => layer.warning(
-                            "capture submitted a command buffer that was never recorded".to_owned(),
-                        ),
-                    }
-                }
-            }
-            let waits = semaphore_submits(
-                &mut layer,
-                submit.wait_semaphore_info_count,
-                submit.p_wait_semaphore_infos,
-            );
-            let signals = semaphore_submits(
-                &mut layer,
-                submit.signal_semaphore_info_count,
-                submit.p_signal_semaphore_infos,
-            );
-            pending.push(PendingSubmit {
-                recordings,
-                waits,
-                signals,
-            });
-        }
-        pending
+        let captures = capture_semaphore_submits(&mut layer, submits);
+        let plan = layer.plan_submit(queue, &captures);
+        (plan, captures)
     };
-    let recordings: Vec<Recording> = pending
-        .iter()
-        .flat_map(|submit| submit.recordings.iter().copied())
-        .collect();
-    let job = {
-        let mut layer = state::layer();
-        layer.prepare_submit(queue, &recordings)
-    };
-    if let Some(mut job) = job {
-        drain_job_devices(&mut job, queue);
-        let (contents, warnings) = job.execute();
-        let mut layer = state::layer();
-        layer.complete_start(job.stage, contents, warnings);
-    }
-    let descriptor_sequence = {
-        let mut layer = state::layer();
-        layer.snapshot_descriptors_for(&recordings)
-    };
+    let mut plan = plan;
+    execute_job(plan.take_job(), queue);
     let result = unsafe { next_submit(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
-    if !layer.capturing() {
-        return result;
-    }
-    for submit in pending {
-        layer.record_submit(
-            queue,
-            submit.recordings,
-            submit.waits,
-            submit.signals,
-            descriptor_sequence,
-        );
-    }
-    layer.commit_submit(&recordings);
+    layer.record_submit(&mut plan, captures);
     result
 }
 
@@ -434,9 +397,9 @@ pub unsafe extern "system" fn present(
                 &[],
             );
             let frame_index = layer.present_count + 1;
-            layer.sequence += 1;
+            let sequence = layer.reserve_sequence();
             let present = Present {
-                sequence: layer.sequence,
+                sequence,
                 queue: layer.queue_info(queue).map(|info| info.id).unwrap_or(0),
                 frame_index,
                 present_id: present_id(info),

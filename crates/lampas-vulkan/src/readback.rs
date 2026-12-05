@@ -8,7 +8,9 @@ use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::layout::{
     LayoutRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT,
 };
-use lampas_model::vulkan::{Content, ContentLayer, ContentStage, SubresourceRange};
+use lampas_model::vulkan::{
+    Content, ContentLayer, ContentSamples, ContentStage, ResolveMode, SubresourceRange,
+};
 
 use crate::ffi::{DeviceNext, InstanceNext};
 use crate::state::DeviceFeatures;
@@ -16,8 +18,6 @@ use crate::state::DeviceFeatures;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const STAGING_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
-const RESOLVE_AVERAGE: u32 = 2;
-const RESOLVE_SAMPLE_ZERO: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Execution {
@@ -499,13 +499,21 @@ impl Snapshot {
         else {
             return;
         };
+        let resolve_mode = supported_resolve_mode(
+            if group.aspects.contains(&ImageAspect::Depth) {
+                ImageAspect::Depth
+            } else {
+                ImageAspect::Stencil
+            },
+            target_modes(self, &group.aspects),
+        );
         let aspect_mask = vk::ImageAspectFlags::from_raw(aspect_bits(&group.aspects));
         let attachment = vk::RenderingAttachmentInfo::default()
             .image_view(*source_view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .resolve_image_view(*target_view)
             .resolve_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .resolve_mode(vk::ResolveModeFlags::SAMPLE_ZERO)
+            .resolve_mode(vk::ResolveModeFlags::from_raw(resolve_mode.code().into()))
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::DONT_CARE);
         let mut info = vk::RenderingInfo::default()
@@ -872,7 +880,14 @@ impl Snapshot {
             }
             unsafe { device.unmap_memory(staging.memory) };
         }
-        collect(&buffer_data, &image_data, buffers, groups, targets)
+        collect(
+            &buffer_data,
+            &image_data,
+            buffers,
+            groups,
+            targets,
+            self.features,
+        )
     }
 }
 
@@ -1107,6 +1122,7 @@ fn collect(
     buffers: &[Placement<BufferRequest>],
     groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
     targets: &BTreeMap<ObjectId, ResolveTarget>,
+    features: DeviceFeatures,
 ) -> Vec<Captured> {
     let mut captured = Vec::with_capacity(buffers.len() + groups.len());
     for (index, placement) in buffers.iter().enumerate() {
@@ -1136,19 +1152,28 @@ fn collect(
             });
         }
         let resolved = targets.contains_key(id);
+        let samples = if !resolved {
+            if request.samples <= 1 {
+                ContentSamples::Single
+            } else {
+                ContentSamples::Sampled {
+                    samples: request.samples,
+                }
+            }
+        } else {
+            ContentSamples::Resolved(resolve_mode_for(
+                request.aspect,
+                request.samples,
+                ResolveModes::of(features, &group.aspects),
+            ))
+        };
         captured.push(Captured {
             content: Content::Image {
                 image: *id,
                 format: request.format,
                 extent: request.extent,
-                samples: request.samples,
-                resolve: if !resolved {
-                    0
-                } else if request.aspect == ImageAspect::Color {
-                    RESOLVE_AVERAGE
-                } else {
-                    RESOLVE_SAMPLE_ZERO
-                },
+                source_samples: request.samples,
+                samples,
                 layers,
             },
             layouts: group.layouts.clone(),
@@ -1160,6 +1185,61 @@ fn collect(
 pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
     let shift = |value: u32| (value >> mip_level).max(1);
     [shift(extent[0]), shift(extent[1]), shift(extent[2])]
+}
+
+fn target_modes(snapshot: &Snapshot, aspects: &[ImageAspect]) -> ResolveModes {
+    ResolveModes::of(snapshot.features, aspects)
+}
+
+struct ResolveModes {
+    depth: Option<u32>,
+    stencil: Option<u32>,
+}
+
+impl ResolveModes {
+    fn of(features: DeviceFeatures, aspects: &[ImageAspect]) -> Self {
+        Self {
+            depth: aspects
+                .contains(&ImageAspect::Depth)
+                .then_some(features.depth_resolve_modes),
+            stencil: aspects
+                .contains(&ImageAspect::Stencil)
+                .then_some(features.stencil_resolve_modes),
+        }
+    }
+}
+
+fn resolve_mode_for(aspect: ImageAspect, samples: u32, modes: ResolveModes) -> ResolveMode {
+    match aspect {
+        ImageAspect::Color => {
+            if samples > 1 {
+                ResolveMode::Average
+            } else {
+                ResolveMode::SampleZero
+            }
+        }
+        ImageAspect::Depth | ImageAspect::Stencil => supported_resolve_mode(aspect, modes),
+    }
+}
+
+fn supported_resolve_mode(aspect: ImageAspect, modes: ResolveModes) -> ResolveMode {
+    let available = match aspect {
+        ImageAspect::Depth => modes.depth,
+        ImageAspect::Stencil => modes.stencil,
+        ImageAspect::Color => None,
+    }
+    .unwrap_or(0);
+    for (flag, mode) in [
+        (vk::ResolveModeFlags::MIN, ResolveMode::Minimum),
+        (vk::ResolveModeFlags::MAX, ResolveMode::Maximum),
+        (vk::ResolveModeFlags::SAMPLE_ZERO, ResolveMode::SampleZero),
+        (vk::ResolveModeFlags::AVERAGE, ResolveMode::Average),
+    ] {
+        if available & flag.as_raw() != 0 {
+            return mode;
+        }
+    }
+    ResolveMode::SampleZero
 }
 
 fn resolve_count(base: u32, count: u32, limit: u32, remaining: u32) -> u32 {

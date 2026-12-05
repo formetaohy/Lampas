@@ -4,6 +4,7 @@ mod entry;
 mod ffi;
 pub mod frame;
 pub mod host;
+mod io;
 mod object;
 mod queue;
 mod readback;
@@ -16,5 +17,6 @@ pub use host::{
     LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION, LAYER_NAME, library_file_name, manifest_text,
     resolve_library, write_manifest,
 };
+pub use io::drain;
 
 pub use state::{Layer, ResourceEntry, SwapchainTemplate, layer};

@@ -22,6 +22,38 @@ pub enum PresentOutcome {
     Boundary(CaptureJob),
 }
 
+pub struct SubmitCapture {
+    pub recordings: Vec<Recording>,
+    pub waits: Vec<SemaphoreSignal>,
+    pub signals: Vec<SemaphoreSignal>,
+}
+
+pub enum SubmitPlan {
+    Absent,
+    Reserved {
+        sequences: Vec<u64>,
+        queue: u32,
+        descriptor_sequence: u64,
+        job: Option<CaptureJob>,
+    },
+}
+
+impl SubmitPlan {
+    pub fn sequences(&self) -> &[u64] {
+        match self {
+            Self::Absent => &[],
+            Self::Reserved { sequences, .. } => sequences,
+        }
+    }
+
+    pub fn take_job(&mut self) -> Option<CaptureJob> {
+        match self {
+            Self::Absent => None,
+            Self::Reserved { job, .. } => job.take(),
+        }
+    }
+}
+
 impl Layer {
     pub fn register_command_buffer(
         &mut self,
@@ -198,34 +230,18 @@ impl Layer {
         self.sequence
     }
 
-    pub fn record_submit(
-        &mut self,
-        queue: vk::Queue,
-        command_buffers: Vec<Recording>,
-        waits: Vec<SemaphoreSignal>,
-        signals: Vec<SemaphoreSignal>,
-        descriptor_sequence: u64,
-    ) {
-        if !self.capturing() {
-            return;
+    fn target_frame(&self) -> u32 {
+        self.request
+            .as_ref()
+            .map(|request| request.frame)
+            .unwrap_or(1)
+    }
+
+    fn commit_submit(&mut self, recordings: &[Recording]) {
+        let mut visited = BTreeSet::new();
+        for recording in recordings {
+            self.commit_recording_layouts(recording.recording, &mut visited);
         }
-        let queue = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
-        self.ensure_frame_open();
-        for recording in &command_buffers {
-            for reachable in self.reachable_recordings(recording.recording) {
-                self.frame_recordings.insert(reachable);
-                self.submitted_recordings.insert(reachable);
-            }
-        }
-        let sequence = self.next_sequence();
-        self.extend_frame_stream(Record::Submit(Submission {
-            sequence,
-            queue,
-            descriptor_sequence,
-            command_buffers,
-            waits,
-            signals,
-        }));
     }
 
     pub fn begin_present(&mut self, present: &Present, queue: vk::Queue) -> PresentOutcome {
@@ -274,52 +290,93 @@ impl Layer {
         }
     }
 
-    pub fn prepare_submit(
-        &mut self,
-        queue: vk::Queue,
-        recordings: &[Recording],
-    ) -> Option<CaptureJob> {
-        if !self.capturing() || self.boundary_taken {
-            return None;
+    pub fn plan_submit(&mut self, queue: vk::Queue, submits: &[SubmitCapture]) -> SubmitPlan {
+        if !self.capturing() || self.boundary_taken || submits.is_empty() {
+            return SubmitPlan::Absent;
         }
-        if !self.frame_open {
-            let target = self
-                .request
-                .as_ref()
-                .map(|request| request.frame)
-                .unwrap_or(1);
-            if self.present_count + 1 != target {
-                return None;
-            }
-            self.open_frame_start();
-        }
-        let mut targets = BTreeSet::new();
-        for id in self.submit_resources(recordings) {
-            if self.frame_used.insert(id) {
-                targets.insert(id);
+        let recordings: Vec<Recording> = submits
+            .iter()
+            .flat_map(|submit| submit.recordings.iter().copied())
+            .collect();
+        let starts_frame = !self.frame_open && self.present_count + 1 == self.target_frame();
+        self.ensure_frame_open();
+        for recording in &recordings {
+            for reachable in self.reachable_recordings(recording.recording) {
+                self.frame_recordings.insert(reachable);
+                self.submitted_recordings.insert(reachable);
             }
         }
-        if targets.is_empty() {
-            return None;
+        let snapshot_targets = if starts_frame {
+            self.frame_used.clear();
+            let mut targets = BTreeSet::new();
+            for id in self.submit_resources(&recordings) {
+                if self.frame_used.insert(id) {
+                    targets.insert(id);
+                }
+            }
+            Some(targets)
+        } else {
+            None
+        };
+        let descriptor_sequence = self.snapshot_descriptors_for(&recordings);
+        let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        let mut sequences = Vec::with_capacity(submits.len());
+        for _ in submits {
+            sequences.push(self.next_sequence());
         }
-        Some(self.snapshot_job(
-            targets,
-            Some(queue),
-            ContentStage::Start,
-            self.expected_layouts(recordings),
-            Vec::new(),
-            false,
-        ))
+        let job = snapshot_targets
+            .filter(|targets| !targets.is_empty())
+            .map(|targets| {
+                self.snapshot_job(
+                    targets,
+                    Some(queue),
+                    ContentStage::Start,
+                    self.expected_layouts(&recordings),
+                    Vec::new(),
+                    false,
+                )
+            });
+        SubmitPlan::Reserved {
+            sequences,
+            queue: queue_id,
+            descriptor_sequence,
+            job,
+        }
     }
 
-    pub fn commit_submit(&mut self, recordings: &[Recording]) {
-        if !self.capturing() {
+    pub fn record_submit(&mut self, plan: &mut SubmitPlan, submits: Vec<SubmitCapture>) {
+        let SubmitPlan::Reserved {
+            sequences,
+            queue,
+            descriptor_sequence,
+            ..
+        } = plan
+        else {
+            return;
+        };
+        if !self.capturing() || self.boundary_taken {
             return;
         }
-        let mut visited = BTreeSet::new();
-        for recording in recordings {
-            self.commit_recording_layouts(recording.recording, &mut visited);
+        if sequences.len() != submits.len() {
+            self.warning(
+                "the capture reserved a different number of queue submissions than it recorded"
+                    .to_owned(),
+            );
+            return;
         }
+        let mut recordings = Vec::new();
+        for (submit, sequence) in submits.into_iter().zip(sequences.iter().copied()) {
+            recordings.extend(submit.recordings.iter().copied());
+            self.extend_frame_stream(Record::Submit(Submission {
+                sequence,
+                queue: *queue,
+                descriptor_sequence: *descriptor_sequence,
+                command_buffers: submit.recordings,
+                waits: submit.waits,
+                signals: submit.signals,
+            }));
+        }
+        self.commit_submit(&recordings);
     }
 
     fn commit_recording_layouts(&mut self, recording: u32, visited: &mut BTreeSet<u32>) {
@@ -471,11 +528,6 @@ impl Layer {
         } else {
             attachments.to_vec()
         }
-    }
-
-    fn open_frame_start(&mut self) {
-        self.ensure_frame_open();
-        self.frame_used.clear();
     }
 
     fn expected_layouts(&self, recordings: &[Recording]) -> BTreeMap<ObjectId, u32> {
@@ -1240,15 +1292,14 @@ impl Layer {
             self.record(Record::ImageLayout(layout));
         }
         self.finished = true;
-        match crate::state::write_capture(self) {
-            Ok(Some(path)) => eprintln!("lampas: capture written to {}", path.display()),
+        match crate::state::detach_capture(self) {
+            Ok(Some(payload)) => crate::io::submit(payload),
             Ok(None) => {}
             Err(error) => eprintln!("lampas: capture failed: {error}"),
         }
-        self.release_capture_state();
     }
 
-    fn release_capture_state(&mut self) {
+    pub fn release_capture_state(&mut self) {
         self.objects = ChunkStream::new();
         self.contents = ChunkStream::new();
         self.frames = ChunkStream::new();
@@ -1286,8 +1337,8 @@ fn content_fingerprint(content: &lampas_model::vulkan::Content) -> u64 {
         Content::Image {
             format,
             extent,
+            source_samples,
             samples,
-            resolve,
             layers,
             ..
         } => {
@@ -1296,8 +1347,9 @@ fn content_fingerprint(content: &lampas_model::vulkan::Content) -> u64 {
             for value in extent {
                 hasher.update(&value.to_le_bytes());
             }
-            hasher.update(&samples.to_le_bytes());
-            hasher.update(&resolve.to_le_bytes());
+            hasher.update(&source_samples.to_le_bytes());
+            hasher.update(&[samples.resolve_mode().map_or(0, |mode| mode.code())]);
+            hasher.update(&samples.stored_samples().to_le_bytes());
             for layer in layers {
                 hasher.update(&layer.mip_level.to_le_bytes());
                 hasher.update(&layer.array_layer.to_le_bytes());

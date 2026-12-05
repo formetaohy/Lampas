@@ -1,0 +1,109 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
+
+use lampas_capture::{ChunkStream, Section, SectionKind};
+use lampas_core::GraphicsApi;
+
+pub struct CapturePayload {
+    pub path: PathBuf,
+    pub objects: ChunkStream,
+    pub contents: ChunkStream,
+    pub recordings: Vec<ChunkStream>,
+    pub frames: ChunkStream,
+}
+
+impl CapturePayload {
+    fn write(self) -> Result<PathBuf, lampas_capture::Error> {
+        let mut recordings = ChunkStream::new();
+        for stream in &self.recordings {
+            recordings.push_bytes(stream.bytes())?;
+        }
+        let sections = [
+            Section {
+                kind: SectionKind::Objects,
+                stream: &self.objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                stream: &self.contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                stream: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                stream: &self.frames,
+            },
+        ];
+        lampas_capture::write(&self.path, GraphicsApi::Vulkan, &sections)
+    }
+}
+
+enum Message {
+    Write(CapturePayload),
+    Stop,
+}
+
+struct Writer {
+    sender: Sender<Message>,
+    handle: JoinHandle<()>,
+}
+
+fn writer() -> &'static Mutex<Option<Writer>> {
+    static WRITER: OnceLock<Mutex<Option<Writer>>> = OnceLock::new();
+    WRITER.get_or_init(|| Mutex::new(None))
+}
+
+fn start() -> Writer {
+    let (sender, receiver) = channel::<Message>();
+    let handle = std::thread::Builder::new()
+        .name("lampas-capture-writer".to_owned())
+        .spawn(move || serve(&receiver))
+        .expect("lampas capture writer thread must start");
+    Writer { sender, handle }
+}
+
+fn serve(receiver: &Receiver<Message>) {
+    while let Ok(message) = receiver.recv() {
+        match message {
+            Message::Write(payload) => report(payload.write()),
+            Message::Stop => return,
+        }
+    }
+}
+
+fn report(result: Result<PathBuf, lampas_capture::Error>) {
+    match result {
+        Ok(path) => eprintln!("lampas: capture written to {}", path.display()),
+        Err(error) => eprintln!("lampas: capture failed: {error}"),
+    }
+}
+
+pub fn submit(payload: CapturePayload) {
+    let mut slot = writer()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let worker = slot.get_or_insert_with(start);
+    if worker.sender.send(Message::Write(payload)).is_err() {
+        let finished = slot.take().expect("lampas capture writer is present");
+        let _ = finished.handle.join();
+        let restarted = start();
+        let _ = restarted.sender.send(Message::Stop);
+        *slot = Some(restarted);
+    }
+}
+
+pub fn drain() {
+    let Some(worker) = writer()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    else {
+        return;
+    };
+    let _ = worker.sender.send(Message::Stop);
+    let _ = worker.handle.join();
+}

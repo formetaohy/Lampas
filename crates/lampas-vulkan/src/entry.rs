@@ -580,6 +580,8 @@ pub unsafe extern "system" fn destroy_device(
         let (contents, warnings) = job.execute();
         let mut layer = state::layer();
         layer.complete(job.stage, contents, warnings);
+        drop(layer);
+        crate::io::drain();
     }
     unsafe { (next.destroy_device)(device, allocator) };
     let mut layer = state::layer();

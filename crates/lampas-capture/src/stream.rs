@@ -1,10 +1,11 @@
-use crate::chunk::ChunkId;
+use crate::chunk::{ChunkId, MAX_CHUNK_BYTES};
 use crate::error::Error;
 
 pub const CHUNK_HEADER_LEN: usize = 24;
 pub const FLAG_COMPRESSED: u8 = 1;
 pub const FLAG_FRAGMENT: u8 = 2;
 pub const MAX_FRAGMENT_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const COMPRESS_THRESHOLD: usize = 512;
 const COMPRESS_LEVEL: i32 = 3;
 const PARALLEL_THRESHOLD_BYTES: usize = 1 << 20;
@@ -24,6 +25,23 @@ pub struct ChunkStream {
 impl ChunkStream {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn adopt(bytes: Vec<u8>) -> Self {
+        let chunks = count_records(&bytes);
+        Self {
+            buffer: bytes,
+            chunks,
+        }
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.buffer.extend_from_slice(bytes);
+        self.chunks = self
+            .chunks
+            .checked_add(count_records(bytes))
+            .ok_or(Error::TooManyChunks(self.chunks))?;
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -55,23 +73,29 @@ impl ChunkStream {
     }
 
     pub fn push(&mut self, id: ChunkId, payload: &[u8]) -> Result<(), Error> {
+        if payload.len() as u64 > MAX_RECORD_BYTES {
+            return Err(Error::RecordTooLarge {
+                id,
+                size: payload.len() as u64,
+                limit: MAX_RECORD_BYTES,
+            });
+        }
         if payload.len() <= MAX_FRAGMENT_BYTES {
             return self.push_part(id, payload, None);
         }
         let parts = payload.len().div_ceil(MAX_FRAGMENT_BYTES);
-        if parts > u16::MAX as usize {
-            return Err(Error::ChunkTooLarge {
-                id,
-                size: payload.len() as u64,
-            });
-        }
+        let parts = u16::try_from(parts).map_err(|_| Error::RecordTooLarge {
+            id,
+            size: payload.len() as u64,
+            limit: MAX_RECORD_BYTES,
+        })?;
         for (index, slice) in payload.chunks(MAX_FRAGMENT_BYTES).enumerate() {
             self.push_part(
                 id,
                 slice,
                 Some(Fragment {
                     part: index as u16,
-                    last: index + 1 == parts,
+                    last: index + 1 == usize::from(parts),
                 }),
             )?;
         }
@@ -126,12 +150,6 @@ impl ChunkStream {
         payload: &[u8],
         fragment: Option<Fragment>,
     ) -> Result<(), Error> {
-        if payload.len() as u64 > crate::chunk::MAX_CHUNK_BYTES {
-            return Err(Error::ChunkTooLarge {
-                id,
-                size: payload.len() as u64,
-            });
-        }
         let raw_len = u32::try_from(payload.len()).map_err(|_| Error::ChunkTooLarge {
             id,
             size: payload.len() as u64,
@@ -146,7 +164,7 @@ impl ChunkStream {
             Some(data) => (FLAG_COMPRESSED, data.as_slice()),
             None => (0, payload),
         };
-        if stored.len() as u64 > crate::chunk::MAX_CHUNK_BYTES {
+        if stored.len() as u64 > MAX_CHUNK_BYTES {
             return Err(Error::ChunkTooLarge {
                 id,
                 size: stored.len() as u64,
@@ -183,6 +201,18 @@ impl ChunkStream {
 struct Fragment {
     part: u16,
     last: bool,
+}
+
+fn count_records(bytes: &[u8]) -> u32 {
+    let mut count = 0u32;
+    let mut cursor = 0usize;
+    while cursor + CHUNK_HEADER_LEN <= bytes.len() {
+        let header = &bytes[cursor..cursor + CHUNK_HEADER_LEN];
+        let stored_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        cursor += CHUNK_HEADER_LEN + stored_len as usize;
+        count = count.saturating_add(1);
+    }
+    count
 }
 
 fn worker_count(units: usize, total_bytes: usize) -> usize {

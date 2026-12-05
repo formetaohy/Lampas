@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use rspirv::dr::{Instruction, Module, Operand};
+use rspirv::binary::{Consumer, ParseAction};
+use rspirv::dr::{Instruction, Loader, Module, ModuleHeader, Operand};
 use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
 use crate::binding::{Binding, BindingKind};
@@ -105,8 +106,7 @@ impl Reflection {
         if words.is_empty() {
             return Err(Error::Empty);
         }
-        let module =
-            rspirv::dr::load_words(words).map_err(|error| Error::Parse(error.to_string()))?;
+        let module = load_module(words)?;
         if module.memory_model.is_none() || module.entry_points.is_empty() {
             return Err(Error::Malformed);
         }
@@ -114,7 +114,7 @@ impl Reflection {
         let names = collect_names(&module);
         let constants = collect_constants(&module);
         let decorations = collect_decorations(&module);
-        let local_sizes = collect_local_sizes(&module);
+        let local_sizes = collect_local_sizes(&module, &constants);
         let entry_points = collect_entry_points(&module, &local_sizes);
         let bindings = collect_bindings(&module, &types, &names, &decorations);
         let push_constant_bytes =
@@ -133,9 +133,64 @@ impl Reflection {
     }
 }
 
+#[derive(Default)]
+struct ModuleLoader {
+    loader: Loader,
+    execution_mode_ids: Vec<Instruction>,
+}
+
+impl Consumer for ModuleLoader {
+    fn initialize(&mut self) -> ParseAction {
+        self.loader.initialize()
+    }
+
+    fn finalize(&mut self) -> ParseAction {
+        self.loader.finalize()
+    }
+
+    fn consume_header(&mut self, header: ModuleHeader) -> ParseAction {
+        self.loader.consume_header(header)
+    }
+
+    fn consume_instruction(&mut self, instruction: Instruction) -> ParseAction {
+        if instruction.class.opcode == Op::ExecutionModeId {
+            self.execution_mode_ids.push(instruction);
+            return ParseAction::Continue;
+        }
+        self.loader.consume_instruction(instruction)
+    }
+}
+
+fn load_module(words: &[u32]) -> Result<Module> {
+    let mut consumer = ModuleLoader::default();
+    rspirv::binary::parse_words(words, &mut consumer)
+        .map_err(|error| Error::Parse(error.to_string()))?;
+    let mut module = consumer.loader.module();
+    module.execution_modes.extend(consumer.execution_mode_ids);
+    Ok(module)
+}
+
+#[derive(Clone, Copy)]
+enum ImageSampled {
+    Unknown,
+    Sampled,
+    Storage,
+}
+
+impl ImageSampled {
+    fn from_operand(sampled: u32) -> Option<Self> {
+        match sampled {
+            0 => Some(ImageSampled::Unknown),
+            1 => Some(ImageSampled::Sampled),
+            2 => Some(ImageSampled::Storage),
+            _ => None,
+        }
+    }
+}
+
 enum TypeInfo {
     Image {
-        sampled: u32,
+        sampled: ImageSampled,
         depth: u32,
         arrayed: bool,
         multisampled: bool,
@@ -244,8 +299,11 @@ fn collect_types(module: &Module) -> HashMap<u32, TypeInfo> {
                 else {
                     continue;
                 };
+                let Some(sampled) = ImageSampled::from_operand(*sampled) else {
+                    continue;
+                };
                 TypeInfo::Image {
-                    sampled: *sampled,
+                    sampled,
                     depth: *depth,
                     arrayed: *arrayed != 0,
                     multisampled: *multisampled != 0,
@@ -381,22 +439,38 @@ fn collect_decorations(module: &Module) -> DecorationTable {
     table
 }
 
-fn collect_local_sizes(module: &Module) -> HashMap<u32, [u32; 3]> {
-    let mut local_sizes = HashMap::new();
+fn collect_local_sizes(module: &Module, constants: &HashMap<u32, u32>) -> HashMap<u32, [u32; 3]> {
+    let mut literals = HashMap::new();
+    let mut identifiers = HashMap::new();
     for instruction in &module.execution_modes {
-        let [
-            Operand::IdRef(entry_point),
-            Operand::ExecutionMode(ExecutionMode::LocalSize),
-            Operand::LiteralBit32(x),
-            Operand::LiteralBit32(y),
-            Operand::LiteralBit32(z),
-        ] = instruction.operands.as_slice()
-        else {
-            continue;
-        };
-        local_sizes.insert(*entry_point, [*x, *y, *z]);
+        match instruction.operands.as_slice() {
+            [
+                Operand::IdRef(entry_point),
+                Operand::ExecutionMode(ExecutionMode::LocalSize),
+                Operand::LiteralBit32(x),
+                Operand::LiteralBit32(y),
+                Operand::LiteralBit32(z),
+            ] => {
+                literals.insert(*entry_point, [*x, *y, *z]);
+            }
+            [
+                Operand::IdRef(entry_point),
+                Operand::ExecutionMode(ExecutionMode::LocalSizeId),
+                Operand::IdRef(x),
+                Operand::IdRef(y),
+                Operand::IdRef(z),
+            ] => {
+                if let (Some(x), Some(y), Some(z)) =
+                    (constants.get(x), constants.get(y), constants.get(z))
+                {
+                    identifiers.insert(*entry_point, [*x, *y, *z]);
+                }
+            }
+            _ => {}
+        }
     }
-    local_sizes
+    literals.extend(identifiers);
+    literals
 }
 
 fn collect_entry_points(module: &Module, local_sizes: &HashMap<u32, [u32; 3]>) -> Vec<EntryPoint> {
@@ -540,24 +614,29 @@ fn uniform_constant_kind(
             depth,
             arrayed,
             multisampled,
-        } => match sampled {
-            2 => Some(BindingKind::StorageImage),
-            1 => Some(sampled_image_kind(*depth, *arrayed, *multisampled)),
-            _ => None,
-        },
+        } => Some(image_kind(*sampled, *depth, *arrayed, *multisampled)),
         TypeInfo::SampledImage { image } => match types.get(&peel_array(types, *image)?)? {
             TypeInfo::Image {
+                sampled,
                 depth,
                 arrayed,
                 multisampled,
-                ..
-            } => Some(sampled_image_kind(*depth, *arrayed, *multisampled)),
+            } => Some(image_kind(*sampled, *depth, *arrayed, *multisampled)),
             _ => None,
         },
         TypeInfo::Sampler => Some(BindingKind::Sampler {
             comparison: comparison_samplers.contains(&variable),
         }),
         _ => None,
+    }
+}
+
+fn image_kind(sampled: ImageSampled, depth: u32, arrayed: bool, multisampled: bool) -> BindingKind {
+    match sampled {
+        ImageSampled::Storage => BindingKind::StorageImage,
+        ImageSampled::Unknown | ImageSampled::Sampled => {
+            sampled_image_kind(depth, arrayed, multisampled)
+        }
     }
 }
 
@@ -616,7 +695,7 @@ fn collect_push_constant_bytes(
     decorations: &DecorationTable,
     constants: &HashMap<u32, u32>,
 ) -> u32 {
-    let mut bytes = 0;
+    let mut end_offset = 0;
     for instruction in &module.types_global_values {
         if instruction.class.opcode != Op::Variable {
             continue;
@@ -632,10 +711,10 @@ fn collect_push_constant_bytes(
             continue;
         };
         if let Some(size) = type_size(pointee, types, decorations, constants, 0) {
-            bytes = bytes.max(size);
+            end_offset = end_offset.max(size);
         }
     }
-    bytes
+    end_offset
 }
 
 fn type_size(
@@ -655,30 +734,47 @@ fn type_size(
         }
         TypeInfo::Matrix { column, count } => {
             let column_size = type_size(*column, types, decorations, constants, depth + 1)?;
-            let column_alignment = vector_alignment(types, *column)?;
+            let column_alignment = type_alignment(types, *column)?;
             round_up(column_size, column_alignment)?.checked_mul(*count)
         }
-        TypeInfo::Array { length, .. } => {
-            let stride = decorations
+        TypeInfo::Array { element, length } => {
+            let length = *constants.get(length)?;
+            if length == 0 {
+                return Some(0);
+            }
+            let element_size = type_size(*element, types, decorations, constants, depth + 1)?;
+            let declared_stride = decorations
                 .targets
                 .get(&type_id)
-                .and_then(|target| target.array_stride)?;
-            let length = *constants.get(length)?;
-            stride.checked_mul(length)
+                .and_then(|target| target.array_stride);
+            let stride = match declared_stride {
+                Some(stride) => stride,
+                None => round_up(element_size, type_alignment(types, *element)?)?,
+            };
+            length
+                .checked_sub(1)?
+                .checked_mul(stride)?
+                .checked_add(element_size)
         }
         TypeInfo::Struct { members } => {
             let mut end = 0;
             let mut alignment = 1;
             for (index, member) in members.iter().enumerate() {
-                let offset = *decorations.member_offsets.get(&(type_id, index as u32))?;
+                let member_alignment = type_alignment(types, *member)?;
+                let offset = match decorations.member_offsets.get(&(type_id, index as u32)) {
+                    Some(offset) => *offset,
+                    None => round_up(end, member_alignment)?,
+                };
                 let member_size = type_size(*member, types, decorations, constants, depth + 1)?;
                 end = end.max(offset.checked_add(member_size)?);
-                alignment = alignment.max(type_alignment(types, *member)?);
+                alignment = alignment.max(member_alignment);
             }
             round_up(end, alignment)
         }
+        TypeInfo::Pointer { pointee } => {
+            type_size(*pointee, types, decorations, constants, depth + 1)
+        }
         TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
-        TypeInfo::Pointer { .. } => None,
     }
 }
 
@@ -689,27 +785,20 @@ fn scalar_bytes(types: &HashMap<u32, TypeInfo>, type_id: u32) -> Option<u32> {
     }
 }
 
-fn vector_alignment(types: &HashMap<u32, TypeInfo>, type_id: u32) -> Option<u32> {
-    match types.get(&type_id)? {
-        TypeInfo::Vector { component, count } => {
-            scalar_bytes(types, *component)?.checked_mul(count.next_power_of_two())
-        }
-        TypeInfo::Scalar { width } => Some(width / 8),
-        _ => None,
-    }
-}
-
 fn type_alignment(types: &HashMap<u32, TypeInfo>, type_id: u32) -> Option<u32> {
     match types.get(&type_id)? {
         TypeInfo::Scalar { width } => Some(width / 8),
-        TypeInfo::Vector { .. } | TypeInfo::Matrix { .. } => vector_alignment(types, type_id),
+        TypeInfo::Vector { component, count } => {
+            scalar_bytes(types, *component)?.checked_mul(count.next_power_of_two())
+        }
+        TypeInfo::Matrix { column, .. } => type_alignment(types, *column),
         TypeInfo::Array { element, .. } => type_alignment(types, *element),
         TypeInfo::Struct { members } => members.iter().try_fold(1, |alignment: u32, member| {
             let candidate = type_alignment(types, *member)?;
             Some(alignment.max(candidate))
         }),
+        TypeInfo::Pointer { pointee } => type_alignment(types, *pointee),
         TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
-        TypeInfo::Pointer { .. } => None,
     }
 }
 

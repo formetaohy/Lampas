@@ -168,6 +168,16 @@ pub enum FrameOp {
     Acquire(Acquire),
     Present(Present),
 }
+
+impl FrameOp {
+    pub fn sequence(&self) -> u64 {
+        match self {
+            Self::Submit(submission) => submission.sequence,
+            Self::Acquire(acquire) => acquire.sequence,
+            Self::Present(present) => present.sequence,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub api: GraphicsApi,
@@ -416,6 +426,7 @@ impl Capture {
         if capture.frame_ops.is_empty() {
             return Err(Error::NoFrame);
         }
+        capture.frame_ops.sort_by_key(FrameOp::sequence);
         Ok(capture)
     }
 
