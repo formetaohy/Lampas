@@ -206,10 +206,12 @@ pub enum Command {
     SetViewport {
         first: u32,
         viewports: Vec<Viewport>,
+        counted: bool,
     },
     SetScissor {
         first: u32,
         scissors: Vec<Rect>,
+        counted: bool,
     },
     Draw {
         vertex_count: u32,
@@ -892,17 +894,27 @@ impl Command {
                 writer.u32(*offset);
                 put_bytes(writer, data)?;
             }
-            Self::SetViewport { first, viewports } => {
+            Self::SetViewport {
+                first,
+                viewports,
+                counted,
+            } => {
                 writer.u8(9);
                 writer.u32(*first);
+                writer.bool(*counted);
                 put_vec(writer, viewports, |writer, viewport| {
                     put_viewport(writer, viewport);
                     Ok(())
                 })?;
             }
-            Self::SetScissor { first, scissors } => {
+            Self::SetScissor {
+                first,
+                scissors,
+                counted,
+            } => {
                 writer.u8(10);
                 writer.u32(*first);
+                writer.bool(*counted);
                 put_vec(writer, scissors, |writer, scissor| {
                     put_rect(writer, scissor);
                     Ok(())
@@ -1460,10 +1472,12 @@ impl Command {
             },
             9 => Self::SetViewport {
                 first: reader.u32()?,
+                counted: reader.bool()?,
                 viewports: get_vec(reader, get_viewport)?,
             },
             10 => Self::SetScissor {
                 first: reader.u32()?,
+                counted: reader.bool()?,
                 scissors: get_vec(reader, get_rect)?,
             },
             11 => Self::Draw {

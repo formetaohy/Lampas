@@ -21,8 +21,6 @@ pub enum Error {
     Model(#[from] lampas_model::Error),
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
-    #[error("the capture contains no frame")]
-    NoFrame,
     #[error("record {chunk} failed to decode: {source}")]
     Record {
         chunk: lampas_capture::ChunkId,
@@ -238,15 +236,23 @@ pub struct Capture {
 
 impl Capture {
     pub fn load_metadata(path: &Path) -> Result<Self, Error> {
-        Self::load_with(path, Verification::Structural)
+        Self::load_with(path, Verification::Structural, &[])
     }
 
     pub fn load_verified(path: &Path) -> Result<Self, Error> {
-        Self::load_with(path, Verification::Complete)
+        Self::load_with(path, Verification::Complete, &[])
+    }
+
+    pub fn load_catalog(path: &Path) -> Result<Self, Error> {
+        Self::load_with(
+            path,
+            Verification::Structural,
+            &[lampas_capture::SectionKind::Recordings],
+        )
     }
 
     pub fn load_content(path: &Path, resources: &BTreeSet<ObjectId>) -> Result<Self, Error> {
-        let mut capture = Self::load_metadata(path)?;
+        let mut capture = Self::load_catalog(path)?;
         capture.attach_content(path, |resource, _stage| resources.contains(&resource))?;
         Ok(capture)
     }
@@ -255,7 +261,7 @@ impl Capture {
         path: &Path,
         choose: impl FnOnce(&Self) -> ObjectId,
     ) -> Result<Self, Error> {
-        let mut capture = Self::load_metadata(path)?;
+        let mut capture = Self::load_catalog(path)?;
         let resource = choose(&capture);
         capture.attach_content(path, |candidate, _stage| candidate == resource)?;
         Ok(capture)
@@ -316,8 +322,15 @@ impl Capture {
         }
     }
 
-    fn load_with(path: &Path, verification: Verification) -> Result<Self, Error> {
+    fn load_with(
+        path: &Path,
+        verification: Verification,
+        skipped: &[lampas_capture::SectionKind],
+    ) -> Result<Self, Error> {
         let mut reader = CaptureReader::open(path, verification)?;
+        for kind in skipped {
+            reader.skip_section(*kind);
+        }
         let api = reader.api();
         let statistics = lampas_capture::CaptureStats {
             api,
@@ -490,8 +503,36 @@ impl Capture {
                     .apply_descriptor_snapshot(set, sequence, bindings);
             }
         }
-        if capture.frame_ops.is_empty() {
-            return Err(Error::NoFrame);
+        if capture.frame_ops.is_empty() && capture.frame_begin.is_none() {
+            capture.warnings.push(
+                "the capture records no queue activity, so it carries no replayable frame"
+                    .to_owned(),
+            );
+        }
+        if let Some(target) = capture.frame_end.or(capture.frame_begin) {
+            let mut waited: BTreeSet<ObjectId> = BTreeSet::new();
+            for operation in &capture.frame_ops {
+                if let FrameOp::Submit(submission) = operation {
+                    waited.extend(submission.waits.iter().map(|wait| wait.semaphore));
+                }
+            }
+            let current: BTreeSet<ObjectId> = capture
+                .frame_ops
+                .iter()
+                .filter_map(|operation| match operation {
+                    FrameOp::Acquire(acquire) if acquire.frame_index == target => acquire.semaphore,
+                    _ => None,
+                })
+                .collect();
+            capture.frame_ops.retain(|operation| match operation {
+                FrameOp::Acquire(acquire) => {
+                    acquire.frame_index == target
+                        || acquire.semaphore.is_some_and(|semaphore| {
+                            waited.contains(&semaphore) && !current.contains(&semaphore)
+                        })
+                }
+                FrameOp::Submit(_) | FrameOp::Present(_) => true,
+            });
         }
         capture.frame_ops.sort_by_key(FrameOp::sequence);
         capture.build_query_index();

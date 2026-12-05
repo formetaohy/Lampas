@@ -14,7 +14,17 @@ pub struct Span {
     pub depth: u32,
     pub begin: u32,
     pub end: u32,
+    pub start_nanoseconds: f64,
     pub nanoseconds: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Point {
+    pub event: u32,
+    pub label: String,
+    pub pool: ObjectId,
+    pub query: u32,
+    pub nanoseconds: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +53,7 @@ pub struct Timing {
     pub wall_clock_offset_nanoseconds: Option<i64>,
     pub max_deviation: Option<u64>,
     pub spans: Vec<Span>,
+    pub points: Vec<Point>,
     pub counters: Vec<Counter>,
     pub unpaired: Vec<Marker>,
     pub unavailable: Vec<Marker>,
@@ -50,7 +61,29 @@ pub struct Timing {
 
 impl Timing {
     pub fn total_nanoseconds(&self) -> f64 {
-        self.spans.iter().map(|span| span.nanoseconds).sum()
+        let mut intervals: Vec<(f64, f64)> = self
+            .spans
+            .iter()
+            .filter(|span| span.nanoseconds.is_finite())
+            .map(|span| {
+                (
+                    span.start_nanoseconds,
+                    span.start_nanoseconds + span.nanoseconds,
+                )
+            })
+            .collect();
+        intervals.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let mut total = 0.0;
+        let mut reach = f64::NEG_INFINITY;
+        for (start, end) in intervals {
+            if end <= reach {
+                continue;
+            }
+            let begin = start.max(reach);
+            total += end - begin;
+            reach = end;
+        }
+        total
     }
 
     pub fn slowest(&self) -> Option<&Span> {
@@ -86,8 +119,8 @@ impl Timing {
             .or_else(|| clock.map(|clock| clock.valid_bits))
             .unwrap_or(64);
         let mut pending: BTreeMap<(ObjectId, u32), Begin> = BTreeMap::new();
-        let mut point_open: BTreeMap<ObjectId, Begin> = BTreeMap::new();
         let mut spans: Vec<Span> = Vec::new();
+        let mut points: Vec<Point> = Vec::new();
         let mut counters: Vec<Counter> = Vec::new();
         let mut unpaired: Vec<Marker> = Vec::new();
         let mut unavailable: Vec<Marker> = Vec::new();
@@ -99,71 +132,63 @@ impl Timing {
                 continue;
             }
             match annotation.kind {
-                QueryKind::Timestamp => {
-                    let begin = match annotation.phase {
-                        QueryPhase::Point => point_open.remove(&annotation.pool),
-                        QueryPhase::Begin => {
-                            if let Some(previous) = pending.insert(
-                                (annotation.pool, annotation.query),
-                                Begin {
-                                    query: annotation.query,
-                                    label: annotation.label(),
-                                    event: index as u32,
-                                    pool: annotation.pool,
-                                },
-                            ) {
-                                unpaired.push(marker_of(&previous));
-                            }
-                            continue;
-                        }
-                        QueryPhase::End => {
-                            match pending.remove(&(annotation.pool, annotation.query)) {
-                                Some(begin) => Some(begin),
-                                None => {
-                                    unavailable.push(Marker {
-                                        event: index as u32,
-                                        label: annotation.label(),
-                                        pool: annotation.pool,
-                                        query: annotation.query,
-                                    });
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    let Some(begin) = begin else {
-                        point_open.insert(
-                            annotation.pool,
+                QueryKind::Timestamp => match annotation.phase {
+                    QueryPhase::Point => points.push(Point {
+                        event: index as u32,
+                        label: annotation.label(),
+                        pool: annotation.pool,
+                        query: annotation.query,
+                        nanoseconds: capture.query_elapsed(annotation.pool, annotation.query),
+                    }),
+                    QueryPhase::Begin => {
+                        if let Some(previous) = pending.insert(
+                            (annotation.pool, annotation.query),
                             Begin {
                                 query: annotation.query,
                                 label: annotation.label(),
                                 event: index as u32,
                                 pool: annotation.pool,
                             },
-                        );
-                        continue;
-                    };
-                    match capture.query_span(annotation.pool, begin.query, annotation.query) {
-                        Some(nanoseconds) => spans.push(Span {
-                            event: begin.event,
-                            label: begin.label,
-                            pool: annotation.pool,
-                            depth: frame.events[begin.event as usize].depth,
-                            begin: begin.query,
-                            end: annotation.query,
-                            nanoseconds,
-                        }),
-                        None => {
+                        ) {
+                            unpaired.push(marker_of(&previous));
+                        }
+                    }
+                    QueryPhase::End => {
+                        let Some(begin) = pending.remove(&(annotation.pool, annotation.query))
+                        else {
                             unavailable.push(Marker {
                                 event: index as u32,
                                 label: annotation.label(),
                                 pool: annotation.pool,
                                 query: annotation.query,
                             });
-                            unpaired.push(marker_of(&begin));
+                            continue;
+                        };
+                        match capture.query_span(annotation.pool, begin.query, annotation.query) {
+                            Some(nanoseconds) => spans.push(Span {
+                                event: begin.event,
+                                label: begin.label,
+                                pool: annotation.pool,
+                                depth: frame.events[begin.event as usize].depth,
+                                begin: begin.query,
+                                end: annotation.query,
+                                start_nanoseconds: capture
+                                    .query_elapsed(annotation.pool, begin.query)
+                                    .unwrap_or(0.0),
+                                nanoseconds,
+                            }),
+                            None => {
+                                unavailable.push(Marker {
+                                    event: index as u32,
+                                    label: annotation.label(),
+                                    pool: annotation.pool,
+                                    query: annotation.query,
+                                });
+                                unpaired.push(marker_of(&begin));
+                            }
                         }
                     }
-                }
+                },
                 QueryKind::Occlusion
                 | QueryKind::PipelineStatistics
                 | QueryKind::TransformFeedback
@@ -195,8 +220,8 @@ impl Timing {
             }
         }
         unpaired.extend(pending.into_values().map(|begin| marker_of(&begin)));
-        unpaired.extend(point_open.into_values().map(|begin| marker_of(&begin)));
         unpaired.sort_by_key(|marker| marker.event);
+        points.sort_by_key(|point| point.event);
         Some(Self {
             device,
             period,
@@ -206,6 +231,7 @@ impl Timing {
             }),
             max_deviation: clock.map(|clock| clock.max_deviation),
             spans,
+            points,
             counters,
             unpaired,
             unavailable,

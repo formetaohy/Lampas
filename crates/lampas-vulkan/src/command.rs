@@ -1086,6 +1086,7 @@ pub unsafe extern "system" fn set_viewport(
         Command::SetViewport {
             first: first_viewport,
             viewports: values,
+            counted: false,
         },
     );
 }
@@ -1100,7 +1101,13 @@ pub unsafe extern "system" fn set_scissor(
         return;
     };
     unsafe { (next.cmd_set_scissor)(command_buffer, first_scissor, scissor_count, scissors) };
-    record_scissor(command_buffer, first_scissor, scissor_count, scissors);
+    record_scissor(
+        command_buffer,
+        first_scissor,
+        scissor_count,
+        scissors,
+        false,
+    );
 }
 
 pub fn record_scissor(
@@ -1108,6 +1115,7 @@ pub fn record_scissor(
     first_scissor: u32,
     scissor_count: u32,
     scissors: *const vk::Rect2D,
+    counted: bool,
 ) {
     if scissors.is_null() || scissor_count == 0 {
         return;
@@ -1131,6 +1139,7 @@ pub fn record_scissor(
         Command::SetScissor {
             first: first_scissor,
             scissors: values,
+            counted,
         },
     );
 }
@@ -1171,6 +1180,7 @@ pub unsafe extern "system" fn set_viewport_with_count(
         Command::SetViewport {
             first: 0,
             viewports: values,
+            counted: true,
         },
     );
 }
@@ -1187,7 +1197,7 @@ pub unsafe extern "system" fn set_scissor_with_count(
         return;
     };
     unsafe { next_set(command_buffer, scissor_count, scissors) };
-    record_scissor(command_buffer, 0, scissor_count, scissors);
+    record_scissor(command_buffer, 0, scissor_count, scissors, true);
 }
 
 pub unsafe extern "system" fn draw(

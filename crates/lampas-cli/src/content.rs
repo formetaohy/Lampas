@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use lampas_core::ObjectId;
@@ -65,16 +66,18 @@ pub fn export(
     stage: ContentStage,
     selection: Selection,
     out: &Path,
+    force: bool,
 ) -> Result<Exported, Error> {
     let id = target(capture, capture_path, id)?;
     let content = snapshot(capture, id, stage)?;
-    write_content(&content.content, selection, out)
+    write_content(&content.content, selection, out, force)
 }
 
 pub fn export_presented(
     capture: &Capture,
     capture_path: &Path,
     out: &Path,
+    force: bool,
 ) -> Result<Exported, Error> {
     let image = capture
         .presented_image()
@@ -89,6 +92,7 @@ pub fn export_presented(
             depth_slice: None,
         },
         out,
+        force,
     )
 }
 
@@ -100,6 +104,7 @@ pub fn export_all(
     aspect: Option<ImageAspect>,
     depth_slice: Option<u32>,
     directory: &Path,
+    force: bool,
 ) -> Result<ExportedSet, Error> {
     let id = target(capture, capture_path, id)?;
     let content = snapshot(capture, id, stage)?;
@@ -116,13 +121,12 @@ pub fn export_all(
             return Err(slice::Error::NotImage.into());
         }
         let path = directory.join(format!("{}-buffer.raw", id.raw()));
-        let exported = write_content(&content.content, Selection::flat(), &path)?;
+        let exported = write_content(&content.content, Selection::flat(), &path, force)?;
         return Ok(ExportedSet {
             files: vec![path],
             bytes: exported.bytes,
         });
     };
-    let slices = SliceSet::new(extent[2], depth_slice)?;
     let mut files = Vec::with_capacity(layers.len());
     let mut bytes = 0u64;
     for layer in layers {
@@ -137,28 +141,29 @@ pub fn export_all(
             layer,
         };
         let stem = subresource.stem();
-        match slices {
-            SliceSet::Verbatim => {
-                let path = directory.join(format!("{stem}.raw"));
-                let exported = write_raw(&path, &layer.data)?;
-                bytes += exported.bytes;
-                files.push(path);
-            }
-            SliceSet::Every => {
-                let volume = subresource.volume()?;
-                for index in 0..subresource.depth() {
-                    let path = directory.join(format!("{stem}-slice{index}.raw"));
-                    let exported = write_raw(&path, &volume.slice(index)?.bytes)?;
-                    bytes += exported.bytes;
-                    files.push(path);
+        let depth = subresource.depth();
+        if let Some(index) = depth_slice {
+            if index >= depth {
+                return Err(slice::Error::OutOfDepth {
+                    slice: index,
+                    depth,
                 }
+                .into());
             }
-            SliceSet::Only(index) => {
-                if index >= subresource.depth() {
-                    continue;
-                }
+            let path = directory.join(format!("{stem}-slice{index}.raw"));
+            let exported = write_raw(&path, &subresource.volume()?.slice(index)?.bytes, force)?;
+            bytes += exported.bytes;
+            files.push(path);
+        } else if depth < 2 {
+            let path = directory.join(format!("{stem}.raw"));
+            let exported = write_raw(&path, &layer.data, force)?;
+            bytes += exported.bytes;
+            files.push(path);
+        } else {
+            let volume = subresource.volume()?;
+            for index in 0..depth {
                 let path = directory.join(format!("{stem}-slice{index}.raw"));
-                let exported = write_raw(&path, &subresource.volume()?.slice(index)?.bytes)?;
+                let exported = write_raw(&path, &volume.slice(index)?.bytes, force)?;
                 bytes += exported.bytes;
                 files.push(path);
             }
@@ -177,6 +182,7 @@ pub fn write_image(
     aspect: ImageAspect,
     data: &[u8],
     out: &Path,
+    force: bool,
 ) -> Result<Exported, Error> {
     Plane {
         format,
@@ -184,12 +190,19 @@ pub fn write_image(
         bytes: data,
         width,
         height,
-        row_pitch: format.row_pitch(width),
+        row_pitch: format
+            .aspect_row_pitch(width, aspect)
+            .unwrap_or_else(|| format.row_pitch(width)),
     }
-    .write(Extension::parse(out)?, out)
+    .write(Extension::parse(out)?, out, force)
 }
 
-fn write_content(content: &Content, selection: Selection, out: &Path) -> Result<Exported, Error> {
+fn write_content(
+    content: &Content,
+    selection: Selection,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
     let extension = Extension::parse(out)?;
     match content {
         Content::Buffer { data, .. } => {
@@ -202,7 +215,7 @@ fn write_content(content: &Content, selection: Selection, out: &Path) -> Result<
                     extension: extension.name().to_owned(),
                 });
             }
-            std::fs::write(out, data)?;
+            write_file(out, data, force)?;
             Ok(Exported {
                 bytes: data.len() as u64,
                 format: "buffer",
@@ -216,8 +229,8 @@ fn write_content(content: &Content, selection: Selection, out: &Path) -> Result<
         } => {
             let subresource = Subresource::select(content, *image, *format, *extent, selection)?;
             match Placement::new(subresource.depth(), selection.depth_slice, extension)? {
-                Placement::Volume => write_raw(out, &subresource.layer.data),
-                Placement::Plane => subresource.plane().write(extension, out),
+                Placement::Volume => write_raw(out, &subresource.layer.data, force),
+                Placement::Plane => subresource.plane().write(extension, out, force),
                 Placement::Rejected(slices) => Err(Error::MultiSlice {
                     path: out.to_path_buf(),
                     slices,
@@ -233,7 +246,7 @@ fn write_content(content: &Content, selection: Selection, out: &Path) -> Result<
                         height: extracted.height,
                         row_pitch: extracted.row_pitch,
                     }
-                    .write(extension, out)
+                    .write(extension, out, force)
                 }
             }
         }
@@ -272,24 +285,6 @@ impl Extension {
             Self::Raw => "raw",
             Self::Png => "png",
             Self::Exr => "exr",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SliceSet {
-    Verbatim,
-    Every,
-    Only(u32),
-}
-
-impl SliceSet {
-    fn new(depth: u32, depth_slice: Option<u32>) -> Result<Self, Error> {
-        match depth_slice {
-            Some(_) if depth < 2 => Err(slice::Error::NotVolumetric { depth }.into()),
-            Some(index) => Ok(Self::Only(index)),
-            None if depth < 2 => Ok(Self::Verbatim),
-            None => Ok(Self::Every),
         }
     }
 }
@@ -335,9 +330,9 @@ struct Plane<'a> {
 }
 
 impl Plane<'_> {
-    fn write(&self, extension: Extension, out: &Path) -> Result<Exported, Error> {
+    fn write(&self, extension: Extension, out: &Path, force: bool) -> Result<Exported, Error> {
         match extension {
-            Extension::Raw => write_raw(out, self.bytes),
+            Extension::Raw => write_raw(out, self.bytes, force),
             Extension::Png => {
                 let rgba = self.format.to_rgba8_aspect(
                     self.aspect,
@@ -347,7 +342,7 @@ impl Plane<'_> {
                     self.row_pitch,
                 )?;
                 let encoded = lampas_image::encode_png(self.width, self.height, &rgba)?;
-                std::fs::write(out, &encoded)?;
+                write_file(out, &encoded, force)?;
                 Ok(Exported {
                     bytes: encoded.len() as u64,
                     format: "png",
@@ -362,7 +357,7 @@ impl Plane<'_> {
                     self.row_pitch,
                 )?;
                 let encoded = lampas_image::encode_exr(self.width, self.height, &rgba)?;
-                std::fs::write(out, &encoded)?;
+                write_file(out, &encoded, force)?;
                 Ok(Exported {
                     bytes: encoded.len() as u64,
                     format: "exr",
@@ -447,12 +442,33 @@ impl<'a> Subresource<'a> {
     }
 }
 
-fn write_raw(out: &Path, data: &[u8]) -> Result<Exported, Error> {
-    std::fs::write(out, data)?;
+fn write_raw(out: &Path, data: &[u8], force: bool) -> Result<Exported, Error> {
+    write_file(out, data, force)?;
     Ok(Exported {
         bytes: data.len() as u64,
         format: "image",
     })
+}
+
+pub(crate) fn write_file(out: &Path, data: &[u8], force: bool) -> Result<(), Error> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = match options.open(out) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::DestinationExists {
+                path: out.to_path_buf(),
+            });
+        }
+        Err(error) => return Err(Error::Io(error)),
+    };
+    file.write_all(data)?;
+    Ok(())
 }
 
 fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {

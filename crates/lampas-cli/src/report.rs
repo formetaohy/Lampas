@@ -50,7 +50,7 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         format!(
             "{} in {} chunks",
             format_bytes(capture.file_bytes),
-            capture.chunks.saturating_add(2)
+            capture.chunks
         ),
     ));
     rows.push(("api".to_owned(), capture.api.name().to_owned()));
@@ -767,7 +767,10 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
             break;
         }
         let indent = "  ".repeat(event.depth as usize);
-        let pipeline = match event.state.as_ref().and_then(|state| state.pipeline) {
+        let pipeline = match event.state.as_ref().and_then(|state| match event.kind {
+            EventKind::Dispatch => state.compute_pipeline,
+            _ => state.pipeline,
+        }) {
             Some(pipeline) => format!("  [pipeline {}]", capture.object_label(pipeline)),
             None => String::new(),
         };
@@ -1345,7 +1348,11 @@ fn signals_summary(signals: &[lampas_model::vulkan::SemaphoreSignal]) -> String 
         .join(", ")
 }
 
-pub fn dump_shaders(capture: &Capture, directory: &Path) -> std::io::Result<usize> {
+pub fn dump_shaders(
+    capture: &Capture,
+    directory: &Path,
+    force: bool,
+) -> Result<usize, crate::Error> {
     std::fs::create_dir_all(directory)?;
     let mut written = 0;
     for entry in capture.objects.iter() {
@@ -1356,7 +1363,8 @@ pub fn dump_shaders(capture: &Capture, directory: &Path) -> std::io::Result<usiz
         for word in &shader.code {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
-        std::fs::write(directory.join(format!("shader-{}.spv", entry.id)), bytes)?;
+        let path = directory.join(format!("shader-{}.spv", entry.id));
+        crate::content::write_file(&path, &bytes, force)?;
         written += 1;
     }
     Ok(written)
@@ -1614,6 +1622,19 @@ pub fn timing(capture: &Capture) -> String {
         }
         output.push_str(&table.render());
         output.push_str(&format!("total {total:.3} ns\n"));
+    }
+    if !timing.points.is_empty() {
+        output.push_str("timestamp points\n");
+        for point in &timing.points {
+            let elapsed = point
+                .nanoseconds
+                .map(|value| format!("{value:.3} ns since frame start"))
+                .unwrap_or_else(|| "<unavailable>".to_owned());
+            output.push_str(&format!(
+                "  event {} pool {} query {}: {elapsed}\n",
+                point.event, point.pool, point.query
+            ));
+        }
     }
     if !timing.counters.is_empty() {
         output.push_str("counters\n");

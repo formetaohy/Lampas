@@ -9,4 +9,4 @@ pub use frame::{
     ResourceAccess, ResourceEdge, VertexBindingState,
 };
 pub use lampas_model::vulkan::{QueryClock, QueryKind, QueryOrigin, QueryResult};
-pub use timing::{Counter, Marker, QueryAnnotation, QueryPhase, Span, Timing};
+pub use timing::{Counter, Marker, Point, QueryAnnotation, QueryPhase, Span, Timing};

@@ -191,6 +191,9 @@ pub enum ResourceEntry {
     View {
         image: ObjectId,
     },
+    BufferView {
+        buffer: ObjectId,
+    },
     Other,
 }
 
@@ -198,7 +201,7 @@ impl ResourceEntry {
     pub fn device(&self) -> Option<usize> {
         match self {
             Self::Buffer { device, .. } | Self::Image { device, .. } => Some(*device),
-            Self::View { .. } | Self::Other => None,
+            Self::View { .. } | Self::BufferView { .. } | Self::Other => None,
         }
     }
 }
@@ -244,6 +247,7 @@ pub struct Layer {
     pub resources: HashMap<ObjectId, ResourceEntry>,
     pub linear_memory: HashMap<ObjectId, Arc<lampas_model::vulkan::LinearImageMemory>>,
     pub memory_maps: HashMap<usize, crate::memory::Mapping>,
+    pub memory_map_counts: HashMap<usize, u32>,
     pub pending: BTreeMap<ObjectId, PendingObject>,
     pub descriptor_sets: BTreeMap<ObjectId, DescriptorSetState>,
     pub update_templates: HashMap<usize, UpdateTemplateData>,
@@ -313,6 +317,7 @@ impl Layer {
             resources: HashMap::new(),
             linear_memory: HashMap::new(),
             memory_maps: HashMap::new(),
+            memory_map_counts: HashMap::new(),
             pending: BTreeMap::new(),
             descriptor_sets: BTreeMap::new(),
             update_templates: HashMap::new(),
@@ -405,6 +410,7 @@ impl Layer {
         let mut pending = Vec::new();
         for handle in std::mem::take(&mut self.dirty_queues) {
             if Some(handle) == trigger {
+                self.dirty_queues.insert(handle);
                 continue;
             }
             let Some(data) = self.queues.get(&handle) else {
@@ -461,27 +467,40 @@ impl Layer {
     }
 
     fn append_resolved(&mut self, resolved: crate::executor::Resolved) {
-        for slot in &resolved.slots {
+        let crate::executor::Resolved {
+            sequence,
+            stream,
+            warnings,
+            slots,
+            poisoned,
+            retained,
+            bytes,
+            ..
+        } = resolved;
+        for slot in &slots {
             if let Some(pool) = self.readback.get_mut(&(slot.device, slot.family)) {
                 pool.release(slot.index);
             }
         }
-        for slot in &resolved.poisoned {
+        for slot in &poisoned {
             if let Some(pool) = self.readback.get_mut(&(slot.device, slot.family)) {
                 pool.poison(slot.index);
             }
         }
-        let discarded = self.discarded.remove(&resolved.sequence);
-        for message in resolved.warnings {
+        for entry in retained {
+            entry.destroy();
+        }
+        let discarded = self.discarded.remove(&sequence);
+        for message in warnings {
             self.warning(message);
         }
-        if discarded || resolved.bytes == 0 {
+        if discarded || bytes == 0 {
             return;
         }
         self.overhead.content_snapshots = self.overhead.content_snapshots.saturating_add(1);
-        self.overhead.readback_bytes = self.overhead.readback_bytes.saturating_add(resolved.bytes);
+        self.overhead.readback_bytes = self.overhead.readback_bytes.saturating_add(bytes);
         self.contents
-            .append(resolved.stream)
+            .append(stream)
             .expect("lampas content stream append must succeed");
     }
 
@@ -839,6 +858,17 @@ impl Layer {
         let Some(id) = self.object_ids.remove(&(kind, handle)) else {
             return;
         };
+        if self.capturing()
+            && !self.boundary_taken
+            && self.frame_used.contains(&id)
+            && matches!(kind, ObjectKind::Buffer | ObjectKind::Image)
+        {
+            self.warning(format!(
+                "{} #{} was destroyed during the captured frame after the frame used it, so its captured content may be incomplete",
+                kind.name(),
+                id.raw()
+            ));
+        }
         self.write_object(id);
         self.handles.remove(&id);
         self.resources.remove(&id);
@@ -1308,6 +1338,13 @@ impl Layer {
         }
     }
 
+    pub fn buffer_of_view(&self, view: ObjectId) -> Option<ObjectId> {
+        match self.resources.get(&view) {
+            Some(ResourceEntry::BufferView { buffer }) => Some(*buffer),
+            _ => None,
+        }
+    }
+
     pub fn pixel_format_of_view(&self, view: ObjectId) -> Option<PixelFormat> {
         match self.resources.get(&self.image_of_view(view)?) {
             Some(ResourceEntry::Image { pixel_format, .. }) => *pixel_format,
@@ -1512,6 +1549,10 @@ impl Layer {
         if pointer.is_null() {
             return;
         }
+        if let Some(count) = self.memory_map_counts.get_mut(&(memory.as_raw() as usize)) {
+            *count = count.saturating_add(1);
+            return;
+        }
         let size = self
             .allocation_size(vk::DeviceMemory::from_raw(memory.as_raw()))
             .map(|total| size.min(total.saturating_sub(offset)))
@@ -1525,6 +1566,7 @@ impl Layer {
                 pointer: pointer as usize,
             },
         );
+        self.memory_map_counts.insert(memory.as_raw() as usize, 1);
     }
 
     pub fn allocation_size(&self, memory: vk::DeviceMemory) -> Option<u64> {
@@ -1539,7 +1581,17 @@ impl Layer {
     }
 
     pub fn forget_map(&mut self, memory: vk::DeviceMemory) {
-        self.memory_maps.remove(&(memory.as_raw() as usize));
+        let key = memory.as_raw() as usize;
+        let Some(count) = self.memory_map_counts.get_mut(&key) else {
+            self.memory_maps.remove(&key);
+            return;
+        };
+        if *count > 1 {
+            *count -= 1;
+            return;
+        }
+        self.memory_map_counts.remove(&key);
+        self.memory_maps.remove(&key);
     }
 
     pub fn host_memory_of_image(&self, id: ObjectId) -> Option<crate::memory::HostMemory> {

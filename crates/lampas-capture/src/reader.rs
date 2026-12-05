@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -13,10 +13,20 @@ use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionKind};
 use crate::stream::{
     CATEGORY_MASK, CATEGORY_SHIFT, CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, KNOWN_FLAGS,
-    MAX_RECORD_BYTES, StreamStats,
+    MAX_FRAGMENT_BYTES, MAX_RECORD_BYTES, StreamStats,
 };
 use crate::validate::CaptureStats;
 use crate::writer::{HEADER_LEN, MAGIC};
+
+const MAX_CHUNK_RAW_BYTES: u64 = MAX_FRAGMENT_BYTES as u64;
+const COMPRESSION_RATIO_LIMIT: u64 = 1100;
+const DECOMPRESSION_BASE_BYTES: u64 = 64 << 20;
+
+fn raw_budget(file_len: u64) -> u64 {
+    file_len
+        .saturating_mul(COMPRESSION_RATIO_LIMIT)
+        .saturating_add(DECOMPRESSION_BASE_BYTES)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verification {
@@ -72,6 +82,11 @@ pub struct CaptureReader {
     pending: Option<Fragment>,
     chunk_count: u64,
     chunks: u64,
+    declared_raw: u64,
+    raw_budget: u64,
+    skipped: BTreeSet<SectionKind>,
+    content_pending: Option<(u32, u8)>,
+    content_next_part: Option<u16>,
     section_counts: BTreeMap<SectionKind, u64>,
     stats: StreamStats,
     finished: bool,
@@ -108,12 +123,21 @@ impl CaptureReader {
             file_len,
             pending: None,
             chunk_count: 0,
-            chunks: 0,
+            chunks: 1,
+            declared_raw: 0,
+            raw_budget: raw_budget(file_len),
+            skipped: BTreeSet::new(),
+            content_pending: None,
+            content_next_part: None,
             section_counts: BTreeMap::new(),
             stats: StreamStats::default(),
             finished: false,
             locations: Vec::new(),
         })
+    }
+
+    pub fn skip_section(&mut self, kind: SectionKind) {
+        self.skipped.insert(kind);
     }
 
     pub fn api(&self) -> GraphicsApi {
@@ -140,7 +164,9 @@ impl CaptureReader {
         if self.finished {
             return Ok(&self.locations);
         }
-        self.hasher = None;
+        if self.verification == Verification::Complete {
+            return Err(Error::UnverifiedAccess);
+        }
         if let Some(section) = self.directory.find(SectionKind::Contents) {
             self.seek_to(section.offset)?;
             self.limit = section.end();
@@ -224,6 +250,13 @@ impl CaptureReader {
             if self.finished {
                 return Ok(None);
             }
+            if let Some(section) = self.directory.section_of(self.position)
+                && self.skipped.contains(&section.kind)
+            {
+                self.seek_to(section.end())?;
+                start = None;
+                continue;
+            }
             if self.position >= self.limit {
                 self.seek_to(self.directory.end())?;
                 self.limit = u64::MAX;
@@ -237,8 +270,15 @@ impl CaptureReader {
             }
             self.account(&header);
             let offset = self.position - CHUNK_HEADER_LEN as u64;
-            if header.id == ids::CONTENT || header.id == ids::CONTENT_HEADER {
-                self.skip_payload(&header)?;
+            if header.id == ids::CONTENT
+                || header.id == ids::CONTENT_HEADER
+                || header.id == ids::CONTENT_SUMMARY
+            {
+                if self.verification == Verification::Complete {
+                    self.verify_content_chunk(&header, offset)?;
+                } else {
+                    self.skip_payload(&header)?;
+                }
                 start = None;
                 continue;
             }
@@ -256,6 +296,53 @@ impl CaptureReader {
         }
     }
 
+    fn verify_content_chunk(&mut self, header: &RawHeader, offset: u64) -> Result<(), Error> {
+        match header.id {
+            ids::CONTENT_HEADER => {
+                if self.content_pending.is_some() || self.content_next_part.is_some() {
+                    return Err(Error::ContentPairing { offset });
+                }
+                let data = self.read_payload(header)?;
+                let mut payload = PayloadReader::new(&data);
+                let resource = payload.u32()?;
+                let stage = payload.u8()?;
+                payload.finish()?;
+                self.content_pending = Some((resource, stage));
+            }
+            ids::CONTENT => {
+                if self.content_pending.is_none() {
+                    return Err(Error::ContentPairing { offset });
+                }
+                let expected = self.content_next_part.unwrap_or(0);
+                if header.part != expected {
+                    return Err(Error::TruncatedFragment { id: header.id });
+                }
+                self.read_payload(header)?;
+                if header.last || header.flags & FLAG_FRAGMENT == 0 {
+                    self.content_pending = None;
+                    self.content_next_part = None;
+                } else {
+                    self.content_next_part = Some(
+                        header
+                            .part
+                            .checked_add(1)
+                            .expect("lampas content fragments stay below the part limit"),
+                    );
+                }
+            }
+            ids::CONTENT_SUMMARY => {
+                if self.content_pending.is_none() {
+                    return Err(Error::ContentPairing { offset });
+                }
+                self.read_payload(header)?;
+            }
+            _ => {
+                self.read_payload(header)?;
+            }
+        }
+        Ok(())
+    }
+
     fn read_end(&mut self, header: &RawHeader) -> Result<Option<Chunk>, Error> {
         let mut payload = [0u8; END_PAYLOAD_LEN as usize];
         read_exact(&mut self.file, &mut payload)?;
@@ -270,6 +357,11 @@ impl CaptureReader {
         if let Some(pending) = self.pending.take() {
             return Err(Error::TruncatedFragment { id: pending.id });
         }
+        if self.content_pending.is_some() || self.content_next_part.is_some() {
+            return Err(Error::ContentPairing {
+                offset: self.position,
+            });
+        }
         let mut reader = PayloadReader::new(&payload);
         let declared = reader.u64()?;
         let mut digest = [0u8; 16];
@@ -278,11 +370,21 @@ impl CaptureReader {
         }
         reader.finish()?;
         if self.verification != Verification::Content {
+            let skipped: u64 = self
+                .directory
+                .entries()
+                .iter()
+                .filter(|entry| self.skipped.contains(&entry.kind))
+                .map(|entry| entry.chunks)
+                .sum();
             let actual = self.chunk_count + 1;
-            if declared != actual {
+            if declared.saturating_sub(skipped) != actual {
                 return Err(Error::ChunkCount { declared, actual });
             }
             for entry in self.directory.entries() {
+                if self.skipped.contains(&entry.kind) {
+                    continue;
+                }
                 let actual = self.section_counts.get(&entry.kind).copied().unwrap_or(0);
                 if actual != entry.chunks {
                     return Err(Error::SectionChunks {
@@ -298,6 +400,7 @@ impl CaptureReader {
         {
             return Err(Error::HashMismatch);
         }
+        self.chunks = self.chunks.saturating_add(1);
         self.finished = true;
         Ok(None)
     }
@@ -406,11 +509,29 @@ impl CaptureReader {
             if payload_flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
                 return Err(Error::PayloadOverflow { id });
             }
-        } else if u64::from(stored_len) > MAX_CHUNK_BYTES || u64::from(raw_len) > MAX_CHUNK_BYTES {
-            return Err(Error::ChunkTooLarge {
-                id,
-                size: u64::from(stored_len.max(raw_len)),
-            });
+        } else {
+            if u64::from(raw_len) > MAX_CHUNK_RAW_BYTES {
+                return Err(Error::ChunkRawTooLarge {
+                    id,
+                    size: u64::from(raw_len),
+                    limit: MAX_CHUNK_RAW_BYTES,
+                });
+            }
+            if u64::from(stored_len) > MAX_CHUNK_BYTES {
+                return Err(Error::ChunkTooLarge {
+                    id,
+                    size: u64::from(stored_len),
+                });
+            }
+            if !self.finished {
+                self.declared_raw = self.declared_raw.saturating_add(u64::from(raw_len));
+                if self.declared_raw > self.raw_budget {
+                    return Err(Error::DecompressionBudget {
+                        declared: self.declared_raw,
+                        limit: self.raw_budget,
+                    });
+                }
+            }
         }
         if self.position.saturating_add(u64::from(stored_len)) > self.file_len {
             return Err(Error::PayloadBeyondFile {
@@ -465,7 +586,8 @@ impl CaptureReader {
             hasher.update(&stored);
         }
         let data = if header.flags & FLAG_COMPRESSED != 0 {
-            zstd::bulk::decompress(&stored, header.raw_len as usize)?
+            zstd::bulk::decompress(&stored, header.raw_len as usize)
+                .map_err(|_| Error::Decompress { id: header.id })?
         } else {
             stored
         };

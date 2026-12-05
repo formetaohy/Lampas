@@ -7,7 +7,7 @@ use lampas_shader::Disassembly;
 
 use crate::Error;
 
-pub fn disassemble_all(capture: &Capture, directory: &Path) -> Result<usize, Error> {
+pub fn disassemble_all(capture: &Capture, directory: &Path, force: bool) -> Result<usize, Error> {
     std::fs::create_dir_all(directory)?;
     let mut written = 0;
     for entry in capture.objects.iter() {
@@ -18,10 +18,8 @@ pub fn disassemble_all(capture: &Capture, directory: &Path) -> Result<usize, Err
             id: entry.id.raw(),
             source,
         })?;
-        std::fs::write(
-            directory.join(format!("shader-{}.spvasm", entry.id)),
-            disassembly.text(),
-        )?;
+        let path = directory.join(format!("shader-{}.spvasm", entry.id));
+        crate::content::write_file(&path, disassembly.text().as_bytes(), force)?;
         written += 1;
     }
     Ok(written)

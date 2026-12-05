@@ -216,14 +216,18 @@ impl Scene {
                 .patch_control_points(pipeline.patch_control_points.max(1))
         });
         let viewports: Vec<vk::Viewport> = if pipeline.viewports.is_empty() {
-            vec![vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }]
+            if dynamic_counted(pipeline, 22, 1_000_222_000) {
+                Vec::new()
+            } else {
+                vec![vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }]
+            }
         } else {
             pipeline
                 .viewports
@@ -239,13 +243,17 @@ impl Scene {
                 .collect()
         };
         let scissors: Vec<vk::Rect2D> = if pipeline.scissors.is_empty() {
-            vec![vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: 1,
-                    height: 1,
-                },
-            }]
+            if dynamic_counted(pipeline, 23, 1_000_222_001) {
+                Vec::new()
+            } else {
+                vec![vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: 1,
+                        height: 1,
+                    },
+                }]
+            }
         } else {
             pipeline
                 .scissors
@@ -300,6 +308,8 @@ impl Scene {
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::from_raw(pipeline.samples))
             .sample_shading_enable(pipeline.sample_shading)
+            .min_sample_shading(pipeline.min_sample_shading)
+            .sample_mask(&pipeline.sample_mask)
             .alpha_to_coverage_enable(pipeline.alpha_to_coverage)
             .alpha_to_one_enable(pipeline.alpha_to_one);
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
@@ -483,6 +493,13 @@ impl SpecializationBuild {
                 .data(&self.data),
         )
     }
+}
+
+fn dynamic_counted(pipeline: &GraphicsPipeline, core: u32, extension: u32) -> bool {
+    pipeline
+        .dynamic_states
+        .iter()
+        .any(|state| *state == core || *state == extension)
 }
 
 fn tessellated(pipeline: &GraphicsPipeline) -> bool {

@@ -254,7 +254,7 @@ pub unsafe extern "system" fn create_buffer_view(
         ObjectKind::BufferView,
         handle_of(unsafe { *buffer_view }),
         object,
-        ResourceEntry::Other,
+        ResourceEntry::BufferView { buffer },
     );
     result
 }

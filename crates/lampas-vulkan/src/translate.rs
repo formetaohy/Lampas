@@ -738,6 +738,8 @@ pub fn graphics_pipeline(
         depth_clamp: rasterization.depth_clamp,
         samples: multisample.samples,
         sample_shading: multisample.sample_shading,
+        min_sample_shading: multisample.min_sample_shading,
+        sample_mask: multisample.sample_mask,
         alpha_to_coverage: multisample.alpha_to_coverage,
         alpha_to_one: multisample.alpha_to_one,
         depth_test: depth_stencil.depth_test,
@@ -960,6 +962,8 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
 struct MultisampleState {
     samples: u32,
     sample_shading: bool,
+    min_sample_shading: f32,
+    sample_mask: [u32; 2],
     alpha_to_coverage: bool,
     alpha_to_one: bool,
 }
@@ -969,6 +973,8 @@ fn multisample_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> MultisampleSt
         return MultisampleState {
             samples: vk::SampleCountFlags::TYPE_1.as_raw(),
             sample_shading: false,
+            min_sample_shading: 0.0,
+            sample_mask: [u32::MAX; 2],
             alpha_to_coverage: false,
             alpha_to_one: false,
         };
@@ -976,6 +982,12 @@ fn multisample_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> MultisampleSt
     MultisampleState {
         samples: state.rasterization_samples.as_raw(),
         sample_shading: state.sample_shading_enable != 0,
+        min_sample_shading: state.min_sample_shading,
+        sample_mask: if state.p_sample_mask.is_null() {
+            [u32::MAX; 2]
+        } else {
+            unsafe { [*state.p_sample_mask, *state.p_sample_mask.add(1)] }
+        },
         alpha_to_coverage: state.alpha_to_coverage_enable != 0,
         alpha_to_one: state.alpha_to_one_enable != 0,
     }

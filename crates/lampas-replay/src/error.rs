@@ -38,6 +38,10 @@ pub enum Error {
     MissingObject(u32),
     #[error("the capture contains no event {0}")]
     MissingEvent(u32),
+    #[error(
+        "event {0} runs inside a secondary command buffer, which replay cannot stop at; replay the whole frame instead"
+    )]
+    SecondaryEventBoundary(u32),
     #[error("object {id} has an unsupported kind for {operation}")]
     UnsupportedObject { id: u32, operation: &'static str },
     #[error("the capture contains no presented image")]

@@ -58,13 +58,55 @@ pub fn write(
 
 fn publish(temporary: &Path, destination: &Path) -> Result<(), Error> {
     match std::fs::hard_link(temporary, destination) {
-        Ok(()) => std::fs::remove_file(temporary)?,
+        Ok(()) => {
+            std::fs::remove_file(temporary)?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(Error::DestinationExists(destination.to_owned()))
+        }
+        Err(_) => copy_publish(temporary, destination),
+    }
+}
+
+fn copy_publish(temporary: &Path, destination: &Path) -> Result<(), Error> {
+    let mut source = File::open(temporary)?;
+    let target = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    {
+        Ok(target) => target,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(Error::DestinationExists(destination.to_owned()));
         }
         Err(error) => return Err(Error::Io(error)),
-    }
+    };
+    let mut guard = PublishedFile {
+        file: target,
+        path: destination.to_owned(),
+        committed: false,
+    };
+    std::io::copy(&mut source, &mut guard.file)?;
+    guard.file.flush()?;
+    guard.file.sync_all()?;
+    guard.committed = true;
+    std::fs::remove_file(temporary)?;
     Ok(())
+}
+
+struct PublishedFile {
+    file: File,
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for PublishedFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn encode<W: Write>(

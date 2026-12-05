@@ -8,6 +8,7 @@ use lampas_frame::{Capture, Frame};
 use lampas_model::vulkan::ContentStage;
 use thiserror::Error;
 
+pub mod calls;
 pub mod capture;
 pub mod content;
 pub mod json;
@@ -175,6 +176,12 @@ enum Command {
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
+    #[command(about = "List the API calls a frame submitted")]
+    Calls {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Show the full state of one frame event")]
     Draw {
         capture: PathBuf,
@@ -246,12 +253,16 @@ enum Command {
         slice: Option<u32>,
         #[arg(long, help = "Destination file; .raw, .png and .exr are supported")]
         out: Option<PathBuf>,
+        #[arg(long, help = "Overwrite destination files that already exist")]
+        force: bool,
     },
     #[command(about = "Export the presented image")]
     Screenshot {
         capture: PathBuf,
         #[arg(long, help = "Destination file; .png and .exr are supported")]
         out: PathBuf,
+        #[arg(long, help = "Overwrite destination files that already exist")]
+        force: bool,
     },
     #[command(about = "Replay the captured frame on a Vulkan device")]
     Replay {
@@ -261,6 +272,8 @@ enum Command {
             help = "Write the replayed presented image to .png, .exr or .raw"
         )]
         out: Option<PathBuf>,
+        #[arg(long, help = "Overwrite destination files that already exist")]
+        force: bool,
         #[arg(long, help = "Do not compare the replayed image with the capture")]
         skip_compare: bool,
         #[arg(long, help = "Enable the Vulkan validation layer during replay")]
@@ -285,6 +298,8 @@ enum Command {
         dump: Option<PathBuf>,
         #[arg(long, help = "Write spir-v assembly into this directory")]
         disassemble: Option<PathBuf>,
+        #[arg(long, help = "Overwrite destination files that already exist")]
+        force: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -379,6 +394,14 @@ pub fn run() -> Result<(), Error> {
                 report::events(&data, &frame, draws, limit)
             }
         }
+        Command::Calls { capture, json } => {
+            let data = Capture::load_metadata(&capture)?;
+            if json {
+                json::encode(&calls::json(&data))?
+            } else {
+                calls::text(&data)
+            }
+        }
         Command::Draw {
             capture,
             event,
@@ -466,6 +489,7 @@ pub fn run() -> Result<(), Error> {
             dir,
             slice,
             out,
+            force,
         } => {
             let data = Capture::load_content_of(&capture, |metadata| {
                 content::target(metadata, &capture, id).unwrap_or(ObjectId::NONE)
@@ -485,6 +509,7 @@ pub fn run() -> Result<(), Error> {
                     aspect.map(Into::into),
                     slice,
                     &directory,
+                    force,
                 )?;
                 format!(
                     "wrote {} files ({} bytes) to {}\n",
@@ -506,6 +531,7 @@ pub fn run() -> Result<(), Error> {
                         depth_slice: slice,
                     },
                     &out,
+                    force,
                 )?;
                 format!(
                     "wrote {} bytes to {} ({})\n",
@@ -515,11 +541,15 @@ pub fn run() -> Result<(), Error> {
                 )
             }
         }
-        Command::Screenshot { capture, out } => {
+        Command::Screenshot {
+            capture,
+            out,
+            force,
+        } => {
             let data = Capture::load_content_of(&capture, |metadata| {
                 metadata.presented_image().unwrap_or(ObjectId::NONE)
             })?;
-            let exported = content::export_presented(&data, &capture, &out)?;
+            let exported = content::export_presented(&data, &capture, &out, force)?;
             format!(
                 "wrote {} bytes to {} ({})\n",
                 exported.bytes,
@@ -530,6 +560,7 @@ pub fn run() -> Result<(), Error> {
         Command::Replay {
             capture,
             out,
+            force,
             skip_compare,
             validate,
             event,
@@ -589,6 +620,7 @@ pub fn run() -> Result<(), Error> {
                     report.aspect,
                     &report.pixels,
                     path,
+                    force,
                 )?;
             }
             if json {
@@ -613,6 +645,7 @@ pub fn run() -> Result<(), Error> {
             capture,
             dump,
             disassemble,
+            force,
             json,
         } => {
             let data = Capture::load_metadata(&capture)?;
@@ -623,11 +656,11 @@ pub fn run() -> Result<(), Error> {
                 text.push_str(&report::shaders(&data));
             }
             if let Some(directory) = dump {
-                let written = report::dump_shaders(&data, &directory)?;
+                let written = report::dump_shaders(&data, &directory, force)?;
                 eprintln!("wrote {written} SPIR-V modules to {}", directory.display());
             }
             if let Some(directory) = disassemble {
-                let written = shader::disassemble_all(&data, &directory)?;
+                let written = shader::disassemble_all(&data, &directory, force)?;
                 eprintln!(
                     "wrote {written} SPIR-V assembly listings to {}",
                     directory.display()

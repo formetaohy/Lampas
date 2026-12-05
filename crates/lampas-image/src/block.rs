@@ -7,22 +7,30 @@ pub const BLOCK_PIXELS: usize = 16;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockCodec {
     Bc1,
+    Bc1Rgb,
+    Bc2,
     Bc3,
+    Bc4,
+    Bc5,
     Bc7,
 }
 
 impl BlockCodec {
     pub const fn bytes(self) -> u32 {
         match self {
-            Self::Bc1 => 8,
-            Self::Bc3 | Self::Bc7 => 16,
+            Self::Bc1 | Self::Bc1Rgb | Self::Bc4 => 8,
+            Self::Bc2 | Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
         }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Bc1 => "BC1",
+            Self::Bc1Rgb => "BC1 RGB",
+            Self::Bc2 => "BC2",
             Self::Bc3 => "BC3",
+            Self::Bc4 => "BC4",
+            Self::Bc5 => "BC5",
             Self::Bc7 => "BC7",
         }
     }
@@ -79,7 +87,11 @@ pub fn decode(
             let source = &data[start..start + block_bytes];
             match codec {
                 BlockCodec::Bc1 => decode_bc1(source, &mut block),
+                BlockCodec::Bc1Rgb => color_block(source, &mut block, true),
+                BlockCodec::Bc2 => decode_bc2(source, &mut block),
                 BlockCodec::Bc3 => decode_bc3(source, &mut block),
+                BlockCodec::Bc4 => decode_bc4(source, &mut block),
+                BlockCodec::Bc5 => decode_bc5(source, &mut block),
                 BlockCodec::Bc7 => decode_bc7(source, &mut block),
             }
             let origin_x = column * BLOCK_WIDTH;
@@ -182,7 +194,7 @@ fn decode_bc1(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
     color_block(source, block, false);
 }
 
-fn smooth_alpha(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
+fn smooth_alpha_values(source: &[u8]) -> [u8; 8] {
     let packed = u64_at(source, 0);
     let mut alpha = [0u8; 8];
     alpha[0] = (packed & 0xff) as u8;
@@ -191,21 +203,62 @@ fn smooth_alpha(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
         for index in 1..7u16 {
             let low = u16::from(alpha[0]) * (7 - index);
             let high = u16::from(alpha[1]) * index;
-            alpha[index as usize] = ((low + high) / 7) as u8;
+            alpha[index as usize + 1] = ((low + high) / 7) as u8;
         }
     } else {
         for index in 1..5u16 {
             let low = u16::from(alpha[0]) * (5 - index);
             let high = u16::from(alpha[1]) * index;
-            alpha[index as usize] = ((low + high) / 5) as u8;
+            alpha[index as usize + 1] = ((low + high) / 5) as u8;
         }
         alpha[6] = 0;
         alpha[7] = 255;
     }
-    let mut indices = packed >> 16;
+    alpha
+}
+
+fn smooth_alpha(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
+    let alpha = smooth_alpha_values(source);
+    let mut indices = u64_at(source, 0) >> 16;
     for pixel in block.iter_mut() {
         pixel[3] = alpha[(indices & 0x07) as usize];
         indices >>= 3;
+    }
+}
+
+fn decode_bc2(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
+    color_block(&source[8..16], block, true);
+    let mut alpha = u64_at(source, 8);
+    for pixel in block.iter_mut() {
+        pixel[3] = ((alpha & 0x0f) as u8) * 17;
+        alpha >>= 4;
+    }
+}
+
+fn decode_bc4(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
+    let alpha = smooth_alpha_values(source);
+    let mut indices = u64_at(source, 0) >> 16;
+    for pixel in block.iter_mut() {
+        let value = alpha[(indices & 0x07) as usize];
+        *pixel = [value, value, value, 255];
+        indices >>= 3;
+    }
+}
+
+fn decode_bc5(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
+    let red = smooth_alpha_values(&source[0..8]);
+    let green = smooth_alpha_values(&source[8..16]);
+    let mut red_indices = u64_at(source, 0) >> 16;
+    let mut green_indices = u64_at(source, 8) >> 16;
+    for pixel in block.iter_mut() {
+        *pixel = [
+            red[(red_indices & 0x07) as usize],
+            green[(green_indices & 0x07) as usize],
+            0,
+            255,
+        ];
+        red_indices >>= 3;
+        green_indices >>= 3;
     }
 }
 

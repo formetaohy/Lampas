@@ -181,7 +181,6 @@ fn count_sizes(
         }
         if descriptor_type(binding.descriptor_type).is_none() {
             warn_unsupported(warnings, binding);
-            continue;
         }
         *sizes.entry(binding.descriptor_type).or_default() +=
             binding_count(layout, binding, variable_counts);

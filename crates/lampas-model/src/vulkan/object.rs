@@ -620,6 +620,8 @@ pub struct GraphicsPipeline {
     pub depth_clamp: bool,
     pub samples: u32,
     pub sample_shading: bool,
+    pub min_sample_shading: f32,
+    pub sample_mask: [u32; 2],
     pub alpha_to_coverage: bool,
     pub alpha_to_one: bool,
     pub depth_test: bool,
@@ -702,6 +704,9 @@ impl GraphicsPipeline {
         writer.bool(self.depth_clamp);
         writer.u32(self.samples);
         writer.bool(self.sample_shading);
+        writer.f32(self.min_sample_shading);
+        writer.u32(self.sample_mask[0]);
+        writer.u32(self.sample_mask[1]);
         writer.bool(self.alpha_to_coverage);
         writer.bool(self.alpha_to_one);
         writer.bool(self.depth_test);
@@ -780,6 +785,8 @@ impl GraphicsPipeline {
         let depth_clamp = reader.bool()?;
         let samples = reader.u32()?;
         let sample_shading = reader.bool()?;
+        let min_sample_shading = reader.f32()?;
+        let sample_mask = [reader.u32()?, reader.u32()?];
         let alpha_to_coverage = reader.bool()?;
         let alpha_to_one = reader.bool()?;
         let depth_test = reader.bool()?;
@@ -837,6 +844,8 @@ impl GraphicsPipeline {
             depth_clamp,
             samples,
             sample_shading,
+            min_sample_shading,
+            sample_mask,
             alpha_to_coverage,
             alpha_to_one,
             depth_test,

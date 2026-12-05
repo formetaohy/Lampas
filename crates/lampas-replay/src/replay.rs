@@ -105,6 +105,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         command_buffer_count: 0,
         descriptor_sequence: 0,
         remaining,
+        active_attachments: BTreeSet::new(),
     };
     trace("execute");
     replayer.execute(capture)?;
@@ -139,6 +140,9 @@ fn locate(capture: &Capture, boundary: Boundary) -> Result<Remaining, Error> {
         .iter()
         .find(|event| event.id.raw() == boundary.event)
         .ok_or(Error::MissingEvent(boundary.event))?;
+    if event.in_secondary {
+        return Err(Error::SecondaryEventBoundary(boundary.event));
+    }
     Ok(Remaining {
         commands: event.command_end as usize,
     })
@@ -155,6 +159,7 @@ struct Replayer {
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
+    active_attachments: BTreeSet<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -202,6 +207,7 @@ impl Replayer {
         let begin = capture.recording_begin(recording).unwrap_or_default();
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::from_raw(begin.usage));
+        self.active_attachments.clear();
         check("vkBeginCommandBuffer", unsafe {
             self.context
                 .device
@@ -237,7 +243,9 @@ impl Replayer {
             ));
             return Ok(());
         }
-        let commands = capture.commands_arc(recording).unwrap_or_default();
+        let commands = capture
+            .commands_arc(recording)
+            .ok_or(Error::MissingObject(recording))?;
         let mut cut = false;
         for command in commands.iter() {
             if self
@@ -521,8 +529,15 @@ impl Replayer {
                     framebuffer: framebuffer_handle,
                     subpass: 0,
                     render_pass_id: *render_pass,
-                    views,
+                    views: views.clone(),
                 });
+                self.enter_subpass_layouts(capture, *render_pass, &views, 0);
+                self.active_attachments.clear();
+                for view in &views {
+                    if let Some((image, _)) = self.scene.view_range(*view) {
+                        self.active_attachments.insert(image);
+                    }
+                }
             }
             Command::NextSubpass { subpass_contents } => {
                 unsafe {
@@ -531,12 +546,23 @@ impl Replayer {
                         vk::SubpassContents::from_raw(*subpass_contents as i32),
                     )
                 };
-                if let Some(PassState::RenderPass { subpass, .. }) = passes.last_mut() {
+                if let Some(PassState::RenderPass {
+                    subpass,
+                    render_pass_id,
+                    views,
+                    ..
+                }) = passes.last_mut()
+                {
                     *subpass = subpass.saturating_add(1);
+                    let current = *subpass;
+                    let render_pass_id = *render_pass_id;
+                    let views = views.clone();
+                    self.enter_subpass_layouts(capture, render_pass_id, &views, current);
                 }
             }
             Command::EndRenderPass => {
                 unsafe { self.context.device.cmd_end_render_pass(buffer) };
+                self.active_attachments.clear();
                 if let Some(PassState::RenderPass {
                     render_pass_id,
                     views,
@@ -557,6 +583,17 @@ impl Replayer {
             } => {
                 for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
                     self.ensure_rendering_attachment(buffer, attachment)?;
+                }
+                self.active_attachments.clear();
+                for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
+                    for view in [Some(attachment.view), attachment.resolve_view]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some((image, _)) = self.scene.view_range(view) {
+                            self.active_attachments.insert(image);
+                        }
+                    }
                 }
                 let colors: Vec<vk::RenderingAttachmentInfo> = colors
                     .iter()
@@ -587,6 +624,7 @@ impl Replayer {
             }
             Command::EndRendering => {
                 unsafe { self.context.device.cmd_end_rendering(buffer) };
+                self.active_attachments.clear();
                 if let Some(PassState::DynamicRendering { .. }) = passes.pop() {}
             }
             Command::BindPipeline {
@@ -737,39 +775,43 @@ impl Replayer {
                     )
                 };
             }
-            Command::SetViewport { first, viewports } => {
+            Command::SetViewport {
+                first,
+                viewports,
+                counted,
+            } => {
                 let values: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
-                let counted = self.dynamic_enabled(
-                    capture,
-                    buffer,
-                    vk::DynamicState::VIEWPORT_WITH_COUNT,
-                    vk::DynamicState::VIEWPORT_WITH_COUNT_EXT,
-                );
-                match (counted, self.context.optional.set_viewport_with_count) {
-                    (true, Some(set)) => unsafe {
-                        set(buffer, values.len() as u32, values.as_ptr())
-                    },
-                    _ => unsafe {
+                if *counted {
+                    match self.context.optional.set_viewport_with_count {
+                        Some(set) => unsafe { set(buffer, values.len() as u32, values.as_ptr()) },
+                        None => {
+                            return Err(Error::UnsupportedCommand("vkCmdSetViewportWithCount"));
+                        }
+                    }
+                } else {
+                    unsafe {
                         self.context
                             .device
                             .cmd_set_viewport(buffer, *first, &values)
-                    },
+                    }
                 };
             }
-            Command::SetScissor { first, scissors } => {
+            Command::SetScissor {
+                first,
+                scissors,
+                counted,
+            } => {
                 let values: Vec<vk::Rect2D> = scissors.iter().map(scissor).collect();
-                let counted = self.dynamic_enabled(
-                    capture,
-                    buffer,
-                    vk::DynamicState::SCISSOR_WITH_COUNT,
-                    vk::DynamicState::SCISSOR_WITH_COUNT_EXT,
-                );
-                match (counted, self.context.optional.set_scissor_with_count) {
-                    (true, Some(set)) => unsafe {
-                        set(buffer, values.len() as u32, values.as_ptr())
-                    },
-                    _ => unsafe { self.context.device.cmd_set_scissor(buffer, *first, &values) },
-                };
+                if *counted {
+                    match self.context.optional.set_scissor_with_count {
+                        Some(set) => unsafe { set(buffer, values.len() as u32, values.as_ptr()) },
+                        None => {
+                            return Err(Error::UnsupportedCommand("vkCmdSetScissorWithCount"));
+                        }
+                    }
+                } else {
+                    unsafe { self.context.device.cmd_set_scissor(buffer, *first, &values) };
+                }
             }
             Command::Draw {
                 vertex_count,
@@ -1278,12 +1320,76 @@ impl Replayer {
                         .cmd_clear_attachments(buffer, &attachments, &rects)
                 };
             }
-            Command::DrawMeshTasks { .. }
-            | Command::DrawMeshTasksNv { .. }
-            | Command::DrawMeshTasksIndirect { .. }
-            | Command::DrawMeshTasksIndirectCount { .. } => {
-                return Err(Error::UnsupportedCommand("mesh shader draw"));
-            }
+            Command::DrawMeshTasks {
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => match self.context.optional.draw_mesh_tasks {
+                Some(draw) => unsafe {
+                    draw(buffer, *group_count_x, *group_count_y, *group_count_z)
+                },
+                None => {
+                    return Err(Error::UnsupportedCommand(
+                        "mesh shader draw without VK_EXT_mesh_shader",
+                    ));
+                }
+            },
+            Command::DrawMeshTasksNv {
+                task_count,
+                first_task,
+            } => match self.context.optional.draw_mesh_tasks_nv {
+                Some(draw) => unsafe { draw(buffer, *task_count, *first_task) },
+                None => {
+                    return Err(Error::UnsupportedCommand(
+                        "mesh shader draw without VK_NV_mesh_shader",
+                    ));
+                }
+            },
+            Command::DrawMeshTasksIndirect {
+                buffer: indirect,
+                offset,
+                draw_count,
+                stride,
+            } => match self.context.optional.draw_mesh_tasks_indirect {
+                Some(draw) => {
+                    let handle = self.scene.buffer(*indirect)?;
+                    unsafe { draw(buffer, handle, *offset, *draw_count, *stride) };
+                }
+                None => {
+                    return Err(Error::UnsupportedCommand(
+                        "mesh shader indirect draw without VK_EXT_mesh_shader",
+                    ));
+                }
+            },
+            Command::DrawMeshTasksIndirectCount {
+                buffer: indirect,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+            } => match self.context.optional.draw_mesh_tasks_indirect_count {
+                Some(draw) => {
+                    let handle = self.scene.buffer(*indirect)?;
+                    let count = self.scene.buffer(*count_buffer)?;
+                    unsafe {
+                        draw(
+                            buffer,
+                            handle,
+                            *offset,
+                            count,
+                            *count_offset,
+                            *max_draw_count,
+                            *stride,
+                        );
+                    }
+                }
+                None => {
+                    return Err(Error::UnsupportedCommand(
+                        "mesh shader indirect count draw without VK_EXT_mesh_shader",
+                    ));
+                }
+            },
             Command::DispatchBase {
                 base_x,
                 base_y,
@@ -1564,28 +1670,6 @@ impl Replayer {
             .and_then(|image| self.scene.image_samples.get(image))
             .copied()
             .unwrap_or(vk::SampleCountFlags::TYPE_1)
-    }
-
-    fn dynamic_enabled(
-        &self,
-        capture: &Capture,
-        buffer: vk::CommandBuffer,
-        state: vk::DynamicState,
-        alias: vk::DynamicState,
-    ) -> bool {
-        let Some(pipeline) = self.bound_pipelines.get(&buffer) else {
-            return false;
-        };
-        let Some(Object::GraphicsPipeline(pipeline)) =
-            capture.objects.get(*pipeline).map(|entry| &entry.object)
-        else {
-            return false;
-        };
-        let wanted = [state.as_raw() as u32, alias.as_raw() as u32];
-        pipeline
-            .dynamic_states
-            .iter()
-            .any(|candidate| wanted.contains(candidate))
     }
 
     fn record_dynamic(&self, buffer: vk::CommandBuffer, state: DynamicState) -> Result<(), Error> {
@@ -2065,6 +2149,43 @@ impl Replayer {
         }
     }
 
+    fn enter_subpass_layouts(
+        &mut self,
+        capture: &Capture,
+        render_pass: ObjectId,
+        views: &[ObjectId],
+        subpass: u32,
+    ) {
+        let Some(pass) = capture.render_pass(render_pass) else {
+            return;
+        };
+        let Some(subpass) = pass.subpasses.get(subpass as usize) else {
+            return;
+        };
+        let references = subpass
+            .input
+            .iter()
+            .chain(subpass.colors.iter())
+            .chain(subpass.depth_stencil.iter())
+            .chain(subpass.resolves.iter());
+        for reference in references {
+            if reference.attachment == u32::MAX {
+                continue;
+            }
+            let Some(view) = views.get(reference.attachment as usize) else {
+                continue;
+            };
+            let Some((image, range)) = self.scene.view_range(*view) else {
+                continue;
+            };
+            self.scene.set_layout(image, &range, reference.layout);
+        }
+    }
+
+    fn active_pass_attachment(&self, image: ObjectId) -> bool {
+        self.active_attachments.contains(&image)
+    }
+
     fn ensure_image_layout(
         &mut self,
         buffer: vk::CommandBuffer,
@@ -2072,6 +2193,9 @@ impl Replayer {
         range: &SubresourceRange,
         layout: vk::ImageLayout,
     ) -> Result<(), Error> {
+        if self.active_pass_attachment(image) {
+            return Ok(());
+        }
         self.scene
             .ensure_layout(&self.context.device, buffer, image, range, layout)
     }
@@ -2178,11 +2302,7 @@ impl Replayer {
                 )?);
             } else {
                 for run in runs {
-                    let old = if run.layout == 0 {
-                        recorded_old
-                    } else {
-                        image_layout(run.layout)
-                    };
+                    let old = image_layout(run.layout);
                     images.push(self.image_barrier(barrier, &run.range, old, concurrent)?);
                 }
             }
@@ -2266,7 +2386,7 @@ impl Replayer {
         for (index, waits) in plan.external.iter().enumerate() {
             for wait in waits {
                 self.warnings.push(format!(
-                    "submission {} waits on semaphore #{}, which the captured frame never signals; replay does not recreate that wait",
+                    "submission {} waits on semaphore #{}, whose signal lies outside the captured frame; replay treats it as already signalled and does not recreate the wait",
                     submissions[index].sequence,
                     wait.semaphore.raw()
                 ));

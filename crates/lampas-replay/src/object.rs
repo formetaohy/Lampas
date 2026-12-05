@@ -1172,7 +1172,7 @@ impl Scene {
                     | vk::ImageUsageFlags::INPUT_ATTACHMENT,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
+            .initial_layout(vk::ImageLayout::GENERAL);
         let image = check("vkCreateImage", unsafe {
             device.create_image(&image_info, None)
         })?;

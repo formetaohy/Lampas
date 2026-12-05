@@ -50,7 +50,25 @@ pub struct OptionalCommands {
     pub set_sample_locations: Option<FnCmdSetSampleLocations>,
     pub set_rendering_attachment_locations: Option<FnCmdSetRenderingAttachmentLocations>,
     pub set_rendering_input_attachment_indices: Option<FnCmdSetRenderingInputAttachmentIndices>,
+    pub draw_mesh_tasks: Option<FnCmdDrawMeshTasks>,
+    pub draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
+    pub draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
+    pub draw_mesh_tasks_nv: Option<FnCmdDrawMeshTasksNv>,
 }
+
+pub type FnCmdDrawMeshTasks = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
+pub type FnCmdDrawMeshTasksIndirect =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, u32, u32);
+pub type FnCmdDrawMeshTasksIndirectCount = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::Buffer,
+    vk::DeviceSize,
+    u32,
+    u32,
+);
+pub type FnCmdDrawMeshTasksNv = unsafe extern "system" fn(vk::CommandBuffer, u32, u32);
 
 pub type FnCmdDrawMulti =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::MultiDrawInfoEXT, u32, u32, u32);
@@ -398,6 +416,10 @@ impl Context {
             set_sample_locations: None,
             set_rendering_attachment_locations: None,
             set_rendering_input_attachment_indices: None,
+            draw_mesh_tasks: None,
+            draw_mesh_tasks_indirect: None,
+            draw_mesh_tasks_indirect_count: None,
+            draw_mesh_tasks_nv: None,
         };
         macro_rules! extended {
             ($field:ident, $name:literal) => {
@@ -477,6 +499,13 @@ impl Context {
         optional.end_conditional_rendering =
             command_pointer(&instance, handle, c"vkCmdEndConditionalRenderingEXT")
                 .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        extended!(draw_mesh_tasks, c"vkCmdDrawMeshTasksEXT");
+        extended!(draw_mesh_tasks_indirect, c"vkCmdDrawMeshTasksIndirectEXT");
+        extended!(
+            draw_mesh_tasks_indirect_count,
+            c"vkCmdDrawMeshTasksIndirectCountEXT"
+        );
+        extended!(draw_mesh_tasks_nv, c"vkCmdDrawMeshTasksNV");
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let buffer_image_granularity = properties.limits.buffer_image_granularity.max(1);
         Ok(Self {

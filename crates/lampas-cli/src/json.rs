@@ -233,7 +233,7 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
         api: capture.api.name().to_owned(),
         size_bytes: capture.file_bytes,
         payload_bytes: capture.stored_bytes,
-        chunks: capture.chunks.saturating_add(2),
+        chunks: capture.chunks,
         tool_version: information.map(|info| info.tool_version.clone()),
         created_unix_seconds: information.map(|info| info.started_unix_seconds),
         application: information.map(|info| NameVersion {
@@ -502,6 +502,7 @@ pub struct TimingSpanJson {
     pub depth: u32,
     pub begin: u32,
     pub end: u32,
+    pub start_nanoseconds: f64,
     pub nanoseconds: f64,
 }
 
@@ -529,14 +530,25 @@ pub struct TimingMarkerJson {
 }
 
 #[derive(Serialize)]
+pub struct TimingPointJson {
+    pub event: u32,
+    pub label: String,
+    pub pool: u32,
+    pub query: u32,
+    pub nanoseconds: Option<f64>,
+}
+
+#[derive(Serialize)]
 pub struct TimingJson {
-    pub device: u32,
-    pub period: f32,
-    pub valid_bits: u32,
+    pub available: bool,
+    pub device: Option<u32>,
+    pub period: Option<f32>,
+    pub valid_bits: Option<u32>,
     pub wall_clock_offset_nanoseconds: Option<i64>,
     pub max_deviation: Option<u64>,
     pub total_nanoseconds: f64,
     pub spans: Vec<TimingSpanJson>,
+    pub points: Vec<TimingPointJson>,
     pub counters: Vec<TimingCounterJson>,
     pub unpaired: Vec<TimingMarkerJson>,
     pub unavailable: Vec<TimingMarkerJson>,
@@ -546,13 +558,15 @@ pub fn timing(capture: &Capture) -> TimingJson {
     let frame = lampas_frame::Frame::build(capture);
     let Some(timing) = lampas_frame::Timing::measure(capture, &frame) else {
         return TimingJson {
-            device: 0,
-            period: 0.0,
-            valid_bits: 64,
+            available: false,
+            device: None,
+            period: None,
+            valid_bits: None,
             wall_clock_offset_nanoseconds: None,
             max_deviation: None,
             total_nanoseconds: 0.0,
             spans: Vec::new(),
+            points: Vec::new(),
             counters: Vec::new(),
             unpaired: Vec::new(),
             unavailable: Vec::new(),
@@ -565,9 +579,10 @@ pub fn timing(capture: &Capture) -> TimingJson {
         query: entry.query,
     };
     TimingJson {
-        device: timing.device,
-        period: timing.period,
-        valid_bits: timing.valid_bits,
+        available: true,
+        device: Some(timing.device),
+        period: Some(timing.period),
+        valid_bits: Some(timing.valid_bits),
         wall_clock_offset_nanoseconds: timing.wall_clock_offset_nanoseconds,
         max_deviation: timing.max_deviation,
         total_nanoseconds: timing.total_nanoseconds(),
@@ -581,7 +596,19 @@ pub fn timing(capture: &Capture) -> TimingJson {
                 depth: span.depth,
                 begin: span.begin,
                 end: span.end,
+                start_nanoseconds: span.start_nanoseconds,
                 nanoseconds: span.nanoseconds,
+            })
+            .collect(),
+        points: timing
+            .points
+            .iter()
+            .map(|point| TimingPointJson {
+                event: point.event,
+                label: point.label.clone(),
+                pool: point.pool.raw(),
+                query: point.query,
+                nanoseconds: point.nanoseconds,
             })
             .collect(),
         counters: timing

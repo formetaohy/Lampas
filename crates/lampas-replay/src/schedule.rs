@@ -40,18 +40,6 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
         }
     }
 
-    let mut captured: BTreeSet<ObjectId> = BTreeSet::new();
-    for acquire in capture.acquires() {
-        if let Some(semaphore) = acquire.semaphore {
-            captured.insert(semaphore);
-        }
-    }
-    for present in capture.presents() {
-        for wait in &present.waits {
-            captured.insert(wait.semaphore);
-        }
-    }
-
     let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); submissions.len()];
     let mut waits: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); submissions.len()];
     let mut external: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); submissions.len()];
@@ -61,12 +49,14 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
             let producer = match candidates {
                 Some(candidates) if timeline.contains(&wait.semaphore) => candidates
                     .iter()
-                    .filter(|candidate| candidate.value >= wait.value)
+                    .filter(|candidate| {
+                        candidate.value >= wait.value && candidate.submission < index
+                    })
                     .min_by_key(|candidate| (candidate.value, candidate.submission)),
                 Some(candidates) => candidates
                     .iter()
-                    .rev()
-                    .find(|candidate| candidate.submission <= index),
+                    .filter(|candidate| candidate.submission < index)
+                    .max_by_key(|candidate| candidate.submission),
                 None => None,
             };
             match producer {
@@ -77,13 +67,7 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
                         dependencies[index].push(producer.submission);
                     }
                 }
-                None if captured.contains(&wait.semaphore) => external[index].push(*wait),
-                None => {
-                    return Err(Error::MissingSemaphoreProducer {
-                        semaphore: wait.semaphore.raw(),
-                        sequence: submission.sequence,
-                    });
-                }
+                None => external[index].push(*wait),
             }
         }
     }

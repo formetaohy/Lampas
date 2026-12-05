@@ -404,7 +404,7 @@ impl Layer {
         else {
             return;
         };
-        if !self.capturing() || self.boundary_taken {
+        if !self.capturing() {
             return;
         }
         if sequences.len() != submits.len() {
@@ -835,8 +835,12 @@ impl Layer {
                         used.insert(image);
                     }
                 }
-                lampas_model::vulkan::DescriptorContent::TexelBuffer { .. }
-                | lampas_model::vulkan::DescriptorContent::Unused => {}
+                lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
+                    if let Some(buffer) = self.buffer_of_view(*view) {
+                        used.insert(buffer);
+                    }
+                }
+                lampas_model::vulkan::DescriptorContent::Unused => {}
             }
         }
     }
@@ -902,10 +906,14 @@ impl Layer {
                         lampas_model::vulkan::DescriptorContent::Buffer { buffer, .. } => {
                             targets.insert(*buffer);
                         }
-                        lampas_model::vulkan::DescriptorContent::Image { view, .. }
-                        | lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
+                        lampas_model::vulkan::DescriptorContent::Image { view, .. } => {
                             if let Some(image) = self.image_of_view(*view) {
                                 targets.insert(image);
+                            }
+                        }
+                        lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
+                            if let Some(buffer) = self.buffer_of_view(*view) {
+                                targets.insert(buffer);
                             }
                         }
                         lampas_model::vulkan::DescriptorContent::Unused => {}
@@ -1046,7 +1054,10 @@ impl Layer {
                         });
                     }
                 }
-                Some(ResourceEntry::View { .. }) | Some(ResourceEntry::Other) | None => {}
+                Some(ResourceEntry::View { .. })
+                | Some(ResourceEntry::BufferView { .. })
+                | Some(ResourceEntry::Other)
+                | None => {}
             }
         }
         let mut snapshots = Vec::new();
@@ -1215,6 +1226,8 @@ impl Layer {
         self.presented_image = None;
         self.discarded.clear();
         self.dirty_queues.clear();
+        self.memory_maps.clear();
+        self.memory_map_counts.clear();
         self.content_sequence = 0;
     }
 }
