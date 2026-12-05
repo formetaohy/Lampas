@@ -52,11 +52,7 @@ pub fn device_extensions(info: &vk::DeviceCreateInfo<'_>) -> Vec<String> {
     )
 }
 
-pub fn device_features(
-    info: &vk::DeviceCreateInfo<'_>,
-    _api_version: u32,
-    _extensions: &[String],
-) -> crate::state::DeviceFeatures {
+pub fn device_features(info: &vk::DeviceCreateInfo<'_>) -> crate::state::DeviceFeatures {
     let mut features = crate::state::DeviceFeatures::default();
     if let Some(features12) = unsafe {
         crate::ffi::chain_find::<vk::PhysicalDeviceVulkan12Features>(

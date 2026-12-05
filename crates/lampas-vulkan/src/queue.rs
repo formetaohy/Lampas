@@ -228,8 +228,11 @@ fn execute_job(job: Option<crate::readback::CaptureJob>, queue: vk::Queue) {
         return;
     };
     drain_job_devices(&mut job, queue);
+    let started = std::time::Instant::now();
     let (contents, warnings) = job.execute();
+    let elapsed = started.elapsed();
     let mut layer = state::layer();
+    layer.record_content_capture(elapsed, &contents);
     layer.complete_start(job.stage, contents, warnings);
 }
 
@@ -423,8 +426,11 @@ pub unsafe extern "system" fn present(
     };
     if let Some(job) = captured.as_mut() {
         drain_job_devices(job, queue);
+        let started = std::time::Instant::now();
         let (contents, warnings) = job.execute();
+        let elapsed = started.elapsed();
         let mut layer = state::layer();
+        layer.record_content_capture(elapsed, &contents);
         layer.complete(job.stage, contents, warnings);
     }
     let result = unsafe { next_present(queue, present_info) };

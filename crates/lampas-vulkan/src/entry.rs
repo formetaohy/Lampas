@@ -164,16 +164,20 @@ pub unsafe extern "system" fn create_instance(
         return result;
     }
     let created = unsafe { *instance };
+    let info = unsafe { &*create_info };
+    let api = crate::ffi::InstanceApi {
+        properties2: supports_properties2(info),
+    };
     let next = unsafe {
         crate::ffi::InstanceNext::load(
             next_get_instance_proc_addr,
             next_get_physical_device_proc_addr,
             created,
+            api,
         )
     };
-    let info = unsafe { &*create_info };
     let mut layer = state::layer();
-    layer.register_instance(created, next);
+    layer.register_instance(created, next, api.properties2);
     layer.record_instance_info(InstanceInfo {
         api_version: application_api_version(info),
         enabled_layers: crate::translate::instance_layers(info),
@@ -190,6 +194,28 @@ fn application_api_version(info: &vk::InstanceCreateInfo<'_>) -> u32 {
     } else {
         unsafe { (*info.p_application_info).api_version }
     }
+}
+
+const PROPERTIES2_EXTENSION: &std::ffi::CStr = c"VK_KHR_get_physical_device_properties2";
+
+fn supports_properties2(info: &vk::InstanceCreateInfo<'_>) -> bool {
+    if application_api_version(info) >= vk::make_api_version(0, 1, 1, 0) {
+        return true;
+    }
+    if info.pp_enabled_extension_names.is_null() {
+        return false;
+    }
+    unsafe {
+        std::slice::from_raw_parts(
+            info.pp_enabled_extension_names,
+            info.enabled_extension_count as usize,
+        )
+    }
+    .iter()
+    .any(|pointer| {
+        !pointer.is_null()
+            && unsafe { CStr::from_ptr(*pointer) }.to_bytes() == PROPERTIES2_EXTENSION.to_bytes()
+    })
 }
 
 fn capture_info(info: &vk::InstanceCreateInfo<'_>) -> CaptureInfo {
@@ -567,16 +593,7 @@ pub unsafe extern "system" fn create_device(
         }
     }
     let layer = state::layer();
-    let api_version = match layer.physical_device_data(physical_device) {
-        Some(data) => data.api_version,
-        None => {
-            let mut properties = vk::PhysicalDeviceProperties::default();
-            unsafe { (instance.get_physical_device_properties)(physical_device, &mut properties) };
-            properties.api_version
-        }
-    };
-    let mut features =
-        crate::translate::device_features(unsafe { &*create_info }, api_version, &extensions);
+    let mut features = crate::translate::device_features(unsafe { &*create_info });
     if let Some(data) = layer.physical_device_data(physical_device) {
         features.depth_resolve_modes = data.depth_resolve_modes;
         features.stencil_resolve_modes = data.stencil_resolve_modes;

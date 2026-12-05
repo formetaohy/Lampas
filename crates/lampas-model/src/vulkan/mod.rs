@@ -6,6 +6,7 @@ pub mod names;
 pub mod object;
 pub mod query;
 pub mod state;
+pub mod stats;
 pub mod submit;
 
 pub use command::{
@@ -39,6 +40,7 @@ pub use state::{
     ColorBlendAttachment, ColorBlendEquation, DynamicKind, DynamicState, SampleLocation,
     StencilOpState,
 };
+pub use stats::CaptureOverhead;
 pub use submit::{
     Acquire, Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance,
     SemaphoreSignal, Submission,

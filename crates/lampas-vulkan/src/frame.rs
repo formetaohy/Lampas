@@ -330,14 +330,7 @@ impl Layer {
         let job = snapshot_targets
             .filter(|targets| !targets.is_empty())
             .map(|targets| {
-                self.snapshot_job(
-                    targets,
-                    Some(queue),
-                    ContentStage::Start,
-                    self.expected_layouts(&recordings),
-                    Vec::new(),
-                    false,
-                )
+                self.snapshot_job(targets, Some(queue), ContentStage::Start, Vec::new(), false)
             });
         SubmitPlan::Reserved {
             sequences,
@@ -549,153 +542,6 @@ impl Layer {
                 .unwrap_or_default()
         } else {
             attachments.to_vec()
-        }
-    }
-
-    fn expected_layouts(&self, recordings: &[Recording]) -> BTreeMap<ObjectId, u32> {
-        let mut layouts = BTreeMap::new();
-        let mut visited = BTreeSet::new();
-        for recording in recordings {
-            self.collect_expected_layouts(recording.recording, &mut layouts, &mut visited);
-        }
-        layouts
-    }
-
-    fn collect_expected_layouts(
-        &self,
-        recording: u32,
-        layouts: &mut BTreeMap<ObjectId, u32>,
-        visited: &mut BTreeSet<u32>,
-    ) {
-        if !visited.insert(recording) {
-            return;
-        }
-        let Some(commands) = self.recorded_commands.get(&recording) else {
-            return;
-        };
-        for command in commands {
-            fn insert(layouts: &mut BTreeMap<ObjectId, u32>, image: ObjectId, layout: u32) {
-                if layout != 0 && !image.is_none() {
-                    layouts.insert(image, layout);
-                }
-            }
-            match command {
-                Command::BeginRenderPass {
-                    render_pass,
-                    attachments,
-                    framebuffer,
-                    ..
-                } => {
-                    let Some(render_pass_object) = self.render_pass(*render_pass) else {
-                        continue;
-                    };
-                    let views: Vec<ObjectId> = if attachments.is_empty() {
-                        self.framebuffer(*framebuffer)
-                            .map(|framebuffer| framebuffer.attachments.clone())
-                            .unwrap_or_default()
-                    } else {
-                        attachments.clone()
-                    };
-                    for (index, view) in views.iter().enumerate() {
-                        if let Some(attachment) = render_pass_object.attachments.get(index)
-                            && let Some(image) = self.image_of_view(*view)
-                        {
-                            insert(layouts, image, attachment.initial_layout);
-                        }
-                    }
-                }
-                Command::BeginRendering {
-                    colors,
-                    depth,
-                    stencil,
-                    ..
-                } => {
-                    for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                        if let Some(image) = self.image_of_view(attachment.view) {
-                            insert(layouts, image, attachment.layout);
-                        }
-                        if let Some(resolve) = attachment.resolve_view
-                            && let Some(image) = self.image_of_view(resolve)
-                        {
-                            insert(
-                                layouts,
-                                image,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
-                            );
-                        }
-                    }
-                }
-                Command::Barrier { image_barriers, .. } => {
-                    for barrier in image_barriers {
-                        if let Some(image) = barrier.image {
-                            insert(layouts, image, barrier.old_layout);
-                        }
-                    }
-                }
-                Command::CopyBufferImage { image, layout, .. } => insert(layouts, *image, *layout),
-                Command::CopyImage {
-                    source,
-                    destination,
-                    source_layout,
-                    destination_layout,
-                    ..
-                }
-                | Command::BlitImage {
-                    source,
-                    destination,
-                    source_layout,
-                    destination_layout,
-                    ..
-                }
-                | Command::ResolveImage {
-                    source,
-                    destination,
-                    source_layout,
-                    destination_layout,
-                    ..
-                } => {
-                    insert(layouts, *source, *source_layout);
-                    insert(layouts, *destination, *destination_layout);
-                }
-                Command::ClearColorImage { image, layout, .. }
-                | Command::ClearDepthStencilImage { image, layout, .. } => {
-                    insert(layouts, *image, *layout);
-                }
-                Command::BindDescriptorSets { sets, .. } => {
-                    for set in sets {
-                        if let Some(bindings) = self.descriptor_bindings(*set) {
-                            for binding in bindings {
-                                if let lampas_model::vulkan::DescriptorContent::Image {
-                                    view,
-                                    layout,
-                                    ..
-                                } = &binding.content
-                                    && let Some(image) = self.image_of_view(*view)
-                                {
-                                    insert(layouts, image, *layout);
-                                }
-                            }
-                        }
-                    }
-                }
-                Command::PushDescriptorSet { bindings, .. } => {
-                    for binding in bindings {
-                        if let lampas_model::vulkan::DescriptorContent::Image {
-                            view, layout, ..
-                        } = &binding.content
-                            && let Some(image) = self.image_of_view(*view)
-                        {
-                            insert(layouts, image, *layout);
-                        }
-                    }
-                }
-                Command::ExecuteCommands { command_buffers } => {
-                    for child in command_buffers {
-                        self.collect_expected_layouts(child.recording, layouts, visited);
-                    }
-                }
-                _ => {}
-            }
         }
     }
 
@@ -1001,14 +847,7 @@ impl Layer {
         {
             targets.insert(presented);
         }
-        self.snapshot_job(
-            targets,
-            trigger,
-            ContentStage::End,
-            BTreeMap::new(),
-            warnings,
-            flush,
-        )
+        self.snapshot_job(targets, trigger, ContentStage::End, warnings, flush)
     }
 
     fn snapshot_job(
@@ -1016,7 +855,6 @@ impl Layer {
         targets: BTreeSet<ObjectId>,
         trigger: Option<vk::Queue>,
         stage: ContentStage,
-        expected: BTreeMap<ObjectId, u32>,
         mut warnings: Vec<String>,
         flush: bool,
     ) -> CaptureJob {
@@ -1044,11 +882,14 @@ impl Layer {
                     mip_levels,
                     array_layers,
                     samples,
-                    linear,
                     layouts,
                     swapchain,
                     readable,
+                    ..
                 }) => {
+                    if swapchain && stage == ContentStage::Start {
+                        continue;
+                    }
                     let Some(format) = pixel_format else {
                         warnings.push(format!(
                             "image #{id} uses a format that lampas cannot snapshot"
@@ -1069,12 +910,13 @@ impl Layer {
                         continue;
                     };
                     let aspects = image_aspects(format);
-                    let expected_layout = expected.get(&id).copied();
+                    let host_memory = (aspects.len() == 1 && !format.is_compressed())
+                        .then(|| self.host_memory_of_image(id))
+                        .flatten();
                     let mut requests = Vec::new();
                     for aspect in aspects {
-                        let mut source_layouts = Vec::new();
-                        let mut content_layouts = Vec::new();
-                        let mut restore_layouts = Vec::new();
+                        let mut device = Vec::new();
+                        let mut host = Vec::new();
                         for range in layouts.runs(
                             aspect_flag(aspect),
                             0,
@@ -1085,32 +927,27 @@ impl Layer {
                             let initial = range.layout == UNDEFINED_LAYOUT
                                 || range.layout == vk::ImageLayout::PREINITIALIZED.as_raw() as u32;
                             if !initial {
-                                source_layouts.push(range);
-                                content_layouts.push(range);
-                                restore_layouts.push(range);
-                            } else if linear {
-                                let Some(expected) = expected_layout else {
-                                    continue;
-                                };
-                                source_layouts.push(range);
-                                let mut content = range;
-                                content.layout = expected;
-                                content_layouts.push(content);
-                                let mut restore = range;
-                                restore.layout = expected;
-                                restore_layouts.push(restore);
+                                device.push(range);
+                            } else if range.layout == UNDEFINED_LAYOUT {
+                                continue;
+                            } else if host_memory.is_some() {
+                                host.push(range);
+                            } else {
+                                warnings.push(format!(
+                                    "image #{id} holds host written content that lampas can only read from host visible linear memory, so it was captured without content"
+                                ));
                             }
                         }
-                        if source_layouts.is_empty() {
+                        if device.is_empty() && host.is_empty() {
                             continue;
                         }
-                        requests.push((aspect, content_layouts, source_layouts, restore_layouts));
+                        requests.push((aspect, device, host));
                     }
                     if requests.is_empty() {
                         continue;
                     }
 
-                    for (aspect, layouts, source_layouts, restore_layouts) in requests {
+                    for (aspect, ranges, host) in requests {
                         grouped.entry(device).or_default().1.push(ImageRequest {
                             id,
                             image: vk::Image::from_raw(handle as u64),
@@ -1121,9 +958,9 @@ impl Layer {
                             mip_levels,
                             array_layers,
                             samples,
-                            layouts,
-                            source_layouts,
-                            restore_layouts,
+                            device: ranges,
+                            host,
+                            memory: host_memory,
                             subresources: self.linear_memory.get(&id).cloned(),
                         });
                     }
@@ -1311,6 +1148,11 @@ impl Layer {
         for layout in layouts {
             self.record(Record::ImageLayout(layout));
         }
+        let overhead = lampas_model::vulkan::CaptureOverhead {
+            session_nanos: self.session_nanos(),
+            ..self.overhead
+        };
+        self.record(Record::CaptureOverhead(overhead));
         self.finished = true;
         match crate::state::detach_capture(self) {
             Ok(Some(payload)) => crate::io::submit(payload),

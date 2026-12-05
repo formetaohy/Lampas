@@ -6,7 +6,7 @@ use lampas_model::vulkan::names;
 use lampas_model::vulkan::{DynamicState, MemoryBinding, Object, StencilOpState};
 use lampas_shader::Reflection;
 
-use crate::table::{Table, format_bytes};
+use crate::table::{Table, format_bytes, format_duration};
 
 fn identified(name: &str, fallback: &str) -> String {
     if name.is_empty() {
@@ -216,6 +216,18 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
             format_bytes(capture.content_bytes())
         ),
     ));
+    if let Some(overhead) = capture.overhead {
+        rows.push((
+            "overhead".to_owned(),
+            format!(
+                "session {}, content capture {} over {} snapshots ({} read back)",
+                format_duration(overhead.session_nanos),
+                format_duration(overhead.content_nanos),
+                overhead.content_snapshots,
+                format_bytes(overhead.readback_bytes)
+            ),
+        ));
+    }
     rows.push((
         "submissions".to_owned(),
         format!(
@@ -1273,7 +1285,7 @@ pub fn dump_shaders(capture: &Capture, directory: &Path) -> std::io::Result<usiz
 
 pub fn validate(path: &Path) -> Result<String, lampas_frame::Error> {
     let capture = Capture::load(path)?;
-    let stats = lampas_capture::validate(path)?;
+    let stats = capture.stats;
     let mut output = String::new();
     output.push_str(&format!("capture {} is valid\n", path.display()));
     let content_bytes = capture.content_bytes();

@@ -6,6 +6,7 @@ mod ffi;
 pub mod frame;
 pub mod host;
 mod io;
+mod memory;
 mod object;
 mod queue;
 mod readback;

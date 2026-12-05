@@ -30,7 +30,7 @@ fn transient_attachment(usage: vk::ImageUsageFlags) -> bool {
 }
 
 fn safe_image_usage<'a>(
-    layer: &Layer,
+    layer: &mut Layer,
     device: vk::Device,
     info: &vk::ImageCreateInfo<'a>,
 ) -> vk::ImageCreateInfo<'a> {
@@ -116,8 +116,8 @@ pub unsafe extern "system" fn create_image(
     }
     let capturing = { state::layer().capturing() };
     let patches = if capturing {
-        let layer = state::layer();
-        safe_image_usage(&layer, device, unsafe { &*create_info })
+        let mut layer = state::layer();
+        safe_image_usage(&mut layer, device, unsafe { &*create_info })
     } else {
         unsafe { *create_info }
     };
@@ -136,10 +136,14 @@ pub unsafe extern "system" fn create_image(
     let created = unsafe { *image };
     let readable = patches.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     let original = unsafe { *create_info };
+    let pixel_format = translate::pixel_format(patches.format);
+    let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
+        lampas_model::vulkan::layout::aspect_mask(format)
+    });
     let entry = ResourceEntry::Image {
         device: device.as_raw() as usize,
         format: patches.format.as_raw() as u32,
-        pixel_format: translate::pixel_format(patches.format),
+        pixel_format,
         extent: [
             patches.extent.width,
             patches.extent.height,
@@ -149,9 +153,10 @@ pub unsafe extern "system" fn create_image(
         array_layers: patches.array_layers,
         samples: patches.samples.as_raw(),
         linear: patches.tiling == vk::ImageTiling::LINEAR,
-        layouts: lampas_model::vulkan::SubresourceLayouts::filled(
+        layouts: lampas_model::vulkan::SubresourceLayouts::filled_aspects(
             patches.mip_levels,
             patches.array_layers,
+            aspects,
             patches.initial_layout.as_raw() as u32,
         ),
         swapchain: false,
@@ -1538,16 +1543,25 @@ pub unsafe extern "system" fn get_swapchain_images(
             queue_families: Vec::new(),
             memory: lampas_model::vulkan::MemoryBinding::default(),
         });
+        let pixel_format = translate::pixel_format(format);
+        let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
+            lampas_model::vulkan::layout::aspect_mask(format)
+        });
         let entry = ResourceEntry::Image {
             device: device.as_raw() as usize,
             format: template.format,
-            pixel_format: translate::pixel_format(format),
+            pixel_format,
             extent: [template.extent[0], template.extent[1], 1],
             mip_levels: 1,
             array_layers: 1,
             samples: 1,
             linear: false,
-            layouts: lampas_model::vulkan::SubresourceLayouts::new(1, 1),
+            layouts: lampas_model::vulkan::SubresourceLayouts::filled_aspects(
+                1,
+                1,
+                aspects,
+                vk::ImageLayout::UNDEFINED.as_raw() as u32,
+            ),
             swapchain: true,
             readable: template.readable,
         };
@@ -1673,6 +1687,7 @@ pub unsafe extern "system" fn free_memory(
     };
     unsafe { (next.free_memory)(device, memory, allocator) };
     let mut layer = state::layer();
+    layer.forget_map(memory);
     layer.destroy_object(ObjectKind::Memory, handle_of(memory));
 }
 
@@ -1797,14 +1812,25 @@ pub unsafe extern "system" fn map_memory(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    unsafe { (next.map_memory)(device, memory, offset, size, flags, data) }
+    let result = unsafe { (next.map_memory)(device, memory, offset, size, flags, data) };
+    if result == vk::Result::SUCCESS && !data.is_null() {
+        let mut layer = state::layer();
+        if layer.capturing() {
+            layer.record_map(memory, offset, size, unsafe { *data });
+        }
+    }
+    result
 }
 
 pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::DeviceMemory) {
     let Some(next) = state::device_next(device) else {
         return;
     };
-    unsafe { (next.unmap_memory)(device, memory) }
+    unsafe { (next.unmap_memory)(device, memory) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.forget_map(memory);
+    }
 }
 
 pub unsafe extern "system" fn create_semaphore(

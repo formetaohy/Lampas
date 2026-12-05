@@ -2,7 +2,6 @@ use std::cell::RefCell;
 
 use crate::chunk::{ChunkId, ids};
 
-pub const VERSION: u8 = 1;
 pub const LONG_DISTANCE_MIN_BYTES: usize = 1 << 20;
 pub const WINDOW_LOG: u32 = 27;
 

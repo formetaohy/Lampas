@@ -25,6 +25,16 @@ use crate::host::CaptureRequest;
 #[derive(Clone, Copy)]
 pub struct InstanceData {
     pub next: InstanceNext,
+    pub properties2: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FormatQuery {
+    format: i32,
+    image_type: i32,
+    tiling: i32,
+    usage: u32,
+    flags: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -227,6 +237,7 @@ pub struct Layer {
     pub render_pass_final_layouts: HashMap<ObjectId, Vec<u32>>,
     pub resources: HashMap<ObjectId, ResourceEntry>,
     pub linear_memory: HashMap<ObjectId, Arc<lampas_model::vulkan::LinearImageMemory>>,
+    pub memory_maps: HashMap<usize, crate::memory::Mapping>,
     pub pending: BTreeMap<ObjectId, PendingObject>,
     pub descriptor_sets: BTreeMap<ObjectId, DescriptorSetState>,
     pub update_templates: HashMap<usize, UpdateTemplateData>,
@@ -239,8 +250,12 @@ pub struct Layer {
     pub last_referenced: HashSet<ObjectId>,
     pub frame_used: BTreeSet<ObjectId>,
     pub clock_devices: HashSet<usize>,
+    pub image_format_cache: HashMap<FormatQuery, bool>,
+    pub format_properties_cache: HashMap<i32, vk::FormatProperties>,
     pub allocator: ObjectAllocator,
     pub warnings: HashSet<String>,
+    pub session_start: std::time::Instant,
+    pub overhead: lampas_model::vulkan::CaptureOverhead,
 }
 
 impl Layer {
@@ -286,6 +301,7 @@ impl Layer {
             render_pass_final_layouts: HashMap::new(),
             resources: HashMap::new(),
             linear_memory: HashMap::new(),
+            memory_maps: HashMap::new(),
             pending: BTreeMap::new(),
             descriptor_sets: BTreeMap::new(),
             update_templates: HashMap::new(),
@@ -298,8 +314,12 @@ impl Layer {
             last_referenced: HashSet::new(),
             frame_used: BTreeSet::new(),
             clock_devices: HashSet::new(),
+            image_format_cache: HashMap::new(),
+            format_properties_cache: HashMap::new(),
             allocator: ObjectAllocator::default(),
             warnings: HashSet::new(),
+            session_start: std::time::Instant::now(),
+            overhead: lampas_model::vulkan::CaptureOverhead::default(),
         }
     }
 
@@ -307,9 +327,50 @@ impl Layer {
         self.request.is_some() && !self.finished
     }
 
-    pub fn register_instance(&mut self, instance: vk::Instance, next: InstanceNext) {
+    pub fn record_content_capture(
+        &mut self,
+        elapsed: std::time::Duration,
+        captured: &[crate::readback::Captured],
+    ) {
+        if !self.capturing() {
+            return;
+        }
+        self.overhead.content_nanos = self
+            .overhead
+            .content_nanos
+            .saturating_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
+        self.overhead.content_snapshots = self.overhead.content_snapshots.saturating_add(1);
+        self.overhead.readback_bytes = self.overhead.readback_bytes.saturating_add(
+            captured
+                .iter()
+                .map(|entry| entry.content.byte_len())
+                .sum::<u64>(),
+        );
+    }
+
+    pub fn session_nanos(&self) -> u64 {
+        self.session_start
+            .elapsed()
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn register_instance(
+        &mut self,
+        instance: vk::Instance,
+        next: InstanceNext,
+        properties2: bool,
+    ) {
+        self.instances.insert(
+            instance.as_raw() as usize,
+            InstanceData { next, properties2 },
+        );
+    }
+
+    fn instance_supports_properties2(&self, instance: vk::Instance) -> bool {
         self.instances
-            .insert(instance.as_raw() as usize, InstanceData { next });
+            .get(&(instance.as_raw() as usize))
+            .is_some_and(|data| data.properties2)
     }
 
     pub fn unregister_instance(&mut self, instance: vk::Instance) {
@@ -474,7 +535,7 @@ impl Layer {
             self.set_image_layouts(
                 image,
                 &present_range(),
-                vk::ImageLayout::PRESENT_SRC_KHR.as_raw() as u32,
+                lampas_model::vulkan::layout::UNDEFINED_LAYOUT,
             );
             if self.frame_used.insert(image) {
                 self.referenced.insert(image);
@@ -1116,22 +1177,14 @@ impl Layer {
     }
 
     pub fn format_supports_transfer(
-        &self,
+        &mut self,
         device: vk::Device,
         format: vk::Format,
         tiling: vk::ImageTiling,
     ) -> bool {
-        let Some(physical) = self.physical_device_of(device) else {
+        let Some(properties) = self.format_properties(device, format) else {
             return false;
         };
-        let Some(instance) = self.instance_for_physical_device(physical) else {
-            return false;
-        };
-        let Some(next) = self.instance_next(instance) else {
-            return false;
-        };
-        let mut properties = vk::FormatProperties::default();
-        unsafe { (next.get_physical_device_format_properties)(physical, format, &mut properties) };
         let features = match tiling {
             vk::ImageTiling::LINEAR => properties.linear_tiling_features,
             _ => properties.optimal_tiling_features,
@@ -1140,8 +1193,26 @@ impl Layer {
             && features.contains(vk::FormatFeatureFlags::TRANSFER_DST)
     }
 
+    fn format_properties(
+        &mut self,
+        device: vk::Device,
+        format: vk::Format,
+    ) -> Option<vk::FormatProperties> {
+        if let Some(properties) = self.format_properties_cache.get(&format.as_raw()) {
+            return Some(*properties);
+        }
+        let physical = self.physical_device_of(device)?;
+        let instance = self.instance_for_physical_device(physical)?;
+        let next = self.instance_next(instance)?;
+        let mut properties = vk::FormatProperties::default();
+        unsafe { (next.get_physical_device_format_properties)(physical, format, &mut properties) };
+        self.format_properties_cache
+            .insert(format.as_raw(), properties);
+        Some(properties)
+    }
+
     pub fn image_format_supports(
-        &self,
+        &mut self,
         device: vk::Device,
         info: &vk::ImageCreateInfo<'_>,
         usage: vk::ImageUsageFlags,
@@ -1155,30 +1226,38 @@ impl Layer {
         let Some(next) = self.instance_next(instance) else {
             return false;
         };
+        if !self.instance_supports_properties2(instance) {
+            return self.format_supports_transfer(device, info.format, info.tiling);
+        }
         let Some(query) = next.get_physical_device_image_format_properties2 else {
             return self.format_supports_transfer(device, info.format, info.tiling);
         };
-        let mut probe = *info;
-        probe.usage = usage;
-        probe.initial_layout = vk::ImageLayout::UNDEFINED;
-        let mut properties = vk::ImageFormatProperties2::default();
-        let mut query_info = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(probe.format)
-            .ty(probe.image_type)
-            .tiling(probe.tiling)
-            .usage(probe.usage)
-            .flags(probe.flags);
-        if !probe.p_next.is_null() {
-            query_info.p_next = probe.p_next;
+        let key = FormatQuery {
+            format: info.format.as_raw(),
+            image_type: info.image_type.as_raw(),
+            tiling: info.tiling.as_raw(),
+            usage: usage.as_raw(),
+            flags: info.flags.as_raw(),
+        };
+        if let Some(answer) = self.image_format_cache.get(&key) {
+            return *answer;
         }
-        let result = unsafe {
+        let mut properties = vk::ImageFormatProperties2::default();
+        let query_info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(info.format)
+            .ty(info.image_type)
+            .tiling(info.tiling)
+            .usage(usage)
+            .flags(info.flags);
+        let answer = unsafe {
             query(
                 physical,
                 (&raw const query_info).cast(),
                 (&raw mut properties).cast(),
             )
-        };
-        result == vk::Result::SUCCESS
+        } == vk::Result::SUCCESS;
+        self.image_format_cache.insert(key, answer);
+        answer
     }
 
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
@@ -1260,6 +1339,68 @@ impl Layer {
         };
         object.set_memory(binding);
         self.write_object_memory(id, binding);
+    }
+
+    pub fn record_map(
+        &mut self,
+        memory: vk::DeviceMemory,
+        offset: u64,
+        size: u64,
+        pointer: *mut std::ffi::c_void,
+    ) {
+        if pointer.is_null() {
+            return;
+        }
+        self.memory_maps.insert(
+            memory.as_raw() as usize,
+            crate::memory::Mapping {
+                memory,
+                offset,
+                size,
+                pointer: pointer as usize,
+            },
+        );
+    }
+
+    pub fn forget_map(&mut self, memory: vk::DeviceMemory) {
+        self.memory_maps.remove(&(memory.as_raw() as usize));
+    }
+
+    pub fn host_memory_of_image(&self, id: ObjectId) -> Option<crate::memory::HostMemory> {
+        let ResourceEntry::Image {
+            device,
+            linear: true,
+            ..
+        } = self.resources.get(&id)?
+        else {
+            return None;
+        };
+        let Object::Image(image) = &self.pending.get(&id)?.object else {
+            return None;
+        };
+        let memory_id = image.memory.memory?;
+        let Object::Memory(allocation) = &self.pending.get(&memory_id)?.object else {
+            return None;
+        };
+        let physical = self.devices.get(device)?.physical_device;
+        let type_index = usize::try_from(allocation.memory_type_index).ok()?;
+        let type_flags = self
+            .physical_device_data(physical)?
+            .memory_types
+            .get(type_index)?
+            .flags;
+        let flags = vk::MemoryPropertyFlags::from_raw(type_flags);
+        if !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            return None;
+        }
+        let handle = *self.handles.get(&memory_id)?;
+        Some(crate::memory::HostMemory {
+            memory: vk::DeviceMemory::from_raw(handle as u64),
+            offset: image.memory.offset,
+            size: allocation.allocation_size,
+            coherent: flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT),
+            mapping: self.memory_maps.get(&handle).copied(),
+        })
     }
 
     fn write_object_memory(&mut self, id: ObjectId, binding: MemoryBinding) {

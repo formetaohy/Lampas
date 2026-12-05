@@ -1,10 +1,6 @@
-use std::path::Path;
-
 use lampas_core::GraphicsApi;
 
-use crate::error::Error;
 use crate::policy::Category;
-use crate::reader::CaptureReader;
 use crate::stream::StreamStats;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,10 +27,4 @@ impl CaptureStats {
             self.stream.stored_bytes as f64 / self.stream.raw_bytes as f64
         }
     }
-}
-
-pub fn validate(path: &Path) -> Result<CaptureStats, Error> {
-    let mut reader = CaptureReader::open(path)?;
-    while reader.next_chunk()?.is_some() {}
-    Ok(reader.stats())
 }

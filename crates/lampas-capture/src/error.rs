@@ -11,14 +11,6 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("not a Lampas capture: magic {0:?}")]
     Magic([u8; 8]),
-    #[error("capture format version {found} is not supported; this build reads {expected}")]
-    Version { found: u32, expected: u32 },
-    #[error("capture section {section} is version {found}; this build reads {expected}")]
-    SectionVersion {
-        section: &'static str,
-        found: u32,
-        expected: u32,
-    },
     #[error("capture declares section {0} more than once")]
     DuplicateSection(&'static str),
     #[error("capture sections overlap or the directory is misplaced")]
@@ -35,14 +27,6 @@ pub enum Error {
     Checksum { id: ChunkId },
     #[error("chunk {id} carries invalid flags")]
     ChunkFlags { id: ChunkId },
-    #[error(
-        "chunk {id} uses compression policy version {found}; this build reads version {expected}"
-    )]
-    PolicyVersion {
-        id: ChunkId,
-        found: u8,
-        expected: u8,
-    },
     #[error("chunk {id} is too large: {size} bytes")]
     ChunkTooLarge { id: ChunkId, size: u64 },
     #[error("record {id} spans {size} bytes, which exceeds the {limit} byte record limit")]
@@ -72,13 +56,5 @@ pub enum Error {
 impl Error {
     pub fn duplicate_section(kind: SectionKind) -> Self {
         Self::DuplicateSection(kind.name())
-    }
-
-    pub fn section_version(kind: SectionKind, found: u32, expected: u32) -> Self {
-        Self::SectionVersion {
-            section: kind.name(),
-            found,
-            expected,
-        }
     }
 }

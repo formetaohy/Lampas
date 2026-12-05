@@ -9,12 +9,12 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{END_PAYLOAD_LEN, ids};
 use crate::error::Error;
-use crate::policy::VERSION as POLICY_VERSION;
+use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionEntry, SectionKind};
-use crate::stream::{CHUNK_HEADER_LEN, ChunkStream, POLICY_VERSION_SHIFT, StreamStats};
+use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, ChunkStream, StreamStats};
 
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
-pub const HEADER_LEN: usize = 32;
+pub const HEADER_LEN: usize = 28;
 
 pub struct Section<'a> {
     pub kind: SectionKind,
@@ -70,7 +70,6 @@ fn encode<W: Write>(
         let length = section.stream.len() as u64;
         entries.push(SectionEntry {
             kind: section.kind,
-            version: section.kind.version(),
             offset: cursor,
             length,
             chunks: u64::from(section.stream.chunk_count()),
@@ -82,7 +81,6 @@ fn encode<W: Write>(
     let mut hasher = Xxh3::new();
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(&MAGIC);
-    header.extend_from_slice(&lampas_core::FORMAT_VERSION.to_le_bytes());
     header.push(api.code());
     header.extend_from_slice(&[0, 0, 0]);
     header.extend_from_slice(&(HEADER_LEN as u64).to_le_bytes());
@@ -132,7 +130,7 @@ fn chunk_record(id: crate::chunk::ChunkId, payload: &[u8]) -> Vec<u8> {
     let stored_len = u32::try_from(payload.len()).expect("chunk payload fits a chunk");
     let mut record = Vec::with_capacity(CHUNK_HEADER_LEN + payload.len());
     record.extend_from_slice(&id.raw().to_le_bytes());
-    record.push(POLICY_VERSION << POLICY_VERSION_SHIFT);
+    record.push(Category::Metadata.code() << CATEGORY_SHIFT);
     record.extend_from_slice(&[0, 0, 0]);
     record.extend_from_slice(&stored_len.to_le_bytes());
     record.extend_from_slice(&stored_len.to_le_bytes());

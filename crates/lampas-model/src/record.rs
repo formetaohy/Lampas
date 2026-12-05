@@ -67,6 +67,7 @@ pub enum Record {
     FrameEnd(u32),
     QueryResult(crate::vulkan::query::QueryResult),
     QueryClock(crate::vulkan::query::QueryClock),
+    CaptureOverhead(crate::vulkan::CaptureOverhead),
     Warning(String),
 }
 
@@ -97,6 +98,7 @@ impl Record {
             Self::FrameEnd(_) => ids::FRAME_END,
             Self::QueryResult(_) => ids::QUERY_RESULT,
             Self::QueryClock(_) => ids::QUERY_CLOCK,
+            Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
         }
     }
@@ -171,6 +173,7 @@ impl Record {
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
             Self::QueryResult(result) => result.encode(&mut writer)?,
             Self::QueryClock(clock) => clock.encode(&mut writer)?,
+            Self::CaptureOverhead(overhead) => overhead.encode(&mut writer),
             Self::Warning(message) => writer.string(message)?,
         }
         Ok(writer.finish())
@@ -257,6 +260,8 @@ impl Record {
             Self::QueryResult(crate::vulkan::query::QueryResult::decode(&mut reader)?)
         } else if id == ids::QUERY_CLOCK {
             Self::QueryClock(crate::vulkan::query::QueryClock::decode(&mut reader)?)
+        } else if id == ids::CAPTURE_OVERHEAD {
+            Self::CaptureOverhead(crate::vulkan::CaptureOverhead::decode(&mut reader)?)
         } else if id == ids::WARNING {
             Self::Warning(reader.string()?)
         } else {

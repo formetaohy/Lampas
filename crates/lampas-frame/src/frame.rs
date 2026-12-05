@@ -368,7 +368,7 @@ pub struct Event {
     pub edges: Vec<ResourceEdge>,
     pub state: Option<std::sync::Arc<DrawState>>,
     pub query: Option<QueryAnnotation>,
-    pub ordinal: Option<u32>,
+    pub command_end: u32,
 }
 
 const fn carries_pass(kind: EventKind) -> bool {
@@ -741,7 +741,9 @@ impl<'a> Walker<'a> {
             edges: Vec::new(),
             state: None,
             query: None,
-            ordinal: self.command_ordinal,
+            command_end: self
+                .command_ordinal
+                .map_or(self.ordinal_count, |ordinal| ordinal.saturating_add(1)),
         });
         self.next_event += 1;
         if parent.is_none() {

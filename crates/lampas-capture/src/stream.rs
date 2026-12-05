@@ -7,9 +7,7 @@ pub const FLAG_COMPRESSED: u8 = 1 << 0;
 pub const FLAG_FRAGMENT: u8 = 1 << 1;
 pub const CATEGORY_SHIFT: u32 = 2;
 pub const CATEGORY_MASK: u8 = 0b11 << CATEGORY_SHIFT;
-pub const POLICY_VERSION_SHIFT: u32 = 4;
-pub const POLICY_VERSION_MASK: u8 = 0xf0;
-pub const FIRST_POLICY_VERSION: u8 = 1;
+pub const KNOWN_FLAGS: u8 = FLAG_COMPRESSED | FLAG_FRAGMENT | CATEGORY_MASK;
 pub const MAX_FRAGMENT_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const PARALLEL_THRESHOLD_BYTES: usize = 1 << 20;
@@ -235,8 +233,7 @@ impl ChunkStream {
         })?;
         let flags = compressed_flag
             | if fragment.is_some() { FLAG_FRAGMENT } else { 0 }
-            | (category.code() << CATEGORY_SHIFT)
-            | (policy::VERSION << POLICY_VERSION_SHIFT);
+            | (category.code() << CATEGORY_SHIFT);
         let (part, last) = match fragment {
             Some(fragment) => (fragment.part, fragment.last),
             None => (0, false),

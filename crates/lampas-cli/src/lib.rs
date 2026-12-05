@@ -628,8 +628,9 @@ pub fn run() -> Result<(), Error> {
             }
         }
         Command::Validate { capture, json } => {
+            let data = Capture::load(&capture)?;
             if json {
-                json::encode(&json::validate(&capture)?)?
+                json::encode(&json::validate(&data, &capture)?)?
             } else {
                 report::validate(&capture)?
             }

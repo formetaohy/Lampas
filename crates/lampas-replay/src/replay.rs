@@ -127,12 +127,8 @@ fn locate(capture: &Capture, boundary: Boundary) -> Result<Remaining, Error> {
         .iter()
         .find(|event| event.id.raw() == boundary.event)
         .ok_or(Error::MissingEvent(boundary.event))?;
-    let ordinal = event
-        .ordinal
-        .ok_or(Error::BoundaryNotRecorded(boundary.event))?;
-    let _ = capture;
     Ok(Remaining {
-        commands: ordinal as usize + 1,
+        commands: event.command_end as usize,
     })
 }
 
@@ -2053,7 +2049,7 @@ impl Replayer {
         else {
             return Err(Error::MissingContent(image));
         };
-        let comparison_enabled = compare && target.is_none();
+        let comparison_enabled = compare && target.is_none() && self.remaining.is_none();
         let mut offsets = Vec::with_capacity(layers.len());
         let mut total = 0u64;
         let mut expected_total = 0u64;
@@ -2079,9 +2075,6 @@ impl Replayer {
             };
             for run in layouts.runs(aspect, layer.mip_level, 1, layer.array_layer, 1) {
                 let current = image_layout(run.layout);
-                if current == vk::ImageLayout::UNDEFINED {
-                    return Err(Error::ImageLayout(image));
-                }
                 if current != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
                     transitions.push((run.range, current));
                 }
@@ -2131,6 +2124,9 @@ impl Replayer {
                     );
                 }
                 for (range, current) in transitions.iter().rev() {
+                    if *current == vk::ImageLayout::UNDEFINED {
+                        continue;
+                    }
                     barrier(
                         &self.context.device,
                         command_buffer,

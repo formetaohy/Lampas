@@ -36,8 +36,6 @@ pub enum Error {
     MissingObject(u32),
     #[error("the capture contains no event {0}")]
     MissingEvent(u32),
-    #[error("event {0} is not produced by a recorded command and cannot be replayed up to")]
-    BoundaryNotRecorded(u32),
     #[error("object {id} has an unsupported kind for {operation}")]
     UnsupportedObject { id: u32, operation: &'static str },
     #[error("the capture contains no presented image")]
@@ -46,8 +44,6 @@ pub enum Error {
     ImageLayout(ObjectId),
     #[error("image {0} has no captured end content")]
     MissingContent(ObjectId),
-    #[error("resource {0} has no captured start content")]
-    MissingStartContent(ObjectId),
     #[error("pipeline {0} has no shader stages")]
     MissingShaderStages(ObjectId),
     #[error("shader {0} has no SPIR-V code")]

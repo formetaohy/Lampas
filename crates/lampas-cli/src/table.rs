@@ -100,6 +100,17 @@ fn character_width(character: char) -> usize {
     if wide { 2 } else { 1 }
 }
 
+pub fn format_duration(nanos: u64) -> String {
+    let nanos = nanos as f64;
+    if nanos < 1_000_000.0 {
+        format!("{:.1} us", nanos / 1_000.0)
+    } else if nanos < 1_000_000_000.0 {
+        format!("{:.1} ms", nanos / 1_000_000.0)
+    } else {
+        format!("{:.3} s", nanos / 1_000_000_000.0)
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;

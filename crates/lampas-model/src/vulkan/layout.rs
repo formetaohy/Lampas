@@ -22,6 +22,7 @@ const ASPECT_COLOR: u32 = 1;
 const ASPECT_DEPTH: u32 = 2;
 const ASPECT_STENCIL: u32 = 4;
 const ASPECTS: [u32; 3] = [ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL];
+pub const ALL_ASPECTS: u32 = ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL;
 
 pub const fn aspect_flag(aspect: ImageAspect) -> u32 {
     match aspect {
@@ -29,6 +30,13 @@ pub const fn aspect_flag(aspect: ImageAspect) -> u32 {
         ImageAspect::Depth => ASPECT_DEPTH,
         ImageAspect::Stencil => ASPECT_STENCIL,
     }
+}
+
+pub fn aspect_mask(format: lampas_image::PixelFormat) -> u32 {
+    [ImageAspect::Color, ImageAspect::Depth, ImageAspect::Stencil]
+        .into_iter()
+        .filter(|aspect| format.aspect_bytes(*aspect).is_some())
+        .fold(0, |mask, aspect| mask | aspect_flag(aspect))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,6 +168,7 @@ impl ImageLayout {
 
 #[derive(Clone, Debug)]
 pub struct SubresourceLayouts {
+    aspects: u32,
     mip_levels: u32,
     array_layers: u32,
     slots: Vec<u32>,
@@ -167,17 +176,14 @@ pub struct SubresourceLayouts {
 
 impl SubresourceLayouts {
     pub fn new(mip_levels: u32, array_layers: u32) -> Self {
-        Self::filled_with(mip_levels, array_layers, UNDEFINED_LAYOUT)
+        Self::filled_aspects(mip_levels, array_layers, ALL_ASPECTS, UNDEFINED_LAYOUT)
     }
 
-    pub fn filled(mip_levels: u32, array_layers: u32, layout: u32) -> Self {
-        Self::filled_with(mip_levels, array_layers, layout)
-    }
-
-    fn filled_with(mip_levels: u32, array_layers: u32, layout: u32) -> Self {
+    pub fn filled_aspects(mip_levels: u32, array_layers: u32, aspects: u32, layout: u32) -> Self {
         let mip_levels = mip_levels.max(1);
         let array_layers = array_layers.max(1);
         Self {
+            aspects: aspects & ALL_ASPECTS,
             mip_levels,
             array_layers,
             slots: vec![layout; slot_count(mip_levels, array_layers)],
@@ -195,7 +201,7 @@ impl SubresourceLayouts {
     }
 
     pub fn set(&mut self, range: &SubresourceRange, layout: u32) {
-        let aspects = range.aspect & (ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL);
+        let aspects = range.aspect & self.aspects;
         if aspects == 0 {
             return;
         }
@@ -263,6 +269,10 @@ impl SubresourceLayouts {
         layer_count: u32,
         populated: bool,
     ) -> Vec<LayoutRange> {
+        let aspects = aspects & self.aspects;
+        if aspects == 0 {
+            return Vec::new();
+        }
         let mip_end = resolve_end(
             base_mip_level,
             level_count,

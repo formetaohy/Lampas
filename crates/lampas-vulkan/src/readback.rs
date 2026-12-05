@@ -13,6 +13,7 @@ use lampas_model::vulkan::{
 };
 
 use crate::ffi::{DeviceNext, InstanceNext};
+use crate::memory::HostMemory;
 use crate::state::DeviceFeatures;
 
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
@@ -33,6 +34,12 @@ pub struct BufferRequest {
     pub size: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route {
+    Device,
+    Host,
+}
+
 #[derive(Clone)]
 pub struct ImageRequest {
     pub id: ObjectId,
@@ -44,10 +51,16 @@ pub struct ImageRequest {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub samples: u32,
-    pub layouts: Vec<LayoutRange>,
-    pub source_layouts: Vec<LayoutRange>,
-    pub restore_layouts: Vec<LayoutRange>,
+    pub device: Vec<LayoutRange>,
+    pub host: Vec<LayoutRange>,
+    pub memory: Option<HostMemory>,
     pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
+}
+
+impl ImageRequest {
+    fn content_layouts(&self) -> impl Iterator<Item = LayoutRange> + '_ {
+        self.device.iter().chain(self.host.iter()).copied()
+    }
 }
 
 pub struct Snapshot {
@@ -88,6 +101,7 @@ impl CaptureJob {
 #[derive(Clone, Copy)]
 struct Placement<T> {
     request: T,
+    route: Route,
     mip_level: u32,
     array_layer: u32,
     offset: u64,
@@ -100,9 +114,40 @@ struct ImageGroup<'a> {
     request: &'a ImageRequest,
     placements: Vec<&'a Placement<ImageRequest>>,
     aspects: Vec<ImageAspect>,
-    layouts: Vec<LayoutRange>,
-    source_layouts: Vec<LayoutRange>,
-    restore_layouts: Vec<LayoutRange>,
+    device: Vec<LayoutRange>,
+    host: Vec<LayoutRange>,
+}
+
+impl ImageGroup<'_> {
+    fn has_device(&self) -> bool {
+        !self.device.is_empty()
+    }
+
+    fn route(&self, route: Route) -> impl Iterator<Item = &Placement<ImageRequest>> {
+        self.placements
+            .iter()
+            .filter(move |placement| placement.route == route)
+            .copied()
+    }
+
+    fn contents(&self) -> Vec<LayoutRange> {
+        let mut layouts: Vec<LayoutRange> = self
+            .placements
+            .iter()
+            .flat_map(|placement| placement.request.content_layouts())
+            .collect();
+        layouts.sort_by_key(layout_key);
+        layouts.dedup();
+        layouts
+    }
+}
+
+fn layout_key(layout: &LayoutRange) -> (u32, u32, u32) {
+    (
+        layout.range.aspect,
+        layout.range.base_mip_level,
+        layout.range.base_array_layer,
+    )
 }
 
 struct Staging {
@@ -135,15 +180,16 @@ impl Snapshot {
             )
         };
         let mut packer = Packer::default();
-        packer.assign(&mut buffers);
-        packer.assign(&mut images);
-        let Some(stagings) = Staging::create_all(&device, self, &packer.blocks, warnings) else {
-            return Vec::new();
-        };
+        packer.assign(buffers.iter_mut());
+        packer.assign(
+            images
+                .iter_mut()
+                .filter(|placement| placement.route == Route::Device),
+        );
         let groups = group_images(&images);
         let mut targets = BTreeMap::new();
         for (id, group) in &groups {
-            if group.request.samples <= 1 {
+            if group.request.samples <= 1 || !group.has_device() {
                 continue;
             }
             match self.create_resolve_target(&device, group, warnings) {
@@ -157,32 +203,32 @@ impl Snapshot {
                 }
             }
         }
-        let executed = self.record(&device, &stagings, &buffers, &groups, &targets, warnings);
-        let captured = match executed {
-            Execution::Done => self.read(&device, &stagings, &buffers, &groups, &targets, warnings),
-            Execution::Failed => {
-                warnings.push(format!(
-                    "content snapshot on vk device 0x{:x} failed to execute",
-                    self.device.as_raw()
-                ));
-                Vec::new()
+        let mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>> = BTreeMap::new();
+        let Some(buffer_data) = self.device_content(
+            &device,
+            &packer.blocks,
+            &buffers,
+            &groups,
+            &targets,
+            &mut image_data,
+            warnings,
+        ) else {
+            for target in targets.into_values() {
+                self.destroy_resolve_target(&device, target);
             }
-            Execution::Unsafe => {
-                warnings.push(format!(
-                    "content snapshot on vk device 0x{:x} left its staging resources allocated because the queue did not drain",
-                    self.device.as_raw()
-                ));
-                return Vec::new();
-            }
+            return Vec::new();
         };
+        self.host_content(&device, &groups, &mut image_data, warnings);
+        let captured = collect(
+            buffer_data,
+            image_data,
+            &buffers,
+            &groups,
+            &targets,
+            self.features,
+        );
         for target in targets.into_values() {
             self.destroy_resolve_target(&device, target);
-        }
-        for staging in stagings {
-            unsafe {
-                device.destroy_buffer(staging.buffer, None);
-                device.free_memory(staging.memory, None);
-            }
         }
         captured
     }
@@ -200,6 +246,7 @@ impl Snapshot {
             let size = request.size;
             buffers.push(Placement {
                 request: *request,
+                route: Route::Device,
                 mip_level: 0,
                 array_layer: 0,
                 offset,
@@ -211,40 +258,47 @@ impl Snapshot {
         }
         let mut images = Vec::new();
         for request in &self.images {
-            for layout in &request.source_layouts {
-                let mip_end = resolve_count(
-                    layout.range.base_mip_level,
-                    layout.range.level_count,
-                    request.mip_levels,
-                    REMAINING_MIP_LEVELS,
-                );
-                let layer_end = resolve_count(
-                    layout.range.base_array_layer,
-                    layout.range.layer_count,
-                    request.array_layers,
-                    REMAINING_ARRAY_LAYERS,
-                );
-                for mip_level in layout.range.base_mip_level..mip_end {
-                    let size = request
-                        .format
-                        .aspect_size_of_extent(
-                            mip_extent(request.extent, mip_level),
-                            1,
-                            1,
-                            request.aspect,
-                        )
-                        .expect("lampas image request uses a supported aspect");
-                    for array_layer in layout.range.base_array_layer..layer_end {
-                        images.push(Placement {
-                            request: request.clone(),
-                            mip_level,
-                            array_layer,
-                            offset,
-                            size,
-                            block: 0,
-                            block_offset: 0,
-                        });
-                        offset = align(offset + size);
+            let routes = [
+                (Route::Device, request.device.as_slice()),
+                (Route::Host, request.host.as_slice()),
+            ];
+            for (route, layouts) in routes {
+                for layout in layouts {
+                    let mip_end = resolve_count(
+                        layout.range.base_mip_level,
+                        layout.range.level_count,
+                        request.mip_levels,
+                        REMAINING_MIP_LEVELS,
+                    );
+                    let layer_end = resolve_count(
+                        layout.range.base_array_layer,
+                        layout.range.layer_count,
+                        request.array_layers,
+                        REMAINING_ARRAY_LAYERS,
+                    );
+                    for mip_level in layout.range.base_mip_level..mip_end {
+                        let size = request
+                            .format
+                            .aspect_size_of_extent(
+                                mip_extent(request.extent, mip_level),
+                                1,
+                                1,
+                                request.aspect,
+                            )
+                            .expect("lampas image request uses a supported aspect");
+                        for array_layer in layout.range.base_array_layer..layer_end {
+                            images.push(Placement {
+                                request: request.clone(),
+                                route,
+                                mip_level,
+                                array_layer,
+                                offset,
+                                size,
+                                block: 0,
+                                block_offset: 0,
+                            });
+                            offset = align(offset + size);
+                        }
                     }
                 }
             }
@@ -252,7 +306,55 @@ impl Snapshot {
         (buffers, images, offset)
     }
 
-    fn record(
+    fn device_content(
+        &self,
+        device: &ash::Device,
+        blocks: &[Block],
+        buffers: &[Placement<BufferRequest>],
+        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
+        targets: &BTreeMap<ObjectId, ResolveTarget>,
+        image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let stagings = Staging::create_all(device, self, blocks, warnings)?;
+        let execution = self.record_device(device, &stagings, buffers, groups, targets, warnings);
+        let buffer_data = match execution {
+            Execution::Done => {
+                let read =
+                    self.read_device(device, &stagings, buffers, groups, image_data, warnings);
+                for staging in stagings {
+                    unsafe {
+                        device.destroy_buffer(staging.buffer, None);
+                        device.free_memory(staging.memory, None);
+                    }
+                }
+                read?
+            }
+            Execution::Failed => {
+                warnings.push(format!(
+                    "content snapshot on vk device 0x{:x} failed to execute",
+                    self.device.as_raw()
+                ));
+                for staging in stagings {
+                    unsafe {
+                        device.destroy_buffer(staging.buffer, None);
+                        device.free_memory(staging.memory, None);
+                    }
+                }
+                return None;
+            }
+            Execution::Unsafe => {
+                warnings.push(format!(
+                    "content snapshot on vk device 0x{:x} left its staging resources allocated because the queue did not drain",
+                    self.device.as_raw()
+                ));
+                return None;
+            }
+        };
+        Some(buffer_data)
+    }
+
+    fn record_device(
         &self,
         device: &ash::Device,
         stagings: &[Staging],
@@ -307,6 +409,9 @@ impl Snapshot {
                 };
             }
             for (id, group) in groups {
+                if !group.has_device() {
+                    continue;
+                }
                 if group.request.samples <= 1 {
                     self.record_single_sample(device, command_buffer, stagings, group);
                 } else if let Some(target) = targets.get(id) {
@@ -375,7 +480,7 @@ impl Snapshot {
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             true,
         );
-        for placement in &group.placements {
+        for placement in group.route(Route::Device) {
             self.record_image_copy(device, command_buffer, stagings, placement);
         }
         self.record_group_layouts(
@@ -422,11 +527,11 @@ impl Snapshot {
             vk::AccessFlags::MEMORY_WRITE,
         );
         if target.depth {
-            for placement in &group.placements {
+            for placement in group.route(Route::Device) {
                 self.record_depth_resolve(device, command_buffer, group, target, placement);
             }
         } else {
-            for placement in &group.placements {
+            for placement in group.route(Route::Device) {
                 let extent = mip_extent(request.extent, placement.mip_level);
                 let region = vk::ImageResolve::default()
                     .src_subresource(
@@ -476,7 +581,7 @@ impl Snapshot {
             vk::AccessFlags::MEMORY_WRITE,
             vk::AccessFlags::TRANSFER_READ,
         );
-        for placement in &group.placements {
+        for placement in group.route(Route::Device) {
             let mut resolved = (*placement).clone();
             resolved.request.image = target.image;
             self.record_image_copy(device, command_buffer, stagings, &resolved);
@@ -548,11 +653,7 @@ impl Snapshot {
         let aspects = aspect_bits(&group.aspects);
         let combined = !self.features.separate_depth_stencil_layouts
             && aspects == aspect_flag(ImageAspect::Depth) | aspect_flag(ImageAspect::Stencil);
-        let ranges = if forward {
-            &group.source_layouts
-        } else {
-            &group.restore_layouts
-        };
+        let ranges = &group.device;
         for layout in ranges {
             let mut range = layout.range;
             if combined {
@@ -829,17 +930,16 @@ impl Snapshot {
         }
     }
 
-    fn read(
+    fn read_device(
         &self,
         device: &ash::Device,
         stagings: &[Staging],
         buffers: &[Placement<BufferRequest>],
         groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
-        targets: &BTreeMap<ObjectId, ResolveTarget>,
+        image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
         warnings: &mut Vec<String>,
-    ) -> Vec<Captured> {
+    ) -> Option<Vec<Vec<u8>>> {
         let mut buffer_data: Vec<Vec<u8>> = buffers.iter().map(|_| Vec::new()).collect();
-        let mut image_data: BTreeMap<(ObjectId, usize), Vec<u8>> = BTreeMap::new();
         for (block, staging) in stagings.iter().enumerate() {
             let pointer = match unsafe {
                 device.map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
@@ -847,7 +947,7 @@ impl Snapshot {
                 Ok(pointer) => pointer,
                 Err(error) => {
                     warnings.push(format!("content snapshot staging map failed: {error}"));
-                    return Vec::new();
+                    return None;
                 }
             };
             if !staging.host_coherent {
@@ -870,7 +970,7 @@ impl Snapshot {
             }
             for (id, group) in groups {
                 for (index, placement) in group.placements.iter().enumerate() {
-                    if placement.block != block {
+                    if placement.route != Route::Device || placement.block != block {
                         continue;
                     }
                     image_data.insert(
@@ -881,19 +981,178 @@ impl Snapshot {
             }
             unsafe { device.unmap_memory(staging.memory) };
         }
-        collect(
-            buffer_data,
-            image_data,
-            buffers,
-            groups,
-            targets,
-            self.features,
-        )
+        Some(buffer_data)
+    }
+
+    fn host_content(
+        &self,
+        device: &ash::Device,
+        groups: &BTreeMap<ObjectId, ImageGroup<'_>>,
+        image_data: &mut BTreeMap<(ObjectId, usize), Vec<u8>>,
+        warnings: &mut Vec<String>,
+    ) {
+        for (id, group) in groups {
+            if group.host.is_empty() {
+                continue;
+            }
+            let Some(host) = group.request.memory else {
+                warnings.push(format!(
+                    "image #{id} has no device layout yet and its memory is not host visible, so its content could not be captured"
+                ));
+                continue;
+            };
+            let Some((view, owned)) = self.map_host(device, &host, group, warnings, *id) else {
+                continue;
+            };
+            for (index, placement) in group.placements.iter().enumerate() {
+                if placement.route != Route::Host {
+                    continue;
+                }
+                match read_host_placement(&view, &host, placement) {
+                    Some(data) => {
+                        image_data.insert((*id, index), data);
+                    }
+                    None => warnings.push(format!(
+                        "image #{id} subresource mip {} layer {} could not be read from host memory",
+                        placement.mip_level, placement.array_layer
+                    )),
+                }
+            }
+            if owned {
+                unsafe { device.unmap_memory(host.memory) };
+            }
+        }
+    }
+
+    fn map_host(
+        &self,
+        device: &ash::Device,
+        host: &HostMemory,
+        group: &ImageGroup<'_>,
+        warnings: &mut Vec<String>,
+        id: ObjectId,
+    ) -> Option<(HostView, bool)> {
+        let end = group
+            .placements
+            .iter()
+            .filter(|placement| placement.route == Route::Host)
+            .filter_map(|placement| {
+                let memory = placement.request.subresources.as_ref()?;
+                let entry = memory.find(
+                    aspect_flag(placement.request.aspect),
+                    placement.mip_level,
+                    placement.array_layer,
+                )?;
+                Some(
+                    host.offset
+                        .saturating_add(entry.offset)
+                        .saturating_add(entry.size),
+                )
+            })
+            .max()?;
+        let start = host.offset;
+        let (view, owned) = match host.mapping {
+            Some(mapping) if mapping.covers(start, end.saturating_sub(start)) => (
+                HostView {
+                    pointer: mapping.pointer_at(start),
+                    start,
+                    end,
+                },
+                false,
+            ),
+            Some(_) => {
+                warnings.push(format!(
+                    "image #{id} lives in memory the application mapped over a range that does not cover it, so its content could not be captured"
+                ));
+                return None;
+            }
+            None => {
+                let pointer = match unsafe {
+                    device.map_memory(host.memory, 0, host.size, vk::MemoryMapFlags::empty())
+                } {
+                    Ok(pointer) => pointer,
+                    Err(error) => {
+                        warnings.push(format!(
+                            "image #{id} host memory could not be mapped: {error}"
+                        ));
+                        return None;
+                    }
+                };
+                (
+                    HostView {
+                        pointer: pointer.cast::<u8>(),
+                        start: 0,
+                        end: host.size,
+                    },
+                    true,
+                )
+            }
+        };
+        if !host.coherent {
+            let range = vk::MappedMemoryRange::default()
+                .memory(host.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
+                warnings.push(format!(
+                    "image #{id} host memory invalidate failed: {error}"
+                ));
+            }
+        }
+        Some((view, owned))
     }
 }
 
 fn read_bytes(base: *const u8, offset: u64, size: u64) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(base.add(offset as usize), size as usize) }.to_vec()
+}
+
+struct HostView {
+    pointer: *const u8,
+    start: u64,
+    end: u64,
+}
+
+impl HostView {
+    fn bytes(&self, offset: u64, size: u64) -> Option<&[u8]> {
+        if offset < self.start || offset.saturating_add(size) > self.end {
+            return None;
+        }
+        let delta = usize::try_from(offset - self.start).ok()?;
+        let length = usize::try_from(size).ok()?;
+        Some(unsafe { std::slice::from_raw_parts(self.pointer.add(delta), length) })
+    }
+}
+
+fn read_host_placement(
+    view: &HostView,
+    host: &HostMemory,
+    placement: &Placement<ImageRequest>,
+) -> Option<Vec<u8>> {
+    let request = &placement.request;
+    let memory = request.subresources.as_ref()?;
+    let entry = memory.find(
+        aspect_flag(request.aspect),
+        placement.mip_level,
+        placement.array_layer,
+    )?;
+    let extent = mip_extent(request.extent, placement.mip_level);
+    let block = request.format.block();
+    let pitch = u64::from(request.format.aspect_row_pitch(extent[0], request.aspect)?);
+    let rows = u64::from(extent[1].div_ceil(block.height));
+    let slices = u64::from(extent[2]);
+    let mut data = Vec::with_capacity(usize::try_from(pitch * rows * slices).ok()?);
+    for slice in 0..slices {
+        for row in 0..rows {
+            let offset = host
+                .offset
+                .saturating_add(entry.offset)
+                .saturating_add(slice.saturating_mul(entry.depth_pitch))
+                .saturating_add(row.saturating_mul(entry.row_pitch));
+            data.extend_from_slice(view.bytes(offset, pitch)?);
+        }
+    }
+    Some(data)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -908,7 +1167,7 @@ struct Packer {
 }
 
 impl Packer {
-    fn assign<T>(&mut self, placements: &mut [Placement<T>]) {
+    fn assign<'a, T: 'a>(&mut self, placements: impl Iterator<Item = &'a mut Placement<T>>) {
         for placement in placements {
             let overflow = self
                 .blocks
@@ -1078,41 +1337,27 @@ fn group_images<'a>(
                 request: &placement.request,
                 placements: Vec::new(),
                 aspects: Vec::new(),
-                layouts: Vec::new(),
-                source_layouts: Vec::new(),
-                restore_layouts: Vec::new(),
+                device: Vec::new(),
+                host: Vec::new(),
             });
         if !group.aspects.contains(&placement.request.aspect) {
             group.aspects.push(placement.request.aspect);
         }
-        for layout in &placement.request.layouts {
-            if !group.layouts.contains(layout) {
-                group.layouts.push(*layout);
+        for layout in &placement.request.device {
+            if !group.device.contains(layout) {
+                group.device.push(*layout);
             }
         }
-        for layout in &placement.request.source_layouts {
-            if !group.source_layouts.contains(layout) {
-                group.source_layouts.push(*layout);
-            }
-        }
-        for layout in &placement.request.restore_layouts {
-            if !group.restore_layouts.contains(layout) {
-                group.restore_layouts.push(*layout);
+        for layout in &placement.request.host {
+            if !group.host.contains(layout) {
+                group.host.push(*layout);
             }
         }
         group.placements.push(placement);
     }
     for group in groups.values_mut() {
-        let key = |layout: &LayoutRange| {
-            (
-                layout.range.aspect,
-                layout.range.base_mip_level,
-                layout.range.base_array_layer,
-            )
-        };
-        group.layouts.sort_by_key(key);
-        group.source_layouts.sort_by_key(key);
-        group.restore_layouts.sort_by_key(key);
+        group.device.sort_by_key(layout_key);
+        group.host.sort_by_key(layout_key);
     }
     groups
 }
@@ -1140,28 +1385,15 @@ fn collect(
         let mut layers = Vec::with_capacity(group.placements.len());
         for (index, placement) in group.placements.iter().enumerate() {
             let extent = mip_extent(request.extent, placement.mip_level);
-            let recorded = request.subresources.as_ref().and_then(|memory| {
-                memory
-                    .find(
-                        aspect_flag(placement.request.aspect),
-                        placement.mip_level,
-                        placement.array_layer,
-                    )
-                    .map(|entry| entry.row_pitch)
-            });
             layers.push(ContentLayer {
                 mip_level: placement.mip_level,
                 array_layer: placement.array_layer,
                 aspect: placement.request.aspect,
-                row_pitch: recorded
-                    .and_then(|pitch| u32::try_from(pitch).ok())
-                    .unwrap_or_else(|| {
-                        placement
-                            .request
-                            .format
-                            .aspect_row_pitch(extent[0], placement.request.aspect)
-                            .expect("lampas image request uses a supported aspect")
-                    }),
+                row_pitch: placement
+                    .request
+                    .format
+                    .aspect_row_pitch(extent[0], placement.request.aspect)
+                    .expect("lampas image request uses a supported aspect"),
                 data: image_data.remove(&(*id, index)).unwrap_or_default(),
             });
         }
@@ -1190,7 +1422,7 @@ fn collect(
                 samples,
                 layers,
             },
-            layouts: group.layouts.clone(),
+            layouts: group.contents(),
         });
     }
     captured

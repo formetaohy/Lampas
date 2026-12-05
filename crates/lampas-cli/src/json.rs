@@ -101,7 +101,16 @@ pub struct SummaryJson {
     pub presents: usize,
     pub content_resources: usize,
     pub content_bytes: u64,
+    pub overhead: Option<OverheadJson>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct OverheadJson {
+    pub session_nanos: u64,
+    pub content_nanos: u64,
+    pub content_snapshots: u32,
+    pub readback_bytes: u64,
 }
 
 pub fn api_version(value: u32) -> String {
@@ -227,6 +236,12 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
         presents: capture.presents().count(),
         content_resources: capture.content_count(),
         content_bytes: capture.content_bytes(),
+        overhead: capture.overhead.map(|overhead| OverheadJson {
+            session_nanos: overhead.session_nanos,
+            content_nanos: overhead.content_nanos,
+            content_snapshots: overhead.content_snapshots,
+            readback_bytes: overhead.readback_bytes,
+        }),
         warnings: capture.warnings.clone(),
     }
 }
@@ -549,8 +564,8 @@ pub struct ValidateCategoryJson {
     pub chunks: u64,
 }
 
-pub fn validate(path: &std::path::Path) -> Result<ValidateJson, crate::Error> {
-    let stats = lampas_capture::validate(path)?;
+pub fn validate(capture: &Capture, path: &std::path::Path) -> Result<ValidateJson, crate::Error> {
+    let stats = capture.stats;
     Ok(ValidateJson {
         capture: path.display().to_string(),
         valid: true,

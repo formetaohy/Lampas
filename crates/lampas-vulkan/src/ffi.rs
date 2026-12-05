@@ -257,11 +257,17 @@ pub struct InstanceNext {
     pub get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
 }
 
+#[derive(Clone, Copy)]
+pub struct InstanceApi {
+    pub properties2: bool,
+}
+
 impl InstanceNext {
     pub unsafe fn load(
         get_instance_proc_addr: GetInstanceProcAddr,
         get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
         instance: vk::Instance,
+        api: InstanceApi,
     ) -> Self {
         unsafe {
             macro_rules! load_alias {
@@ -271,6 +277,18 @@ impl InstanceNext {
                         instance_function_optional(get_instance_proc_addr, instance, $rest)
                     });)*
                     pointer
+                }};
+            }
+            macro_rules! load_promoted {
+                ($core:literal, $extension:literal) => {{
+                    if api.properties2 {
+                        instance_function_optional(get_instance_proc_addr, instance, $extension)
+                            .or_else(|| {
+                                instance_function_optional(get_instance_proc_addr, instance, $core)
+                            })
+                    } else {
+                        None
+                    }
                 }};
             }
             Self {
@@ -301,15 +319,15 @@ impl InstanceNext {
                     instance,
                     c"vkGetPhysicalDeviceQueueFamilyProperties",
                 ),
-                get_physical_device_properties2: load_alias!(
+                get_physical_device_properties2: load_promoted!(
                     c"vkGetPhysicalDeviceProperties2",
                     c"vkGetPhysicalDeviceProperties2KHR"
                 ),
-                get_physical_device_memory_properties2: load_alias!(
+                get_physical_device_memory_properties2: load_promoted!(
                     c"vkGetPhysicalDeviceMemoryProperties2",
                     c"vkGetPhysicalDeviceMemoryProperties2KHR"
                 ),
-                get_physical_device_queue_family_properties2: load_alias!(
+                get_physical_device_queue_family_properties2: load_promoted!(
                     c"vkGetPhysicalDeviceQueueFamilyProperties2",
                     c"vkGetPhysicalDeviceQueueFamilyProperties2KHR"
                 ),
@@ -318,7 +336,7 @@ impl InstanceNext {
                     instance,
                     c"vkGetPhysicalDeviceFormatProperties",
                 ),
-                get_physical_device_image_format_properties2: load_alias!(
+                get_physical_device_image_format_properties2: load_promoted!(
                     c"vkGetPhysicalDeviceImageFormatProperties2",
                     c"vkGetPhysicalDeviceImageFormatProperties2KHR"
                 ),

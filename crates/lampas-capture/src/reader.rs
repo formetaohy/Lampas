@@ -8,11 +8,11 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
-use crate::policy::{self, Category};
+use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionKind};
 use crate::stream::{
-    CATEGORY_MASK, CATEGORY_SHIFT, CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT,
-    MAX_RECORD_BYTES, POLICY_VERSION_SHIFT, StreamStats,
+    CATEGORY_MASK, CATEGORY_SHIFT, CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, KNOWN_FLAGS,
+    MAX_RECORD_BYTES, StreamStats,
 };
 use crate::validate::CaptureStats;
 use crate::writer::{HEADER_LEN, MAGIC};
@@ -80,14 +80,7 @@ impl CaptureReader {
         if header[..8] != MAGIC {
             return Err(Error::Magic(header[..8].try_into().expect("magic")));
         }
-        let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-        if version != lampas_core::FORMAT_VERSION {
-            return Err(Error::Version {
-                found: version,
-                expected: lampas_core::FORMAT_VERSION,
-            });
-        }
-        let api = GraphicsApi::from_code(header[12]).ok_or(Error::Api(header[12]))?;
+        let api = GraphicsApi::from_code(header[8]).ok_or(Error::Api(header[8]))?;
         let mut hasher = Xxh3::new();
         if verifying {
             hasher.update(&header);
@@ -354,16 +347,11 @@ impl CaptureReader {
         ]));
         let flags = raw_header[4];
         let payload_flags = flags & (FLAG_COMPRESSED | FLAG_FRAGMENT);
+        if flags & !KNOWN_FLAGS != 0 {
+            return Err(Error::ChunkFlags { id });
+        }
         let category = Category::from_code((flags & CATEGORY_MASK) >> CATEGORY_SHIFT)
             .ok_or(Error::ChunkFlags { id })?;
-        let version = flags >> POLICY_VERSION_SHIFT;
-        if version != policy::VERSION {
-            return Err(Error::PolicyVersion {
-                id,
-                found: version,
-                expected: policy::VERSION,
-            });
-        }
         let part = u16::from_le_bytes([raw_header[5], raw_header[6]]);
         let last = raw_header[7];
         if payload_flags & FLAG_FRAGMENT == 0 && (part != 0 || last != 0) {
@@ -483,8 +471,8 @@ fn read_directory(
     verifying: bool,
     header: &[u8; HEADER_LEN],
 ) -> Result<(SectionDirectory, u64), Error> {
-    let offset = u64::from_le_bytes(header[16..24].try_into().expect("offset"));
-    let length = u32::from_le_bytes(header[24..28].try_into().expect("length"));
+    let offset = u64::from_le_bytes(header[12..20].try_into().expect("offset"));
+    let length = u32::from_le_bytes(header[20..24].try_into().expect("length"));
     if offset != HEADER_LEN as u64 {
         return Err(Error::SectionOverlap);
     }
@@ -498,15 +486,8 @@ fn read_directory(
         return Err(Error::ChunkFlags { id });
     }
     let flags = raw[4];
-    if flags & (FLAG_COMPRESSED | FLAG_FRAGMENT) != 0 {
+    if flags & KNOWN_FLAGS != (Category::Metadata.code() << CATEGORY_SHIFT) {
         return Err(Error::ChunkFlags { id });
-    }
-    if flags >> POLICY_VERSION_SHIFT != policy::VERSION {
-        return Err(Error::PolicyVersion {
-            id,
-            found: flags >> POLICY_VERSION_SHIFT,
-            expected: policy::VERSION,
-        });
     }
     let stored_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
     let raw_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);

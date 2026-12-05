@@ -208,6 +208,8 @@ pub struct Capture {
     pub frame_end: Option<u32>,
     pub stored_bytes: u64,
     pub chunks: u64,
+    pub stats: lampas_capture::CaptureStats,
+    pub overhead: Option<lampas_model::vulkan::CaptureOverhead>,
 }
 
 impl Capture {
@@ -286,6 +288,11 @@ impl Capture {
     fn load_with(path: &Path, metadata: bool) -> Result<Self, Error> {
         let mut reader = CaptureReader::open(path)?;
         let api = reader.api();
+        let statistics = lampas_capture::CaptureStats {
+            api,
+            chunks: 0,
+            stream: lampas_capture::StreamStats::default(),
+        };
         let mut capture = Self {
             api,
             info: None,
@@ -313,6 +320,8 @@ impl Capture {
             frame_end: None,
             stored_bytes: 0,
             chunks: 0,
+            stats: statistics,
+            overhead: None,
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
         let mut pending_commands: BTreeMap<u32, Vec<Command>> = BTreeMap::new();
@@ -362,6 +371,9 @@ impl Capture {
                 }
                 Record::LinearImageMemory(memory) => {
                     capture.linear_images.insert(memory.image, memory);
+                }
+                Record::CaptureOverhead(overhead) => {
+                    capture.overhead = Some(overhead);
                 }
                 Record::Content(content) => {
                     capture
@@ -427,6 +439,7 @@ impl Capture {
         let stats = reader.stats();
         capture.stored_bytes = stats.stream.stored_bytes;
         capture.chunks = stats.chunks;
+        capture.stats = stats;
         capture.commands = pending_commands
             .into_iter()
             .map(|(recording, commands)| (recording, Arc::from(commands)))

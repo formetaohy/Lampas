@@ -2,8 +2,7 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::error::Error;
 
-pub const SECTION_ENTRY_LEN: usize = 32;
-pub const SECTION_VERSION: u32 = 1;
+pub const SECTION_ENTRY_LEN: usize = 28;
 const RESERVED_LEN: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
@@ -49,19 +48,11 @@ impl SectionKind {
             Self::Frames => "frames",
         }
     }
-
-    pub const fn version(self) -> u32 {
-        match self {
-            Self::Contents => 2,
-            Self::Objects | Self::Recordings | Self::Frames => SECTION_VERSION,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SectionEntry {
     pub kind: SectionKind,
-    pub version: u32,
     pub offset: u64,
     pub length: u64,
     pub chunks: u64,
@@ -78,34 +69,25 @@ impl SectionEntry {
 
     fn encode(&self, writer: &mut Writer) {
         writer.u8(self.kind.code());
-        writer.u32(self.version);
+        writer.bytes(&[0u8; RESERVED_LEN]);
         writer.u64(self.offset);
         writer.u64(self.length);
         writer.u64(self.chunks);
-        writer.bytes(&[0u8; RESERVED_LEN]);
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self, Error> {
         let code = reader.u8()?;
         let kind = SectionKind::from_code(code).ok_or(Error::UnknownSection(code))?;
-        let version = reader.u32()?;
-        let offset = reader.u64()?;
-        let length = reader.u64()?;
-        let chunks = reader.u64()?;
         for _ in 0..RESERVED_LEN {
             if reader.u8()? != 0 {
                 return Err(Error::SectionPadding);
             }
         }
-        if version != kind.version() {
-            return Err(Error::section_version(kind, version, kind.version()));
-        }
         Ok(Self {
             kind,
-            version,
-            offset,
-            length,
-            chunks,
+            offset: reader.u64()?,
+            length: reader.u64()?,
+            chunks: reader.u64()?,
         })
     }
 }

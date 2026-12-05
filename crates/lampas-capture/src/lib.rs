@@ -16,7 +16,7 @@ pub use stream::{
     CHUNK_HEADER_LEN, ChunkStream, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_RECORD_BYTES, Mark,
     StreamStats,
 };
-pub use validate::{CaptureStats, validate};
+pub use validate::CaptureStats;
 pub use writer::{MAGIC, Section, Written, write};
 
 pub fn decode_payload(record: &[u8]) -> Result<Vec<u8>, Error> {
