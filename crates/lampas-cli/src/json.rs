@@ -136,6 +136,8 @@ pub struct OverheadJson {
     pub content_nanos: u64,
     pub content_snapshots: u32,
     pub readback_bytes: u64,
+    pub record_nanos: u64,
+    pub record_commands: u64,
 }
 
 pub fn api_version(value: u32) -> String {
@@ -295,6 +297,8 @@ pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
             content_nanos: overhead.content_nanos,
             content_snapshots: overhead.content_snapshots,
             readback_bytes: overhead.readback_bytes,
+            record_nanos: overhead.record_nanos,
+            record_commands: overhead.record_commands,
         }),
         warnings: capture.warnings.clone(),
     }
@@ -400,6 +404,8 @@ pub struct SideCountJson {
 pub struct ResourceKeyJson {
     pub id: u32,
     pub kind: String,
+    pub name: String,
+    pub ordinal: u32,
 }
 
 #[derive(Serialize)]
@@ -478,17 +484,21 @@ pub fn diff(
         resources_only_left: difference
             .resources_only_left
             .iter()
-            .map(|(id, kind)| ResourceKeyJson {
-                id: *id,
-                kind: (*kind).to_owned(),
+            .map(|key| ResourceKeyJson {
+                id: key.id,
+                kind: key.kind.to_owned(),
+                name: key.name.clone(),
+                ordinal: key.ordinal,
             })
             .collect(),
         resources_only_right: difference
             .resources_only_right
             .iter()
-            .map(|(id, kind)| ResourceKeyJson {
-                id: *id,
-                kind: (*kind).to_owned(),
+            .map(|key| ResourceKeyJson {
+                id: key.id,
+                kind: key.kind.to_owned(),
+                name: key.name.clone(),
+                ordinal: key.ordinal,
             })
             .collect(),
     }
@@ -708,7 +718,8 @@ pub struct AttachmentJson {
     pub view: u32,
     pub image: u32,
     pub resolve: Option<u32>,
-    pub resolve_mode: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve_mode: Option<String>,
     pub format: Option<String>,
     pub usage: String,
     pub layout: String,
@@ -873,7 +884,9 @@ fn event_json(capture: &Capture, frame: &Frame, event: &Event) -> EventJson {
             view: attachment.view.raw(),
             image: attachment.image.raw(),
             resolve: attachment.resolve.map(|resolve| resolve.raw()),
-            resolve_mode: attachment.resolve_mode,
+            resolve_mode: attachment
+                .resolve_mode
+                .map(|mode| names::resolve_mode(mode).unwrap_or("unknown").to_owned()),
             format: attachment.format.map(|format| format.to_string()),
             usage: attachment.usage.name().to_owned(),
             layout: names::image_layout(attachment.layout)

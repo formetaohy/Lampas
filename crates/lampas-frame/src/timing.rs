@@ -101,15 +101,13 @@ impl Timing {
 
     pub fn measure(capture: &Capture, frame: &Frame) -> Option<Self> {
         let anchor = capture.query_results.first();
-        let clock = anchor.and_then(|anchor| capture.query_clock(anchor.device));
-        if anchor.is_none() && capture.query_clocks.is_empty() {
-            return None;
-        }
         let device = anchor
             .map(|anchor| anchor.device)
             .or_else(|| capture.query_clocks.first().map(|clock| clock.device))
             .unwrap_or(0);
-        let clock = clock.or_else(|| capture.query_clock(device));
+        let clock = anchor
+            .and_then(|anchor| capture.query_clock(anchor.device))
+            .or_else(|| capture.query_clock(device));
         let period = anchor
             .map(|anchor| anchor.period)
             .or_else(|| clock.map(|clock| clock.period))
@@ -182,6 +180,14 @@ impl Timing {
         pairs_of(&mut spans, &points, capture, frame, &mut unpaired);
         unpaired.sort_by_key(|marker| marker.event);
         points.sort_by_key(|point| point.event);
+        if spans.is_empty()
+            && points.is_empty()
+            && counters.is_empty()
+            && unpaired.is_empty()
+            && unavailable.is_empty()
+        {
+            return None;
+        }
         Some(Self {
             device,
             period,
@@ -206,10 +212,6 @@ fn pairs_of(
     frame: &Frame,
     unpaired: &mut Vec<Marker>,
 ) {
-    let origin = points
-        .iter()
-        .filter_map(|point| capture.query_absolute(point.pool, point.query))
-        .fold(f64::INFINITY, f64::min);
     let mut open: BTreeMap<Option<usize>, usize> = BTreeMap::new();
     for (pointer, point) in points.iter().enumerate() {
         let parent = frame.events[point.event as usize].parent;
@@ -231,8 +233,7 @@ fn pairs_of(
             .query_span(start.pool, start.query, point.query)
             .expect("lampas timestamp pair reports a span");
         let start_nanoseconds = capture
-            .query_absolute(start.pool, start.query)
-            .map(|absolute| absolute - origin)
+            .query_elapsed(start.pool, start.query)
             .unwrap_or(0.0);
         spans.push(Span {
             event: start.event,

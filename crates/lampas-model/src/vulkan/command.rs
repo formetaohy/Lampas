@@ -149,6 +149,16 @@ pub struct Attachment {
     pub clear: ClearValue,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EventDependency {
+    pub dependency_flags: u32,
+    pub source_stage: u64,
+    pub destination_stage: u64,
+    pub memory_barriers: Vec<MemoryBarrier>,
+    pub buffer_barriers: Vec<BufferBarrier>,
+    pub image_barriers: Vec<ImageBarrier>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     BeginRenderPass {
@@ -404,19 +414,18 @@ pub enum Command {
     },
     SetEvent {
         event: ObjectId,
-        stage: u64,
+        dependency: EventDependency,
+        sync2: bool,
     },
     ResetEvent {
         event: ObjectId,
         stage: u64,
+        sync2: bool,
     },
     WaitEvents {
         events: Vec<ObjectId>,
-        source_stage: u64,
-        destination_stage: u64,
-        memory_barriers: Vec<MemoryBarrier>,
-        buffer_barriers: Vec<BufferBarrier>,
-        image_barriers: Vec<ImageBarrier>,
+        dependencies: Vec<EventDependency>,
+        sync2: bool,
     },
     ConditionalRenderingBegin {
         buffer: ObjectId,
@@ -777,6 +786,35 @@ fn get_clear_rect(reader: &mut Reader<'_>) -> Result<ClearRect> {
         rect: get_rect(reader)?,
         base_array_layer: reader.u32()?,
         layer_count: reader.u32()?,
+    })
+}
+
+fn put_dependency(writer: &mut Writer, dependency: &EventDependency) -> Result<()> {
+    writer.u32(dependency.dependency_flags);
+    writer.u64(dependency.source_stage);
+    writer.u64(dependency.destination_stage);
+    put_vec(writer, &dependency.memory_barriers, |writer, barrier| {
+        put_memory_barrier(writer, barrier);
+        Ok(())
+    })?;
+    put_vec(writer, &dependency.buffer_barriers, |writer, barrier| {
+        put_buffer_barrier(writer, barrier);
+        Ok(())
+    })?;
+    put_vec(writer, &dependency.image_barriers, |writer, barrier| {
+        put_image_barrier(writer, barrier);
+        Ok(())
+    })
+}
+
+fn get_dependency(reader: &mut Reader<'_>) -> Result<EventDependency> {
+    Ok(EventDependency {
+        dependency_flags: reader.u32()?,
+        source_stage: reader.u64()?,
+        destination_stage: reader.u64()?,
+        memory_barriers: get_vec(reader, get_memory_barrier)?,
+        buffer_barriers: get_vec(reader, get_buffer_barrier)?,
+        image_barriers: get_vec(reader, get_image_barrier)?,
     })
 }
 
@@ -1317,42 +1355,39 @@ impl Command {
                 writer.u64(*stride);
                 writer.u32(*flags);
             }
-            Self::SetEvent { event, stage } => {
+            Self::SetEvent {
+                event,
+                dependency,
+                sync2,
+            } => {
                 writer.u8(45);
                 put_object(writer, *event);
-                writer.u64(*stage);
+                writer.bool(*sync2);
+                put_dependency(writer, dependency)?;
             }
-            Self::ResetEvent { event, stage } => {
+            Self::ResetEvent {
+                event,
+                stage,
+                sync2,
+            } => {
                 writer.u8(46);
                 put_object(writer, *event);
                 writer.u64(*stage);
+                writer.bool(*sync2);
             }
             Self::WaitEvents {
                 events,
-                source_stage,
-                destination_stage,
-                memory_barriers,
-                buffer_barriers,
-                image_barriers,
+                dependencies,
+                sync2,
             } => {
                 writer.u8(47);
+                writer.bool(*sync2);
                 put_vec(writer, events, |writer, event| {
                     put_object(writer, *event);
                     Ok(())
                 })?;
-                writer.u64(*source_stage);
-                writer.u64(*destination_stage);
-                put_vec(writer, memory_barriers, |writer, barrier| {
-                    put_memory_barrier(writer, barrier);
-                    Ok(())
-                })?;
-                put_vec(writer, buffer_barriers, |writer, barrier| {
-                    put_buffer_barrier(writer, barrier);
-                    Ok(())
-                })?;
-                put_vec(writer, image_barriers, |writer, barrier| {
-                    put_image_barrier(writer, barrier);
-                    Ok(())
+                put_vec(writer, dependencies, |writer, dependency| {
+                    put_dependency(writer, dependency)
                 })?;
             }
             Self::ConditionalRenderingBegin {
@@ -1682,19 +1717,18 @@ impl Command {
             },
             45 => Self::SetEvent {
                 event: get_object(reader)?,
-                stage: reader.u64()?,
+                sync2: reader.bool()?,
+                dependency: get_dependency(reader)?,
             },
             46 => Self::ResetEvent {
                 event: get_object(reader)?,
                 stage: reader.u64()?,
+                sync2: reader.bool()?,
             },
             47 => Self::WaitEvents {
+                sync2: reader.bool()?,
                 events: get_vec(reader, get_object)?,
-                source_stage: reader.u64()?,
-                destination_stage: reader.u64()?,
-                memory_barriers: get_vec(reader, get_memory_barrier)?,
-                buffer_barriers: get_vec(reader, get_buffer_barrier)?,
-                image_barriers: get_vec(reader, get_image_barrier)?,
+                dependencies: get_vec(reader, get_dependency)?,
             },
             49 => Self::ConditionalRenderingBegin {
                 buffer: get_object(reader)?,

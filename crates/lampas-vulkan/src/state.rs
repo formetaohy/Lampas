@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use ash::vk::{self, Handle};
 use lampas_capture::{ChunkStream, Mark};
@@ -10,7 +10,7 @@ use lampas_model::vulkan::{
     Acquire, CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, LayoutRange,
     LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo,
     QueryCalibration, QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo, Recording,
-    SubresourceLayouts, SubresourceMemory, SubresourceRange,
+    RecordingBegin, SubresourceLayouts, SubresourceMemory, SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -68,7 +68,6 @@ pub struct QueueData {
 }
 pub struct CommandBufferData {
     pub id: ObjectId,
-    pub next: Arc<DeviceNext>,
     pub recording: u32,
     pub level: u32,
     pub pool: usize,
@@ -212,6 +211,15 @@ pub struct PendingObject {
     pub written: bool,
 }
 
+pub struct RecordingBuffer {
+    pub recording: u32,
+    pub id: ObjectId,
+    pub level: u32,
+    pub begin: RecordingBegin,
+    pub commands: Vec<lampas_model::vulkan::Command>,
+    pub submitted: bool,
+}
+
 pub struct Layer {
     pub request: Option<CaptureRequest>,
     pub objects: ChunkStream,
@@ -232,8 +240,7 @@ pub struct Layer {
     pub devices: HashMap<usize, DeviceData>,
     pub queues: HashMap<usize, QueueData>,
     pub command_buffers: HashMap<usize, CommandBufferData>,
-    pub recordings: BTreeMap<u32, Arc<ChunkStream>>,
-    pub recorded_commands: BTreeMap<u32, Vec<lampas_model::vulkan::Command>>,
+    pub recordings: BTreeMap<u32, RecordingBuffer>,
     pub recording_children: BTreeMap<u32, BTreeSet<u32>>,
     pub frame_recordings: BTreeSet<u32>,
     pub last_frame_recordings: BTreeSet<u32>,
@@ -303,7 +310,6 @@ impl Layer {
             queues: HashMap::new(),
             command_buffers: HashMap::new(),
             recordings: BTreeMap::new(),
-            recorded_commands: BTreeMap::new(),
             recording_children: BTreeMap::new(),
             frame_recordings: BTreeSet::new(),
             last_frame_recordings: BTreeSet::new(),
@@ -691,15 +697,6 @@ impl Layer {
             .map(|data| Arc::clone(&data.next))
     }
 
-    pub fn command_buffer_next(
-        &self,
-        command_buffer: vk::CommandBuffer,
-    ) -> Option<Arc<DeviceNext>> {
-        self.command_buffers
-            .get(&(command_buffer.as_raw() as usize))
-            .map(|data| Arc::clone(&data.next))
-    }
-
     pub fn register_swapchain(&mut self, swapchain: vk::SwapchainKHR, template: SwapchainTemplate) {
         self.swapchains
             .insert(swapchain.as_raw() as usize, (template, Vec::new()));
@@ -965,8 +962,6 @@ impl Layer {
         }
         self.recordings
             .retain(|recording, _| keep.contains(recording));
-        self.recorded_commands
-            .retain(|recording, _| keep.contains(recording));
         self.recording_children
             .retain(|recording, _| keep.contains(recording));
         self.referenced_descriptor_sets
@@ -984,6 +979,7 @@ impl Layer {
             .collect();
         for handle in command_buffers {
             self.command_buffers.remove(&handle);
+            detach_command_buffer(vk::CommandBuffer::from_raw(handle as u64));
             self.destroy_object(ObjectKind::CommandBuffer, handle);
         }
         self.destroy_object(ObjectKind::CommandPool, pool);
@@ -1894,10 +1890,32 @@ pub fn device_next(device: vk::Device) -> Option<Arc<DeviceNext>> {
 }
 
 pub fn command_buffer_next(command_buffer: vk::CommandBuffer) -> Option<Arc<DeviceNext>> {
-    let layer = layer();
-    let next = layer.command_buffer_next(command_buffer);
-    drop(layer);
-    next
+    command_buffer_dispatch()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(command_buffer.as_raw() as usize))
+        .cloned()
+}
+
+type CommandBufferDispatch = RwLock<HashMap<usize, Arc<DeviceNext>>>;
+
+fn command_buffer_dispatch() -> &'static CommandBufferDispatch {
+    static TABLE: OnceLock<CommandBufferDispatch> = OnceLock::new();
+    TABLE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn attach_command_buffer(command_buffer: vk::CommandBuffer, next: Arc<DeviceNext>) {
+    command_buffer_dispatch()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(command_buffer.as_raw() as usize, next);
+}
+
+pub fn detach_command_buffer(command_buffer: vk::CommandBuffer) {
+    command_buffer_dispatch()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(command_buffer.as_raw() as usize));
 }
 
 pub fn queue_next(queue: vk::Queue) -> Option<Arc<DeviceNext>> {
@@ -1925,7 +1943,9 @@ pub fn detach_capture(
         path,
         objects: std::mem::take(&mut layer.objects),
         contents: std::mem::take(&mut layer.contents),
-        recordings: layer.recordings.values().cloned().collect(),
+        recordings: std::mem::take(&mut layer.recordings)
+            .into_values()
+            .collect(),
         frames: std::mem::take(&mut layer.frames),
     };
     layer.release_capture_state();

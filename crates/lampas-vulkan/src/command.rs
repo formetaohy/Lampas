@@ -2,8 +2,9 @@ use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
-    Attachment, BufferBarrier, BufferCopy, BufferImageCopy, Command, ImageBarrier, ImageBlit,
-    ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers, SubresourceRange, Viewport,
+    Attachment, BufferBarrier, BufferCopy, BufferImageCopy, Command, EventDependency, ImageBarrier,
+    ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers, SubresourceRange,
+    Viewport,
 };
 
 use crate::state::{self, Layer};
@@ -209,6 +210,78 @@ fn buffer_barrier_two(layer: &mut Layer, barrier: &vk::BufferMemoryBarrier2<'_>)
         destination_access: barrier.dst_access_mask.as_raw(),
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
+    }
+}
+
+fn dependency(layer: &mut Layer, info: &vk::DependencyInfo<'_>) -> EventDependency {
+    let memories: Vec<MemoryBarrier> = if info.p_memory_barriers.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(info.p_memory_barriers, info.memory_barrier_count as usize)
+        }
+        .iter()
+        .map(|barrier| MemoryBarrier {
+            source_stage: barrier.src_stage_mask.as_raw(),
+            source_access: barrier.src_access_mask.as_raw(),
+            destination_stage: barrier.dst_stage_mask.as_raw(),
+            destination_access: barrier.dst_access_mask.as_raw(),
+        })
+        .collect()
+    };
+    let buffers: Vec<BufferBarrier> = if info.p_buffer_memory_barriers.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_buffer_memory_barriers,
+                info.buffer_memory_barrier_count as usize,
+            )
+        }
+        .iter()
+        .map(|barrier| buffer_barrier_two(layer, barrier))
+        .collect()
+    };
+    let images: Vec<ImageBarrier> = if info.p_image_memory_barriers.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_image_memory_barriers,
+                info.image_memory_barrier_count as usize,
+            )
+        }
+        .iter()
+        .map(|barrier| image_barrier_two(layer, barrier))
+        .collect()
+    };
+    EventDependency {
+        dependency_flags: info.dependency_flags.as_raw(),
+        source_stage: 0,
+        destination_stage: 0,
+        memory_barriers: memories,
+        buffer_barriers: buffers,
+        image_barriers: images,
+    }
+}
+
+fn execution_dependency(source_stage: u64, destination_stage: u64) -> EventDependency {
+    EventDependency {
+        dependency_flags: 0,
+        source_stage,
+        destination_stage,
+        memory_barriers: Vec::new(),
+        buffer_barriers: Vec::new(),
+        image_barriers: Vec::new(),
+    }
+}
+
+fn execution_barrier(source_stage: u64, destination_stage: u64) -> MemoryBarrier {
+    MemoryBarrier {
+        source_stage,
+        source_access: 0,
+        destination_stage,
+        destination_access: 0,
     }
 }
 
@@ -555,16 +628,13 @@ pub unsafe extern "system" fn begin_rendering(
     command_buffer: vk::CommandBuffer,
     rendering_info: *const vk::RenderingInfo<'_>,
 ) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_begin) = next.cmd_begin_rendering else {
-        drop(layer);
         state::missing_function("vkCmdBeginRendering");
         return;
     };
-    drop(layer);
     unsafe { next_begin(command_buffer, rendering_info) };
     if rendering_info.is_null() {
         return;
@@ -627,16 +697,13 @@ pub unsafe extern "system" fn begin_rendering(
 }
 
 pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_end) = next.cmd_end_rendering else {
-        drop(layer);
         state::missing_function("vkCmdEndRendering");
         return;
     };
-    drop(layer);
     unsafe { next_end(command_buffer) };
     let mut layer = state::layer();
     if !layer.capturing() {
@@ -3213,7 +3280,7 @@ pub unsafe extern "system" fn pipeline_barrier(
     }
     let source_stage = u64::from(source_stage.as_raw());
     let destination_stage = u64::from(destination_stage.as_raw());
-    let memories: Vec<MemoryBarrier> = if memory_barriers.is_null() {
+    let mut memories: Vec<MemoryBarrier> = if memory_barriers.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(memory_barriers, memory_barrier_count as usize) }
@@ -3242,6 +3309,9 @@ pub unsafe extern "system" fn pipeline_barrier(
             .map(|barrier| image_barrier_one(&mut layer, barrier, source_stage, destination_stage))
             .collect()
     };
+    if memories.is_empty() && buffers.is_empty() && images.is_empty() {
+        memories.push(execution_barrier(source_stage, destination_stage));
+    }
     layer.record_command(
         command_buffer,
         Command::Barrier {
@@ -3328,14 +3398,12 @@ pub unsafe extern "system" fn begin_debug_utils_label(
     command_buffer: vk::CommandBuffer,
     label_info: *const vk::DebugUtilsLabelEXT<'_>,
 ) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_begin) = next.cmd_begin_debug_utils_label else {
         return;
     };
-    drop(layer);
     unsafe { next_begin(command_buffer, label_info) };
     if label_info.is_null() {
         return;
@@ -3348,14 +3416,12 @@ pub unsafe extern "system" fn begin_debug_utils_label(
 }
 
 pub unsafe extern "system" fn end_debug_utils_label(command_buffer: vk::CommandBuffer) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_end) = next.cmd_end_debug_utils_label else {
         return;
     };
-    drop(layer);
     unsafe { next_end(command_buffer) };
     let mut layer = state::layer();
     layer.record_command(command_buffer, Command::MarkerEnd);
@@ -3365,14 +3431,12 @@ pub unsafe extern "system" fn insert_debug_utils_label(
     command_buffer: vk::CommandBuffer,
     label_info: *const vk::DebugUtilsLabelEXT<'_>,
 ) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_insert) = next.cmd_insert_debug_utils_label else {
         return;
     };
-    drop(layer);
     unsafe { next_insert(command_buffer, label_info) };
     if label_info.is_null() {
         return;
@@ -3386,14 +3450,12 @@ pub unsafe extern "system" fn debug_marker_begin(
     command_buffer: vk::CommandBuffer,
     marker_info: *const vk::DebugMarkerMarkerInfoEXT<'_>,
 ) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_begin) = next.cmd_debug_marker_begin else {
         return;
     };
-    drop(layer);
     unsafe { next_begin(command_buffer, marker_info) };
     if marker_info.is_null() {
         return;
@@ -3406,14 +3468,12 @@ pub unsafe extern "system" fn debug_marker_begin(
 }
 
 pub unsafe extern "system" fn debug_marker_end(command_buffer: vk::CommandBuffer) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_end) = next.cmd_debug_marker_end else {
         return;
     };
-    drop(layer);
     unsafe { next_end(command_buffer) };
     let mut layer = state::layer();
     layer.record_command(command_buffer, Command::MarkerEnd);
@@ -3423,14 +3483,12 @@ pub unsafe extern "system" fn debug_marker_insert(
     command_buffer: vk::CommandBuffer,
     marker_info: *const vk::DebugMarkerMarkerInfoEXT<'_>,
 ) {
-    let layer = state::layer();
-    let Some(next) = layer.command_buffer_next(command_buffer) else {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
     let Some(next_insert) = next.cmd_debug_marker_insert else {
         return;
     };
-    drop(layer);
     unsafe { next_insert(command_buffer, marker_info) };
     if marker_info.is_null() {
         return;
@@ -3663,13 +3721,26 @@ pub unsafe extern "system" fn set_event(
         return;
     };
     unsafe { call(command_buffer, event, stage) };
-    record_event(command_buffer, event, stage.as_raw() as u64, false);
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let event = layer.object_id(ObjectKind::Event, handle_of(event));
+    let dependency = execution_dependency(stage.as_raw() as u64, 0);
+    layer.record_command(
+        command_buffer,
+        Command::SetEvent {
+            event,
+            dependency,
+            sync2: false,
+        },
+    );
 }
 
 pub unsafe extern "system" fn set_event2(
     command_buffer: vk::CommandBuffer,
     event: vk::Event,
-    dependency: *const vk::DependencyInfo<'_>,
+    dependency_info: *const vk::DependencyInfo<'_>,
 ) {
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
@@ -3677,45 +3748,21 @@ pub unsafe extern "system" fn set_event2(
     let Some(call) = next.cmd_set_event2 else {
         return;
     };
-    unsafe { call(command_buffer, event, dependency) };
-    let stage = if dependency.is_null() {
-        0
-    } else {
-        let mut stage = 0u64;
-        let info = unsafe { &*dependency };
-        if !info.p_image_memory_barriers.is_null() {
-            for barrier in unsafe {
-                std::slice::from_raw_parts(
-                    info.p_image_memory_barriers,
-                    info.image_memory_barrier_count as usize,
-                )
-            } {
-                stage |= barrier.src_stage_mask.as_raw();
-            }
-        }
-        if !info.p_buffer_memory_barriers.is_null() {
-            for barrier in unsafe {
-                std::slice::from_raw_parts(
-                    info.p_buffer_memory_barriers,
-                    info.buffer_memory_barrier_count as usize,
-                )
-            } {
-                stage |= barrier.src_stage_mask.as_raw();
-            }
-        }
-        if !info.p_memory_barriers.is_null() {
-            for barrier in unsafe {
-                std::slice::from_raw_parts(
-                    info.p_memory_barriers,
-                    info.memory_barrier_count as usize,
-                )
-            } {
-                stage |= barrier.src_stage_mask.as_raw();
-            }
-        }
-        stage
-    };
-    record_event(command_buffer, event, stage, false);
+    unsafe { call(command_buffer, event, dependency_info) };
+    let mut layer = state::layer();
+    if !layer.capturing() || dependency_info.is_null() {
+        return;
+    }
+    let event = layer.object_id(ObjectKind::Event, handle_of(event));
+    let dependency = dependency(&mut layer, unsafe { &*dependency_info });
+    layer.record_command(
+        command_buffer,
+        Command::SetEvent {
+            event,
+            dependency,
+            sync2: true,
+        },
+    );
 }
 
 pub unsafe extern "system" fn reset_event(
@@ -3730,7 +3777,19 @@ pub unsafe extern "system" fn reset_event(
         return;
     };
     unsafe { call(command_buffer, event, stage) };
-    record_event(command_buffer, event, stage.as_raw() as u64, true);
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let event = layer.object_id(ObjectKind::Event, handle_of(event));
+    layer.record_command(
+        command_buffer,
+        Command::ResetEvent {
+            event,
+            stage: stage.as_raw() as u64,
+            sync2: false,
+        },
+    );
 }
 
 pub unsafe extern "system" fn reset_event2(
@@ -3745,10 +3804,6 @@ pub unsafe extern "system" fn reset_event2(
         return;
     };
     unsafe { call(command_buffer, event, stage) };
-    record_event(command_buffer, event, stage.as_raw(), true);
-}
-
-fn record_event(command_buffer: vk::CommandBuffer, event: vk::Event, stage: u64, reset: bool) {
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
@@ -3756,10 +3811,10 @@ fn record_event(command_buffer: vk::CommandBuffer, event: vk::Event, stage: u64,
     let event = layer.object_id(ObjectKind::Event, handle_of(event));
     layer.record_command(
         command_buffer,
-        if reset {
-            Command::ResetEvent { event, stage }
-        } else {
-            Command::SetEvent { event, stage }
+        Command::ResetEvent {
+            event,
+            stage: stage.as_raw(),
+            sync2: true,
         },
     );
 }
@@ -3812,31 +3867,37 @@ pub unsafe extern "system" fn wait_events(
     };
     let source = source_stage.as_raw() as u64;
     let destination = destination_stage.as_raw() as u64;
-    let memory_barriers =
-        memory_barriers_one(memory_barrier_count, memory_barriers, source, destination);
-    let buffer_barriers = buffer_barriers_one_staged(
-        &mut layer,
-        buffer_barrier_count,
-        buffer_barriers,
-        source,
-        destination,
-    );
-    let image_barriers = image_barriers_one_staged(
-        &mut layer,
-        image_barrier_count,
-        image_barriers,
-        source,
-        destination,
-    );
+    let dependency = EventDependency {
+        dependency_flags: 0,
+        source_stage: source,
+        destination_stage: destination,
+        memory_barriers: memory_barriers_one(
+            memory_barrier_count,
+            memory_barriers,
+            source,
+            destination,
+        ),
+        buffer_barriers: buffer_barriers_one_staged(
+            &mut layer,
+            buffer_barrier_count,
+            buffer_barriers,
+            source,
+            destination,
+        ),
+        image_barriers: image_barriers_one_staged(
+            &mut layer,
+            image_barrier_count,
+            image_barriers,
+            source,
+            destination,
+        ),
+    };
     layer.record_command(
         command_buffer,
         Command::WaitEvents {
             events,
-            source_stage: source_stage.as_raw() as u64,
-            destination_stage: destination_stage.as_raw() as u64,
-            memory_barriers,
-            buffer_barriers,
-            image_barriers,
+            dependencies: vec![dependency],
+            sync2: false,
         },
     );
 }
@@ -3863,60 +3924,17 @@ pub unsafe extern "system" fn wait_events2(
             .iter()
             .map(|event| layer.object_id(ObjectKind::Event, handle_of(*event)))
             .collect();
-    let dependencies = unsafe { &*dependencies };
-    let memories: Vec<MemoryBarrier> = if dependencies.p_memory_barriers.is_null() {
-        Vec::new()
-    } else {
-        unsafe {
-            std::slice::from_raw_parts(
-                dependencies.p_memory_barriers,
-                dependencies.memory_barrier_count as usize,
-            )
-        }
-        .iter()
-        .map(|barrier| MemoryBarrier {
-            source_stage: barrier.src_stage_mask.as_raw(),
-            source_access: barrier.src_access_mask.as_raw(),
-            destination_stage: barrier.dst_stage_mask.as_raw(),
-            destination_access: barrier.dst_access_mask.as_raw(),
-        })
-        .collect()
-    };
-    let buffers: Vec<BufferBarrier> = if dependencies.p_buffer_memory_barriers.is_null() {
-        Vec::new()
-    } else {
-        unsafe {
-            std::slice::from_raw_parts(
-                dependencies.p_buffer_memory_barriers,
-                dependencies.buffer_memory_barrier_count as usize,
-            )
-        }
-        .iter()
-        .map(|barrier| buffer_barrier_two(&mut layer, barrier))
-        .collect()
-    };
-    let images: Vec<ImageBarrier> = if dependencies.p_image_memory_barriers.is_null() {
-        Vec::new()
-    } else {
-        unsafe {
-            std::slice::from_raw_parts(
-                dependencies.p_image_memory_barriers,
-                dependencies.image_memory_barrier_count as usize,
-            )
-        }
-        .iter()
-        .map(|barrier| image_barrier_two(&mut layer, barrier))
-        .collect()
-    };
+    let dependencies: Vec<EventDependency> =
+        unsafe { std::slice::from_raw_parts(dependencies, event_count as usize) }
+            .iter()
+            .map(|info| dependency(&mut layer, info))
+            .collect();
     layer.record_command(
         command_buffer,
         Command::WaitEvents {
             events,
-            source_stage: 0,
-            destination_stage: 0,
-            memory_barriers: memories,
-            buffer_barriers: buffers,
-            image_barriers: images,
+            dependencies,
+            sync2: true,
         },
     );
 }

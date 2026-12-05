@@ -274,13 +274,26 @@ impl CaptureReader {
                 || header.id == ids::CONTENT_HEADER
                 || header.id == ids::CONTENT_SUMMARY
             {
-                if self.verification == Verification::Complete {
-                    self.verify_content_chunk(&header, offset)?;
+                let summary = if self.verification == Verification::Complete {
+                    self.verify_content_chunk(&header, offset)?
+                } else if header.id == ids::CONTENT_SUMMARY {
+                    Some(self.read_payload(&header)?)
                 } else {
                     self.skip_payload(&header)?;
+                    None
+                };
+                let Some(data) = summary else {
+                    start = None;
+                    continue;
+                };
+                if header.flags & FLAG_FRAGMENT != 0 {
+                    return Err(Error::ChunkFlags { id: header.id });
                 }
-                start = None;
-                continue;
+                return Ok(Some(Chunk {
+                    id: header.id,
+                    data,
+                    offset,
+                }));
             }
             if start.is_none() {
                 start = Some(offset);
@@ -296,7 +309,11 @@ impl CaptureReader {
         }
     }
 
-    fn verify_content_chunk(&mut self, header: &RawHeader, offset: u64) -> Result<(), Error> {
+    fn verify_content_chunk(
+        &mut self,
+        header: &RawHeader,
+        offset: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
         match header.id {
             ids::CONTENT_HEADER => {
                 if self.content_pending.is_some() || self.content_next_part.is_some() {
@@ -308,6 +325,7 @@ impl CaptureReader {
                 let stage = payload.u8()?;
                 payload.finish()?;
                 self.content_pending = Some((resource, stage));
+                Ok(None)
             }
             ids::CONTENT => {
                 if self.content_pending.is_none() {
@@ -329,18 +347,19 @@ impl CaptureReader {
                             .expect("lampas content fragments stay below the part limit"),
                     );
                 }
+                Ok(None)
             }
             ids::CONTENT_SUMMARY => {
                 if self.content_pending.is_none() {
                     return Err(Error::ContentPairing { offset });
                 }
-                self.read_payload(header)?;
+                self.read_payload(header).map(Some)
             }
             _ => {
                 self.read_payload(header)?;
+                Ok(None)
             }
         }
-        Ok(())
     }
 
     fn read_end(&mut self, header: &RawHeader) -> Result<Option<Chunk>, Error> {

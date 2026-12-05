@@ -8,6 +8,8 @@ pub struct CaptureOverhead {
     pub content_nanos: u64,
     pub content_snapshots: u32,
     pub readback_bytes: u64,
+    pub record_nanos: u64,
+    pub record_commands: u64,
 }
 
 impl CaptureOverhead {
@@ -16,6 +18,8 @@ impl CaptureOverhead {
         writer.u64(self.content_nanos);
         writer.u32(self.content_snapshots);
         writer.u64(self.readback_bytes);
+        writer.u64(self.record_nanos);
+        writer.u64(self.record_commands);
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -24,6 +28,8 @@ impl CaptureOverhead {
             content_nanos: reader.u64()?,
             content_snapshots: reader.u32()?,
             readback_bytes: reader.u64()?,
+            record_nanos: reader.u64()?,
+            record_commands: reader.u64()?,
         })
     }
 }

@@ -14,12 +14,16 @@ use lampas_model::vulkan::{
 };
 
 use crate::readback::{BufferRequest, CaptureJob, ImageRequest, Snapshot};
-use crate::state::{CommandBufferData, Layer, ResourceEntry};
+use crate::state::{CommandBufferData, Layer, RecordingBuffer, ResourceEntry};
 
 pub enum PresentOutcome {
     Ignored,
     RecordOnly,
     Boundary(CaptureJob),
+}
+
+fn elapsed_nanos(started: std::time::Instant) -> u64 {
+    started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 fn rendering_inheritance(p_next: *const std::ffi::c_void) -> Option<RenderingInheritance> {
@@ -94,11 +98,11 @@ impl Layer {
         pool: usize,
         next: Arc<crate::ffi::DeviceNext>,
     ) {
+        crate::state::attach_command_buffer(command_buffer, next);
         self.command_buffers.insert(
             command_buffer.as_raw() as usize,
             CommandBufferData {
                 id,
-                next,
                 recording: 0,
                 level,
                 pool,
@@ -161,19 +165,17 @@ impl Layer {
             }),
         });
         let begin = begin.unwrap_or_default();
-        let mut stream = ChunkStream::new();
-        Self::push_into(
-            &mut stream,
-            Record::CommandBuffer {
-                id,
+        self.recordings.insert(
+            recording,
+            RecordingBuffer {
                 recording,
+                id,
                 level,
                 begin,
+                commands: Vec::new(),
+                submitted: false,
             },
-            "lampas command buffer record encoding must succeed",
         );
-        self.recordings.insert(recording, Arc::new(stream));
-        self.recorded_commands.insert(recording, Vec::new());
         if let Some(data) = self.command_buffers.get_mut(&handle) {
             data.recording = recording;
         }
@@ -189,6 +191,7 @@ impl Layer {
     }
 
     pub fn free_command_buffer(&mut self, command_buffer: vk::CommandBuffer) {
+        crate::state::detach_command_buffer(command_buffer);
         self.command_buffers
             .remove(&(command_buffer.as_raw() as usize));
     }
@@ -207,6 +210,16 @@ impl Layer {
         if !self.capturing() {
             return;
         }
+        let started = std::time::Instant::now();
+        self.record_command_inner(command_buffer, command);
+        self.overhead.record_commands = self.overhead.record_commands.saturating_add(1);
+        self.overhead.record_nanos = self
+            .overhead
+            .record_nanos
+            .saturating_add(elapsed_nanos(started));
+    }
+
+    fn record_command_inner(&mut self, command_buffer: vk::CommandBuffer, command: Command) {
         let Some(recording) = self
             .command_buffers
             .get(&(command_buffer.as_raw() as usize))
@@ -217,22 +230,20 @@ impl Layer {
             return;
         };
         self.track_descriptors(recording, &command);
-        let Some(stream) = self.recordings.get_mut(&recording).and_then(Arc::get_mut) else {
+        let Some(buffer) = self.recordings.get_mut(&recording) else {
+            self.warning(format!(
+                "capture recorded a command on recording {recording}, which the capture no longer holds"
+            ));
+            return;
+        };
+        if buffer.submitted {
             self.warning(
                 "capture recorded a command on a command buffer that was already submitted"
                     .to_owned(),
             );
             return;
-        };
-        self.recorded_commands
-            .entry(recording)
-            .or_default()
-            .push(command.clone());
-        Self::push_into(
-            stream,
-            Record::Command { recording, command },
-            "lampas command encoding must succeed",
-        );
+        }
+        buffer.commands.push(command);
     }
 
     fn track_descriptors(&mut self, recording: u32, command: &Command) {
@@ -408,6 +419,11 @@ impl Layer {
             }));
         }
         self.commit_submit(&recordings);
+        for recording in &recordings {
+            if let Some(buffer) = self.recordings.get_mut(&recording.recording) {
+                buffer.submitted = true;
+            }
+        }
     }
 
     fn commit_recording_layouts(&mut self, recording: u32, visited: &mut BTreeSet<u32>) {
@@ -429,7 +445,11 @@ impl Layer {
         if !visited.insert(recording) {
             return;
         }
-        let Some(commands) = self.recorded_commands.get(&recording) else {
+        let Some(commands) = self
+            .recordings
+            .get(&recording)
+            .map(|buffer| &buffer.commands)
+        else {
             return;
         };
         for command in commands {
@@ -485,10 +505,12 @@ impl Layer {
                         );
                     }
                 }
-                Command::WaitEvents { image_barriers, .. } => {
-                    for barrier in image_barriers {
-                        if let Some(image) = barrier.image {
-                            updates.push((image, barrier.range, barrier.new_layout));
+                Command::WaitEvents { dependencies, .. } => {
+                    for dependency in dependencies {
+                        for barrier in &dependency.image_barriers {
+                            if let Some(image) = barrier.image {
+                                updates.push((image, barrier.range, barrier.new_layout));
+                            }
                         }
                     }
                 }
@@ -605,7 +627,11 @@ impl Layer {
         if !visited.insert(recording) {
             return;
         }
-        let Some(commands) = self.recorded_commands.get(&recording) else {
+        let Some(commands) = self
+            .recordings
+            .get(&recording)
+            .map(|buffer| &buffer.commands)
+        else {
             return;
         };
         for command in commands {
@@ -724,13 +750,16 @@ impl Layer {
                         .filter(|image| !image.is_none()),
                 );
             }
-            Command::WaitEvents { image_barriers, .. } => {
-                used.extend(
-                    image_barriers
-                        .iter()
-                        .filter_map(|barrier| barrier.image)
-                        .filter(|image| !image.is_none()),
-                );
+            Command::WaitEvents { dependencies, .. } => {
+                for dependency in dependencies {
+                    used.extend(
+                        dependency
+                            .image_barriers
+                            .iter()
+                            .filter_map(|barrier| barrier.image)
+                            .filter(|image| !image.is_none()),
+                    );
+                }
             }
             Command::CopyQueryPoolResults { destination, .. } => {
                 used.insert(*destination);
@@ -1185,7 +1214,6 @@ impl Layer {
         self.frames = ChunkStream::new();
         self.last_frames = ChunkStream::new();
         self.recordings.clear();
-        self.recorded_commands.clear();
         self.recording_children.clear();
         self.frame_recordings.clear();
         self.last_frame_recordings.clear();

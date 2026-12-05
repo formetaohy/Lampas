@@ -87,7 +87,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         Ok::<(), Error>(())
     })??;
     trace("create descriptors");
-    descriptor::create_descriptors(&mut scene, &context, capture, &mut warnings)?;
+    descriptor::create_descriptors(&mut scene, &context, capture)?;
     trace("upload contents");
     crate::content::upload(
         &mut scene,
@@ -175,6 +175,22 @@ struct Replayer {
 #[derive(Clone, Copy, Debug)]
 struct Remaining {
     commands: usize,
+}
+
+struct DependencyBarriers {
+    memory: Vec<vk::MemoryBarrier2<'static>>,
+    buffers: Vec<vk::BufferMemoryBarrier2<'static>>,
+    images: Vec<vk::ImageMemoryBarrier2<'static>>,
+}
+
+impl DependencyBarriers {
+    fn info(&self, dependency_flags: u32) -> vk::DependencyInfo<'_> {
+        vk::DependencyInfo::default()
+            .dependency_flags(vk::DependencyFlags::from_raw(dependency_flags))
+            .memory_barriers(&self.memory)
+            .buffer_memory_barriers(&self.buffers)
+            .image_memory_barriers(&self.images)
+    }
 }
 
 #[derive(Clone)]
@@ -1506,116 +1522,175 @@ impl Replayer {
                     )
                 };
             }
-            Command::SetEvent { event, stage } => {
+            Command::SetEvent {
+                event,
+                dependency,
+                sync2,
+            } => {
                 let handle = self.scene.event(*event)?;
-                unsafe {
-                    self.context.device.cmd_set_event(
-                        buffer,
-                        handle,
-                        vk::PipelineStageFlags::from_raw(*stage as u32),
-                    )
-                };
+                if *sync2 {
+                    let mut unused = Vec::new();
+                    let barriers = self.dependency_barriers(
+                        &dependency.memory_barriers,
+                        &dependency.buffer_barriers,
+                        &dependency.image_barriers,
+                        &mut unused,
+                    )?;
+                    let info = barriers.info(dependency.dependency_flags);
+                    unsafe {
+                        self.context.device.cmd_set_event2(buffer, handle, &info);
+                    }
+                } else {
+                    unsafe {
+                        self.context.device.cmd_set_event(
+                            buffer,
+                            handle,
+                            vk::PipelineStageFlags::from_raw(dependency.source_stage as u32),
+                        );
+                    }
+                }
             }
-            Command::ResetEvent { event, stage } => {
+            Command::ResetEvent {
+                event,
+                stage,
+                sync2,
+            } => {
                 let handle = self.scene.event(*event)?;
-                unsafe {
-                    self.context.device.cmd_reset_event(
-                        buffer,
-                        handle,
-                        vk::PipelineStageFlags::from_raw(*stage as u32),
-                    )
-                };
+                if *sync2 {
+                    unsafe {
+                        self.context.device.cmd_reset_event2(
+                            buffer,
+                            handle,
+                            vk::PipelineStageFlags2::from_raw(*stage),
+                        );
+                    }
+                } else {
+                    unsafe {
+                        self.context.device.cmd_reset_event(
+                            buffer,
+                            handle,
+                            vk::PipelineStageFlags::from_raw(*stage as u32),
+                        );
+                    }
+                }
             }
             Command::WaitEvents {
                 events,
-                source_stage,
-                destination_stage,
-                memory_barriers,
-                buffer_barriers,
-                image_barriers,
+                dependencies,
+                sync2,
             } => {
                 let handles: Vec<vk::Event> = events
                     .iter()
                     .map(|event| self.scene.event(*event))
                     .collect::<Result<_, _>>()?;
-                let memory: Vec<vk::MemoryBarrier> = memory_barriers
-                    .iter()
-                    .map(|barrier| {
-                        vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::from_raw(
-                                barrier.source_access as u32,
-                            ))
-                            .dst_access_mask(vk::AccessFlags::from_raw(
-                                barrier.destination_access as u32,
-                            ))
-                    })
-                    .collect();
-                let mut buffers: Vec<vk::BufferMemoryBarrier> =
-                    Vec::with_capacity(buffer_barriers.len());
-                for barrier in buffer_barriers {
-                    let handle = match barrier.buffer {
-                        Some(id) => self.scene.buffer(id)?,
-                        None => {
+                if *sync2 {
+                    if dependencies.len() != handles.len() {
+                        return Err(Error::UnsupportedCommand(
+                            "wait events without one dependency per event",
+                        ));
+                    }
+                    let mut updates = Vec::new();
+                    let mut sets = Vec::with_capacity(dependencies.len());
+                    for dependency in dependencies {
+                        sets.push(self.dependency_barriers(
+                            &dependency.memory_barriers,
+                            &dependency.buffer_barriers,
+                            &dependency.image_barriers,
+                            &mut updates,
+                        )?);
+                    }
+                    let infos: Vec<vk::DependencyInfo<'_>> = sets
+                        .iter()
+                        .zip(dependencies)
+                        .map(|(barriers, dependency)| barriers.info(dependency.dependency_flags))
+                        .collect();
+                    unsafe {
+                        self.context
+                            .device
+                            .cmd_wait_events2(buffer, &handles, &infos);
+                    }
+                    for (image, range, layout) in updates {
+                        self.scene.set_layout(image, &range, layout);
+                    }
+                } else {
+                    let Some(dependency) = dependencies.first() else {
+                        return Err(Error::UnsupportedCommand(
+                            "wait events without a dependency",
+                        ));
+                    };
+                    let memory: Vec<vk::MemoryBarrier> = dependency
+                        .memory_barriers
+                        .iter()
+                        .map(|barrier| {
+                            vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::from_raw(
+                                    barrier.source_access as u32,
+                                ))
+                                .dst_access_mask(vk::AccessFlags::from_raw(
+                                    barrier.destination_access as u32,
+                                ))
+                        })
+                        .collect();
+                    let mut buffers: Vec<vk::BufferMemoryBarrier> =
+                        Vec::with_capacity(dependency.buffer_barriers.len());
+                    for barrier in &dependency.buffer_barriers {
+                        let Some(id) = barrier.buffer else {
                             return Err(Error::UnsupportedCommand(
                                 "wait events barrier without an object",
                             ));
-                        }
-                    };
-                    buffers.push(
-                        vk::BufferMemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::from_raw(
-                                barrier.source_access as u32,
-                            ))
-                            .dst_access_mask(vk::AccessFlags::from_raw(
-                                barrier.destination_access as u32,
-                            ))
-                            .buffer(handle)
-                            .offset(barrier.offset)
-                            .size(barrier.size),
-                    );
-                }
-                let mut images: Vec<vk::ImageMemoryBarrier> =
-                    Vec::with_capacity(image_barriers.len());
-                for barrier in image_barriers {
-                    let handle = match barrier.image {
-                        Some(id) => self.scene.image(id)?,
-                        None => {
+                        };
+                        buffers.push(
+                            vk::BufferMemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::from_raw(
+                                    barrier.source_access as u32,
+                                ))
+                                .dst_access_mask(vk::AccessFlags::from_raw(
+                                    barrier.destination_access as u32,
+                                ))
+                                .buffer(self.scene.buffer(id)?)
+                                .offset(barrier.offset)
+                                .size(barrier.size),
+                        );
+                    }
+                    let mut images: Vec<vk::ImageMemoryBarrier> =
+                        Vec::with_capacity(dependency.image_barriers.len());
+                    for barrier in &dependency.image_barriers {
+                        let Some(id) = barrier.image else {
                             return Err(Error::UnsupportedCommand(
                                 "wait events barrier without an object",
                             ));
+                        };
+                        images.push(
+                            vk::ImageMemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::from_raw(
+                                    barrier.source_access as u32,
+                                ))
+                                .dst_access_mask(vk::AccessFlags::from_raw(
+                                    barrier.destination_access as u32,
+                                ))
+                                .old_layout(image_layout(barrier.old_layout))
+                                .new_layout(image_layout(barrier.new_layout))
+                                .image(self.scene.image(id)?)
+                                .subresource_range(subresource_range(&barrier.range)),
+                        );
+                    }
+                    unsafe {
+                        self.context.device.cmd_wait_events(
+                            buffer,
+                            &handles,
+                            vk::PipelineStageFlags::from_raw(dependency.source_stage as u32),
+                            vk::PipelineStageFlags::from_raw(dependency.destination_stage as u32),
+                            &memory,
+                            &buffers,
+                            &images,
+                        );
+                    }
+                    for barrier in &dependency.image_barriers {
+                        if let Some(image) = barrier.image {
+                            self.scene.layouts.entry(image).and_modify(|layouts| {
+                                layouts.set(&barrier.range, barrier.new_layout)
+                            });
                         }
-                    };
-                    images.push(
-                        vk::ImageMemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::from_raw(
-                                barrier.source_access as u32,
-                            ))
-                            .dst_access_mask(vk::AccessFlags::from_raw(
-                                barrier.destination_access as u32,
-                            ))
-                            .old_layout(image_layout(barrier.old_layout))
-                            .new_layout(image_layout(barrier.new_layout))
-                            .image(handle)
-                            .subresource_range(subresource_range(&barrier.range)),
-                    );
-                }
-                unsafe {
-                    self.context.device.cmd_wait_events(
-                        buffer,
-                        &handles,
-                        vk::PipelineStageFlags::from_raw(*source_stage as u32),
-                        vk::PipelineStageFlags::from_raw(*destination_stage as u32),
-                        &memory,
-                        &buffers,
-                        &images,
-                    )
-                };
-                for barrier in image_barriers {
-                    if let Some(image) = barrier.image {
-                        self.scene
-                            .layouts
-                            .entry(image)
-                            .and_modify(|layouts| layouts.set(&barrier.range, barrier.new_layout));
                     }
                 }
             }
@@ -2250,6 +2325,28 @@ impl Replayer {
         buffer_barriers: &[BufferBarrier],
         image_barriers: &[ImageBarrier],
     ) -> Result<(), Error> {
+        let mut updates = Vec::new();
+        let barriers = self.dependency_barriers(
+            memory_barriers,
+            buffer_barriers,
+            image_barriers,
+            &mut updates,
+        )?;
+        let info = barriers.info(dependency_flags);
+        unsafe { self.context.device.cmd_pipeline_barrier2(buffer, &info) };
+        for (image, range, layout) in updates {
+            self.scene.set_layout(image, &range, layout);
+        }
+        Ok(())
+    }
+
+    fn dependency_barriers(
+        &self,
+        memory_barriers: &[MemoryBarrier],
+        buffer_barriers: &[BufferBarrier],
+        image_barriers: &[ImageBarrier],
+        updates: &mut Vec<(ObjectId, SubresourceRange, u32)>,
+    ) -> Result<DependencyBarriers, Error> {
         let memories: Vec<vk::MemoryBarrier2<'_>> = memory_barriers
             .iter()
             .map(|barrier| {
@@ -2293,7 +2390,6 @@ impl Replayer {
             );
         }
         let mut images: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
-        let mut updates = Vec::new();
         for barrier in image_barriers {
             let Some(image) = barrier.image else {
                 continue;
@@ -2333,9 +2429,7 @@ impl Replayer {
                         ) | lampas_model::vulkan::layout::aspect_flag(
                             lampas_image::ImageAspect::Stencil,
                         );
-                        if let Some(_existing) =
-                            merged.iter_mut().find(|(candidate, _)| *candidate == range)
-                        {
+                        if merged.iter().any(|(candidate, _)| *candidate == range) {
                             continue;
                         }
                     }
@@ -2351,16 +2445,11 @@ impl Replayer {
                 image_layout(barrier.new_layout).as_raw() as u32,
             ));
         }
-        let info = vk::DependencyInfo::default()
-            .dependency_flags(vk::DependencyFlags::from_raw(dependency_flags))
-            .memory_barriers(&memories)
-            .buffer_memory_barriers(&buffers)
-            .image_memory_barriers(&images);
-        unsafe { self.context.device.cmd_pipeline_barrier2(buffer, &info) };
-        for (image, range, layout) in updates {
-            self.scene.set_layout(image, &range, layout);
-        }
-        Ok(())
+        Ok(DependencyBarriers {
+            memory: memories,
+            buffers,
+            images,
+        })
     }
 
     fn image_barrier(

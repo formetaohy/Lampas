@@ -216,7 +216,10 @@ impl Scene {
                 .patch_control_points(pipeline.patch_control_points.max(1))
         });
         let viewports: Vec<vk::Viewport> = if pipeline.viewports.is_empty() {
-            if dynamic_counted(pipeline, 22, 1_000_222_000) {
+            if pipeline
+                .dynamic_states
+                .contains(&DYNAMIC_VIEWPORT_WITH_COUNT)
+            {
                 Vec::new()
             } else {
                 vec![vk::Viewport {
@@ -243,7 +246,10 @@ impl Scene {
                 .collect()
         };
         let scissors: Vec<vk::Rect2D> = if pipeline.scissors.is_empty() {
-            if dynamic_counted(pipeline, 23, 1_000_222_001) {
+            if pipeline
+                .dynamic_states
+                .contains(&DYNAMIC_SCISSOR_WITH_COUNT)
+            {
                 Vec::new()
             } else {
                 vec![vk::Rect2D {
@@ -495,12 +501,8 @@ impl SpecializationBuild {
     }
 }
 
-fn dynamic_counted(pipeline: &GraphicsPipeline, core: u32, extension: u32) -> bool {
-    pipeline
-        .dynamic_states
-        .iter()
-        .any(|state| *state == core || *state == extension)
-}
+const DYNAMIC_VIEWPORT_WITH_COUNT: u32 = 1_000_267_003;
+const DYNAMIC_SCISSOR_WITH_COUNT: u32 = 1_000_267_004;
 
 fn tessellated(pipeline: &GraphicsPipeline) -> bool {
     let tessellation =

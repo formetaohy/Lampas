@@ -331,6 +331,18 @@ pub fn attachment_store_op(value: u32) -> Option<&'static str> {
     }
 }
 
+pub fn resolve_mode(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("NONE"),
+        1 => Some("SAMPLE_ZERO"),
+        2 => Some("AVERAGE"),
+        4 => Some("MINIMUM"),
+        8 => Some("MAXIMUM"),
+        16 => Some("EXTERNAL"),
+        _ => None,
+    }
+}
+
 pub fn compare_op(value: u32) -> Option<&'static str> {
     match value {
         0 => Some("NEVER"),

@@ -241,11 +241,13 @@ pub fn summary(capture: &Capture, path: &Path) -> String {
         rows.push((
             "overhead".to_owned(),
             format!(
-                "session {}, content capture {} over {} snapshots ({} read back)",
+                "session {}, content capture {} over {} snapshots ({} read back), command recording {} over {} commands",
                 format_duration(overhead.session_nanos),
                 format_duration(overhead.content_nanos),
                 overhead.content_snapshots,
-                format_bytes(overhead.readback_bytes)
+                format_bytes(overhead.readback_bytes),
+                format_duration(overhead.record_nanos),
+                overhead.record_commands
             ),
         ));
     }
@@ -445,7 +447,13 @@ fn attachment_line(capture: &Capture, attachment: &lampas_frame::EventAttachment
     let clear = attachment.clear.summary();
     let resolve = attachment
         .resolve
-        .map(|resolve| format!(" resolve {}", capture.object_label(resolve)))
+        .map(|resolve| {
+            let mode = attachment
+                .resolve_mode
+                .map(|mode| names::resolve_mode(mode).unwrap_or("unknown"))
+                .unwrap_or("implicit");
+            format!(" resolve {} with {mode}", capture.object_label(resolve))
+        })
         .unwrap_or_default();
     let format = attachment
         .format
@@ -833,7 +841,12 @@ pub fn resources(
         let content = capture
             .preferred_content_size(entry.id)
             .map(|bytes| match capture.preferred_content_summary(entry.id) {
-                Some(summary) if summary.lossy() => format!("{} (resolved)", format_bytes(bytes)),
+                Some(summary) if summary.lossy() => format!(
+                    "{} ({} of {} samples)",
+                    format_bytes(bytes),
+                    summary.samples.stored_samples(),
+                    summary.source_samples
+                ),
                 _ => format_bytes(bytes),
             })
             .unwrap_or_default();
@@ -1444,6 +1457,24 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     output
 }
 
+#[derive(Clone, Debug)]
+pub struct ResourceKey {
+    pub id: u32,
+    pub kind: &'static str,
+    pub name: String,
+    pub ordinal: u32,
+}
+
+impl ResourceKey {
+    pub fn label(&self) -> String {
+        if self.name.is_empty() {
+            format!("{} #{}", self.kind, self.ordinal)
+        } else {
+            format!("{} {} (#{})", self.kind, self.name, self.id)
+        }
+    }
+}
+
 pub struct Difference {
     pub submissions: (usize, usize),
     pub events: (usize, usize),
@@ -1453,8 +1484,33 @@ pub struct Difference {
     pub shader_bytes: (u64, u64),
     pub content_bytes: (u64, u64),
     pub warnings: (usize, usize),
-    pub resources_only_left: Vec<(u32, String)>,
-    pub resources_only_right: Vec<(u32, String)>,
+    pub resources_only_left: Vec<ResourceKey>,
+    pub resources_only_right: Vec<ResourceKey>,
+}
+
+fn resource_keys(capture: &Capture) -> BTreeMap<(&'static str, String), ResourceKey> {
+    let mut ordinals: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut keys = BTreeMap::new();
+    for entry in capture.objects.iter() {
+        let kind = entry.object.kind().name();
+        let ordinal = ordinals.entry(kind).or_insert(0);
+        *ordinal = ordinal.saturating_add(1);
+        let identity = if entry.name.is_empty() {
+            format!("{kind} #{ordinal}")
+        } else {
+            format!("{kind} {}", entry.name)
+        };
+        keys.insert(
+            (kind, identity),
+            ResourceKey {
+                id: entry.id.raw(),
+                kind,
+                name: entry.name.clone(),
+                ordinal: *ordinal,
+            },
+        );
+    }
+    keys
 }
 
 pub fn difference(left: &Capture, right: &Capture) -> Difference {
@@ -1472,15 +1528,8 @@ pub fn difference(left: &Capture, right: &Capture) -> Difference {
             })
             .sum()
     };
-    let keys = |capture: &Capture| -> BTreeMap<u32, &'static str> {
-        capture
-            .objects
-            .iter()
-            .map(|entry| (entry.id.raw(), entry.object.kind().name()))
-            .collect()
-    };
-    let left_keys = keys(left);
-    let right_keys = keys(right);
+    let left_keys = resource_keys(left);
+    let right_keys = resource_keys(right);
     Difference {
         submissions: (left.submissions().count(), right.submissions().count()),
         events: (left_stats.events, right_stats.events),
@@ -1496,12 +1545,12 @@ pub fn difference(left: &Capture, right: &Capture) -> Difference {
 }
 
 fn only_left(
-    left: &BTreeMap<u32, &'static str>,
-    right: &BTreeMap<u32, &'static str>,
-) -> Vec<(u32, String)> {
+    left: &BTreeMap<(&'static str, String), ResourceKey>,
+    right: &BTreeMap<(&'static str, String), ResourceKey>,
+) -> Vec<ResourceKey> {
     left.iter()
-        .filter(|(id, _)| !right.contains_key(id))
-        .map(|(id, kind)| (*id, (*kind).to_owned()))
+        .filter(|(identity, _)| !right.contains_key(*identity))
+        .map(|(_, key)| key.clone())
         .collect()
 }
 
@@ -1570,14 +1619,14 @@ pub fn diff(
     output.push_str(&table.render());
     if !difference.resources_only_left.is_empty() {
         output.push_str("only in left\n");
-        for (id, kind) in &difference.resources_only_left {
-            output.push_str(&format!("  #{id} {kind}\n"));
+        for key in &difference.resources_only_left {
+            output.push_str(&format!("  {}\n", key.label()));
         }
     }
     if !difference.resources_only_right.is_empty() {
         output.push_str("only in right\n");
-        for (id, kind) in &difference.resources_only_right {
-            output.push_str(&format!("  #{id} {kind}\n"));
+        for key in &difference.resources_only_right {
+            output.push_str(&format!("  {}\n", key.label()));
         }
     }
     output
@@ -1605,7 +1654,7 @@ pub fn timing(capture: &Capture) -> String {
         output.push_str("no timestamp pair formed a measurable span\n");
     } else {
         let total = timing.total_nanoseconds();
-        output.push_str("spans start at the earliest timestamp sample of the frame\n");
+        output.push_str("spans start at the earliest timestamp sample of the capture\n");
         let mut table = Table::new(&["event", "pool", "queries", "nanoseconds", "share"]);
         for span in &timing.spans {
             let share = if total > 0.0 {
@@ -1629,7 +1678,7 @@ pub fn timing(capture: &Capture) -> String {
         for point in &timing.points {
             let elapsed = point
                 .nanoseconds
-                .map(|value| format!("{value:.3} ns after the earliest sample of its pool"))
+                .map(|value| format!("{value:.3} ns after the earliest sample of the capture"))
                 .unwrap_or_else(|| "<unavailable>".to_owned());
             output.push_str(&format!(
                 "  event {} pool {} query {}: {elapsed}\n",

@@ -373,6 +373,8 @@ pub fn run() -> Result<(), Error> {
         }
         Command::Summary { capture, json } => {
             let data = Capture::load_metadata(&capture)?;
+            let frame = Frame::build(&data);
+            report::issues(&frame);
             if json {
                 json::encode(&json::summary(&data, &capture))?
             } else {

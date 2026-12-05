@@ -76,7 +76,6 @@ pub fn create_descriptors(
     scene: &mut Scene,
     context: &Context,
     capture: &Capture,
-    warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
     let mut max_sets = 0u32;
@@ -90,12 +89,7 @@ pub fn create_descriptors(
         };
         let layout = descriptor_layout(capture, descriptor_set.layout)?;
         max_sets += 1;
-        mutable |= count_sizes(
-            &mut sizes,
-            layout,
-            &descriptor_set.variable_counts,
-            warnings,
-        );
+        mutable |= count_sizes(&mut sizes, layout, &descriptor_set.variable_counts);
         snapshots.push((
             (*set, *sequence),
             descriptor_set.layout,
@@ -172,30 +166,16 @@ fn count_sizes(
     sizes: &mut BTreeMap<u32, u32>,
     layout: &DescriptorSetLayout,
     variable_counts: &[u32],
-    warnings: &mut Vec<String>,
 ) -> bool {
     let mut mutable = layout.flags & UPDATE_AFTER_BIND_POOL != 0;
     for binding in &layout.bindings {
         if binding.flags & UPDATE_AFTER_BIND != 0 {
             mutable = true;
         }
-        if descriptor_type(binding.descriptor_type).is_none() {
-            warn_unsupported(warnings, binding);
-        }
         *sizes.entry(binding.descriptor_type).or_default() +=
             binding_count(layout, binding, variable_counts);
     }
     mutable
-}
-
-fn warn_unsupported(warnings: &mut Vec<String>, binding: &DescriptorBinding) {
-    let message = format!(
-        "descriptor binding {} uses descriptor type {}, which replay cannot rewrite, so its contents are left uninitialised",
-        binding.binding, binding.descriptor_type
-    );
-    if !warnings.contains(&message) {
-        warnings.push(message);
-    }
 }
 
 pub fn push_descriptors(
@@ -316,9 +296,11 @@ impl Writes {
         };
         for binding in ordered {
             let descriptor = binding_of(layout, binding.binding)?;
-            let Some(descriptor_type) = descriptor_type(descriptor.descriptor_type) else {
+            if matches!(binding.content, DescriptorContent::Unused) {
                 continue;
-            };
+            }
+            let descriptor_type = descriptor_type(descriptor.descriptor_type)
+                .ok_or(Error::UnsupportedDescriptorType(descriptor.descriptor_type))?;
             if !descriptor.immutable_samplers.is_empty()
                 && descriptor_type == vk::DescriptorType::SAMPLER
             {

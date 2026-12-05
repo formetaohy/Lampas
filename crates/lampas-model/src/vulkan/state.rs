@@ -173,6 +173,52 @@ impl DynamicKind {
         }
     }
 
+    pub const fn vulkan(self) -> Option<u32> {
+        match self {
+            Self::CullMode => Some(1_000_267_000),
+            Self::FrontFace => Some(1_000_267_001),
+            Self::PrimitiveTopology => Some(1_000_267_002),
+            Self::PrimitiveRestartEnable => Some(1_000_377_004),
+            Self::DepthTestEnable => Some(1_000_267_006),
+            Self::DepthWriteEnable => Some(1_000_267_007),
+            Self::DepthCompareOp => Some(1_000_267_008),
+            Self::DepthBoundsTestEnable => Some(1_000_267_009),
+            Self::DepthBias | Self::DepthBias2 => Some(3),
+            Self::DepthBiasEnable => Some(1_000_377_002),
+            Self::StencilTestEnable => Some(1_000_267_010),
+            Self::StencilOp => Some(1_000_267_011),
+            Self::StencilCompareMask => Some(6),
+            Self::StencilWriteMask => Some(7),
+            Self::StencilReference => Some(8),
+            Self::RasterizerDiscardEnable => Some(1_000_377_001),
+            Self::BlendConstants => Some(4),
+            Self::LogicOp => Some(1_000_377_003),
+            Self::LineWidth => Some(2),
+            Self::ColorWriteEnable => Some(1_000_381_000),
+            Self::DepthBounds => Some(5),
+            Self::AlphaToCoverageEnable => Some(1_000_455_007),
+            Self::ColorBlendEnable => Some(1_000_455_010),
+            Self::ColorBlendEquation => Some(1_000_455_011),
+            Self::LogicOpEnable => Some(1_000_455_009),
+            Self::PatchControlPoints => Some(1_000_377_000),
+            Self::TessellationDomainOrigin => Some(1_000_455_002),
+            Self::DepthClipEnable => Some(1_000_455_016),
+            Self::DepthClipNegativeOneToOne => Some(1_000_455_022),
+            Self::LineStipple => Some(1_000_259_000),
+            Self::SampleLocations => Some(1_000_143_000),
+            Self::PolygonMode => Some(1_000_455_004),
+            Self::RasterizationSamples => Some(1_000_455_005),
+            Self::SampleMask => Some(1_000_455_006),
+            Self::ColorWriteMask => Some(1_000_455_012),
+            Self::AlphaToOneEnable => Some(1_000_455_008),
+            Self::VertexInput => Some(1_000_352_000),
+            Self::ProvokingVertexMode => Some(1_000_455_019),
+            Self::LineRasterizationMode => Some(1_000_455_020),
+            Self::LineStippleEnable => Some(1_000_455_021),
+            Self::RenderingAttachmentLocations | Self::RenderingInputAttachmentIndices => None,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::CullMode => "cull mode",

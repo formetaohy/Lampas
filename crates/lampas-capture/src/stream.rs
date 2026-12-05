@@ -352,3 +352,66 @@ fn worker_count(batch: &[Vec<Record>]) -> usize {
         .min(units / MIN_UNITS_PER_WORKER)
         .max(1)
 }
+
+const PARALLEL_RECORD_BYTES: usize = 256 * 1024;
+const PARALLEL_UNIT_MINIMUM: usize = 8;
+
+#[derive(Default)]
+pub struct PendingStream {
+    records: Vec<Record>,
+}
+
+impl PendingStream {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, id: ChunkId, category: Category, payload: Vec<u8>) {
+        self.records.push(Record::new(id, category, payload));
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn seal(self) -> Result<ChunkStream, Error> {
+        if self.records.is_empty() {
+            return Ok(ChunkStream::new());
+        }
+        let units = plan_units(self.records);
+        let mut stream = ChunkStream::new();
+        stream.push_batch(&units)?;
+        Ok(stream)
+    }
+}
+
+fn plan_units(records: Vec<Record>) -> Vec<Vec<Record>> {
+    let total: usize = records.iter().map(|record| record.payload.len()).sum();
+    if total < PARALLEL_RECORD_BYTES || records.len() < PARALLEL_UNIT_MINIMUM {
+        return vec![records];
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .max(1);
+    let target = total.div_ceil(workers).max(1);
+    let mut units = Vec::with_capacity(workers);
+    let mut current = Vec::new();
+    let mut weight = 0usize;
+    for record in records {
+        weight = weight.saturating_add(record.payload.len());
+        current.push(record);
+        if weight >= target && units.len() + 1 < workers {
+            units.push(std::mem::take(&mut current));
+            weight = 0;
+        }
+    }
+    if !current.is_empty() {
+        units.push(current);
+    }
+    units
+}

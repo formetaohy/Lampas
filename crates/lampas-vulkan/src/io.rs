@@ -1,23 +1,26 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use lampas_capture::{ChunkStream, Section, SectionKind};
+use lampas_capture::{ChunkStream, PendingStream, Section, SectionKind};
 use lampas_core::GraphicsApi;
+use lampas_model::Record as CaptureRecord;
+
+use crate::state::RecordingBuffer;
 
 pub struct CapturePayload {
     pub path: PathBuf,
     pub objects: ChunkStream,
     pub contents: ChunkStream,
-    pub recordings: Vec<Arc<ChunkStream>>,
+    pub recordings: Vec<RecordingBuffer>,
     pub frames: ChunkStream,
 }
 
 impl CapturePayload {
     fn write(&self) -> Result<PathBuf, lampas_capture::Error> {
-        let recordings = ChunkStream::concat(self.recordings.iter().map(|stream| stream.as_ref()))?;
+        let recordings = encode_recordings(&self.recordings);
+        let recordings = recordings.seal()?;
         let sections = [
             Section {
                 kind: SectionKind::Objects,
@@ -39,6 +42,38 @@ impl CapturePayload {
         lampas_capture::write(&self.path, GraphicsApi::Vulkan, &sections)
             .map(|written| written.path)
     }
+}
+
+fn encode_recordings(recordings: &[RecordingBuffer]) -> PendingStream {
+    let mut stream = PendingStream::new();
+    for recording in recordings {
+        push(
+            &mut stream,
+            CaptureRecord::CommandBuffer {
+                id: recording.id,
+                recording: recording.recording,
+                level: recording.level,
+                begin: recording.begin.clone(),
+            },
+        );
+        for command in &recording.commands {
+            push(
+                &mut stream,
+                CaptureRecord::Command {
+                    recording: recording.recording,
+                    command: command.clone(),
+                },
+            );
+        }
+    }
+    stream
+}
+
+fn push(stream: &mut PendingStream, record: CaptureRecord) {
+    let payload = record
+        .encode()
+        .expect("lampas command record encoding must succeed");
+    stream.push(record.chunk_id(), record.category(), payload);
 }
 
 enum Message {

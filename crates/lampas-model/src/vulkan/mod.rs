@@ -11,8 +11,8 @@ pub mod submit;
 
 pub use command::{
     Attachment, BufferBarrier, BufferCopy, BufferImageCopy, ClearAttachment, ClearRect, Command,
-    ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, MultiDraw, MultiDrawIndexed,
-    Rect, SubresourceLayers, SubresourceRange, Viewport,
+    EventDependency, ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, MultiDraw,
+    MultiDrawIndexed, Rect, SubresourceLayers, SubresourceRange, Viewport,
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,

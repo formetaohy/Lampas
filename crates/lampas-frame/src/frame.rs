@@ -66,7 +66,7 @@ pub struct EventAttachment {
     pub view: ObjectId,
     pub image: ObjectId,
     pub resolve: Option<ObjectId>,
-    pub resolve_mode: u32,
+    pub resolve_mode: Option<u32>,
     pub format: Option<lampas_image::PixelFormat>,
     pub usage: AttachmentUsage,
     pub layout: u32,
@@ -82,18 +82,9 @@ impl AttachmentUsage {
     pub const COLOR: Self = Self(1 << 0);
     pub const DEPTH_STENCIL: Self = Self(1 << 1);
     pub const INPUT: Self = Self(1 << 2);
-    pub const RESOLVE: Self = Self(1 << 3);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
-    }
-
-    pub const fn reads(self) -> bool {
-        self.contains(Self::INPUT)
-    }
-
-    pub const fn writes(self) -> bool {
-        self.0 & (Self::COLOR.0 | Self::DEPTH_STENCIL.0 | Self::RESOLVE.0) != 0
     }
 
     pub fn name(self) -> String {
@@ -102,7 +93,6 @@ impl AttachmentUsage {
             (Self::COLOR, "color"),
             (Self::DEPTH_STENCIL, "depth_stencil"),
             (Self::INPUT, "input"),
-            (Self::RESOLVE, "resolve"),
         ] {
             if self.contains(flag) {
                 if !name.is_empty() {
@@ -484,6 +474,7 @@ const fn carries_pass(kind: EventKind) -> bool {
 
 const ATTACHMENT_LOAD_LOAD: u32 = 0;
 const ATTACHMENT_LOAD_CLEAR: u32 = 1;
+const ATTACHMENT_STORE_STORE: u32 = 0;
 
 const LAYOUT_DEPTH_STENCIL_READ_ONLY: u32 = 4;
 const LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT: u32 = 1_000_117_000;
@@ -1230,11 +1221,26 @@ impl<'a> Walker<'a> {
                 ..
             } => {
                 let compute = *bind_point != GRAPHICS_BIND_POINT;
-                let expected: usize = sets
+                let counts: Option<Vec<u32>> = sets
                     .iter()
-                    .map(|set| self.capture.dynamic_count(*set) as usize)
-                    .sum();
-                if expected != dynamic_offsets.len() {
+                    .map(|set| self.capture.dynamic_count(*set))
+                    .collect();
+                let counts = match counts {
+                    Some(counts) => counts,
+                    None => {
+                        self.warning(format!(
+                            "BindDescriptorSets binds sets {} whose layout the capture does not hold, so the {} dynamic offsets are not attributed",
+                            sets.iter()
+                                .map(|set| set.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            dynamic_offsets.len()
+                        ));
+                        Vec::new()
+                    }
+                };
+                let expected: usize = counts.iter().map(|count| *count as usize).sum();
+                if !counts.is_empty() && expected != dynamic_offsets.len() {
                     self.warning(format!(
                         "BindDescriptorSets carries {} dynamic offsets for {expected} declared dynamic descriptors",
                         dynamic_offsets.len()
@@ -1245,7 +1251,7 @@ impl<'a> Walker<'a> {
                     let Some(slot) = first_set.checked_add(index as u32) else {
                         continue;
                     };
-                    let count = self.capture.dynamic_count(*set) as usize;
+                    let count = counts.get(index).copied().unwrap_or(0) as usize;
                     let end = (consumed + count).min(dynamic_offsets.len());
                     let offsets = dynamic_offsets[consumed..end].to_vec();
                     consumed = end;
@@ -1803,43 +1809,46 @@ impl<'a> Walker<'a> {
             }
             Command::WaitEvents {
                 events,
-                image_barriers,
-                buffer_barriers,
+                dependencies,
                 ..
             } => {
-                let label = format!(
-                    "WaitEvents({} events, {} buffers, {} images)",
-                    events.len(),
-                    buffer_barriers.len(),
-                    image_barriers.len()
-                );
                 let mut edges = Vec::new();
-                for barrier in buffer_barriers {
-                    if let Some(buffer) = barrier.buffer
-                        && !buffer.is_none()
-                    {
-                        let (reads, writes) =
-                            access_roles(barrier.source_access, barrier.destination_access);
-                        edges.push(ResourceEdge::synchronize(buffer, reads, writes));
-                    }
-                }
-                for barrier in image_barriers {
-                    if let Some(image) = barrier.image
-                        && !image.is_none()
-                    {
-                        if barrier.old_layout != barrier.new_layout {
-                            edges.push(ResourceEdge::transition(
-                                image,
-                                barrier.old_layout,
-                                barrier.new_layout,
-                            ));
-                        } else {
+                let mut buffers = 0usize;
+                let mut images = 0usize;
+                for dependency in dependencies {
+                    buffers += dependency.buffer_barriers.len();
+                    images += dependency.image_barriers.len();
+                    for barrier in &dependency.buffer_barriers {
+                        if let Some(buffer) = barrier.buffer
+                            && !buffer.is_none()
+                        {
                             let (reads, writes) =
                                 access_roles(barrier.source_access, barrier.destination_access);
-                            edges.push(ResourceEdge::synchronize(image, reads, writes));
+                            edges.push(ResourceEdge::synchronize(buffer, reads, writes));
+                        }
+                    }
+                    for barrier in &dependency.image_barriers {
+                        if let Some(image) = barrier.image
+                            && !image.is_none()
+                        {
+                            if barrier.old_layout != barrier.new_layout {
+                                edges.push(ResourceEdge::transition(
+                                    image,
+                                    barrier.old_layout,
+                                    barrier.new_layout,
+                                ));
+                            } else {
+                                let (reads, writes) =
+                                    access_roles(barrier.source_access, barrier.destination_access);
+                                edges.push(ResourceEdge::synchronize(image, reads, writes));
+                            }
                         }
                     }
                 }
+                let label = format!(
+                    "WaitEvents({} events, {buffers} buffers, {images} images)",
+                    events.len()
+                );
                 self.push_leaf_with(EventKind::Barrier, label, merge_edges(edges));
             }
             Command::ConditionalRenderingBegin {
@@ -1934,28 +1943,35 @@ impl<'a> Walker<'a> {
     }
 
     fn attachment_access(&self, attachment: &EventAttachment) -> (bool, bool) {
-        if self.dynamic_flag(DynamicKind::RasterizerDiscardEnable) == Some(true) {
+        let discard = self
+            .dynamic_flag(DynamicKind::RasterizerDiscardEnable)
+            .or_else(|| {
+                self.graphics_pipeline()
+                    .map(|pipeline| pipeline.rasterizer_discard)
+            })
+            .unwrap_or(false);
+        if discard {
             return (false, false);
         }
-        if attachment.usage.contains(AttachmentUsage::INPUT) {
-            return (true, false);
-        }
+        let input = attachment.usage.contains(AttachmentUsage::INPUT);
+        let mut reads = input;
+        let mut writes = false;
         if attachment.usage.contains(AttachmentUsage::COLOR) {
             let pipeline = self.graphics_pipeline();
             let index = attachment.color_index;
             let blend = pipeline
                 .zip(index)
                 .and_then(|(pipeline, index)| pipeline.color_attachments.get(index as usize));
-            let mut writes = blend.is_none_or(|blend| blend.write_mask != 0);
-            let mut reads = blend.is_some_and(|blend| blend.blend_enable)
+            let mut color_writes = blend.is_none_or(|blend| blend.write_mask != 0);
+            let mut color_reads = blend.is_some_and(|blend| blend.blend_enable)
                 || pipeline.is_some_and(|pipeline| pipeline.logic_op_enable);
             if let (Some(index), Some(DynamicState::ColorWriteMask { first, masks })) =
-                (index, self.state.dynamic(DynamicKind::ColorWriteMask))
+                (index, self.dynamic_value(DynamicKind::ColorWriteMask))
                 && let Some(value) = index
                     .checked_sub(*first)
                     .and_then(|offset| masks.get(offset as usize))
             {
-                writes = *value != 0;
+                color_writes = *value != 0;
             }
             if let (
                 Some(index),
@@ -1963,25 +1979,26 @@ impl<'a> Walker<'a> {
                     attachment_count,
                     mask,
                 }),
-            ) = (index, self.state.dynamic(DynamicKind::ColorWriteEnable))
+            ) = (index, self.dynamic_value(DynamicKind::ColorWriteEnable))
                 && index < *attachment_count
             {
-                writes &= mask & (1 << index) != 0;
+                color_writes &= mask & (1 << index) != 0;
             }
             if let (Some(index), Some(DynamicState::ColorBlendEnable { first, masks })) =
-                (index, self.state.dynamic(DynamicKind::ColorBlendEnable))
+                (index, self.dynamic_value(DynamicKind::ColorBlendEnable))
                 && let Some(value) = index
                     .checked_sub(*first)
                     .and_then(|offset| masks.get(offset as usize))
             {
-                reads = *value != 0;
+                color_reads = *value != 0;
             }
             if let Some(DynamicState::LogicOpEnable(enabled)) =
-                self.state.dynamic(DynamicKind::LogicOpEnable)
+                self.dynamic_value(DynamicKind::LogicOpEnable)
             {
-                reads |= *enabled;
+                color_reads |= *enabled;
             }
-            return (reads, writes);
+            reads |= color_reads;
+            writes |= color_writes;
         }
         if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
             let pipeline = self.graphics_pipeline();
@@ -2007,14 +2024,24 @@ impl<'a> Walker<'a> {
                 has_depth && depth_test && depth_write && !depth_read_only(attachment.layout);
             let stencil_writes =
                 has_stencil && stencil_test && !stencil_read_only(attachment.layout);
-            let reads = (has_depth && depth_test) || (has_stencil && stencil_test);
-            return (reads, depth_writes || stencil_writes);
+            reads |= (has_depth && depth_test) || (has_stencil && stencil_test);
+            writes |= depth_writes || stencil_writes;
         }
-        (false, false)
+        (reads, writes)
+    }
+
+    fn dynamic_value(&self, kind: DynamicKind) -> Option<&DynamicState> {
+        if let Some(vulkan) = kind.vulkan() {
+            let pipeline = self.graphics_pipeline()?;
+            if !pipeline.dynamic_states.contains(&vulkan) {
+                return None;
+            }
+        }
+        self.state.dynamic(kind)
     }
 
     fn dynamic_flag(&self, kind: DynamicKind) -> Option<bool> {
-        match self.state.dynamic(kind)? {
+        match self.dynamic_value(kind)? {
             DynamicState::DepthTestEnable(value)
             | DynamicState::DepthWriteEnable(value)
             | DynamicState::StencilTestEnable(value)
@@ -2061,6 +2088,9 @@ impl<'a> Walker<'a> {
                 ATTACHMENT_LOAD_CLEAR => edges.push(ResourceEdge::write(attachment.image)),
                 ATTACHMENT_LOAD_LOAD => edges.push(ResourceEdge::read(attachment.image)),
                 _ => {}
+            }
+            if attachment.store_op == ATTACHMENT_STORE_STORE {
+                edges.push(ResourceEdge::write(attachment.image));
             }
             if attachment.usage.contains(AttachmentUsage::INPUT) {
                 edges.push(ResourceEdge::read(attachment.image));
@@ -2225,11 +2255,6 @@ impl<'a> Walker<'a> {
         {
             entries.push((depth.attachment, AttachmentUsage::DEPTH_STENCIL, None));
         }
-        for reference in &subpass.resolves {
-            if reference.attachment != u32::MAX {
-                entries.push((reference.attachment, AttachmentUsage::RESOLVE, None));
-            }
-        }
         let mut merged: Vec<(u32, AttachmentUsage, Option<u32>)> = Vec::new();
         for (index, usage, color_index) in entries {
             if (index as usize) >= views.len() {
@@ -2273,7 +2298,7 @@ impl<'a> Walker<'a> {
                     view,
                     image: self.capture.image_of_view(view).unwrap_or(ObjectId::NONE),
                     resolve,
-                    resolve_mode: 0,
+                    resolve_mode: None,
                     format: self.attachment_format(view),
                     usage,
                     layout: subpass_layout
@@ -2328,7 +2353,7 @@ fn rendering_attachment(
         view: attachment.view,
         image,
         resolve,
-        resolve_mode: attachment.resolve_mode,
+        resolve_mode: Some(attachment.resolve_mode),
         format,
         usage,
         layout: attachment.layout,

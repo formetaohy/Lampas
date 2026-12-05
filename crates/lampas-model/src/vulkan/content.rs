@@ -293,7 +293,7 @@ impl Content {
     }
 
     pub fn lossy(&self) -> bool {
-        matches!(self.samples(), ContentSamples::Resolved(_))
+        self.samples().stored_samples() < self.source_samples()
     }
 
     pub fn byte_len(&self) -> u64 {

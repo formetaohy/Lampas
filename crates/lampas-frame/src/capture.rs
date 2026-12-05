@@ -52,10 +52,7 @@ pub struct ContentSummary {
 
 impl ContentSummary {
     pub fn lossy(&self) -> bool {
-        matches!(
-            self.samples,
-            lampas_model::vulkan::ContentSamples::Resolved(_)
-        )
+        self.samples.stored_samples() < self.source_samples
     }
 }
 
@@ -222,7 +219,7 @@ pub struct Capture {
     pub query_results: Vec<crate::QueryResult>,
     pub query_clocks: Vec<crate::QueryClock>,
     pub query_index: BTreeMap<(ObjectId, u32), Vec<usize>>,
-    pub query_baseline: BTreeMap<ObjectId, u64>,
+    pub query_origin: BTreeMap<u32, f64>,
     pub frame_ops: Vec<FrameOp>,
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
@@ -357,7 +354,7 @@ impl Capture {
             query_results: Vec::new(),
             query_clocks: Vec::new(),
             query_index: BTreeMap::new(),
-            query_baseline: BTreeMap::new(),
+            query_origin: BTreeMap::new(),
             frame_ops: Vec::new(),
             warnings: Vec::new(),
             frame_begin: None,
@@ -416,32 +413,9 @@ impl Capture {
                 Record::CaptureOverhead(overhead) => {
                     capture.overhead = Some(overhead);
                 }
-                Record::Content(content) => {
-                    capture.record_content_summary(
-                        content.resource(),
-                        content.stage,
-                        content.byte_len(),
-                        content.content.source_samples(),
-                        content.content.samples(),
-                    );
-                    capture.content_resources.insert(content.resource());
-                    capture
-                        .contents
-                        .entry(content.resource())
-                        .or_default()
-                        .insert(content);
-                }
-                Record::ContentSummary {
-                    resource,
-                    stage,
-                    bytes,
-                    source_samples,
-                    samples,
-                } => {
-                    capture.record_content_summary(resource, stage, bytes, source_samples, samples);
-                    capture.content_resources.insert(resource);
-                }
-                Record::ContentHeader { .. } => {}
+                Record::Content(_)
+                | Record::ContentSummary { .. }
+                | Record::ContentHeader { .. } => capture.insert_content(record),
                 Record::CommandBuffer {
                     id,
                     recording,
@@ -540,7 +514,7 @@ impl Capture {
     }
 
     fn build_query_index(&mut self) {
-        let mut baseline: BTreeMap<ObjectId, u64> = BTreeMap::new();
+        let mut origin: BTreeMap<u32, f64> = BTreeMap::new();
         for (index, result) in self.query_results.iter().enumerate() {
             for query in result.first..result.end() {
                 self.query_index
@@ -548,16 +522,19 @@ impl Capture {
                     .or_default()
                     .push(index);
             }
+            let period = f64::from(result.period);
             for query in result.first..result.end() {
-                if let Some(ticks) = result.ticks(query) {
-                    let entry = baseline.entry(result.pool).or_insert(ticks);
-                    if ticks < *entry {
-                        *entry = ticks;
-                    }
+                let Some(ticks) = result.ticks(query) else {
+                    continue;
+                };
+                let nanoseconds = ticks as f64 * period;
+                let entry = origin.entry(result.device).or_insert(nanoseconds);
+                if nanoseconds < *entry {
+                    *entry = nanoseconds;
                 }
             }
         }
-        self.query_baseline = baseline;
+        self.query_origin = origin;
     }
 
     pub fn frame_index(&self) -> Option<u32> {
@@ -814,16 +791,16 @@ impl Capture {
         None
     }
 
-    pub fn dynamic_count(&self, set: ObjectId) -> u32 {
-        let Some(layout) = self.descriptor_set_layout(set) else {
-            return 0;
-        };
-        layout
-            .bindings
-            .iter()
-            .filter(|binding| is_dynamic(binding.descriptor_type))
-            .map(|binding| binding.count)
-            .sum()
+    pub fn dynamic_count(&self, set: ObjectId) -> Option<u32> {
+        let layout = self.descriptor_set_layout(set)?;
+        Some(
+            layout
+                .bindings
+                .iter()
+                .filter(|binding| is_dynamic(binding.descriptor_type))
+                .map(|binding| binding.count)
+                .sum(),
+        )
     }
 
     fn descriptor_set_layout(&self, set: ObjectId) -> Option<&DescriptorSetLayout> {
@@ -931,12 +908,10 @@ impl Capture {
     }
 
     pub fn query_elapsed(&self, pool: ObjectId, query: u32) -> Option<f64> {
-        let period = f64::from(self.query_period(pool, query)?);
-        let mask = self.query_mask(pool, query)?;
-        let base = *self.query_baseline.get(&pool)?;
-        let ticks = self.query_ticks(pool, query)?;
-        let delta = ticks.wrapping_sub(base) & mask;
-        Some(delta as f64 * period)
+        let absolute = self.query_absolute(pool, query)?;
+        let device = self.query_result_of(pool, query)?.device;
+        let origin = *self.query_origin.get(&device)?;
+        Some(absolute - origin)
     }
 
     pub fn query_absolute(&self, pool: ObjectId, query: u32) -> Option<f64> {
