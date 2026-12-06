@@ -1521,6 +1521,9 @@ impl Scene {
             for sampler in std::mem::take(&mut self.samplers).into_values() {
                 device.destroy_sampler(sampler, None);
             }
+            for conversion in std::mem::take(&mut self.ycbcr_conversions).into_values() {
+                device.destroy_sampler_ycbcr_conversion(conversion, None);
+            }
             for shader in std::mem::take(&mut self.shaders).into_values() {
                 device.destroy_shader_module(shader, None);
             }
