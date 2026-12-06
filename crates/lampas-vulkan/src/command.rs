@@ -4081,7 +4081,8 @@ pub unsafe extern "system" fn trace_rays_nv(
         return;
     }
     layer.blocker(
-        "vkCmdTraceRaysNV traced rays through the NVIDIA extension, which lampas does not model".to_owned(),
+        "vkCmdTraceRaysNV traced rays through the NVIDIA extension, which lampas does not model"
+            .to_owned(),
     );
 }
 
