@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use ash::vk::{self, Handle};
-use lampas_capture::{ChunkStream, Mark};
+use lampas_capture::{ChunkSpool, SpoolTarget};
 use lampas_core::{ObjectAllocator, ObjectId, ObjectKind};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
@@ -171,7 +171,11 @@ pub struct SwapchainTemplate {
 pub enum Ownership {
     Unused,
     Shared,
-    Exclusive(u32),
+    Exclusive {
+        family: u32,
+        queue: Option<usize>,
+        released_from: Option<u32>,
+    },
 }
 
 impl Ownership {
@@ -184,8 +188,55 @@ impl Ownership {
 
     pub fn family(self) -> Option<u32> {
         match self {
-            Self::Exclusive(family) => Some(family),
+            Self::Exclusive { family, .. } => Some(family),
             Self::Unused | Self::Shared => None,
+        }
+    }
+
+    pub fn queue(self) -> Option<usize> {
+        match self {
+            Self::Exclusive { queue, .. } => queue,
+            Self::Unused | Self::Shared => None,
+        }
+    }
+
+    pub fn released_from(self) -> Option<u32> {
+        match self {
+            Self::Exclusive { released_from, .. } => released_from,
+            Self::Unused | Self::Shared => None,
+        }
+    }
+
+    pub fn claimed(self, family: u32, queue: usize) -> Self {
+        if self == Self::Shared {
+            return self;
+        }
+        Self::Exclusive {
+            family,
+            queue: Some(queue),
+            released_from: None,
+        }
+    }
+
+    pub fn released(self, family: u32, from: u32, queue: usize) -> Self {
+        if self == Self::Shared {
+            return self;
+        }
+        Self::Exclusive {
+            family,
+            queue: Some(queue),
+            released_from: Some(from),
+        }
+    }
+
+    pub fn acquired(self, family: u32, queue: usize) -> Self {
+        if self == Self::Shared {
+            return self;
+        }
+        Self::Exclusive {
+            family,
+            queue: Some(queue),
+            released_from: None,
         }
     }
 }
@@ -247,11 +298,11 @@ pub struct RecordingBuffer {
 
 pub struct Layer {
     pub request: Option<CaptureRequest>,
-    pub objects: ChunkStream,
-    pub contents: ChunkStream,
-    pub frames: ChunkStream,
-    pub last_frames: ChunkStream,
-    pub frame_mark: Mark,
+    pub spool: SpoolTarget,
+    pub objects: ChunkSpool,
+    pub contents: ChunkSpool,
+    pub frames: ChunkSpool,
+    pub last_frames: ChunkSpool,
     pub frame_open: bool,
     pub frame_index: u32,
     pub present_count: u32,
@@ -315,13 +366,17 @@ impl Layer {
                 None
             }
         };
+        let spool = match request.as_ref() {
+            Some(request) => SpoolTarget::beside(&request.path),
+            None => SpoolTarget::temporary(),
+        };
         Self {
             request,
-            objects: ChunkStream::new(),
-            contents: ChunkStream::new(),
-            frames: ChunkStream::new(),
-            last_frames: ChunkStream::new(),
-            frame_mark: ChunkStream::new().mark(),
+            objects: ChunkSpool::new(&spool),
+            contents: ChunkSpool::new(&spool),
+            frames: ChunkSpool::new(&spool),
+            last_frames: ChunkSpool::new(&spool),
+            spool,
             frame_open: false,
             frame_index: 1,
             present_count: 0,
@@ -424,7 +479,7 @@ impl Layer {
         let started = std::time::Instant::now();
         self.drain_content();
         let stage = job.stage;
-        let mut pending = crate::readback::Pending::new(stage);
+        let mut pending = crate::readback::Pending::new(stage, &self.spool);
         let mut messages = job.warnings;
         messages.extend(warnings);
         for snapshot in &job.snapshots {
@@ -440,7 +495,7 @@ impl Layer {
         pending.warnings = messages;
         let executor = self
             .executor
-            .get_or_insert_with(crate::executor::Executor::new);
+            .get_or_insert_with(|| crate::executor::Executor::new(self.spool.clone()));
         let sequence = executor.submit(pending);
         self.account_content(started.elapsed());
         Some(sequence)
@@ -448,12 +503,11 @@ impl Layer {
 
     pub fn dirty_queues(
         &mut self,
-        trigger: Option<vk::Queue>,
+        triggers: &BTreeSet<usize>,
     ) -> Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> {
-        let trigger = trigger.map(|queue| queue.as_raw() as usize);
         let mut pending = Vec::new();
         for handle in std::mem::take(&mut self.dirty_queues) {
-            if Some(handle) == trigger {
+            if triggers.contains(&handle) {
                 self.dirty_queues.insert(handle);
                 continue;
             }
@@ -600,7 +654,7 @@ impl Layer {
         self.overhead.content_snapshots = self.overhead.content_snapshots.saturating_add(1);
         self.overhead.readback_bytes = self.overhead.readback_bytes.saturating_add(bytes);
         self.contents
-            .append(stream)
+            .merge(stream)
             .expect("lampas content stream append must succeed");
     }
 
@@ -2000,12 +2054,13 @@ pub fn detach_capture(
     };
     let payload = crate::io::CapturePayload {
         path,
-        objects: std::mem::take(&mut layer.objects),
-        contents: std::mem::take(&mut layer.contents),
+        spool: layer.spool.clone(),
+        objects: std::mem::replace(&mut layer.objects, ChunkSpool::new(&layer.spool)),
+        contents: std::mem::replace(&mut layer.contents, ChunkSpool::new(&layer.spool)),
         recordings: std::mem::take(&mut layer.recordings)
             .into_values()
             .collect(),
-        frames: std::mem::take(&mut layer.frames),
+        frames: std::mem::replace(&mut layer.frames, ChunkSpool::new(&layer.spool)),
     };
     layer.release_capture_state();
     Ok(Some(payload))

@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use ash::vk::{self, Handle};
-use lampas_capture::ChunkStream;
+use lampas_capture::{ChunkSpool, SpoolTarget};
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::Record;
@@ -29,6 +29,7 @@ pub struct BufferRequest {
     pub id: ObjectId,
     pub buffer: vk::Buffer,
     pub size: u64,
+    pub acquire_from: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,6 +53,7 @@ pub struct ImageRequest {
     pub host: Vec<LayoutRange>,
     pub memory: Option<HostMemory>,
     pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
+    pub acquire_from: Option<u32>,
 }
 
 impl ImageRequest {
@@ -61,6 +63,7 @@ impl ImageRequest {
 }
 
 pub struct Snapshot {
+    pub spool: SpoolTarget,
     pub device: vk::Device,
     pub ash: Arc<ash::Device>,
     pub next: Arc<DeviceNext>,
@@ -286,6 +289,7 @@ pub struct DeviceRead {
 pub struct Pending {
     pub sequence: u64,
     pub stage: ContentStage,
+    spool: SpoolTarget,
     pub warnings: Vec<String>,
     pub resources: BTreeSet<ObjectId>,
     items: Vec<Option<Item>>,
@@ -314,7 +318,7 @@ impl Retained {
 pub struct Resolved {
     pub stage: ContentStage,
     pub sequence: u64,
-    pub stream: ChunkStream,
+    pub stream: ChunkSpool,
     pub warnings: Vec<String>,
     pub slots: Vec<SlotId>,
     pub poisoned: Vec<SlotId>,
@@ -356,7 +360,7 @@ impl Pending {
                 }
             }
         }
-        let mut stream = ChunkStream::new();
+        let mut stream = ChunkSpool::new(&self.spool);
         let mut bytes = 0u64;
         let mut batch: Vec<Vec<lampas_capture::Record>> = Vec::new();
         let mut batch_bytes = 0usize;
@@ -522,7 +526,7 @@ impl Snapshot {
     ) -> Pending {
         let (mut buffers, mut images, total) = self.plan();
         if total == 0 {
-            return Pending::new(stage);
+            return Pending::new(stage, &self.spool);
         }
         let mut items: Vec<Option<Item>> = Vec::with_capacity(buffers.len() + images.len());
         let mut buffer_items = Vec::with_capacity(buffers.len());
@@ -554,7 +558,7 @@ impl Snapshot {
             Some(index) => index,
             None => match self.create_slot(pool, &sizes, warnings) {
                 Some(index) => index,
-                None => return Pending::new(stage),
+                None => return Pending::new(stage, &self.spool),
             },
         };
         let groups = group_images(&images);
@@ -749,6 +753,7 @@ impl Snapshot {
         Pending {
             sequence: 0,
             stage,
+            spool: self.spool.clone(),
             warnings: Vec::new(),
             resources,
             items,
@@ -948,6 +953,7 @@ impl Snapshot {
             return None;
         }
         Self::record_availability(device, command_buffer);
+        self.record_ownership_acquires(device, command_buffer, buffers, groups);
         for placement in buffers {
             let region = vk::BufferCopy::default()
                 .src_offset(0)
@@ -1516,6 +1522,69 @@ impl Snapshot {
         }
     }
 
+    fn record_ownership_acquires(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        buffers: &[Placement<BufferRequest>],
+        groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
+    ) {
+        let buffer_barriers: Vec<vk::BufferMemoryBarrier<'_>> = buffers
+            .iter()
+            .filter_map(|placement| {
+                let from = placement.request.acquire_from?;
+                Some(
+                    vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .src_queue_family_index(from)
+                        .dst_queue_family_index(self.family)
+                        .buffer(placement.request.buffer)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE),
+                )
+            })
+            .collect();
+        let mut image_barriers: Vec<vk::ImageMemoryBarrier<'_>> = Vec::new();
+        for (_, group) in groups.values() {
+            let Some(from) = group.request.acquire_from else {
+                continue;
+            };
+            for entry in &group.device {
+                let layout = image_layout(entry.layout);
+                image_barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(layout)
+                        .new_layout(layout)
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .src_queue_family_index(from)
+                        .dst_queue_family_index(self.family)
+                        .image(group.request.image)
+                        .subresource_range(concrete_range(
+                            &entry.range,
+                            group.request.mip_levels,
+                            group.request.array_layers,
+                        )),
+                );
+            }
+        }
+        if buffer_barriers.is_empty() && image_barriers.is_empty() {
+            return;
+        }
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &buffer_barriers,
+                &image_barriers,
+            )
+        };
+    }
+
     fn record_availability(device: &ash::Device, command_buffer: vk::CommandBuffer) {
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -1675,10 +1744,11 @@ impl Snapshot {
 }
 
 impl Pending {
-    pub fn new(stage: ContentStage) -> Self {
+    pub fn new(stage: ContentStage, spool: &SpoolTarget) -> Self {
         Self {
             sequence: 0,
             stage,
+            spool: spool.clone(),
             warnings: Vec::new(),
             resources: BTreeSet::new(),
             items: Vec::new(),

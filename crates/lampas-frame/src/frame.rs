@@ -12,6 +12,13 @@ const GRAPHICS_BIND_POINT: u32 = 0;
 use crate::capture::{Capture, FrameOp};
 
 const MAX_EXECUTED_COMMANDS: u32 = 1 << 20;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CommandBudget {
+    pub recording: u32,
+    pub ordinal: u32,
+}
+
 use crate::timing::{QueryAnnotation, QueryPhase};
 
 pub const HOST_QUEUE: u32 = u32::MAX;
@@ -711,9 +718,12 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn build(capture: &Capture) -> Self {
+    pub fn build(capture: &Capture) -> Result<Self, crate::Error> {
         let mut walker = Walker::new(capture);
         for operation in &capture.frame_ops {
+            if walker.budget.is_some() {
+                break;
+            }
             let (queue, submission) = match operation {
                 FrameOp::Submit(submission) => (submission.queue, submission.sequence),
                 FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
@@ -774,13 +784,20 @@ impl Frame {
         }
         let mut queues = walker.queues;
         link_dependencies(capture, &mut queues);
-        Self {
+        if let Some(budget) = walker.budget {
+            return Err(crate::Error::CommandBudget {
+                recording: budget.recording,
+                ordinal: budget.ordinal,
+                limit: MAX_EXECUTED_COMMANDS,
+            });
+        }
+        Ok(Self {
             events: walker.events,
             roots: walker.roots,
             draws: walker.draws,
             queues,
             warnings: walker.warnings,
-        }
+        })
     }
 
     pub fn queue_of(&self, event: usize) -> Option<&QueueTree> {
@@ -868,7 +885,7 @@ struct Walker<'a> {
     queues: Vec<QueueTree>,
     command_ordinal: Option<u32>,
     ordinal_count: u32,
-    expansion_limit_hit: bool,
+    budget: Option<CommandBudget>,
     warnings: Vec<String>,
 }
 
@@ -902,7 +919,7 @@ impl<'a> Walker<'a> {
             queues: Vec::new(),
             command_ordinal: None,
             ordinal_count: 0,
-            expansion_limit_hit: false,
+            budget: None,
             warnings: Vec::new(),
         }
     }
@@ -1096,16 +1113,7 @@ impl<'a> Walker<'a> {
     }
 
     fn walk_recording(&mut self, recording: u32) {
-        if self.visiting.contains(&recording) {
-            return;
-        }
-        if self.ordinal_count >= MAX_EXECUTED_COMMANDS {
-            if !self.expansion_limit_hit {
-                self.expansion_limit_hit = true;
-                self.warning(format!(
-                    "the frame expands past {MAX_EXECUTED_COMMANDS} executed commands, so the rest of it was not recorded"
-                ));
-            }
+        if self.budget.is_some() || self.visiting.contains(&recording) {
             return;
         }
         let Some(commands) = self.capture.commands(recording) else {
@@ -1118,6 +1126,13 @@ impl<'a> Walker<'a> {
         };
         self.visiting.push(recording);
         for command in commands {
+            if self.ordinal_count >= MAX_EXECUTED_COMMANDS {
+                self.budget = Some(CommandBudget {
+                    recording,
+                    ordinal: self.ordinal_count,
+                });
+                break;
+            }
             self.walk_command(command);
         }
         self.visiting.pop();

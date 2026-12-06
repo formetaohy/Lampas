@@ -167,6 +167,7 @@ pub struct Context {
     pub physical: vk::PhysicalDevice,
     pub queues: BTreeMap<u32, vk::Queue>,
     pub pools: BTreeMap<u32, vk::CommandPool>,
+    pub upload_family: Option<u32>,
     pub optional: OptionalCommands,
     pub pipeline_cache: vk::PipelineCache,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
@@ -281,14 +282,20 @@ impl Context {
             });
         }
         let families = queue_families(&instance, physical, capture)?;
-        let family_count =
-            unsafe { instance.get_physical_device_queue_family_properties(physical) }.len() as u32;
+        let family_properties =
+            unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        let family_count = family_properties.len() as u32;
         for family in families.keys() {
             if *family >= family_count {
                 unsafe { instance.destroy_instance(None) };
                 return Err(Error::MissingQueueFamily(*family));
             }
         }
+        let upload_family = families.keys().copied().find(|family| {
+            family_properties[*family as usize]
+                .queue_flags
+                .contains(vk::QueueFlags::GRAPHICS)
+        });
         let priorities: Vec<Vec<f32>> = families
             .values()
             .map(|count| vec![1.0f32; *count as usize])
@@ -531,6 +538,7 @@ impl Context {
             physical,
             queues,
             pools,
+            upload_family,
             optional,
             pipeline_cache,
             memory_properties,
@@ -545,17 +553,31 @@ impl Context {
     }
 
     pub fn upload_queue(&self, capture: &Capture) -> Result<(vk::Queue, u32), Error> {
-        let id = capture
+        let selected = capture
             .submissions()
             .next()
             .map(|submission| submission.queue)
             .or_else(|| capture.queues.keys().next().copied())
             .ok_or(Error::NoQueue)?;
-        let family = capture
+        let selected_family = capture
             .queues
-            .get(&id)
+            .get(&selected)
             .map(|info| info.family)
-            .ok_or(Error::MissingQueue(id))?;
+            .ok_or(Error::MissingQueue(selected))?;
+        let family = match self.upload_family {
+            Some(family) => family,
+            None => selected_family,
+        };
+        let id = if selected_family == family {
+            selected
+        } else {
+            capture
+                .queues
+                .iter()
+                .find(|(_, info)| info.family == family)
+                .map(|(id, _)| *id)
+                .ok_or(Error::MissingQueueFamily(family))?
+        };
         Ok((self.queue(id)?, family))
     }
 

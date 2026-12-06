@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_model::vulkan::{Present, PresentSwapchain, SemaphoreSignal};
@@ -198,9 +200,14 @@ pub fn drain_queues(waits: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)>) -> Vec
     warnings
 }
 
-fn stage_job(job: Option<crate::readback::CaptureJob>, queue: vk::Queue) -> Option<u64> {
+fn stage_job(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
     let job = job?;
-    let waits = state::layer().dirty_queues(Some(queue));
+    let triggers: BTreeSet<usize> = job
+        .snapshots
+        .iter()
+        .map(|snapshot| snapshot.queue.as_raw() as usize)
+        .collect();
+    let waits = state::layer().dirty_queues(&triggers);
     let warnings = drain_queues(waits);
     state::layer().stage_job(job, warnings)
 }
@@ -230,7 +237,7 @@ pub unsafe extern "system" fn submit(
     let Some((ticket, mut plan, captures)) = prepared else {
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     };
-    stage_job(plan.take_job(), queue);
+    stage_job(plan.take_job());
     let result = unsafe {
         let _call = crate::gate::driver().enter();
         (next.queue_submit)(queue, submit_count, submits, fence)
@@ -278,7 +285,7 @@ pub unsafe extern "system" fn submit2(
     let Some((ticket, mut plan, captures)) = prepared else {
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     };
-    stage_job(plan.take_job(), queue);
+    stage_job(plan.take_job());
     let result = unsafe {
         let _call = crate::gate::driver().enter();
         next_submit(queue, submit_count, submits, fence)
@@ -407,7 +414,7 @@ pub unsafe extern "system" fn present(
         Some((present, crate::frame::PresentOutcome::RecordOnly)) => record_only = Some(present),
         Some((_, crate::frame::PresentOutcome::Ignored)) | None => {}
     }
-    let staged = stage_job(job, queue);
+    let staged = stage_job(job);
     let result = unsafe {
         let _call = crate::gate::driver().enter();
         next_present(queue, present_info)

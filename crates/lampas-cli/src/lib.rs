@@ -373,12 +373,12 @@ pub fn run() -> Result<(), Error> {
         }
         Command::Summary { capture, json } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data);
+            let frame = Frame::build(&data)?;
             report::issues(&frame);
             if json {
-                json::encode(&json::summary(&data, &capture))?
+                json::encode(&json::summary(&data, &capture, &frame))?
             } else {
-                report::summary(&data, &capture)
+                report::summary(&data, &capture, &frame)
             }
         }
         Command::Events {
@@ -388,7 +388,7 @@ pub fn run() -> Result<(), Error> {
             json,
         } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data);
+            let frame = Frame::build(&data)?;
             report::issues(&frame);
             if json {
                 json::encode(&json::events(&data, &frame, draws, limit))?
@@ -410,7 +410,7 @@ pub fn run() -> Result<(), Error> {
             json,
         } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data);
+            let frame = Frame::build(&data)?;
             report::issues(&frame);
             if json {
                 let encoded = json::event(&data, &frame, event).ok_or(Error::MissingEvent {
@@ -431,10 +431,14 @@ pub fn run() -> Result<(), Error> {
             used_by,
             json,
         } => {
-            let data = Capture::load_metadata(&capture)?;
+            let data = if used_by.is_some() {
+                Capture::load_metadata(&capture)?
+            } else {
+                Capture::load_catalog(&capture)?
+            };
             let filter = match used_by {
                 Some(event) => {
-                    let frame = Frame::build(&data);
+                    let frame = Frame::build(&data)?;
                     report::issues(&frame);
                     let edges = frame
                         .events
@@ -466,7 +470,7 @@ pub fn run() -> Result<(), Error> {
             json,
         } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data);
+            let frame = Frame::build(&data)?;
             report::issues(&frame);
             let target = lampas_core::ObjectId::from_raw(resource);
             if data.objects.get(target).is_none() {
@@ -570,7 +574,7 @@ pub fn run() -> Result<(), Error> {
             json,
         } => {
             let mut data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data);
+            let frame = Frame::build(&data)?;
             let boundary = match event {
                 Some(event) => {
                     let entry = frame
@@ -651,7 +655,7 @@ pub fn run() -> Result<(), Error> {
             force,
             json,
         } => {
-            let data = Capture::load_metadata(&capture)?;
+            let data = Capture::load_catalog(&capture)?;
             let mut text = String::new();
             if json {
                 text.push_str(&json::encode(&json::shaders(&data))?);
@@ -672,7 +676,7 @@ pub fn run() -> Result<(), Error> {
             text
         }
         Command::Pipelines { capture, json } => {
-            let data = Capture::load_metadata(&capture)?;
+            let data = Capture::load_catalog(&capture)?;
             if json {
                 json::encode(&json::pipelines(&data))?
             } else {
@@ -690,8 +694,10 @@ pub fn run() -> Result<(), Error> {
         Command::Validate { capture, json } => {
             let data = Capture::load_verified(&capture)?;
             let frame = Frame::build(&data);
-            report::issues(&frame);
-            let validation = report::Validation::of(&data, &frame);
+            if let Ok(frame) = &frame {
+                report::issues(frame);
+            }
+            let validation = report::Validation::of(&data, frame.as_ref().ok());
             if json {
                 json::encode(&json::validate(&validation, &capture)?)?
             } else {
@@ -700,16 +706,19 @@ pub fn run() -> Result<(), Error> {
         }
         Command::Timing { capture, json } => {
             let data = Capture::load_metadata(&capture)?;
+            let frame = Frame::build(&data)?;
             if json {
-                json::encode(&json::timing(&data))?
+                json::encode(&json::timing(&data, &frame))?
             } else {
-                report::timing(&data)
+                report::timing(&data, &frame)
             }
         }
         Command::Diff { left, right, json } => {
             let left_data = Capture::load_metadata(&left)?;
             let right_data = Capture::load_metadata(&right)?;
-            let difference = report::difference(&left_data, &right_data);
+            let left_frame = Frame::build(&left_data)?;
+            let right_frame = Frame::build(&right_data)?;
+            let difference = report::difference(&left_data, &left_frame, &right_data, &right_frame);
             if json {
                 json::encode(&json::diff(
                     &left_data,

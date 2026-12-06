@@ -149,8 +149,7 @@ pub fn api_version(value: u32) -> String {
     )
 }
 
-pub fn summary(capture: &Capture, path: &Path) -> SummaryJson {
-    let frame = Frame::build(capture);
+pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> SummaryJson {
     let stats = frame.stats();
     let mut counts: std::collections::BTreeMap<&'static str, usize> =
         std::collections::BTreeMap::new();
@@ -564,9 +563,8 @@ pub struct TimingJson {
     pub unavailable: Vec<TimingMarkerJson>,
 }
 
-pub fn timing(capture: &Capture) -> TimingJson {
-    let frame = lampas_frame::Frame::build(capture);
-    let Some(timing) = lampas_frame::Timing::measure(capture, &frame) else {
+pub fn timing(capture: &Capture, frame: &Frame) -> TimingJson {
+    let Some(timing) = lampas_frame::Timing::measure(capture, frame) else {
         return TimingJson {
             available: false,
             device: None,
@@ -657,7 +655,7 @@ pub struct ValidateJson {
     pub resources: usize,
     pub content_bytes: u64,
     pub content_resources: usize,
-    pub events: usize,
+    pub events: Option<usize>,
     pub submissions: usize,
     pub presents: usize,
     pub warnings: usize,

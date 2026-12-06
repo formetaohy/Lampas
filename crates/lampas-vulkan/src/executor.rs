@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lampas_capture::ChunkStream;
+use lampas_capture::{ChunkSpool, SpoolTarget};
 use lampas_core::ObjectId;
 use lampas_model::vulkan::ContentStage;
 
@@ -41,11 +41,11 @@ impl Shared {
     }
 }
 
-fn abandoned(sequence: u64, stage: ContentStage) -> Resolved {
+fn abandoned(sequence: u64, stage: ContentStage, spool: &SpoolTarget) -> Resolved {
     Resolved {
         stage,
         sequence,
-        stream: ChunkStream::new(),
+        stream: ChunkSpool::new(spool),
         warnings: vec![format!(
             "content snapshot {sequence} was lost because the readback worker failed"
         )],
@@ -57,12 +57,12 @@ fn abandoned(sequence: u64, stage: ContentStage) -> Resolved {
     }
 }
 
-fn serve(receiver: &Receiver<Pending>, shared: &Shared) {
+fn serve(receiver: &Receiver<Pending>, shared: &Shared, spool: &SpoolTarget) {
     while let Ok(pending) = receiver.recv() {
         let sequence = pending.sequence;
         let stage = pending.stage;
         let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pending.resolve()))
-            .unwrap_or_else(|_| abandoned(sequence, stage));
+            .unwrap_or_else(|_| abandoned(sequence, stage, spool));
         shared.deposit(resolved);
     }
 }
@@ -75,7 +75,7 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub fn new() -> Self {
+    pub fn new(spool: SpoolTarget) -> Self {
         let shared = Arc::new(Shared {
             completed: Mutex::new(BTreeMap::new()),
             in_flight: Mutex::new(BTreeMap::new()),
@@ -85,7 +85,7 @@ impl Executor {
         let local = Arc::clone(&shared);
         let worker = std::thread::Builder::new()
             .name("lampas-readback".to_owned())
-            .spawn(move || serve(&receiver, &local))
+            .spawn(move || serve(&receiver, &local, &spool))
             .expect("lampas readback worker must start");
         Self {
             sender: Some(sender),

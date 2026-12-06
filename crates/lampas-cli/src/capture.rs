@@ -69,6 +69,7 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(layer_directory);
+    remove_spool_files(&output);
     if killed {
         eprintln!("lampas: program was terminated");
     }
@@ -83,6 +84,30 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         path: output,
         exit_code: status.code(),
     })
+}
+
+fn remove_spool_files(output: &Path) {
+    let Some(directory) = output.parent() else {
+        return;
+    };
+    let Some(name) = output.file_name() else {
+        return;
+    };
+    let mut prefix = name.to_owned();
+    prefix.push(".spool.");
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        if !file
+            .as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes())
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
 }
 
 fn complete_capture(path: &Path) -> bool {

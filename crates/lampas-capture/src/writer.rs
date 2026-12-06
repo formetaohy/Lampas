@@ -12,14 +12,15 @@ use crate::chunk::{END_PAYLOAD_LEN, ids};
 use crate::error::Error;
 use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionEntry, SectionKind};
-use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, ChunkStream, StreamStats};
+use crate::spool::ChunkSpool;
+use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
 pub const HEADER_LEN: usize = 28;
 
 pub struct Section<'a> {
     pub kind: SectionKind,
-    pub stream: &'a ChunkStream,
+    pub spool: &'a ChunkSpool,
 }
 
 pub struct Written {
@@ -121,12 +122,12 @@ fn encode<W: Write>(
     let mut cursor = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64;
     let mut entries = Vec::with_capacity(sections.len());
     for section in sections {
-        let length = section.stream.len() as u64;
+        let length = section.spool.len();
         entries.push(SectionEntry {
             kind: section.kind,
             offset: cursor,
             length,
-            chunks: u64::from(section.stream.chunk_count()),
+            chunks: u64::from(section.spool.chunk_count()),
         });
         cursor = cursor.saturating_add(length);
     }
@@ -161,9 +162,9 @@ fn encode<W: Write>(
         ..StreamStats::default()
     };
     for section in sections {
-        write_hashed(file, &mut hasher, section.stream.bytes())?;
-        chunks = chunks.saturating_add(u64::from(section.stream.chunk_count()));
-        stats.merge(section.stream.stats());
+        section.spool.write_to(file, &mut hasher)?;
+        chunks = chunks.saturating_add(u64::from(section.spool.chunk_count()));
+        stats.merge(section.spool.stats());
     }
 
     let mut end = PayloadWriter::new();

@@ -143,7 +143,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
 }
 
 fn locate(capture: &Capture, boundary: Boundary) -> Result<Remaining, Error> {
-    let frame = lampas_frame::Frame::build(capture);
+    let frame = lampas_frame::Frame::build(capture)?;
     let event = frame
         .events
         .iter()

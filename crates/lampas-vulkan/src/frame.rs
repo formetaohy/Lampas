@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ash::vk::{self, Handle};
-use lampas_capture::ChunkStream;
+use lampas_capture::ChunkSpool;
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{
@@ -26,6 +26,48 @@ pub enum PresentOutcome {
 struct SnapshotGroup {
     buffers: Vec<BufferRequest>,
     images: Vec<ImageRequest>,
+    resources: BTreeSet<ObjectId>,
+    preferred_queue: Option<usize>,
+}
+
+impl SnapshotGroup {
+    fn note_owner(&mut self, owner: crate::state::Ownership) {
+        if let Some(queue) = owner.queue() {
+            self.preferred_queue = Some(queue);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Transfer {
+    resource: ObjectId,
+    source: Option<u32>,
+    destination: Option<u32>,
+}
+
+fn family_index(value: u32) -> Option<u32> {
+    (value != vk::QUEUE_FAMILY_IGNORED).then_some(value)
+}
+
+fn collect_transfer(
+    resource: Option<ObjectId>,
+    source: u32,
+    destination: u32,
+    transfers: &mut Vec<Transfer>,
+) {
+    let destination = family_index(destination);
+    let source = family_index(source);
+    if destination.is_none() && source.is_none() {
+        return;
+    }
+    let Some(resource) = resource.filter(|resource| !resource.is_none()) else {
+        return;
+    };
+    transfers.push(Transfer {
+        resource,
+        source,
+        destination,
+    });
 }
 
 fn elapsed_nanos(started: std::time::Instant) -> u64 {
@@ -74,6 +116,7 @@ pub enum SubmitPlan {
     Reserved {
         sequences: Vec<u64>,
         queue: u32,
+        queue_handle: usize,
         family: Option<u32>,
         descriptor_sequence: u64,
         job: Option<CaptureJob>,
@@ -270,7 +313,7 @@ impl Layer {
         }
     }
 
-    fn push_into(stream: &mut ChunkStream, record: Record, failure: &str) {
+    fn push_into(stream: &mut ChunkSpool, record: Record, failure: &str) {
         let payload = record.encode().expect(failure);
         stream
             .push(record.chunk_id(), record.category(), &payload)
@@ -303,45 +346,80 @@ impl Layer {
         }));
     }
 
-    fn commit_submit(&mut self, recordings: &[Recording], family: Option<u32>) {
+    fn commit_submit(&mut self, recordings: &[Recording], family: Option<u32>, queue: usize) {
         let mut visited = BTreeSet::new();
+        let mut updates = Vec::new();
+        let mut transfers = Vec::new();
+        let mut render_passes = Vec::new();
         for recording in recordings {
-            self.commit_recording_layouts(recording.recording, &mut visited);
+            self.collect_recording_updates(
+                recording.recording,
+                &mut visited,
+                &mut updates,
+                &mut transfers,
+                &mut render_passes,
+            );
         }
-        self.claim_ownership(recordings, family);
+        for (image, range, layout) in updates {
+            self.set_image_layouts(image, &range, layout);
+        }
+        self.claim_ownership(recordings, family, queue);
+        for transfer in transfers {
+            self.apply_transfer(transfer, family, queue);
+        }
     }
 
-    fn claim_ownership(&mut self, recordings: &[Recording], family: Option<u32>) {
+    fn claim_ownership(&mut self, recordings: &[Recording], family: Option<u32>, queue: usize) {
         let Some(family) = family else {
             return;
         };
         for id in self.submit_resources(recordings) {
-            let owner = match self.resources.get_mut(&id) {
-                Some(ResourceEntry::Buffer { owner, .. }) => owner,
-                Some(ResourceEntry::Image { owner, .. }) => owner,
-                _ => continue,
+            let Some(current) = self.ownership_entry(id) else {
+                continue;
             };
-            if *owner != crate::state::Ownership::Shared {
-                *owner = crate::state::Ownership::Exclusive(family);
-            }
+            self.set_owner(id, current.claimed(family, queue));
         }
     }
 
-    fn note_foreign_owner(
-        &self,
-        device: usize,
-        owner: Option<u32>,
-        trigger: Option<vk::Queue>,
-        foreign: &mut BTreeMap<(usize, u32), usize>,
-    ) {
-        let Some(owner) = owner else {
-            return;
+    fn apply_transfer(&mut self, transfer: Transfer, family: Option<u32>, queue: usize) {
+        let (device, current) = match self.resources.get(&transfer.resource) {
+            Some(ResourceEntry::Buffer { device, owner, .. })
+            | Some(ResourceEntry::Image { device, owner, .. }) => (*device, *owner),
+            _ => return,
         };
-        let family = self
-            .queue_for_device(device, trigger)
-            .map(|(_, family)| family);
-        if family != Some(owner) {
-            *foreign.entry((device, owner)).or_default() += 1;
+        let destination = match transfer.destination {
+            Some(destination) if self.family_flags(device, destination).is_some() => destination,
+            _ => {
+                self.set_owner(transfer.resource, crate::state::Ownership::Unused);
+                return;
+            }
+        };
+        let source = transfer.source.filter(|source| {
+            *source != destination && self.family_flags(device, *source).is_some()
+        });
+        let owner = match source {
+            Some(source) if family != Some(destination) => {
+                current.released(destination, source, queue)
+            }
+            _ => current.acquired(destination, queue),
+        };
+        self.set_owner(transfer.resource, owner);
+    }
+
+    fn set_owner(&mut self, id: ObjectId, ownership: crate::state::Ownership) {
+        match self.resources.get_mut(&id) {
+            Some(ResourceEntry::Buffer { owner, .. })
+            | Some(ResourceEntry::Image { owner, .. }) => *owner = ownership,
+            _ => {}
+        }
+    }
+
+    fn ownership_entry(&self, id: ObjectId) -> Option<crate::state::Ownership> {
+        match self.resources.get(&id)? {
+            ResourceEntry::Buffer { owner, .. } | ResourceEntry::Image { owner, .. } => {
+                Some(*owner)
+            }
+            _ => None,
         }
     }
 
@@ -446,6 +524,7 @@ impl Layer {
         SubmitPlan::Reserved {
             sequences,
             queue: queue_id,
+            queue_handle: queue.as_raw() as usize,
             family,
             descriptor_sequence,
             job,
@@ -456,6 +535,7 @@ impl Layer {
         let SubmitPlan::Reserved {
             sequences,
             queue,
+            queue_handle,
             family,
             descriptor_sequence,
             ..
@@ -485,7 +565,7 @@ impl Layer {
                 signals: submit.signals,
             }));
         }
-        self.commit_submit(&recordings, *family);
+        self.commit_submit(&recordings, *family, *queue_handle);
         for recording in &recordings {
             if let Some(buffer) = self.recordings.get_mut(&recording.recording) {
                 buffer.submitted = true;
@@ -493,20 +573,12 @@ impl Layer {
         }
     }
 
-    fn commit_recording_layouts(&mut self, recording: u32, visited: &mut BTreeSet<u32>) {
-        let mut updates: Vec<(ObjectId, SubresourceRange, u32)> = Vec::new();
-        let mut render_passes: Vec<(ObjectId, ObjectId, Vec<ObjectId>)> = Vec::new();
-        self.collect_layout_updates(recording, visited, &mut updates, &mut render_passes);
-        for (image, range, layout) in updates {
-            self.set_image_layouts(image, &range, layout);
-        }
-    }
-
-    fn collect_layout_updates(
+    fn collect_recording_updates(
         &self,
         recording: u32,
         visited: &mut BTreeSet<u32>,
         updates: &mut Vec<(ObjectId, SubresourceRange, u32)>,
+        transfers: &mut Vec<Transfer>,
         render_passes: &mut Vec<(ObjectId, ObjectId, Vec<ObjectId>)>,
     ) {
         if !visited.insert(recording) {
@@ -521,11 +593,29 @@ impl Layer {
         };
         for command in commands {
             match command {
-                Command::Barrier { image_barriers, .. } => {
+                Command::Barrier {
+                    image_barriers,
+                    buffer_barriers,
+                    ..
+                } => {
                     for barrier in image_barriers {
                         if let Some(image) = barrier.image {
                             updates.push((image, barrier.range, barrier.new_layout));
                         }
+                        collect_transfer(
+                            barrier.image,
+                            barrier.source_queue_family,
+                            barrier.destination_queue_family,
+                            transfers,
+                        );
+                    }
+                    for barrier in buffer_barriers {
+                        collect_transfer(
+                            barrier.buffer,
+                            barrier.source_queue_family,
+                            barrier.destination_queue_family,
+                            transfers,
+                        );
                     }
                 }
                 Command::BeginRenderPass {
@@ -564,10 +654,11 @@ impl Layer {
                 }
                 Command::ExecuteCommands { command_buffers } => {
                     for child in command_buffers {
-                        self.collect_layout_updates(
+                        self.collect_recording_updates(
                             child.recording,
                             visited,
                             updates,
+                            transfers,
                             render_passes,
                         );
                     }
@@ -578,6 +669,20 @@ impl Layer {
                             if let Some(image) = barrier.image {
                                 updates.push((image, barrier.range, barrier.new_layout));
                             }
+                            collect_transfer(
+                                barrier.image,
+                                barrier.source_queue_family,
+                                barrier.destination_queue_family,
+                                transfers,
+                            );
+                        }
+                        for barrier in &dependency.buffer_barriers {
+                            collect_transfer(
+                                barrier.buffer,
+                                barrier.source_queue_family,
+                                barrier.destination_queue_family,
+                                transfers,
+                            );
                         }
                     }
                 }
@@ -930,7 +1035,7 @@ impl Layer {
             if self.last_frames.is_empty() {
                 return None;
             }
-            self.frames = std::mem::take(&mut self.last_frames);
+            self.frames = std::mem::replace(&mut self.last_frames, self.frames.fork());
             self.referenced = std::mem::take(&mut self.last_referenced);
             self.frame_recordings = std::mem::take(&mut self.last_frame_recordings);
             self.frame_open = true;
@@ -940,11 +1045,10 @@ impl Layer {
     }
 
     fn rotate_frame(&mut self) {
-        self.last_frames = std::mem::replace(&mut self.frames, ChunkStream::new());
+        self.last_frames = std::mem::replace(&mut self.frames, self.last_frames.fork());
         self.last_referenced = std::mem::take(&mut self.referenced);
         self.last_frame_recordings = std::mem::take(&mut self.frame_recordings);
         self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
-        self.frame_mark = self.frames.mark();
         self.frame_open = false;
         self.prune_recordings();
     }
@@ -1014,10 +1118,11 @@ impl Layer {
         mut warnings: Vec<String>,
         flush: bool,
     ) -> CaptureJob {
-        let mut grouped: BTreeMap<usize, SnapshotGroup> = BTreeMap::new();
-        let mut foreign: BTreeMap<(usize, u32), usize> = BTreeMap::new();
+        let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
         for id in targets {
-            let owner = self.ownership(id).family();
+            let owner = self.ownership(id);
+            let family = owner.family();
+            let released_from = owner.released_from();
             match self.resources.get(&id).cloned() {
                 Some(ResourceEntry::Buffer {
                     device,
@@ -1037,16 +1142,15 @@ impl Layer {
                     let Some(handle) = self.handles.get(&id).copied() else {
                         continue;
                     };
-                    self.note_foreign_owner(device, owner, trigger, &mut foreign);
-                    grouped
-                        .entry(device)
-                        .or_default()
-                        .buffers
-                        .push(BufferRequest {
-                            id,
-                            buffer: vk::Buffer::from_raw(handle as u64),
-                            size,
-                        });
+                    let group = grouped.entry((device, family)).or_default();
+                    group.note_owner(owner);
+                    group.resources.insert(id);
+                    group.buffers.push(BufferRequest {
+                        id,
+                        buffer: vk::Buffer::from_raw(handle as u64),
+                        size,
+                        acquire_from: released_from,
+                    });
                 }
                 Some(ResourceEntry::Image {
                     device,
@@ -1120,28 +1224,26 @@ impl Layer {
                     if requests.is_empty() {
                         continue;
                     }
-
+                    let group = grouped.entry((device, family)).or_default();
+                    group.note_owner(owner);
+                    group.resources.insert(id);
                     for (aspect, ranges, host) in requests {
-                        self.note_foreign_owner(device, owner, trigger, &mut foreign);
-                        grouped
-                            .entry(device)
-                            .or_default()
-                            .images
-                            .push(ImageRequest {
-                                id,
-                                image: vk::Image::from_raw(handle as u64),
-                                vk_format: vk::Format::from_raw(vk_format as i32),
-                                format,
-                                aspect,
-                                extent,
-                                mip_levels,
-                                array_layers,
-                                samples,
-                                device: ranges,
-                                host,
-                                memory: host_memory,
-                                subresources: self.linear_memory.get(&id).cloned(),
-                            });
+                        group.images.push(ImageRequest {
+                            id,
+                            image: vk::Image::from_raw(handle as u64),
+                            vk_format: vk::Format::from_raw(vk_format as i32),
+                            format,
+                            aspect,
+                            extent,
+                            mip_levels,
+                            array_layers,
+                            samples,
+                            device: ranges,
+                            host,
+                            memory: host_memory,
+                            subresources: self.linear_memory.get(&id).cloned(),
+                            acquire_from: released_from,
+                        });
                     }
                 }
                 Some(ResourceEntry::View { .. })
@@ -1150,24 +1252,25 @@ impl Layer {
                 | None => {}
             }
         }
-        if !foreign.is_empty() {
-            for ((device_handle, family), count) in std::mem::take(&mut foreign) {
-                warnings.push(format!(
-                    "{count} resource(s) on vk device 0x{device_handle:x} are owned by queue family {family} but lampas read them back on another queue family, so an implementation that enforces queue family ownership may reject the copy or return stale content"
-                ));
-            }
-        }
         let mut snapshots = Vec::new();
-        for (device_handle, group) in grouped {
+        for ((device_handle, owner), group) in grouped {
             let buffers = group.buffers;
             let images = group.images;
             if buffers.is_empty() && images.is_empty() {
                 continue;
             }
-            let Some((queue, family)) = self.queue_for_device(device_handle, trigger) else {
-                warnings.push(format!(
-                    "no queue was available to snapshot the content of vk device 0x{device_handle:x}"
-                ));
+            let Some((queue, family)) =
+                self.readback_queue(device_handle, owner, group.preferred_queue, trigger)
+            else {
+                warnings.push(match owner {
+                    Some(family) => format!(
+                        "{} resource(s) on vk device 0x{device_handle:x} are owned by queue family {family} but lampas found no queue in that family, so they were captured without content",
+                        group.resources.len()
+                    ),
+                    None => format!(
+                        "no queue was available to snapshot the content of vk device 0x{device_handle:x}"
+                    ),
+                });
                 continue;
             };
             let Some(device_data) = self.devices.get(&device_handle) else {
@@ -1175,6 +1278,7 @@ impl Layer {
             };
             let graphics = self.family_graphics(device_handle, family);
             snapshots.push(Snapshot {
+                spool: self.spool.clone(),
                 device: vk::Device::from_raw(device_handle as u64),
                 next: Arc::clone(&device_data.next),
                 instance: device_data.instance,
@@ -1209,6 +1313,31 @@ impl Layer {
             warnings,
             stage,
         }
+    }
+
+    fn readback_queue(
+        &self,
+        device: usize,
+        owner: Option<u32>,
+        preferred: Option<usize>,
+        trigger: Option<vk::Queue>,
+    ) -> Option<(vk::Queue, u32)> {
+        let Some(owner) = owner else {
+            return self.queue_for_device(device, trigger);
+        };
+        let handle = preferred
+            .filter(|handle| {
+                self.queues
+                    .get(handle)
+                    .is_some_and(|data| data.device == device && data.info.family == owner)
+            })
+            .or_else(|| {
+                self.queues
+                    .iter()
+                    .find(|(_, data)| data.device == device && data.info.family == owner)
+                    .map(|(handle, _)| *handle)
+            })?;
+        Some((vk::Queue::from_raw(handle as u64), owner))
     }
 
     pub fn queue_for_device(
@@ -1265,7 +1394,6 @@ impl Layer {
         if self.frame_open {
             return;
         }
-        self.frame_mark = self.frames.mark();
         self.frame_index = self.present_count + 1;
         self.frame_used.clear();
         self.clock_devices.clear();
@@ -1315,10 +1443,10 @@ impl Layer {
     }
 
     pub fn release_capture_state(&mut self) {
-        self.objects = ChunkStream::new();
-        self.contents = ChunkStream::new();
-        self.frames = ChunkStream::new();
-        self.last_frames = ChunkStream::new();
+        self.objects = self.objects.fork();
+        self.contents = self.contents.fork();
+        self.frames = self.frames.fork();
+        self.last_frames = self.last_frames.fork();
         self.recordings.clear();
         self.recording_children.clear();
         self.frame_recordings.clear();

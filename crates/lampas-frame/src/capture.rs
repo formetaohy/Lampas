@@ -28,6 +28,14 @@ pub enum Error {
     },
     #[error("record type {chunk} is not part of this build's capture model")]
     UnknownRecord { chunk: lampas_capture::ChunkId },
+    #[error(
+        "the frame expands past {limit} executed commands; recording {recording} stopped at command {ordinal}, so the frame was not built"
+    )]
+    CommandBudget {
+        recording: u32,
+        ordinal: u32,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, Default)]

@@ -40,8 +40,7 @@ pub fn api_version(value: u32) -> String {
     )
 }
 
-pub fn summary(capture: &Capture, path: &Path) -> String {
-    let frame = Frame::build(capture);
+pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
     let stats = frame.stats();
     let mut rows: Vec<(String, String)> = Vec::new();
     rows.push(("capture".to_owned(), path.display().to_string()));
@@ -1433,7 +1432,7 @@ pub struct Validation {
     pub resources: usize,
     pub content_bytes: u64,
     pub content_resources: usize,
-    pub events: usize,
+    pub events: Option<usize>,
     pub submissions: usize,
     pub presents: usize,
     pub warnings: usize,
@@ -1441,7 +1440,7 @@ pub struct Validation {
 }
 
 impl Validation {
-    pub fn of(capture: &Capture, frame: &Frame) -> Self {
+    pub fn of(capture: &Capture, frame: Option<&Frame>) -> Self {
         let stats = capture.stats;
         Self {
             api: stats.api.name(),
@@ -1453,7 +1452,7 @@ impl Validation {
             resources: capture.objects.len(),
             content_bytes: capture.content_bytes(),
             content_resources: capture.content_count(),
-            events: frame.events.len(),
+            events: frame.map(|frame| frame.events.len()),
             submissions: capture.submissions().count(),
             presents: capture.presents().count(),
             warnings: capture.warnings.len(),
@@ -1462,6 +1461,12 @@ impl Validation {
                 .map(|category| (category.name(), stats.category(category)))
                 .collect(),
         }
+    }
+
+    fn event_text(&self) -> String {
+        self.events
+            .map(|events| events.to_string())
+            .unwrap_or_else(|| "not built (the frame stopped at its command budget)".to_owned())
     }
 }
 
@@ -1478,7 +1483,7 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
         validation.resources,
         format_bytes(validation.content_bytes),
         validation.content_resources,
-        validation.events,
+        validation.event_text(),
         validation.submissions,
         validation.presents,
         validation.warnings
@@ -1547,9 +1552,12 @@ fn resource_keys(capture: &Capture) -> BTreeMap<(&'static str, String), Resource
     keys
 }
 
-pub fn difference(left: &Capture, right: &Capture) -> Difference {
-    let left_frame = Frame::build(left);
-    let right_frame = Frame::build(right);
+pub fn difference(
+    left: &Capture,
+    left_frame: &Frame,
+    right: &Capture,
+    right_frame: &Frame,
+) -> Difference {
     let left_stats = left_frame.stats();
     let right_stats = right_frame.stats();
     let shader_bytes = |capture: &Capture| -> u64 {
@@ -1666,9 +1674,8 @@ pub fn diff(
     output
 }
 
-pub fn timing(capture: &Capture) -> String {
-    let frame = Frame::build(capture);
-    let Some(timing) = lampas_frame::Timing::measure(capture, &frame) else {
+pub fn timing(capture: &Capture, frame: &Frame) -> String {
+    let Some(timing) = lampas_frame::Timing::measure(capture, frame) else {
         return "no query results were captured in this frame\n".to_owned();
     };
     let mut output = format!(

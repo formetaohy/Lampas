@@ -3,40 +3,42 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use lampas_capture::{ChunkStream, PendingStream, Section, SectionKind};
+use lampas_capture::{ChunkSpool, Section, SectionKind, SpoolTarget};
 use lampas_core::GraphicsApi;
 use lampas_model::Record as CaptureRecord;
 
 use crate::state::RecordingBuffer;
 
+const RECORD_BATCH_COMMANDS: usize = 4096;
+
 pub struct CapturePayload {
     pub path: PathBuf,
-    pub objects: ChunkStream,
-    pub contents: ChunkStream,
+    pub spool: SpoolTarget,
+    pub objects: ChunkSpool,
+    pub contents: ChunkSpool,
     pub recordings: Vec<RecordingBuffer>,
-    pub frames: ChunkStream,
+    pub frames: ChunkSpool,
 }
 
 impl CapturePayload {
-    fn write(&self) -> Result<PathBuf, lampas_capture::Error> {
-        let recordings = encode_recordings(&self.recordings);
-        let recordings = recordings.seal()?;
+    fn write(mut self) -> Result<PathBuf, lampas_capture::Error> {
+        let recordings = encode_recordings(&mut self.recordings, &self.spool)?;
         let sections = [
             Section {
                 kind: SectionKind::Objects,
-                stream: &self.objects,
+                spool: &self.objects,
             },
             Section {
                 kind: SectionKind::Contents,
-                stream: &self.contents,
+                spool: &self.contents,
             },
             Section {
                 kind: SectionKind::Recordings,
-                stream: &recordings,
+                spool: &recordings,
             },
             Section {
                 kind: SectionKind::Frames,
-                stream: &self.frames,
+                spool: &self.frames,
             },
         ];
         lampas_capture::write(&self.path, GraphicsApi::Vulkan, &sections)
@@ -44,36 +46,59 @@ impl CapturePayload {
     }
 }
 
-fn encode_recordings(recordings: &[RecordingBuffer]) -> PendingStream {
-    let mut stream = PendingStream::new();
-    for recording in recordings {
-        push(
-            &mut stream,
-            CaptureRecord::CommandBuffer {
-                id: recording.id,
+fn encode_recordings(
+    recordings: &mut [RecordingBuffer],
+    target: &SpoolTarget,
+) -> Result<ChunkSpool, lampas_capture::Error> {
+    let mut spool = ChunkSpool::new(target);
+    let mut batch: Vec<Vec<CaptureRecord>> = Vec::new();
+    let mut pending = 0usize;
+    for recording in recordings.iter_mut() {
+        let mut unit = Vec::with_capacity(recording.commands.len() + 1);
+        unit.push(CaptureRecord::CommandBuffer {
+            id: recording.id,
+            recording: recording.recording,
+            level: recording.level,
+            begin: recording.begin.clone(),
+        });
+        for command in std::mem::take(&mut recording.commands) {
+            unit.push(CaptureRecord::Command {
                 recording: recording.recording,
-                level: recording.level,
-                begin: recording.begin.clone(),
-            },
-        );
-        for command in &recording.commands {
-            push(
-                &mut stream,
-                CaptureRecord::Command {
-                    recording: recording.recording,
-                    command: command.clone(),
-                },
-            );
+                command,
+            });
+        }
+        pending += unit.len();
+        batch.push(unit);
+        if pending >= RECORD_BATCH_COMMANDS {
+            seal_batch(&mut spool, &mut batch)?;
+            pending = 0;
         }
     }
-    stream
+    seal_batch(&mut spool, &mut batch)?;
+    Ok(spool)
 }
 
-fn push(stream: &mut PendingStream, record: CaptureRecord) {
+fn seal_batch(
+    spool: &mut ChunkSpool,
+    batch: &mut Vec<Vec<CaptureRecord>>,
+) -> Result<(), lampas_capture::Error> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let units: Vec<Vec<lampas_capture::Record>> = batch
+        .iter()
+        .map(|unit| unit.iter().map(encoded).collect())
+        .collect();
+    spool.push_batch(&units)?;
+    batch.clear();
+    Ok(())
+}
+
+fn encoded(record: &CaptureRecord) -> lampas_capture::Record {
     let payload = record
         .encode()
         .expect("lampas command record encoding must succeed");
-    stream.push(record.chunk_id(), record.category(), payload);
+    lampas_capture::Record::new(record.chunk_id(), record.category(), payload)
 }
 
 enum Message {
@@ -108,6 +133,7 @@ fn serve(receiver: &Receiver<Message>) {
         }
     }
 }
+
 fn report(result: Result<PathBuf, lampas_capture::Error>) {
     match result {
         Ok(path) => eprintln!("lampas: capture written to {}", path.display()),

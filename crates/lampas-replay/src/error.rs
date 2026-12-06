@@ -98,6 +98,8 @@ pub enum Error {
     MissingSemaphoreProducer { semaphore: u32, sequence: u64 },
     #[error("the captured submissions wait on each other in a cycle")]
     SubmissionCycle,
+    #[error("frame analysis failure: {0}")]
+    Frame(#[from] lampas_frame::Error),
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
     #[error("image encoding failure: {0}")]

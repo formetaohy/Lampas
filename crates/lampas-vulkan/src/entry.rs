@@ -695,7 +695,12 @@ pub unsafe extern "system" fn destroy_device(
     };
     let job = state::layer().prepare_flush(queue);
     if let Some(job) = job {
-        let waits = state::layer().dirty_queues(queue);
+        let triggers: std::collections::BTreeSet<usize> = job
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.queue.as_raw() as usize)
+            .collect();
+        let waits = state::layer().dirty_queues(&triggers);
         let warnings = crate::queue::drain_queues(waits);
         state::layer().stage_job(job, warnings);
         state::complete_capture();
