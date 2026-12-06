@@ -706,14 +706,8 @@ pub unsafe extern "system" fn destroy_device(
         state::complete_capture();
     }
     unsafe { (next.destroy_device)(device, allocator) };
-    let remaining = {
-        let mut layer = state::layer();
-        layer.unregister_device(device);
-        layer.devices.len()
-    };
-    if remaining == 0 {
-        crate::io::drain();
-    }
+    let mut layer = state::layer();
+    layer.unregister_device(device);
 }
 
 #[unsafe(export_name = "vkEnumerateInstanceExtensionProperties")]

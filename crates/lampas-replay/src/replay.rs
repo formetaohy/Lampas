@@ -3165,12 +3165,14 @@ impl Replayer {
             extent,
             layers,
             samples,
+            source_samples,
             ..
         } = &snapshot.content
         else {
             return Err(Error::MissingContent(image));
         };
-        if *samples != lampas_model::vulkan::ContentSamples::Single {
+        let resolved = *samples != lampas_model::vulkan::ContentSamples::Single;
+        if resolved && *source_samples <= samples.stored_samples() {
             return Err(Error::MultisampledReadback(image));
         }
         let comparison_enabled = compare && self.remaining.is_none();

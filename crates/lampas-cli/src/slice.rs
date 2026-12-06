@@ -71,7 +71,8 @@ impl<'a> Volume<'a> {
             return Err(Error::EmptyExtent(width, height, depth));
         }
         let row_bytes = format
-            .aspect_row_pitch(width, aspect)
+            .aspect_layout(aspect)
+            .map(|layout| layout.metrics([width, height, 1]).row_bytes)
             .ok_or(Error::MissingAspect {
                 format: format.name(),
                 aspect: aspect.name(),

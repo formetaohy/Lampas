@@ -24,6 +24,6 @@ pub use host::{
     LAYER_MANIFEST_FILE, LAYER_MANIFEST_VERSION, LAYER_NAME, library_file_name, manifest_text,
     resolve_library, write_manifest,
 };
-pub use io::drain;
+pub use io::write_reported;
 
 pub use state::{Layer, ResourceEntry, SwapchainTemplate, layer};

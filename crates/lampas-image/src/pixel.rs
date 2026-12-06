@@ -190,6 +190,28 @@ pub struct PlaneLayout {
     pub channel_shift: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PlaneMetrics {
+    pub columns: u32,
+    pub rows: u32,
+    pub depth: u32,
+    pub row_bytes: u32,
+    pub element_bytes: u32,
+}
+
+impl AspectLayout {
+    pub fn metrics(self, image_extent: [u32; 3]) -> PlaneMetrics {
+        let extent = self.extent(image_extent);
+        PlaneMetrics {
+            columns: extent[0],
+            rows: extent[1],
+            depth: extent[2],
+            row_bytes: extent[0].saturating_mul(self.element_bytes),
+            element_bytes: self.element_bytes,
+        }
+    }
+}
+
 impl PlaneLayout {
     pub fn extent(self, extent: [u32; 3]) -> [u32; 3] {
         [
@@ -197,13 +219,6 @@ impl PlaneLayout {
             extent[1].div_ceil(self.subsample_height).max(1),
             extent[2],
         ]
-    }
-
-    pub fn row_pitch(self, width: u32) -> u32 {
-        width
-            .div_ceil(self.subsample_width)
-            .max(1)
-            .saturating_mul(self.element_bytes)
     }
 
     pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
@@ -278,17 +293,6 @@ impl AspectLayout {
             extent[1].div_ceil(self.subsample_height.max(1)).max(1),
             extent[2].div_ceil(self.element_depth.max(1)).max(1),
         ]
-    }
-
-    pub fn row_pitch(self, width: u32) -> u32 {
-        width
-            .div_ceil(self.subsample_width.max(1))
-            .max(1)
-            .saturating_mul(self.element_bytes)
-    }
-
-    pub fn rows(self, height: u32) -> u32 {
-        height.div_ceil(self.subsample_height.max(1)).max(1)
     }
 
     pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
@@ -728,22 +732,6 @@ impl PixelFormat {
             return block::decode(codec, data, width, height, row_pitch);
         }
         let sampler = self.rgba8_sampler()?;
-        self.decode_pixels(data, width, height, row_pitch, sampler)
-    }
-
-    pub fn to_rgba32f(
-        self,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        row_pitch: u32,
-    ) -> Result<Vec<f32>> {
-        validate_extent(width, height)?;
-        if let Some(codec) = self.codec() {
-            let rgba = block::decode(codec, data, width, height, row_pitch)?;
-            return Ok(block_to_float(&rgba, self.is_srgb()));
-        }
-        let sampler = self.rgba32f_sampler()?;
         self.decode_pixels(data, width, height, row_pitch, sampler)
     }
 
@@ -1189,31 +1177,29 @@ impl PixelFormat {
         let layout = self
             .aspect_layout(ImageAspect::Color)
             .expect("lampas decodes color pixels only for formats with a color aspect");
-        self.decode_blocks(data, width, height, row_pitch, layout, sampler)
+        self.decode_blocks(data, layout.metrics([width, height, 1]), row_pitch, sampler)
     }
 
     fn decode_blocks<T: Copy>(
         self,
         data: &[u8],
-        width: u32,
-        height: u32,
+        metrics: PlaneMetrics,
         row_pitch: u32,
-        layout: AspectLayout,
         sampler: Sampler<T>,
     ) -> Result<Vec<T>> {
-        let columns = width.div_ceil(layout.subsample_width.max(1));
-        let rows = height.div_ceil(layout.subsample_height.max(1));
-        let block_bytes = layout.element_bytes;
+        let columns = metrics.columns;
+        let rows = metrics.rows;
+        let block_bytes = metrics.element_bytes;
         let tight_pitch = columns.checked_mul(block_bytes).ok_or(Error::RowPitch {
             format: self.name(),
-            width,
+            width: columns,
             pitch: row_pitch,
             minimum: u32::MAX,
         })?;
         if row_pitch < tight_pitch {
             return Err(Error::RowPitch {
                 format: self.name(),
-                width,
+                width: columns,
                 pitch: row_pitch,
                 minimum: tight_pitch,
             });
@@ -1226,8 +1212,8 @@ impl PixelFormat {
         if available < needed {
             return Err(Error::Truncated {
                 format: self.name(),
-                width,
-                height,
+                width: columns,
+                height: rows,
                 pitch: row_pitch,
                 needed,
                 available,
@@ -1237,8 +1223,8 @@ impl PixelFormat {
         let stride = row_pitch as usize;
         let block_bytes = block_bytes as usize;
         let mut rgba = Vec::with_capacity(
-            (width as usize)
-                .saturating_mul(height as usize)
+            (columns as usize)
+                .saturating_mul(rows as usize)
                 .saturating_mul(4),
         );
 
@@ -1288,11 +1274,6 @@ impl PixelFormat {
         AspectLayout::of(self, aspect)
     }
 
-    pub fn aspect_row_pitch(self, width: u32, aspect: ImageAspect) -> Option<u32> {
-        self.aspect_layout(aspect)
-            .map(|layout| layout.row_pitch(width))
-    }
-
     pub fn aspect_extent(self, extent: [u32; 3], aspect: ImageAspect) -> [u32; 3] {
         self.aspect_layout(aspect)
             .map_or(extent, |layout| layout.extent(extent))
@@ -1302,53 +1283,50 @@ impl PixelFormat {
         self,
         aspect: ImageAspect,
         data: &[u8],
-        width: u32,
-        height: u32,
+        metrics: PlaneMetrics,
         row_pitch: u32,
     ) -> Result<Vec<u8>> {
-        validate_extent(width, height)?;
+        validate_extent(metrics.columns, metrics.rows)?;
         if aspect == ImageAspect::Color
             && let Some(codec) = self.codec()
         {
-            return block::decode(codec, data, width, height, row_pitch);
+            return block::decode(codec, data, metrics.columns, metrics.rows, row_pitch);
         }
         let sampler = self.aspect_rgba8_sampler(aspect)?;
-        self.decode_aspect_blocks(data, width, height, row_pitch, aspect, sampler)
+        self.decode_aspect_blocks(data, metrics, row_pitch, aspect, sampler)
     }
 
     pub fn to_rgba32f_aspect(
         self,
         aspect: ImageAspect,
         data: &[u8],
-        width: u32,
-        height: u32,
+        metrics: PlaneMetrics,
         row_pitch: u32,
     ) -> Result<Vec<f32>> {
-        validate_extent(width, height)?;
+        validate_extent(metrics.columns, metrics.rows)?;
         if aspect == ImageAspect::Color
             && let Some(codec) = self.codec()
         {
-            let rgba = block::decode(codec, data, width, height, row_pitch)?;
+            let rgba = block::decode(codec, data, metrics.columns, metrics.rows, row_pitch)?;
             return Ok(block_to_float(&rgba, self.is_srgb()));
         }
         let sampler = self.aspect_rgba32f_sampler(aspect)?;
-        self.decode_aspect_blocks(data, width, height, row_pitch, aspect, sampler)
+        self.decode_aspect_blocks(data, metrics, row_pitch, aspect, sampler)
     }
 
     fn decode_aspect_blocks<T: Copy>(
         self,
         data: &[u8],
-        width: u32,
-        height: u32,
+        metrics: PlaneMetrics,
         row_pitch: u32,
         aspect: ImageAspect,
         sampler: Sampler<T>,
     ) -> Result<Vec<T>> {
-        let layout = self.aspect_layout(aspect).ok_or(Error::MissingAspect {
+        self.aspect_layout(aspect).ok_or(Error::MissingAspect {
             format: self.name(),
             aspect: aspect.name(),
         })?;
-        self.decode_blocks(data, width, height, row_pitch, layout, sampler)
+        self.decode_blocks(data, metrics, row_pitch, sampler)
     }
 
     fn aspect_rgba8_sampler(self, aspect: ImageAspect) -> Result<Sampler<u8>> {

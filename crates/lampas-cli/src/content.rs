@@ -143,13 +143,8 @@ pub fn export_all(
         {
             continue;
         }
-        let subresource = Subresource {
-            id: *image,
-            format: *format,
-            aspect: layer.aspect,
-            extent: mip_extent(*extent, layer.mip_level),
-            layer,
-        };
+        let subresource =
+            Subresource::build(*image, *format, layer, mip_extent(*extent, layer.mip_level))?;
         let stem = subresource.stem();
         let depth = subresource.depth();
         if let Some(index) = depth_slice {
@@ -209,10 +204,16 @@ pub fn write_image(
         format,
         aspect,
         bytes: data,
-        width,
-        height,
+        metrics: format
+            .aspect_layout(aspect)
+            .ok_or(Error::MissingAspect {
+                id: 0,
+                aspect: aspect.name(),
+            })?
+            .metrics([width, height, 1]),
         row_pitch: format
-            .aspect_row_pitch(width, aspect)
+            .aspect_layout(aspect)
+            .map(|layout| layout.metrics([width, height, 1]).row_bytes)
             .unwrap_or_else(|| format.row_pitch(width)),
     }
     .write(Extension::parse(out)?, out, force)
@@ -280,8 +281,13 @@ fn write_content(
                         format: subresource.format,
                         aspect: subresource.aspect,
                         bytes: &extracted.bytes,
-                        width: extracted.width,
-                        height: extracted.height,
+                        metrics: lampas_image::PlaneMetrics {
+                            columns: extracted.width,
+                            rows: extracted.height,
+                            depth: 1,
+                            row_bytes: extracted.row_pitch,
+                            element_bytes: subresource.metrics.element_bytes,
+                        },
                         row_pitch: extracted.row_pitch,
                     }
                     .write(extension, out, force)
@@ -349,16 +355,14 @@ impl<'a> Recombined<'a> {
                 aspect: "plane",
             });
         };
-        let chroma_extent = chroma_layout.extent(extent);
+        let chroma_metrics = chroma_layout.metrics(extent);
         Ok(Self {
             format,
             luma: &luma.data,
             chroma_blue: &blue.data,
             chroma_red: &red.data,
-            luma_pitch: luma.row_pitch.max(luma_layout.row_pitch(extent[0])),
-            chroma_pitch: blue
-                .row_pitch
-                .max(chroma_layout.row_pitch(chroma_extent[0])),
+            luma_pitch: luma.row_pitch.max(luma_layout.metrics(extent).row_bytes),
+            chroma_pitch: blue.row_pitch.max(chroma_metrics.row_bytes),
             width: extent[0],
             height: extent[1],
         })
@@ -473,8 +477,7 @@ struct Plane<'a> {
     format: PixelFormat,
     aspect: ImageAspect,
     bytes: &'a [u8],
-    width: u32,
-    height: u32,
+    metrics: lampas_image::PlaneMetrics,
     row_pitch: u32,
 }
 
@@ -486,11 +489,11 @@ impl Plane<'_> {
                 let rgba = self.format.to_rgba8_aspect(
                     self.aspect,
                     self.bytes,
-                    self.width,
-                    self.height,
+                    self.metrics,
                     self.row_pitch,
                 )?;
-                let encoded = lampas_image::encode_png(self.width, self.height, &rgba)?;
+                let encoded =
+                    lampas_image::encode_png(self.metrics.columns, self.metrics.rows, &rgba)?;
                 write_file(out, &encoded, force)?;
                 Ok(Exported {
                     bytes: encoded.len() as u64,
@@ -501,11 +504,11 @@ impl Plane<'_> {
                 let rgba = self.format.to_rgba32f_aspect(
                     self.aspect,
                     self.bytes,
-                    self.width,
-                    self.height,
+                    self.metrics,
                     self.row_pitch,
                 )?;
-                let encoded = lampas_image::encode_exr(self.width, self.height, &rgba)?;
+                let encoded =
+                    lampas_image::encode_exr(self.metrics.columns, self.metrics.rows, &rgba)?;
                 write_file(out, &encoded, force)?;
                 Ok(Exported {
                     bytes: encoded.len() as u64,
@@ -521,10 +524,33 @@ struct Subresource<'a> {
     format: PixelFormat,
     aspect: ImageAspect,
     extent: [u32; 3],
+    metrics: lampas_image::PlaneMetrics,
     layer: &'a ContentLayer,
 }
 
 impl<'a> Subresource<'a> {
+    fn build(
+        id: ObjectId,
+        format: PixelFormat,
+        layer: &'a ContentLayer,
+        image_extent: [u32; 3],
+    ) -> Result<Self, Error> {
+        let layout = format
+            .aspect_layout(layer.aspect)
+            .ok_or(Error::MissingAspect {
+                id: id.raw(),
+                aspect: layer.aspect.name(),
+            })?;
+        Ok(Self {
+            id,
+            format,
+            aspect: layer.aspect,
+            extent: layout.extent(image_extent),
+            metrics: layout.metrics(image_extent),
+            layer,
+        })
+    }
+
     fn select(
         content: &'a Content,
         id: ObjectId,
@@ -559,13 +585,7 @@ impl<'a> Subresource<'a> {
                     }
                 }
             })?;
-        Ok(Self {
-            id,
-            format,
-            aspect,
-            extent: format.aspect_extent(mip_extent(extent, selection.mip_level), aspect),
-            layer,
-        })
+        Self::build(id, format, layer, mip_extent(extent, selection.mip_level))
     }
 
     const fn depth(&self) -> u32 {
@@ -597,8 +617,7 @@ impl<'a> Subresource<'a> {
             format: self.format,
             aspect: self.aspect,
             bytes: &self.layer.data,
-            width: self.extent[0],
-            height: self.extent[1],
+            metrics: self.metrics,
             row_pitch: self.layer.row_pitch,
         }
     }

@@ -43,21 +43,19 @@ pub fn recombine(planes: &Planes<'_>) -> Result<Vec<u8>> {
             aspect: "plane 1",
         })?;
     let interleaved = format.plane_count() == Some(2);
-    let luma_extent = luma_layout.extent([width, height, 1]);
-    let chroma_extent = chroma_layout.extent([width, height, 1]);
-    let chroma_width = chroma_extent[0];
-    let chroma_height = chroma_extent[1];
-    let luma_row = luma_layout.row_pitch(luma_extent[0]);
-    let chroma_row = chroma_layout.row_pitch(chroma_extent[0]);
-    let luma_pitch = luma_pitch.max(luma_row);
-    let chroma_pitch = chroma_pitch.max(chroma_row);
-    if available_rows(luma, luma_pitch) < luma_extent[1] {
+    let luma_metrics = luma_layout.metrics([width, height, 1]);
+    let chroma_metrics = chroma_layout.metrics([width, height, 1]);
+    let chroma_width = chroma_metrics.columns;
+    let chroma_height = chroma_metrics.rows;
+    let luma_pitch = luma_pitch.max(luma_metrics.row_bytes);
+    let chroma_pitch = chroma_pitch.max(chroma_metrics.row_bytes);
+    if available_rows(luma, luma_pitch) < luma_metrics.rows {
         return Err(Error::Truncated {
             format: format.name(),
             width,
             height,
             pitch: luma_pitch,
-            needed: u64::from(luma_pitch).saturating_mul(u64::from(luma_extent[1])),
+            needed: u64::from(luma_pitch).saturating_mul(u64::from(luma_metrics.rows)),
             available: luma.len() as u64,
         });
     }

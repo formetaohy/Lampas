@@ -760,16 +760,13 @@ impl Snapshot {
             let first = items.len();
             let mut layers = Vec::with_capacity(group.placements.len());
             for placement in &group.placements {
-                let full = mip_extent(
-                    placement.request.layout.extent(group.request.extent),
-                    placement.mip_level,
-                );
-                let row_pitch = placement.request.layout.row_pitch(full[0]);
+                let image_extent = mip_extent(group.request.extent, placement.mip_level);
+                let metrics = placement.request.layout.metrics(image_extent);
                 layers.push(ContentLayer {
                     mip_level: placement.mip_level,
                     array_layer: placement.array_layer,
                     aspect: placement.request.aspect,
-                    row_pitch,
+                    row_pitch: metrics.row_bytes,
                     data: Vec::new(),
                 });
             }
@@ -1996,12 +1993,10 @@ fn read_host_placement(
         placement.array_layer,
     )?;
     let layout = request.layout;
-    let extent = aspect_mip_extent(request, placement.mip_level, request.aspect);
-    let pitch = u64::from(
-        layout.row_pitch(mip_extent(layout.extent(request.extent), placement.mip_level)[0]),
-    );
-    let rows = u64::from(extent[1].div_ceil(layout.subsample_height.max(1)));
-    let slices = u64::from(extent[2]);
+    let metrics = layout.metrics(mip_extent(request.extent, placement.mip_level));
+    let pitch = u64::from(metrics.row_bytes);
+    let rows = u64::from(metrics.rows);
+    let slices = u64::from(metrics.depth);
     let mut data = Vec::with_capacity(usize::try_from(pitch * rows * slices).ok()?);
     for slice in 0..slices {
         for row in 0..rows {

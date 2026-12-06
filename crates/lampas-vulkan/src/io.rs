@@ -1,7 +1,4 @@
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
-use std::thread::JoinHandle;
 
 use lampas_capture::{ChunkSpool, Section, SectionKind, SpoolTarget};
 use lampas_core::GraphicsApi;
@@ -21,7 +18,7 @@ pub struct CapturePayload {
 }
 
 impl CapturePayload {
-    fn write(mut self) -> Result<PathBuf, lampas_capture::Error> {
+    pub fn write(mut self) -> Result<PathBuf, lampas_capture::Error> {
         let recordings = encode_recordings(&mut self.recordings, &self.spool)?;
         let sections = [
             Section {
@@ -101,80 +98,10 @@ fn encoded(record: &CaptureRecord) -> lampas_capture::Record {
     lampas_capture::Record::new(record.chunk_id(), record.category(), payload)
 }
 
-enum Message {
-    Write(Box<CapturePayload>),
-    Stop,
-}
-
-struct Writer {
-    sender: Sender<Message>,
-    handle: JoinHandle<()>,
-}
-
-fn writer() -> &'static Mutex<Option<Writer>> {
-    static WRITER: OnceLock<Mutex<Option<Writer>>> = OnceLock::new();
-    WRITER.get_or_init(|| Mutex::new(None))
-}
-
-fn start() -> Writer {
-    let (sender, receiver) = channel::<Message>();
-    let handle = std::thread::Builder::new()
-        .name("lampas-capture-writer".to_owned())
-        .spawn(move || serve(&receiver))
-        .expect("lampas capture writer thread must start");
-    Writer { sender, handle }
-}
-
-fn serve(receiver: &Receiver<Message>) {
-    while let Ok(message) = receiver.recv() {
-        match message {
-            Message::Write(payload) => write_reported(*payload),
-            Message::Stop => return,
-        }
-    }
-}
-
-fn write_reported(payload: CapturePayload) {
+pub fn write_reported(payload: CapturePayload) {
     let path = payload.path.clone();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| payload.write()));
-    match result {
-        Ok(outcome) => report(outcome),
-        Err(_) => eprintln!("w capture write failed {}", path.display()),
+    match payload.write() {
+        Ok(_) => {}
+        Err(error) => eprintln!("w capture failed {path}: {error}", path = path.display()),
     }
-}
-
-fn report(result: Result<PathBuf, lampas_capture::Error>) {
-    if let Err(error) = result {
-        eprintln!("w capture failed: {error}");
-    }
-}
-
-pub fn submit(payload: CapturePayload) {
-    let mut slot = writer()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let worker = slot.get_or_insert_with(start);
-    let message = Message::Write(Box::new(payload));
-    let Err(std::sync::mpsc::SendError(message)) = worker.sender.send(message) else {
-        return;
-    };
-    let Message::Write(payload) = message else {
-        return;
-    };
-    let finished = slot.take().expect("lampas capture writer is present");
-    let _ = finished.handle.join();
-    write_reported(*payload);
-    *slot = Some(start());
-}
-
-pub fn drain() {
-    let Some(worker) = writer()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = worker.sender.send(Message::Stop);
-    let _ = worker.handle.join();
 }

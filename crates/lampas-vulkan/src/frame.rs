@@ -1613,7 +1613,7 @@ impl Layer {
         self.record(Record::CaptureOverhead(overhead));
         self.finished = true;
         match crate::state::detach_capture(self) {
-            Ok(Some(payload)) => crate::io::submit(payload),
+            Ok(Some(payload)) => crate::io::write_reported(payload),
             Ok(None) => {}
             Err(error) => eprintln!("w capture failed: {error}"),
         }
