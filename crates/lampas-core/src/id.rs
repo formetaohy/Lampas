@@ -76,6 +76,8 @@ pub enum ObjectKind {
     Swapchain,
     QueryPool,
     SamplerYcbcrConversion,
+    AccelerationStructure,
+    RayTracingPipeline,
 }
 
 impl ObjectKind {
@@ -103,6 +105,8 @@ impl ObjectKind {
             Self::Swapchain => "swapchain",
             Self::QueryPool => "query pool",
             Self::SamplerYcbcrConversion => "sampler ycbcr conversion",
+            Self::AccelerationStructure => "acceleration structure",
+            Self::RayTracingPipeline => "ray tracing pipeline",
         }
     }
 }

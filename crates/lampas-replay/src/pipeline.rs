@@ -25,6 +25,9 @@ pub fn create_pipelines(
             Object::ComputePipeline(pipeline) => {
                 scene.create_compute_pipeline(context, entry.id, pipeline)?;
             }
+            Object::RayTracingPipeline(pipeline) => {
+                scene.create_ray_tracing_pipeline(context, capture, entry.id, pipeline)?;
+            }
             _ => {}
         }
     }
@@ -78,6 +81,25 @@ impl Scene {
                 }
             })
             .collect();
+        let mutable_types: Vec<Vec<vk::DescriptorType>> = layout
+            .bindings
+            .iter()
+            .map(|binding| {
+                binding
+                    .mutable_types
+                    .iter()
+                    .map(|raw| vk::DescriptorType::from_raw(*raw as i32))
+                    .collect()
+            })
+            .collect();
+        let mutable_lists: Vec<vk::MutableDescriptorTypeListEXT> = mutable_types
+            .iter()
+            .map(|types| {
+                vk::MutableDescriptorTypeListEXT::default().descriptor_types(types.as_slice())
+            })
+            .collect();
+        let mut mutable_info = vk::MutableDescriptorTypeCreateInfoEXT::default()
+            .mutable_descriptor_type_lists(&mutable_lists);
         let binding_flags: Vec<vk::DescriptorBindingFlags> = layout
             .bindings
             .iter()
@@ -88,6 +110,13 @@ impl Scene {
         let mut info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(layout.flags))
             .bindings(&bindings);
+        if layout
+            .bindings
+            .iter()
+            .any(|binding| !binding.mutable_types.is_empty())
+        {
+            info = info.push_next(&mut mutable_info);
+        }
         if binding_flags.iter().any(|flag| !flag.is_empty()) {
             info = info.push_next(&mut flag_info);
         }
@@ -497,6 +526,153 @@ impl Scene {
             source,
         })?;
         self.graphics_pipelines.insert(id, pipelines[0]);
+        Ok(())
+    }
+
+    pub fn create_ray_tracing_pipeline(
+        &mut self,
+        context: &Context,
+        capture: &Capture,
+        id: ObjectId,
+        pipeline: &lampas_model::vulkan::RayTracingPipeline,
+    ) -> Result<(), Error> {
+        if pipeline.stages.is_empty() && pipeline.libraries.is_empty() {
+            return Err(Error::MissingShaderStages(id));
+        }
+        let entry_points: Vec<CString> = pipeline
+            .stages
+            .iter()
+            .map(|stage| c_string(&stage.entry_point))
+            .collect::<Result<_, Error>>()?;
+        let specializations: Vec<SpecializationBuild> = pipeline
+            .stages
+            .iter()
+            .map(SpecializationBuild::from)
+            .collect();
+        let specialization_infos: Vec<Option<vk::SpecializationInfo<'_>>> = specializations
+            .iter()
+            .map(SpecializationBuild::info)
+            .collect();
+        let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
+            .stages
+            .iter()
+            .zip(entry_points.iter())
+            .zip(specialization_infos.iter())
+            .map(|((stage, entry), specialization)| {
+                let module = self
+                    .shaders
+                    .get(&stage.module)
+                    .copied()
+                    .ok_or(Error::MissingObject(stage.module.raw()))?;
+                let mut info = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(raw_stage_flags(stage.stage))
+                    .module(module)
+                    .name(entry.as_c_str());
+                if let Some(specialization) = specialization.as_ref() {
+                    info = info.specialization_info(specialization);
+                }
+                Ok(info)
+            })
+            .collect::<Result<_, Error>>()?;
+        let groups: Vec<vk::RayTracingShaderGroupCreateInfoKHR> = pipeline
+            .groups
+            .iter()
+            .map(|group| {
+                vk::RayTracingShaderGroupCreateInfoKHR::default()
+                    .ty(vk::RayTracingShaderGroupTypeKHR::from_raw(
+                        group.kind as i32,
+                    ))
+                    .general_shader(group.general)
+                    .closest_hit_shader(group.closest_hit)
+                    .any_hit_shader(group.any_hit)
+                    .intersection_shader(group.intersection)
+            })
+            .collect();
+        let dynamic_states: Vec<vk::DynamicState> = pipeline
+            .dynamic_states
+            .iter()
+            .map(|state| vk::DynamicState::from_raw(*state as i32))
+            .collect();
+        let mut dynamic =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let library_handles = pipeline
+            .libraries
+            .iter()
+            .map(|library| {
+                self.ray_tracing_pipelines
+                    .get(library)
+                    .copied()
+                    .ok_or(Error::MissingObject(library.raw()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
+        let layout = self
+            .pipeline_layouts
+            .get(&pipeline.layout)
+            .copied()
+            .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
+        let mut info = vk::RayTracingPipelineCreateInfoKHR::default()
+            .flags(vk::PipelineCreateFlags::from_raw(pipeline.flags))
+            .stages(&stages)
+            .groups(&groups)
+            .max_pipeline_ray_recursion_depth(pipeline.max_recursion_depth)
+            .layout(layout);
+        let mut chain: *const std::ffi::c_void = std::ptr::null();
+        if !dynamic_states.is_empty() {
+            dynamic.p_next = chain;
+            chain = (&dynamic as *const vk::PipelineDynamicStateCreateInfo<'_>).cast();
+        }
+        if !library_handles.is_empty() {
+            library_chain = library_chain.libraries(&library_handles);
+            library_chain.p_next = chain;
+            chain = (&library_chain as *const vk::PipelineLibraryCreateInfoKHR<'_>).cast();
+        }
+        info.p_next = chain;
+        let pipelines = unsafe {
+            context.ray_tracing.create_ray_tracing_pipelines(
+                vk::DeferredOperationKHR::null(),
+                context.pipeline_cache,
+                std::slice::from_ref(&info),
+                None,
+            )
+        }
+        .map_err(|(_, source)| Error::Vulkan {
+            call: "vkCreateRayTracingPipelinesKHR",
+            source,
+        })?;
+        let handle = pipelines[0];
+        self.ray_tracing_pipelines.insert(id, handle);
+        let Some(captured) = capture.shader_group_handles(id) else {
+            return Ok(());
+        };
+        let group_count = pipeline.groups.len();
+        if group_count == 0 || captured.len() % group_count != 0 {
+            return Err(Error::MissingShaderGroupHandles(id));
+        }
+        let handle_size = captured.len() / group_count;
+        let replay = unsafe {
+            context.ray_tracing.get_ray_tracing_shader_group_handles(
+                handle,
+                0,
+                group_count as u32,
+                captured.len(),
+            )
+        }
+        .map_err(|source| Error::Vulkan {
+            call: "vkGetRayTracingShaderGroupHandlesKHR",
+            source,
+        })?;
+        if replay.len() != captured.len() {
+            return Err(Error::MissingShaderGroupHandles(id));
+        }
+        self.ray_tracing_handles.insert(
+            id,
+            crate::object::RayTracingHandles {
+                captured,
+                replay,
+                handle_size,
+            },
+        );
         Ok(())
     }
 

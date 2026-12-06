@@ -239,6 +239,8 @@ pub struct Capture {
     pub chunks: u64,
     pub stats: lampas_capture::CaptureStats,
     pub overhead: Option<lampas_model::vulkan::CaptureOverhead>,
+    pub shader_group_handles: BTreeMap<ObjectId, BTreeMap<u32, (u32, Vec<u8>)>>,
+    pub blockers: Vec<String>,
 }
 
 impl Capture {
@@ -388,6 +390,8 @@ impl Capture {
             chunks: 0,
             stats: statistics,
             overhead: None,
+            shader_group_handles: BTreeMap::new(),
+            blockers: Vec::new(),
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
         let mut pending_commands: BTreeMap<u32, Vec<Command>> = BTreeMap::new();
@@ -476,6 +480,22 @@ impl Capture {
                 }
                 Record::QueryResult(result) => capture.query_results.push(result),
                 Record::QueryClock(clock) => capture.query_clocks.push(clock),
+                Record::ShaderGroupHandles {
+                    pipeline,
+                    first,
+                    groups,
+                    data,
+                } => {
+                    capture
+                        .shader_group_handles
+                        .entry(pipeline)
+                        .or_default()
+                        .insert(first, (groups, data));
+                }
+                Record::ReplayBlocker(reason) => {
+                    capture.warnings.push(reason.clone());
+                    capture.blockers.push(reason);
+                }
                 Record::FrameBegin(index) => capture.frame_begin = Some(index),
                 Record::FrameEnd(index) => capture.frame_end = Some(index),
                 Record::Warning(message) => capture.warnings.push(message),
@@ -627,6 +647,20 @@ impl Capture {
         self.presents()
             .last()
             .and_then(|present| present.presented())
+    }
+
+    pub fn shader_group_handles(&self, pipeline: ObjectId) -> Option<Vec<u8>> {
+        let ranges = self.shader_group_handles.get(&pipeline)?;
+        let mut data = Vec::new();
+        let mut expected = 0u32;
+        for (first, (groups, bytes)) in ranges {
+            if *first != expected || *groups == 0 {
+                return None;
+            }
+            data.extend_from_slice(bytes);
+            expected = expected.checked_add(*groups)?;
+        }
+        Some(data)
     }
 
     pub fn commands(&self, recording: u32) -> Option<&[Command]> {
@@ -902,6 +936,10 @@ impl Capture {
                 format!("{}{sampler}", self.object_label(*view))
             }
             DescriptorContent::TexelBuffer { view } => self.object_label(*view),
+            DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } => self.object_label(*acceleration_structure),
+            DescriptorContent::InlineUniform { bytes } => format!("{} B inline", bytes.len()),
         }
     }
 

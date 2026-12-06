@@ -4,6 +4,7 @@ pub mod descriptor;
 pub mod device;
 pub mod error;
 pub mod object;
+pub mod patch;
 pub mod pipeline;
 pub mod replay;
 pub mod schedule;

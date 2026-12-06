@@ -18,4 +18,4 @@ pub use stream::{
     CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_RECORD_BYTES, Record, StreamStats,
 };
 pub use validate::CaptureStats;
-pub use writer::{MAGIC, Section, Written, write};
+pub use writer::{FORMAT_VERSION, MAGIC, Section, Written, write};

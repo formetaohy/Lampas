@@ -5,7 +5,7 @@ struct Unmodeled {
     consequence: &'static str,
 }
 
-const UNMODELED: [Unmodeled; 14] = [
+const UNMODELED: [Unmodeled; 8] = [
     Unmodeled {
         extension: "VK_EXT_transform_feedback",
         consequence: "transform feedback buffers and draw parameters",
@@ -35,32 +35,8 @@ const UNMODELED: [Unmodeled; 14] = [
         consequence: "the sample location tables a pipeline or render pass declares up front",
     },
     Unmodeled {
-        extension: "VK_KHR_acceleration_structure",
-        consequence: "acceleration structure builds and their buffers",
-    },
-    Unmodeled {
-        extension: "VK_KHR_ray_tracing_pipeline",
-        consequence: "ray tracing pipelines and shader binding tables",
-    },
-    Unmodeled {
-        extension: "VK_KHR_ray_query",
-        consequence: "ray query descriptors",
-    },
-    Unmodeled {
         extension: "VK_EXT_host_image_copy",
         consequence: "host image copy operations and the layouts they set",
-    },
-    Unmodeled {
-        extension: "VK_EXT_mutable_descriptor_type",
-        consequence: "mutable descriptors",
-    },
-    Unmodeled {
-        extension: "VK_VALVE_mutable_descriptor_type",
-        consequence: "mutable descriptors",
-    },
-    Unmodeled {
-        extension: "VK_EXT_inline_uniform_block",
-        consequence: "inline uniform block contents",
     },
 ];
 

@@ -4,14 +4,15 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
-    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorSetLayout, Object,
+    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorKind,
+    DescriptorSetLayout, Object,
 };
 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
-const SUPPORTED: [vk::DescriptorType; 11] = [
+const SUPPORTED: [vk::DescriptorType; 14] = [
     vk::DescriptorType::SAMPLER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::SAMPLED_IMAGE,
@@ -23,8 +24,12 @@ const SUPPORTED: [vk::DescriptorType; 11] = [
     vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
     vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
     vk::DescriptorType::INPUT_ATTACHMENT,
+    vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+    vk::DescriptorType::INLINE_UNIFORM_BLOCK,
+    vk::DescriptorType::MUTABLE_EXT,
 ];
 
+const INLINE_UNIFORM_BLOCK_TYPE: u32 = 1_000_138_000;
 const VARIABLE_COUNT: u32 = vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw();
 const UPDATE_AFTER_BIND: u32 = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_raw();
 const UPDATE_AFTER_BIND_POOL: u32 =
@@ -111,8 +116,15 @@ pub fn create_descriptors(
             continue;
         }
         let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut inline_bindings = 0u32;
         for (_, layout_id, counts, _, _) in &selected {
-            count_sizes(&mut sizes, descriptor_layout(capture, *layout_id)?, counts);
+            let layout = descriptor_layout(capture, *layout_id)?;
+            count_sizes(&mut sizes, layout, counts);
+            inline_bindings += layout
+                .bindings
+                .iter()
+                .filter(|binding| binding.descriptor_type == INLINE_UNIFORM_BLOCK_TYPE)
+                .count() as u32;
         }
         let pool_sizes: Vec<vk::DescriptorPoolSize> = sizes
             .into_iter()
@@ -122,9 +134,14 @@ pub fn create_descriptors(
                     .descriptor_count(count)
             })
             .collect();
+        let mut inline_pool = vk::DescriptorPoolInlineUniformBlockCreateInfo::default()
+            .max_inline_uniform_block_bindings(inline_bindings);
         let mut pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(selected.len() as u32)
             .pool_sizes(&pool_sizes);
+        if inline_bindings != 0 {
+            pool_info = pool_info.push_next(&mut inline_pool);
+        }
         if update_after_bind {
             pool_info = pool_info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
         }
@@ -222,6 +239,11 @@ pub fn push_descriptors(
         .copied()
         .ok_or(Error::MissingPushDescriptorSet(set))?;
     let written = Writes::build(scene, descriptor_layout(capture, set_layout)?, bindings)?;
+    if !written.extension.is_empty() {
+        return Err(Error::UnsupportedCommand(
+            "push descriptor of an acceleration structure or inline uniform block",
+        ));
+    }
     let writes = written.writes();
     if writes.is_empty() {
         return Ok(());
@@ -257,6 +279,7 @@ fn write_set(
     if !writes.is_empty() {
         unsafe { context.device.update_descriptor_sets(&writes, &[]) };
     }
+    write_extension_descriptors(context, set, &written.extension)?;
     fill_unwritten(
         context,
         scene,
@@ -290,6 +313,20 @@ pub struct Writes {
     texels: Vec<vk::BufferView>,
     plans: Vec<Plan>,
     pub produced: Vec<(u32, u32)>,
+    pub extension: Vec<ExtensionWrite>,
+}
+
+pub enum ExtensionWrite {
+    AccelerationStructure {
+        binding: u32,
+        array_index: u32,
+        structure: vk::AccelerationStructureKHR,
+    },
+    InlineUniform {
+        binding: u32,
+        offset: u32,
+        bytes: Vec<u8>,
+    },
 }
 
 impl Writes {
@@ -306,21 +343,62 @@ impl Writes {
             texels: Vec::new(),
             plans: Vec::new(),
             produced: Vec::new(),
+            extension: Vec::new(),
         };
         for binding in ordered {
             let descriptor = binding_of(layout, binding.binding)?;
             if matches!(binding.content, DescriptorContent::Unused) {
                 continue;
             }
-            let descriptor_type = descriptor_type(descriptor.descriptor_type)
+            match &binding.content {
+                DescriptorContent::AccelerationStructure {
+                    acceleration_structure,
+                } => {
+                    let structure = if acceleration_structure.is_none() {
+                        vk::AccelerationStructureKHR::null()
+                    } else {
+                        scene
+                            .acceleration_structure(*acceleration_structure)?
+                            .handle
+                    };
+                    writes
+                        .extension
+                        .push(ExtensionWrite::AccelerationStructure {
+                            binding: binding.binding,
+                            array_index: binding.array_index,
+                            structure,
+                        });
+                    writes.produced.push((binding.binding, binding.array_index));
+                    continue;
+                }
+                DescriptorContent::InlineUniform { bytes } => {
+                    writes.extension.push(ExtensionWrite::InlineUniform {
+                        binding: binding.binding,
+                        offset: binding.array_index,
+                        bytes: bytes.clone(),
+                    });
+                    writes.produced.push((binding.binding, binding.array_index));
+                    continue;
+                }
+                _ => {}
+            }
+            let declared = descriptor_type(descriptor.descriptor_type)
                 .ok_or(Error::UnsupportedDescriptorType(descriptor.descriptor_type))?;
+            let descriptor_type = if declared == vk::DescriptorType::MUTABLE_EXT {
+                descriptor_kind_type(binding.descriptor_type)
+                    .ok_or(Error::UnsupportedDescriptorType(descriptor.descriptor_type))?
+            } else {
+                declared
+            };
             if !descriptor.immutable_samplers.is_empty()
                 && descriptor_type == vk::DescriptorType::SAMPLER
             {
                 continue;
             }
             let (kind, first) = match &binding.content {
-                DescriptorContent::Unused => continue,
+                DescriptorContent::Unused
+                | DescriptorContent::AccelerationStructure { .. }
+                | DescriptorContent::InlineUniform { .. } => continue,
                 DescriptorContent::Buffer {
                     buffer,
                     offset,
@@ -440,6 +518,50 @@ impl Writes {
     }
 }
 
+fn write_extension_descriptors(
+    context: &Context,
+    set: vk::DescriptorSet,
+    extension: &[ExtensionWrite],
+) -> Result<(), Error> {
+    for write in extension {
+        match write {
+            ExtensionWrite::AccelerationStructure {
+                binding,
+                array_index,
+                structure,
+            } => {
+                let structures = [*structure];
+                let mut info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                    .acceleration_structures(&structures);
+                let descriptor = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .dst_array_element(*array_index)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .push_next(&mut info);
+                unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
+            }
+            ExtensionWrite::InlineUniform {
+                binding,
+                offset,
+                bytes,
+            } => {
+                let mut inline = vk::WriteDescriptorSetInlineUniformBlock::default().data(bytes);
+                let descriptor = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .dst_array_element(*offset)
+                    .descriptor_type(vk::DescriptorType::INLINE_UNIFORM_BLOCK)
+                    .descriptor_count(bytes.len() as u32)
+                    .push_next(&mut inline);
+                unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fill_unwritten(
     context: &Context,
     scene: &Scene,
@@ -449,15 +571,61 @@ fn fill_unwritten(
     produced: &[(u32, u32)],
 ) -> Result<(), Error> {
     for descriptor in &layout.bindings {
-        let Some(descriptor_type) = descriptor_type(descriptor.descriptor_type) else {
+        let Some(layout_type) = descriptor_type(descriptor.descriptor_type) else {
             continue;
         };
-        if !descriptor.immutable_samplers.is_empty()
-            && descriptor_type == vk::DescriptorType::SAMPLER
-        {
+        if !descriptor.immutable_samplers.is_empty() && layout_type == vk::DescriptorType::SAMPLER {
             continue;
         }
         let count = binding_count(layout, descriptor, variable_counts);
+        let resolved_type = if layout_type == vk::DescriptorType::MUTABLE_EXT {
+            let Some(first) = descriptor.mutable_types.first() else {
+                continue;
+            };
+            let Some(resolved) = descriptor_type(*first) else {
+                continue;
+            };
+            resolved
+        } else {
+            layout_type
+        };
+        if resolved_type == vk::DescriptorType::INLINE_UNIFORM_BLOCK {
+            if produced
+                .iter()
+                .any(|(binding, _)| *binding == descriptor.binding)
+            {
+                continue;
+            }
+            let bytes = vec![0u8; descriptor.count.max(1) as usize];
+            let mut inline = vk::WriteDescriptorSetInlineUniformBlock::default().data(&bytes);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(descriptor.binding)
+                .dst_array_element(0)
+                .descriptor_type(resolved_type)
+                .descriptor_count(bytes.len() as u32)
+                .push_next(&mut inline);
+            unsafe { context.device.update_descriptor_sets(&[write], &[]) };
+            continue;
+        }
+        if resolved_type == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR {
+            for element in
+                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
+            {
+                let structures = [vk::AccelerationStructureKHR::null()];
+                let mut info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                    .acceleration_structures(&structures);
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(descriptor.binding)
+                    .dst_array_element(element)
+                    .descriptor_type(resolved_type)
+                    .descriptor_count(1)
+                    .push_next(&mut info);
+                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
+            }
+            continue;
+        }
         let missing: Vec<u32> = (0..count)
             .filter(|index| !produced.contains(&(descriptor.binding, *index)))
             .collect();
@@ -485,9 +653,9 @@ fn fill_unwritten(
                 .dst_set(set)
                 .dst_binding(descriptor.binding)
                 .dst_array_element(element)
-                .descriptor_type(descriptor_type)
+                .descriptor_type(resolved_type)
                 .descriptor_count(1);
-            write = match descriptor_type {
+            write = match resolved_type {
                 vk::DescriptorType::SAMPLER => write.image_info(std::slice::from_ref(&sampler)),
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
                     let info = if descriptor.immutable_samplers.is_empty() {
@@ -520,4 +688,23 @@ fn fill_unwritten(
         }
     }
     Ok(())
+}
+
+fn descriptor_kind_type(kind: DescriptorKind) -> Option<vk::DescriptorType> {
+    Some(match kind {
+        DescriptorKind::Sampler => vk::DescriptorType::SAMPLER,
+        DescriptorKind::CombinedImageSampler => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        DescriptorKind::SampledImage => vk::DescriptorType::SAMPLED_IMAGE,
+        DescriptorKind::StorageImage => vk::DescriptorType::STORAGE_IMAGE,
+        DescriptorKind::UniformTexelBuffer => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+        DescriptorKind::StorageTexelBuffer => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+        DescriptorKind::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,
+        DescriptorKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
+        DescriptorKind::UniformBufferDynamic => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+        DescriptorKind::StorageBufferDynamic => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+        DescriptorKind::InputAttachment => vk::DescriptorType::INPUT_ATTACHMENT,
+        DescriptorKind::InlineUniformBlock => vk::DescriptorType::INLINE_UNIFORM_BLOCK,
+        DescriptorKind::AccelerationStructure => vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+        DescriptorKind::Mutable => return None,
+    })
 }

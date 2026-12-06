@@ -71,6 +71,8 @@ pub enum Object {
     QueryPool(crate::vulkan::query::QueryPool),
     Event(EventObject),
     SamplerYcbcrConversion(SamplerYcbcrConversion),
+    AccelerationStructure(AccelerationStructure),
+    RayTracingPipeline(RayTracingPipeline),
 }
 
 impl Object {
@@ -113,6 +115,8 @@ impl Object {
             Self::QueryPool(_) => ObjectKind::QueryPool,
             Self::SamplerYcbcrConversion(_) => ObjectKind::SamplerYcbcrConversion,
             Self::Event(_) => ObjectKind::Event,
+            Self::AccelerationStructure(_) => ObjectKind::AccelerationStructure,
+            Self::RayTracingPipeline(_) => ObjectKind::RayTracingPipeline,
         }
     }
 
@@ -204,6 +208,15 @@ impl Object {
                 writer.u8(20);
                 value.encode(writer)
             }
+            Self::AccelerationStructure(value) => {
+                writer.u8(21);
+                value.encode(writer);
+                Ok(())
+            }
+            Self::RayTracingPipeline(value) => {
+                writer.u8(22);
+                value.encode(writer)
+            }
         }
     }
 
@@ -230,6 +243,8 @@ impl Object {
             18 => Self::QueryPool(crate::vulkan::query::QueryPool::decode(reader)?),
             19 => Self::Event(EventObject::decode(reader)?),
             20 => Self::SamplerYcbcrConversion(SamplerYcbcrConversion::decode(reader)?),
+            21 => Self::AccelerationStructure(AccelerationStructure::decode(reader)?),
+            22 => Self::RayTracingPipeline(RayTracingPipeline::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -1154,6 +1169,106 @@ impl ComputePipeline {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AccelerationStructure {
+    pub kind: u32,
+    pub flags: u32,
+    pub size: u64,
+    pub device_address: u64,
+}
+
+impl AccelerationStructure {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.kind);
+        writer.u32(self.flags);
+        writer.u64(self.size);
+        writer.u64(self.device_address);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            kind: reader.u32()?,
+            flags: reader.u32()?,
+            size: reader.u64()?,
+            device_address: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShaderGroup {
+    pub kind: u32,
+    pub general: u32,
+    pub closest_hit: u32,
+    pub any_hit: u32,
+    pub intersection: u32,
+}
+
+impl ShaderGroup {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.kind);
+        writer.u32(self.general);
+        writer.u32(self.closest_hit);
+        writer.u32(self.any_hit);
+        writer.u32(self.intersection);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            kind: reader.u32()?,
+            general: reader.u32()?,
+            closest_hit: reader.u32()?,
+            any_hit: reader.u32()?,
+            intersection: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RayTracingPipeline {
+    pub layout: ObjectId,
+    pub stages: Vec<PipelineStage>,
+    pub groups: Vec<ShaderGroup>,
+    pub flags: u32,
+    pub max_recursion_depth: u32,
+    pub dynamic_states: Vec<u32>,
+    pub libraries: Vec<ObjectId>,
+}
+
+impl RayTracingPipeline {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.layout.raw());
+        put_vec(writer, &self.stages, |writer, stage| stage.encode(writer))?;
+        put_vec(writer, &self.groups, |writer, group| {
+            group.encode(writer);
+            Ok(())
+        })?;
+        writer.u32(self.flags);
+        writer.u32(self.max_recursion_depth);
+        put_vec(writer, &self.dynamic_states, |writer, state| {
+            writer.u32(*state);
+            Ok(())
+        })?;
+        put_vec(writer, &self.libraries, |writer, library| {
+            writer.u32(library.raw());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            layout: ObjectId::from_raw(reader.u32()?),
+            stages: get_vec(reader, PipelineStage::decode)?,
+            groups: get_vec(reader, ShaderGroup::decode)?,
+            flags: reader.u32()?,
+            max_recursion_depth: reader.u32()?,
+            dynamic_states: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            libraries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RenderPassAttachment {
     pub flags: u32,
@@ -1443,6 +1558,7 @@ pub struct DescriptorBinding {
     pub stages: u32,
     pub flags: u32,
     pub immutable_samplers: Vec<ObjectId>,
+    pub mutable_types: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1463,6 +1579,10 @@ impl DescriptorSetLayout {
             put_vec(writer, &binding.immutable_samplers, |writer, sampler| {
                 writer.u32(sampler.raw());
                 Ok(())
+            })?;
+            put_vec(writer, &binding.mutable_types, |writer, value| {
+                writer.u32(*value);
+                Ok(())
             })
         })
     }
@@ -1480,6 +1600,7 @@ impl DescriptorSetLayout {
                     immutable_samplers: get_vec(reader, |reader| {
                         Ok(ObjectId::from_raw(reader.u32()?))
                     })?,
+                    mutable_types: get_vec(reader, |reader| Ok(reader.u32()?))?,
                 })
             })?,
         })
@@ -1551,6 +1672,12 @@ pub enum DescriptorContent {
     TexelBuffer {
         view: ObjectId,
     },
+    AccelerationStructure {
+        acceleration_structure: ObjectId,
+    },
+    InlineUniform {
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1607,6 +1734,26 @@ impl DescriptorKind {
             11 => Some(Self::InlineUniformBlock),
             12 => Some(Self::AccelerationStructure),
             13 => Some(Self::Mutable),
+            _ => None,
+        }
+    }
+
+    pub const fn from_vulkan(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Sampler),
+            1 => Some(Self::CombinedImageSampler),
+            2 => Some(Self::SampledImage),
+            3 => Some(Self::StorageImage),
+            4 => Some(Self::UniformTexelBuffer),
+            5 => Some(Self::StorageTexelBuffer),
+            6 => Some(Self::UniformBuffer),
+            7 => Some(Self::StorageBuffer),
+            8 => Some(Self::UniformBufferDynamic),
+            9 => Some(Self::StorageBufferDynamic),
+            10 => Some(Self::InputAttachment),
+            1_000_138_000 => Some(Self::InlineUniformBlock),
+            1_000_150_000 => Some(Self::AccelerationStructure),
+            1_000_351_000 => Some(Self::Mutable),
             _ => None,
         }
     }
@@ -1668,6 +1815,16 @@ impl DescriptorBindingContent {
                 writer.u8(3);
                 writer.u32(view.raw());
             }
+            DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } => {
+                writer.u8(4);
+                writer.u32(acceleration_structure.raw());
+            }
+            DescriptorContent::InlineUniform { bytes } => {
+                writer.u8(5);
+                crate::codec::put_bytes(writer, bytes)?;
+            }
         }
         Ok(())
     }
@@ -1694,6 +1851,12 @@ impl DescriptorBindingContent {
             },
             3 => DescriptorContent::TexelBuffer {
                 view: ObjectId::from_raw(reader.u32()?),
+            },
+            4 => DescriptorContent::AccelerationStructure {
+                acceleration_structure: ObjectId::from_raw(reader.u32()?),
+            },
+            5 => DescriptorContent::InlineUniform {
+                bytes: get_bytes(reader)?,
             },
             value => {
                 return Err(Error::UnknownTag {

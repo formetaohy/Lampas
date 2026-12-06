@@ -1135,6 +1135,97 @@ pub type FnCmdTraceRaysNv = unsafe extern "system" fn(
     u32,
     u32,
 );
+pub type FnCmdBuildAccelerationStructures = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::AccelerationStructureBuildGeometryInfoKHR<'a>,
+    *const *const vk::AccelerationStructureBuildRangeInfoKHR,
+);
+pub type FnCmdBuildAccelerationStructuresIndirect = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::AccelerationStructureBuildGeometryInfoKHR<'a>,
+    *const vk::DeviceAddress,
+    *const u32,
+    *const *const u32,
+);
+pub type FnCmdCopyAccelerationStructure = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::CopyAccelerationStructureInfoKHR<'a>,
+);
+pub type FnCmdCopyAccelerationStructureToMemory = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::CopyAccelerationStructureToMemoryInfoKHR<'a>,
+);
+pub type FnCmdCopyMemoryToAccelerationStructure = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::CopyMemoryToAccelerationStructureInfoKHR<'a>,
+);
+pub type FnCmdTraceRaysIndirect = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);
+pub type FnCmdTraceRaysIndirect2 = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);
+pub type FnCreateAccelerationStructure = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AccelerationStructureCreateInfoKHR<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::AccelerationStructureKHR,
+) -> vk::Result;
+pub type FnDestroyAccelerationStructure = unsafe extern "system" fn(
+    vk::Device,
+    vk::AccelerationStructureKHR,
+    *const vk::AllocationCallbacks<'_>,
+);
+pub type FnGetAccelerationStructureDeviceAddress = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AccelerationStructureDeviceAddressInfoKHR<'_>,
+) -> vk::DeviceAddress;
+pub type FnGetBufferDeviceAddress = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::BufferDeviceAddressInfo<'_>,
+) -> vk::DeviceAddress;
+pub type FnCreateRayTracingPipelines = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::DeferredOperationKHR,
+    vk::PipelineCache,
+    u32,
+    *const vk::RayTracingPipelineCreateInfoKHR<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::Pipeline,
+) -> vk::Result;
+pub type FnGetRayTracingShaderGroupHandles = unsafe extern "system" fn(
+    vk::Device,
+    vk::Pipeline,
+    u32,
+    u32,
+    usize,
+    *mut std::ffi::c_void,
+) -> vk::Result;
+pub type FnBuildAccelerationStructures = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::DeferredOperationKHR,
+    u32,
+    *const vk::AccelerationStructureBuildGeometryInfoKHR<'a>,
+    *const *const vk::AccelerationStructureBuildRangeInfoKHR,
+) -> vk::Result;
+pub type FnCopyAccelerationStructure = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::CopyAccelerationStructureInfoKHR<'a>,
+) -> vk::Result;
+pub type FnCopyAccelerationStructureToMemory = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::CopyAccelerationStructureToMemoryInfoKHR<'a>,
+) -> vk::Result;
+pub type FnCopyMemoryToAccelerationStructure = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::CopyMemoryToAccelerationStructureInfoKHR<'a>,
+) -> vk::Result;
+pub type FnGetRayTracingCaptureReplayShaderGroupHandles = unsafe extern "system" fn(
+    vk::Device,
+    vk::Pipeline,
+    u32,
+    u32,
+    usize,
+    *mut std::ffi::c_void,
+) -> vk::Result;
 pub type FnCreateCommandPool = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::CommandPoolCreateInfo<'a>,
@@ -1313,6 +1404,26 @@ pub struct DeviceNext {
     pub cmd_bind_descriptor_sets2: Option<FnCmdBindDescriptorSets2>,
     pub cmd_trace_rays: Option<FnCmdTraceRays>,
     pub cmd_trace_rays_nv: Option<FnCmdTraceRaysNv>,
+    pub cmd_trace_rays_indirect: Option<FnCmdTraceRaysIndirect>,
+    pub cmd_trace_rays_indirect2: Option<FnCmdTraceRaysIndirect2>,
+    pub cmd_build_acceleration_structures: Option<FnCmdBuildAccelerationStructures>,
+    pub cmd_build_acceleration_structures_indirect:
+        Option<FnCmdBuildAccelerationStructuresIndirect>,
+    pub cmd_copy_acceleration_structure: Option<FnCmdCopyAccelerationStructure>,
+    pub cmd_copy_acceleration_structure_to_memory: Option<FnCmdCopyAccelerationStructureToMemory>,
+    pub cmd_copy_memory_to_acceleration_structure: Option<FnCmdCopyMemoryToAccelerationStructure>,
+    pub create_acceleration_structure: Option<FnCreateAccelerationStructure>,
+    pub destroy_acceleration_structure: Option<FnDestroyAccelerationStructure>,
+    pub get_acceleration_structure_device_address: Option<FnGetAccelerationStructureDeviceAddress>,
+    pub get_buffer_device_address: Option<FnGetBufferDeviceAddress>,
+    pub create_ray_tracing_pipelines: Option<FnCreateRayTracingPipelines>,
+    pub get_ray_tracing_shader_group_handles: Option<FnGetRayTracingShaderGroupHandles>,
+    pub get_ray_tracing_capture_replay_shader_group_handles:
+        Option<FnGetRayTracingCaptureReplayShaderGroupHandles>,
+    pub build_acceleration_structures: Option<FnBuildAccelerationStructures>,
+    pub copy_acceleration_structure: Option<FnCopyAccelerationStructure>,
+    pub copy_acceleration_structure_to_memory: Option<FnCopyAccelerationStructureToMemory>,
+    pub copy_memory_to_acceleration_structure: Option<FnCopyMemoryToAccelerationStructure>,
     pub create_command_pool: FnCreateCommandPool,
     pub destroy_command_pool: FnDestroyCommandPool,
     pub create_query_pool: FnCreateQueryPool,
@@ -1658,6 +1769,50 @@ impl DeviceNext {
                 ),
                 cmd_trace_rays: load_optional!(c"vkCmdTraceRaysKHR"),
                 cmd_trace_rays_nv: load_optional!(c"vkCmdTraceRaysNV"),
+                cmd_trace_rays_indirect: load_optional!(c"vkCmdTraceRaysIndirectKHR"),
+                cmd_trace_rays_indirect2: load_optional!(c"vkCmdTraceRaysIndirect2KHR"),
+                cmd_build_acceleration_structures: load_optional!(
+                    c"vkCmdBuildAccelerationStructuresKHR"
+                ),
+                cmd_build_acceleration_structures_indirect: load_optional!(
+                    c"vkCmdBuildAccelerationStructuresIndirectKHR"
+                ),
+                cmd_copy_acceleration_structure: load_optional!(
+                    c"vkCmdCopyAccelerationStructureKHR"
+                ),
+                cmd_copy_acceleration_structure_to_memory: load_optional!(
+                    c"vkCmdCopyAccelerationStructureToMemoryKHR"
+                ),
+                cmd_copy_memory_to_acceleration_structure: load_optional!(
+                    c"vkCmdCopyMemoryToAccelerationStructureKHR"
+                ),
+                create_acceleration_structure: load_optional!(c"vkCreateAccelerationStructureKHR"),
+                destroy_acceleration_structure: load_optional!(
+                    c"vkDestroyAccelerationStructureKHR"
+                ),
+                get_acceleration_structure_device_address: load_optional!(
+                    c"vkGetAccelerationStructureDeviceAddressKHR"
+                ),
+                get_buffer_device_address: load_alias!(
+                    c"vkGetBufferDeviceAddress",
+                    c"vkGetBufferDeviceAddressKHR",
+                    c"vkGetBufferDeviceAddressEXT"
+                ),
+                create_ray_tracing_pipelines: load_optional!(c"vkCreateRayTracingPipelinesKHR"),
+                get_ray_tracing_shader_group_handles: load_optional!(
+                    c"vkGetRayTracingShaderGroupHandlesKHR"
+                ),
+                get_ray_tracing_capture_replay_shader_group_handles: load_optional!(
+                    c"vkGetRayTracingCaptureReplayShaderGroupHandlesKHR"
+                ),
+                build_acceleration_structures: load_optional!(c"vkBuildAccelerationStructuresKHR"),
+                copy_acceleration_structure: load_optional!(c"vkCopyAccelerationStructureKHR"),
+                copy_acceleration_structure_to_memory: load_optional!(
+                    c"vkCopyAccelerationStructureToMemoryKHR"
+                ),
+                copy_memory_to_acceleration_structure: load_optional!(
+                    c"vkCopyMemoryToAccelerationStructureKHR"
+                ),
                 create_command_pool: load!(c"vkCreateCommandPool"),
                 destroy_command_pool: load!(c"vkDestroyCommandPool"),
                 create_query_pool: load!(c"vkCreateQueryPool"),

@@ -341,6 +341,7 @@ pub struct Layer {
     pub referenced_descriptor_sets: BTreeMap<u32, BTreeSet<ObjectId>>,
     pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
     pub handles: HashMap<ObjectId, usize>,
+    pub buffer_addresses: HashMap<usize, u64>,
     pub referenced: HashSet<ObjectId>,
     pub last_referenced: HashSet<ObjectId>,
     pub frame_used: BTreeSet<ObjectId>,
@@ -349,6 +350,7 @@ pub struct Layer {
     pub format_properties_cache: HashMap<(usize, i32), vk::FormatProperties>,
     pub allocator: ObjectAllocator,
     pub warnings: HashSet<String>,
+    pub blockers: HashSet<String>,
     pub session_start: std::time::Instant,
     pub overhead: lampas_model::vulkan::CaptureOverhead,
     pub readback: HashMap<(usize, u32), crate::readback::Pool>,
@@ -415,6 +417,7 @@ impl Layer {
             referenced_descriptor_sets: BTreeMap::new(),
             object_ids: HashMap::new(),
             handles: HashMap::new(),
+            buffer_addresses: HashMap::new(),
             referenced: HashSet::new(),
             last_referenced: HashSet::new(),
             frame_used: BTreeSet::new(),
@@ -423,6 +426,7 @@ impl Layer {
             format_properties_cache: HashMap::new(),
             allocator: ObjectAllocator::default(),
             warnings: HashSet::new(),
+            blockers: HashSet::new(),
             session_start: std::time::Instant::now(),
             overhead: lampas_model::vulkan::CaptureOverhead::default(),
             readback: HashMap::new(),
@@ -956,6 +960,21 @@ impl Layer {
         self.push(record);
     }
 
+    pub fn record_shader_group_handles(
+        &mut self,
+        pipeline: ObjectId,
+        first: u32,
+        groups: u32,
+        data: Vec<u8>,
+    ) {
+        self.record(Record::ShaderGroupHandles {
+            pipeline,
+            first,
+            groups,
+            data,
+        });
+    }
+
     pub fn warning(&mut self, message: String) {
         if self.warnings.insert(message.clone()) {
             eprintln!("lampas: {message}");
@@ -997,9 +1016,74 @@ impl Layer {
         {
             return Some(ObjectKind::GraphicsPipeline);
         }
-        self.object_ids
+        if self
+            .object_ids
             .contains_key(&(ObjectKind::ComputePipeline, handle))
-            .then_some(ObjectKind::ComputePipeline)
+        {
+            return Some(ObjectKind::ComputePipeline);
+        }
+        self.object_ids
+            .contains_key(&(ObjectKind::RayTracingPipeline, handle))
+            .then_some(ObjectKind::RayTracingPipeline)
+    }
+
+    pub fn register_buffer_address(&mut self, handle: usize, address: u64) {
+        if address == 0 {
+            return;
+        }
+        self.buffer_addresses.insert(handle, address);
+    }
+
+    pub fn buffer_address(&self, buffer: ObjectId) -> Option<u64> {
+        let handle = self.handles.get(&buffer)?;
+        self.buffer_addresses.get(handle).copied()
+    }
+
+    pub fn buffer_at_address(&mut self, address: u64) -> Option<(ObjectId, u64)> {
+        let mut best: Option<(usize, u64)> = None;
+        for (handle, base) in &self.buffer_addresses {
+            if *base > address {
+                continue;
+            }
+            if best.is_none_or(|(_, current)| *base > current) {
+                best = Some((*handle, *base));
+            }
+        }
+        let (handle, base) = best?;
+        let offset = address.saturating_sub(base);
+        let buffer = self.object_id(ObjectKind::Buffer, handle);
+        let size = match self.resources.get(&buffer) {
+            Some(ResourceEntry::Buffer { size, .. }) => *size,
+            _ => 0,
+        };
+        if offset >= size && size != 0 {
+            return None;
+        }
+        Some((buffer, offset))
+    }
+
+    pub fn set_acceleration_structure_address(&mut self, id: ObjectId, address: u64) {
+        let changed = match self.object(id) {
+            Some(Object::AccelerationStructure(structure)) => {
+                let changed = structure.device_address != address;
+                structure.device_address = address;
+                changed
+            }
+            _ => false,
+        };
+        if changed {
+            self.refresh_object(id);
+        }
+    }
+
+    pub fn blocker(&mut self, message: String) {
+        if !self.capturing() {
+            return;
+        }
+        if self.blockers.insert(message.clone()) {
+            eprintln!("lampas: {message}");
+            self.record(Record::ReplayBlocker(message));
+        }
     }
 
     pub fn register_object(

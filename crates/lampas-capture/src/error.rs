@@ -11,6 +11,10 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("not a Lampas capture: magic {0:?}")]
     Magic([u8; 8]),
+    #[error(
+        "capture format version {found} was written by another Lampas build; this build reads version {expected}"
+    )]
+    Version { expected: u8, found: u8 },
     #[error("capture declares section {0} more than once")]
     DuplicateSection(&'static str),
     #[error("capture sections overlap or the directory is misplaced")]

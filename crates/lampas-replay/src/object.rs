@@ -5,7 +5,8 @@ use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::layout::{ALL_ASPECTS, aspect_mask, single_aspect_layout};
 use lampas_model::vulkan::{
-    Content, ContentSnapshot, LayoutTransition, Object, SubresourceLayouts, SubresourceRange,
+    Command, Content, ContentSnapshot, LayoutTransition, Object, SubresourceLayouts,
+    SubresourceRange,
 };
 
 use crate::context::{Context, image_layout};
@@ -23,7 +24,7 @@ struct ArenaBlock {
 
 #[derive(Default)]
 struct Arena {
-    blocks: BTreeMap<u32, Vec<ArenaBlock>>,
+    blocks: BTreeMap<(u32, bool), Vec<ArenaBlock>>,
 }
 
 impl Arena {
@@ -34,6 +35,7 @@ impl Arena {
         size: u64,
         alignment: u64,
         linear: bool,
+        device_address: bool,
     ) -> Result<(vk::DeviceMemory, u64), Error> {
         let memory_type = context
             .find_memory_type(
@@ -42,7 +44,10 @@ impl Arena {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
             .ok_or(Error::MemoryType)?;
-        let blocks = self.blocks.entry(memory_type).or_default();
+        let blocks = self
+            .blocks
+            .entry((memory_type, device_address))
+            .or_default();
         let available = match blocks.last() {
             Some(block) => {
                 let mut alignment = alignment.max(ARENA_ALIGNMENT);
@@ -63,12 +68,8 @@ impl Arena {
             }
             None => {
                 let block_size = size.max(ARENA_BLOCK_BYTES);
-                let allocate = vk::MemoryAllocateInfo::default()
-                    .allocation_size(block_size)
-                    .memory_type_index(memory_type);
-                let memory = check("vkAllocateMemory", unsafe {
-                    context.device.allocate_memory(&allocate, None)
-                })?;
+                let memory =
+                    context.allocate_memory(block_size, memory_type, None, device_address)?;
                 blocks.push(ArenaBlock {
                     memory,
                     cursor: size,
@@ -142,6 +143,7 @@ fn allocate_dedicated(
     context: &Context,
     requirements: &vk::MemoryRequirements,
     resource: Resource,
+    device_address: bool,
 ) -> Result<(vk::DeviceMemory, u64), Error> {
     let memory_type = context
         .find_memory_type(
@@ -150,34 +152,46 @@ fn allocate_dedicated(
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
         .ok_or(Error::MemoryType)?;
-    let allocate = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size.max(1))
-        .memory_type_index(memory_type);
     let memory = match resource {
         Resource::Buffer(buffer) => {
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-            check("vkAllocateMemory", unsafe {
-                context
-                    .device
-                    .allocate_memory(&allocate.push_next(&mut dedicated), None)
-            })?
+            let dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            context.allocate_memory(
+                requirements.size.max(1),
+                memory_type,
+                Some(dedicated),
+                device_address,
+            )?
         }
         Resource::Image(image) => {
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            check("vkAllocateMemory", unsafe {
-                context
-                    .device
-                    .allocate_memory(&allocate.push_next(&mut dedicated), None)
-            })?
+            let dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            context.allocate_memory(
+                requirements.size.max(1),
+                memory_type,
+                Some(dedicated),
+                device_address,
+            )?
         }
     };
     Ok((memory, 0))
+}
+
+pub struct AccelerationStructureResources {
+    pub handle: vk::AccelerationStructureKHR,
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub size: u64,
+    pub address: vk::DeviceAddress,
 }
 
 pub struct Scene {
     device: ash::Device,
     pub buffers: HashMap<ObjectId, vk::Buffer>,
     pub buffer_sizes: HashMap<ObjectId, u64>,
+    pub buffer_addresses: HashMap<ObjectId, vk::DeviceAddress>,
+    pub acceleration_structures: HashMap<ObjectId, AccelerationStructureResources>,
+    pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
+    pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
+    acceleration: ash::khr::acceleration_structure::Device,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
     pub image_samples: HashMap<ObjectId, vk::SampleCountFlags>,
@@ -208,6 +222,8 @@ pub struct Scene {
     dedicated_resources: HashMap<ObjectId, ObjectId>,
     owned: HashMap<ObjectId, vk::DeviceMemory>,
     reallocated_captured_memory: bool,
+    scratch: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    temporary: Vec<AccelerationStructureResources>,
     arena: Arena,
     pub dummy: DummyResources,
 }
@@ -245,6 +261,11 @@ impl Scene {
             texel_views: HashMap::new(),
             images: HashMap::new(),
             image_samples: HashMap::new(),
+            buffer_addresses: HashMap::new(),
+            acceleration_structures: HashMap::new(),
+            ray_tracing_pipelines: HashMap::new(),
+            ray_tracing_handles: HashMap::new(),
+            acceleration: context.acceleration_device(),
             views: HashMap::new(),
             view_formats: HashMap::new(),
             view_images: HashMap::new(),
@@ -272,6 +293,8 @@ impl Scene {
             dedicated_resources: HashMap::new(),
             owned: HashMap::new(),
             reallocated_captured_memory: false,
+            scratch: Vec::new(),
+            temporary: Vec::new(),
             arena: Arena::default(),
             dummy: DummyResources::default(),
         };
@@ -287,10 +310,36 @@ impl Scene {
                 _ => {}
             }
         }
+        let mut device_address_memories: std::collections::BTreeSet<ObjectId> =
+            std::collections::BTreeSet::new();
         for entry in capture.objects.iter() {
-            if let Object::Memory(memory) = &entry.object {
-                scene.create_memory(context, entry.id, memory, warnings)?;
+            let Object::Buffer(buffer) = &entry.object else {
+                continue;
+            };
+            let usage = vk::BufferUsageFlags::from_raw(buffer.usage);
+            if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                && let Some(memory) = buffer.memory.memory
+            {
+                device_address_memories.insert(memory);
             }
+        }
+        for entry in capture.objects.iter() {
+            let Object::Memory(memory) = &entry.object else {
+                continue;
+            };
+            let dedicated_address = match &memory.dedicated {
+                Some(lampas_model::vulkan::DedicatedMemory::Buffer(resource)) => capture
+                    .objects
+                    .get(*resource)
+                    .is_some_and(|entry| match &entry.object {
+                        Object::Buffer(buffer) => vk::BufferUsageFlags::from_raw(buffer.usage)
+                            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
+                        _ => false,
+                    }),
+                _ => false,
+            };
+            let device_address = device_address_memories.contains(&entry.id) || dedicated_address;
+            scene.create_memory(context, entry.id, memory, device_address, warnings)?;
         }
         for entry in capture.objects.iter() {
             match &entry.object {
@@ -301,6 +350,16 @@ impl Scene {
                     scene.bind_image(context, entry.id, image, warnings)?;
                 }
                 _ => {}
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::Buffer(buffer) = &entry.object {
+                scene.register_buffer_address(context, entry.id, buffer)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::AccelerationStructure(structure) = &entry.object {
+                scene.create_acceleration_structure(context, capture, entry.id, structure)?;
             }
         }
         for entry in capture.objects.iter() {
@@ -371,6 +430,294 @@ impl Scene {
         Ok(scene)
     }
 
+    fn register_buffer_address(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        buffer: &lampas_model::vulkan::Buffer,
+    ) -> Result<(), Error> {
+        let usage = vk::BufferUsageFlags::from_raw(buffer.usage);
+        if !usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            return Ok(());
+        }
+        let handle = self.buffer(id)?;
+        let info = vk::BufferDeviceAddressInfo::default().buffer(handle);
+        let address = unsafe {
+            context
+                .buffer_device_address
+                .get_buffer_device_address(&info)
+        };
+        self.buffer_addresses.insert(id, address);
+        Ok(())
+    }
+
+    pub fn buffer_address(&self, id: ObjectId) -> Result<vk::DeviceAddress, Error> {
+        self.buffer_addresses
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingBufferAddress(id))
+    }
+
+    pub fn acceleration_structure(
+        &self,
+        id: ObjectId,
+    ) -> Result<&AccelerationStructureResources, Error> {
+        self.acceleration_structures
+            .get(&id)
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    fn create_acceleration_structure(
+        &mut self,
+        context: &Context,
+        capture: &Capture,
+        id: ObjectId,
+        structure: &lampas_model::vulkan::AccelerationStructure,
+    ) -> Result<(), Error> {
+        let size = match structure.size {
+            0 => self.acceleration_structure_size(capture, id)?,
+            size => size,
+        };
+        let resources = self.allocate_acceleration_structure(
+            context,
+            vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32),
+            vk::AccelerationStructureCreateFlagsKHR::from_raw(structure.flags),
+            size,
+        )?;
+        self.acceleration_structures.insert(id, resources);
+        Ok(())
+    }
+
+    pub fn temporary_acceleration_structure(
+        &mut self,
+        context: &Context,
+        kind: vk::AccelerationStructureTypeKHR,
+        size: u64,
+    ) -> Result<vk::AccelerationStructureKHR, Error> {
+        let resources = self.allocate_acceleration_structure(
+            context,
+            kind,
+            vk::AccelerationStructureCreateFlagsKHR::empty(),
+            size,
+        )?;
+        let handle = resources.handle;
+        self.temporary.push(resources);
+        Ok(handle)
+    }
+
+    fn allocate_acceleration_structure(
+        &mut self,
+        context: &Context,
+        kind: vk::AccelerationStructureTypeKHR,
+        flags: vk::AccelerationStructureCreateFlagsKHR,
+        size: u64,
+    ) -> Result<AccelerationStructureResources, Error> {
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        let buffer = check("vkCreateBuffer", unsafe {
+            context.device.create_buffer(&info, None)
+        })?;
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+        let memory_type = context
+            .find_memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let memory = context.allocate_memory(requirements.size.max(1), memory_type, None, true)?;
+        check("vkBindBufferMemory", unsafe {
+            context.device.bind_buffer_memory(buffer, memory, 0)
+        })?;
+        let create = vk::AccelerationStructureCreateInfoKHR::default()
+            .create_flags(
+                flags & !vk::AccelerationStructureCreateFlagsKHR::DEVICE_ADDRESS_CAPTURE_REPLAY,
+            )
+            .buffer(buffer)
+            .offset(0)
+            .size(size)
+            .ty(kind);
+        let handle = check("vkCreateAccelerationStructureKHR", unsafe {
+            self.acceleration
+                .create_acceleration_structure(&create, None)
+        })?;
+        let address_info =
+            vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
+        let address = unsafe {
+            self.acceleration
+                .get_acceleration_structure_device_address(&address_info)
+        };
+        Ok(AccelerationStructureResources {
+            handle,
+            buffer,
+            memory,
+            size,
+            address,
+        })
+    }
+
+    fn acceleration_structure_size(&self, capture: &Capture, id: ObjectId) -> Result<u64, Error> {
+        for commands in capture.commands.values() {
+            for command in commands.iter() {
+                let Command::BuildAccelerationStructures { builds } = command else {
+                    continue;
+                };
+                let Some(build) = builds.iter().find(|build| build.destination == id) else {
+                    continue;
+                };
+                let kind = capture_acceleration_structure_kind(capture, id)?;
+                let (geometries, counts) = self.build_geometry_infos(&build.geometries)?;
+                let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                    .ty(kind)
+                    .geometries(&geometries);
+                let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+                unsafe {
+                    self.acceleration.get_acceleration_structure_build_sizes(
+                        vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                        &info,
+                        &counts,
+                        &mut sizes,
+                    )
+                };
+                return Ok(sizes.acceleration_structure_size.max(1));
+            }
+        }
+        Err(Error::MissingAccelerationStructureSize(id))
+    }
+
+    pub fn build_geometry_infos(
+        &self,
+        geometries: &[lampas_model::vulkan::BuildGeometry],
+    ) -> Result<(Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<u32>), Error> {
+        let mut infos = Vec::with_capacity(geometries.len());
+        let mut counts = Vec::with_capacity(geometries.len());
+        for geometry in geometries {
+            let (info, count) = self.build_geometry_info(geometry)?;
+            infos.push(info);
+            counts.push(count);
+        }
+        Ok((infos, counts))
+    }
+
+    fn build_geometry_info(
+        &self,
+        geometry: &lampas_model::vulkan::BuildGeometry,
+    ) -> Result<(vk::AccelerationStructureGeometryKHR<'static>, u32), Error> {
+        use lampas_model::vulkan::BuildGeometry;
+        let mut info = vk::AccelerationStructureGeometryKHR::default();
+        let count = match geometry {
+            BuildGeometry::Triangles {
+                flags,
+                vertex,
+                vertex_format,
+                vertex_stride,
+                max_vertex,
+                index,
+                index_type,
+                transform,
+                range,
+            } => {
+                let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                    .vertex_format(vk::Format::from_raw(*vertex_format as i32))
+                    .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: self.slice_address(vertex)?,
+                    })
+                    .vertex_stride(*vertex_stride)
+                    .max_vertex(*max_vertex)
+                    .index_type(vk::IndexType::from_raw(*index_type as i32));
+                if let Some(index) = index {
+                    triangles = triangles.index_data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: self.slice_address(index)?,
+                    });
+                }
+                if let Some(transform) = transform {
+                    triangles = triangles.transform_data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: self.slice_address(transform)?,
+                    });
+                }
+                info = info
+                    .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                    .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                    .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+                range.primitive_count
+            }
+            BuildGeometry::Aabbs {
+                flags,
+                aabbs,
+                stride,
+                range,
+            } => {
+                let boxes = vk::AccelerationStructureGeometryAabbsDataKHR::default()
+                    .data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: self.slice_address(aabbs)?,
+                    })
+                    .stride(*stride);
+                info = info
+                    .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                    .geometry_type(vk::GeometryTypeKHR::AABBS)
+                    .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs: boxes });
+                range.primitive_count
+            }
+            BuildGeometry::Instances {
+                flags,
+                instances,
+                range,
+            } => {
+                let array = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                    .array_of_pointers(false)
+                    .data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: self.slice_address(instances)?,
+                    });
+                info = info
+                    .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                    .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                    .geometry(vk::AccelerationStructureGeometryDataKHR { instances: array });
+                range.primitive_count
+            }
+        };
+        Ok((info, count))
+    }
+
+    fn slice_address(&self, slice: &lampas_model::vulkan::BufferSlice) -> Result<u64, Error> {
+        Ok(self.buffer_address(slice.buffer)? + slice.offset)
+    }
+
+    pub fn acceleration_scratch(
+        &mut self,
+        context: &Context,
+        size: u64,
+    ) -> Result<vk::DeviceAddress, Error> {
+        let usage =
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let info = vk::BufferCreateInfo::default()
+            .size(size.max(1))
+            .usage(usage);
+        let buffer = check("vkCreateBuffer", unsafe {
+            context.device.create_buffer(&info, None)
+        })?;
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+        let memory_type = context
+            .find_memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(Error::MemoryType)?;
+        let memory = context.allocate_memory(requirements.size.max(1), memory_type, None, true)?;
+        check("vkBindBufferMemory", unsafe {
+            context.device.bind_buffer_memory(buffer, memory, 0)
+        })?;
+        let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let address = unsafe {
+            context
+                .buffer_device_address
+                .get_buffer_device_address(&address_info)
+        };
+        self.scratch.push((buffer, memory));
+        Ok(address)
+    }
+
     fn create_buffer(
         &mut self,
         context: &Context,
@@ -403,6 +750,8 @@ impl Scene {
     ) -> Result<(), Error> {
         let handle = self.buffer(id)?;
         let (requirements, requires_dedicated) = buffer_requirements(context, handle);
+        let device_address = vk::BufferUsageFlags::from_raw(buffer.usage)
+            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
         let (memory, offset) = self.memory_for(
             context,
             id,
@@ -411,6 +760,7 @@ impl Scene {
             requires_dedicated,
             Resource::Buffer(handle),
             true,
+            device_address,
             warnings,
         )?;
         check("vkBindBufferMemory", unsafe {
@@ -424,6 +774,7 @@ impl Scene {
         context: &Context,
         id: ObjectId,
         memory: &lampas_model::vulkan::Memory,
+        device_address: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
         let count = context.memory_properties.memory_type_count;
@@ -433,31 +784,33 @@ impl Scene {
                 available: count,
             });
         }
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(memory.allocation_size.max(1))
-            .memory_type_index(memory.memory_type_index);
         let handle = match memory.dedicated {
             Some(lampas_model::vulkan::DedicatedMemory::Buffer(resource)) => {
                 let buffer = self.buffer(resource)?;
-                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-                check("vkAllocateMemory", unsafe {
-                    context
-                        .device
-                        .allocate_memory(&allocate.push_next(&mut dedicated), None)
-                })?
+                let dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+                context.allocate_memory(
+                    memory.allocation_size.max(1),
+                    memory.memory_type_index,
+                    Some(dedicated),
+                    device_address,
+                )?
             }
             Some(lampas_model::vulkan::DedicatedMemory::Image(resource)) => {
                 let image = self.image(resource)?;
-                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                check("vkAllocateMemory", unsafe {
-                    context
-                        .device
-                        .allocate_memory(&allocate.push_next(&mut dedicated), None)
-                })?
+                let dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                context.allocate_memory(
+                    memory.allocation_size.max(1),
+                    memory.memory_type_index,
+                    Some(dedicated),
+                    device_address,
+                )?
             }
-            None => check("vkAllocateMemory", unsafe {
-                context.device.allocate_memory(&allocate, None)
-            })?,
+            None => context.allocate_memory(
+                memory.allocation_size.max(1),
+                memory.memory_type_index,
+                None,
+                device_address,
+            )?,
         };
         if memory.dedicated.is_some() && memory.allocation_size == 0 {
             warnings.push(format!(
@@ -516,6 +869,7 @@ impl Scene {
         requires_dedicated: bool,
         resource: Resource,
         linear: bool,
+        device_address: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(vk::DeviceMemory, u64), Error> {
         if let Some(memory_id) = binding.memory {
@@ -548,7 +902,8 @@ impl Scene {
             }
         }
         if requires_dedicated {
-            let (memory, offset) = allocate_dedicated(context, requirements, resource)?;
+            let (memory, offset) =
+                allocate_dedicated(context, requirements, resource, device_address)?;
             self.owned.insert(id, memory);
             return Ok((memory, offset));
         }
@@ -558,6 +913,7 @@ impl Scene {
             requirements.size.max(1),
             requirements.alignment,
             linear,
+            device_address,
         )
     }
 
@@ -589,6 +945,7 @@ impl Scene {
             requires_dedicated,
             Resource::Image(handle),
             image.tiling == vk::ImageTiling::LINEAR.as_raw() as u32,
+            false,
             warnings,
         )?;
         check("vkBindImageMemory", unsafe {
@@ -1348,6 +1705,7 @@ impl Scene {
             requirements.size.max(1),
             requirements.alignment,
             true,
+            false,
         )?;
         check("vkBindBufferMemory", unsafe {
             device.bind_buffer_memory(buffer, memory, offset)
@@ -1394,6 +1752,7 @@ impl Scene {
             requirements.memory_type_bits,
             requirements.size.max(1),
             requirements.alignment,
+            false,
             false,
         )?;
         check("vkBindImageMemory", unsafe {
@@ -1493,8 +1852,15 @@ impl Scene {
             for pipeline in std::mem::take(&mut self.graphics_pipelines).into_values() {
                 device.destroy_pipeline(pipeline, None);
             }
+            for pipeline in std::mem::take(&mut self.ray_tracing_pipelines).into_values() {
+                device.destroy_pipeline(pipeline, None);
+            }
             for pipeline in std::mem::take(&mut self.compute_pipelines).into_values() {
                 device.destroy_pipeline(pipeline, None);
+            }
+            for scratch in std::mem::take(&mut self.scratch) {
+                device.destroy_buffer(scratch.0, None);
+                device.free_memory(scratch.1, None);
             }
             for layout in std::mem::take(&mut self.pipeline_layouts).into_values() {
                 device.destroy_pipeline_layout(layout, None);
@@ -1525,6 +1891,15 @@ impl Scene {
             }
             for image in std::mem::take(&mut self.images).into_values() {
                 device.destroy_image(image, None);
+            }
+            for structure in std::mem::take(&mut self.temporary)
+                .into_iter()
+                .chain(std::mem::take(&mut self.acceleration_structures).into_values())
+            {
+                self.acceleration
+                    .destroy_acceleration_structure(structure.handle, None);
+                device.destroy_buffer(structure.buffer, None);
+                device.free_memory(structure.memory, None);
             }
             for buffer in std::mem::take(&mut self.buffers).into_values() {
                 device.destroy_buffer(buffer, None);
@@ -1594,4 +1969,23 @@ fn barrier(
             &[barrier],
         );
     }
+}
+
+fn capture_acceleration_structure_kind(
+    capture: &Capture,
+    id: ObjectId,
+) -> Result<vk::AccelerationStructureTypeKHR, Error> {
+    match capture.objects.get(id).map(|entry| &entry.object) {
+        Some(Object::AccelerationStructure(structure)) => Ok(
+            vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32),
+        ),
+        _ => Err(Error::MissingObject(id.raw())),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RayTracingHandles {
+    pub captured: Vec<u8>,
+    pub replay: Vec<u8>,
+    pub handle_size: usize,
 }

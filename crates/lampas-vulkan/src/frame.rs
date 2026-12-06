@@ -755,6 +755,8 @@ impl Layer {
                 | Command::ConditionalRenderingEnd
                 | Command::DrawMulti { .. }
                 | Command::DrawMultiIndexed { .. }
+                | Command::BuildAccelerationStructures { .. }
+                | Command::CopyAccelerationStructure { .. }
                 | Command::WriteBufferMarker { .. } => {}
             }
         }
@@ -944,6 +946,40 @@ impl Layer {
                     self.collect_recording_resources(recording.recording, used, visited);
                 }
             }
+            Command::TraceRays {
+                raygen,
+                miss,
+                hit,
+                callable,
+                ..
+            } => {
+                for region in [raygen, miss, hit, callable] {
+                    if !region.buffer.is_none() {
+                        used.insert(region.buffer);
+                    }
+                }
+            }
+            Command::BuildAccelerationStructures { builds } => {
+                for build in builds {
+                    if !build.destination.is_none() {
+                        used.insert(build.destination);
+                    }
+                    if let Some(source) = build.source.filter(|source| !source.is_none()) {
+                        used.insert(source);
+                    }
+                    for geometry in &build.geometries {
+                        collect_geometry_resources(geometry, used);
+                    }
+                }
+            }
+            Command::CopyAccelerationStructure {
+                source,
+                destination,
+                ..
+            } => {
+                used.insert(*source);
+                used.insert(*destination);
+            }
             Command::NextSubpass { .. }
             | Command::EndRenderPass
             | Command::EndRendering
@@ -962,7 +998,6 @@ impl Layer {
             | Command::DrawMeshTasks { .. }
             | Command::DrawMeshTasksNv { .. }
             | Command::DispatchBase { .. }
-            | Command::TraceRays { .. }
             | Command::ResetQueryPool { .. }
             | Command::BeginQuery { .. }
             | Command::EndQuery { .. }
@@ -1022,7 +1057,13 @@ impl Layer {
                         used.insert(buffer);
                     }
                 }
-                lampas_model::vulkan::DescriptorContent::Unused => {}
+                lampas_model::vulkan::DescriptorContent::AccelerationStructure {
+                    acceleration_structure,
+                } => {
+                    used.insert(*acceleration_structure);
+                }
+                lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
+                | lampas_model::vulkan::DescriptorContent::Unused => {}
             }
         }
     }
@@ -1097,7 +1138,11 @@ impl Layer {
                                 targets.insert(buffer);
                             }
                         }
-                        lampas_model::vulkan::DescriptorContent::Unused => {}
+                        lampas_model::vulkan::DescriptorContent::AccelerationStructure {
+                            ..
+                        }
+                        | lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
+                        | lampas_model::vulkan::DescriptorContent::Unused => {}
                     }
                 }
             }
@@ -1464,6 +1509,7 @@ impl Layer {
         self.resources.clear();
         self.object_ids.clear();
         self.handles.clear();
+        self.buffer_addresses.clear();
         self.descriptor_sets.clear();
         self.descriptor_snapshot_sequences.clear();
         self.referenced_descriptor_sets.clear();
@@ -1476,6 +1522,37 @@ impl Layer {
         self.memory_maps.clear();
         self.memory_map_counts.clear();
         self.content_sequence = 0;
+    }
+}
+
+fn collect_geometry_resources(
+    geometry: &lampas_model::vulkan::BuildGeometry,
+    used: &mut BTreeSet<ObjectId>,
+) {
+    use lampas_model::vulkan::BuildGeometry;
+    match geometry {
+        BuildGeometry::Triangles {
+            vertex,
+            index,
+            transform,
+            ..
+        } => {
+            for slice in [Some(*vertex), *index, *transform].into_iter().flatten() {
+                if !slice.buffer.is_none() {
+                    used.insert(slice.buffer);
+                }
+            }
+        }
+        BuildGeometry::Aabbs { aabbs, .. } => {
+            if !aabbs.buffer.is_none() {
+                used.insert(aabbs.buffer);
+            }
+        }
+        BuildGeometry::Instances { instances, .. } => {
+            if !instances.buffer.is_none() {
+                used.insert(instances.buffer);
+            }
+        }
     }
 }
 

@@ -68,10 +68,12 @@ pub mod ids {
     pub const QUERY_CLOCK: ChunkId = chunk_id(b"QCLK");
     pub const CAPTURE_OVERHEAD: ChunkId = chunk_id(b"OVER");
     pub const HOST_EVENT: ChunkId = chunk_id(b"HEVT");
+    pub const SHADER_GROUP_HANDLES: ChunkId = chunk_id(b"SGHH");
+    pub const REPLAY_BLOCKER: ChunkId = chunk_id(b"BLKR");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 29] = [
+    pub const KNOWN: [ChunkId; 31] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -99,6 +101,8 @@ pub mod ids {
         QUERY_CLOCK,
         CAPTURE_OVERHEAD,
         HOST_EVENT,
+        SHADER_GROUP_HANDLES,
+        REPLAY_BLOCKER,
         SECTION_DIRECTORY,
         END,
     ];

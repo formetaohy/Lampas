@@ -177,6 +177,9 @@ pub struct Context {
     instance: ash::Instance,
     pub device: ash::Device,
     pub physical: vk::PhysicalDevice,
+    pub acceleration: ash::khr::acceleration_structure::Device,
+    pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
+    pub buffer_device_address: ash::khr::buffer_device_address::Device,
     pub queues: BTreeMap<u32, vk::Queue>,
     pub pools: BTreeMap<u32, vk::CommandPool>,
     pub upload_family: Option<u32>,
@@ -336,6 +339,17 @@ impl Context {
                 })
                 .collect();
         let (enabled_extensions, missing_extensions) = profile.extensions(&available);
+        if capture_needs_ray_tracing(capture) {
+            for required in [
+                "VK_KHR_acceleration_structure",
+                "VK_KHR_ray_tracing_pipeline",
+            ] {
+                if !enabled_extensions.iter().any(|name| name == required) {
+                    unsafe { instance.destroy_instance(None) };
+                    return Err(Error::MissingExtension(required));
+                }
+            }
+        }
         if !missing_extensions.is_empty() {
             warnings.push(format!(
                 "this device does not offer the captured device extensions {}, so replay continues without them",
@@ -565,11 +579,18 @@ impl Context {
         extended!(draw_mesh_tasks_nv, c"vkCmdDrawMeshTasksNV");
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let buffer_image_granularity = properties.limits.buffer_image_granularity.max(1);
+        let acceleration = ash::khr::acceleration_structure::Device::new(&instance, &device);
+        let ray_tracing = ash::khr::ray_tracing_pipeline::Device::new(&instance, &device);
+        let buffer_device_address =
+            ash::khr::buffer_device_address::Device::new(&instance, &device);
         Ok(Self {
             entry,
             instance,
             device,
             physical,
+            acceleration,
+            ray_tracing,
+            buffer_device_address,
             queues,
             pools,
             upload_family,
@@ -848,5 +869,56 @@ pub fn raw_stage_flags(bits: u32) -> vk::ShaderStageFlags {
 fn trace(message: &str) {
     if std::env::var_os("LAMPAS_REPLAY_TRACE").is_some() {
         eprintln!("lampas replay: {message}");
+    }
+}
+
+fn capture_needs_ray_tracing(capture: &Capture) -> bool {
+    capture.objects.iter().any(|entry| {
+        matches!(
+            &entry.object,
+            lampas_model::vulkan::Object::AccelerationStructure(_)
+                | lampas_model::vulkan::Object::RayTracingPipeline(_)
+        )
+    })
+}
+
+impl Context {
+    pub fn acceleration_device(&self) -> ash::khr::acceleration_structure::Device {
+        ash::khr::acceleration_structure::Device::new(&self.instance, &self.device)
+    }
+}
+
+impl Context {
+    pub fn allocate_memory(
+        &self,
+        size: u64,
+        memory_type: u32,
+        dedicated: Option<vk::MemoryDedicatedAllocateInfo<'_>>,
+        device_address: bool,
+    ) -> Result<vk::DeviceMemory, Error> {
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(size.max(1))
+            .memory_type_index(memory_type);
+        match dedicated {
+            Some(mut dedicated) => {
+                if device_address {
+                    dedicated.p_next = (&flags as *const vk::MemoryAllocateFlagsInfo<'_>).cast();
+                }
+                allocate.p_next = (&dedicated as *const vk::MemoryDedicatedAllocateInfo<'_>).cast();
+                check("vkAllocateMemory", unsafe {
+                    self.device.allocate_memory(&allocate, None)
+                })
+            }
+            None => {
+                if device_address {
+                    allocate = allocate.push_next(&mut flags);
+                }
+                check("vkAllocateMemory", unsafe {
+                    self.device.allocate_memory(&allocate, None)
+                })
+            }
+        }
     }
 }

@@ -71,6 +71,13 @@ pub enum Record {
     FrameEnd(u32),
     QueryResult(crate::vulkan::query::QueryResult),
     QueryClock(crate::vulkan::query::QueryClock),
+    ShaderGroupHandles {
+        pipeline: ObjectId,
+        first: u32,
+        groups: u32,
+        data: Vec<u8>,
+    },
+    ReplayBlocker(String),
     CaptureOverhead(crate::vulkan::CaptureOverhead),
     Warning(String),
 }
@@ -103,6 +110,8 @@ impl Record {
             Self::FrameEnd(_) => ids::FRAME_END,
             Self::QueryResult(_) => ids::QUERY_RESULT,
             Self::QueryClock(_) => ids::QUERY_CLOCK,
+            Self::ShaderGroupHandles { .. } => ids::SHADER_GROUP_HANDLES,
+            Self::ReplayBlocker(_) => ids::REPLAY_BLOCKER,
             Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
         }
@@ -191,6 +200,19 @@ impl Record {
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
             Self::QueryResult(result) => result.encode(&mut writer)?,
             Self::QueryClock(clock) => clock.encode(&mut writer)?,
+            Self::ShaderGroupHandles {
+                pipeline,
+                first,
+                groups,
+                data,
+            } => {
+                writer.u32(pipeline.raw());
+                writer.u32(*first);
+                writer.u32(*groups);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::ReplayBlocker(reason) => writer.string(reason)?,
             Self::CaptureOverhead(overhead) => overhead.encode(&mut writer),
             Self::Warning(message) => writer.string(message)?,
         }
@@ -286,6 +308,15 @@ impl Record {
             Self::QueryResult(crate::vulkan::query::QueryResult::decode(&mut reader)?)
         } else if id == ids::QUERY_CLOCK {
             Self::QueryClock(crate::vulkan::query::QueryClock::decode(&mut reader)?)
+        } else if id == ids::SHADER_GROUP_HANDLES {
+            Self::ShaderGroupHandles {
+                pipeline: ObjectId::from_raw(reader.u32()?),
+                first: reader.u32()?,
+                groups: reader.u32()?,
+                data: reader.bytes()?,
+            }
+        } else if id == ids::REPLAY_BLOCKER {
+            Self::ReplayBlocker(reader.string()?)
         } else if id == ids::CAPTURE_OVERHEAD {
             Self::CaptureOverhead(crate::vulkan::CaptureOverhead::decode(&mut reader)?)
         } else if id == ids::WARNING {

@@ -6,8 +6,9 @@ use lampas_frame::Capture;
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
-    Attachment, BufferBarrier, Command, Content, DescriptorBindingContent, DynamicState,
-    ImageBarrier, MemoryBarrier, Object, SemaphoreSignal, Submission, SubresourceRange,
+    AccelerationStructureBuild, Attachment, BufferBarrier, BuildGeometry, Command, Content,
+    DescriptorBindingContent, DescriptorContent, DynamicState, ImageBarrier, MemoryBarrier, Object,
+    SbtRegion, SemaphoreSignal, Submission, SubresourceRange,
 };
 
 use crate::context::{Context, image_layout, raw_clear};
@@ -75,6 +76,10 @@ pub struct QueryComparison {
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
+    if !capture.blockers.is_empty() {
+        return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
+    }
+    verify_acceleration_structures(capture)?;
     trace("create context");
     let context = Context::create(capture, options.validate)?;
     trace("create scene");
@@ -86,6 +91,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         scene.transition_dummy(&context.device, command_buffer);
         Ok::<(), Error>(())
     })??;
+    let patcher = crate::patch::Patcher::build(capture, &scene)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture)?;
     trace("upload contents");
@@ -95,6 +101,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         upload_queue,
         upload_family,
         &mut warnings,
+        &patcher,
     )?;
     let remaining = options
         .boundary
@@ -111,8 +118,10 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         command_buffer_count: 0,
         descriptor_sequence: 0,
         remaining,
+        patcher,
         active_attachments: BTreeSet::new(),
         open_queries: Vec::new(),
+        builds: collect_builds(capture),
     };
     trace("execute");
     replayer.execute(capture)?;
@@ -168,8 +177,10 @@ struct Replayer {
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
+    patcher: crate::patch::Patcher,
     active_attachments: BTreeSet<ObjectId>,
     open_queries: Vec<(vk::QueryPool, u32)>,
+    builds: HashMap<ObjectId, AccelerationStructureBuild>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -683,6 +694,12 @@ impl Replayer {
                     *self
                         .scene
                         .compute_pipelines
+                        .get(pipeline)
+                        .ok_or(Error::MissingObject(pipeline.raw()))?
+                } else if *bind_point == vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32 {
+                    *self
+                        .scene
+                        .ray_tracing_pipelines
                         .get(pipeline)
                         .ok_or(Error::MissingObject(pipeline.raw()))?
                 } else {
@@ -1295,10 +1312,12 @@ impl Replayer {
                 data,
             } => {
                 let handle = self.scene.buffer(*target)?;
+                let mut patched = data.clone();
+                self.patcher.patch_bytes(*target, *offset, &mut patched);
                 unsafe {
                     self.context
                         .device
-                        .cmd_update_buffer(buffer, handle, *offset, data)
+                        .cmd_update_buffer(buffer, handle, *offset, &patched)
                 };
             }
             Command::Barrier {
@@ -1455,8 +1474,97 @@ impl Replayer {
                     *group_count_z,
                 )
             },
-            Command::TraceRays { .. } => {
-                return Err(Error::UnsupportedCommand("ray tracing dispatch"));
+            Command::TraceRays {
+                raygen,
+                miss,
+                hit,
+                callable,
+                width,
+                height,
+                depth,
+            } => {
+                let raygen = self.stride_region(raygen)?;
+                let miss = self.stride_region(miss)?;
+                let hit = self.stride_region(hit)?;
+                let callable = self.stride_region(callable)?;
+                if let Some(pipeline) = self.bound_pipelines.get(&buffer)
+                    && !self.scene.ray_tracing_handles.contains_key(pipeline)
+                {
+                    return Err(Error::MissingShaderGroupHandles(*pipeline));
+                }
+                unsafe {
+                    self.context.ray_tracing.cmd_trace_rays(
+                        buffer, &raygen, &miss, &hit, &callable, *width, *height, *depth,
+                    )
+                };
+            }
+            Command::BuildAccelerationStructures { builds } => {
+                for build in builds {
+                    self.build_acceleration_structure(buffer, capture, build)?;
+                }
+            }
+            Command::CopyAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => {
+                if *mode == vk::CopyAccelerationStructureModeKHR::COMPACT.as_raw() as u32 {
+                    let Some(build) = self.builds.get(source).cloned() else {
+                        return Err(Error::UnsupportedCommand(
+                            "compacted acceleration structure copy without a captured build",
+                        ));
+                    };
+                    let kind = self.acceleration_structure_kind(capture, *source)?;
+                    let (geometries, counts) =
+                        self.scene.build_geometry_infos(&build.geometries)?;
+                    let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                        .ty(kind)
+                        .geometries(&geometries);
+                    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+                    unsafe {
+                        self.context
+                            .acceleration
+                            .get_acceleration_structure_build_sizes(
+                                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                                &info,
+                                &counts,
+                                &mut sizes,
+                            )
+                    };
+                    let temporary = self.scene.temporary_acceleration_structure(
+                        &self.context,
+                        kind,
+                        sizes.acceleration_structure_size.max(1),
+                    )?;
+                    self.execute_acceleration_build(buffer, capture, &build, temporary)?;
+                    let destination = self.scene.acceleration_structure(*destination)?.handle;
+                    let copy = vk::CopyAccelerationStructureInfoKHR::default()
+                        .src(temporary)
+                        .dst(destination)
+                        .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+                    unsafe {
+                        self.context
+                            .acceleration
+                            .cmd_copy_acceleration_structure(buffer, &copy)
+                    };
+                    return Ok(());
+                }
+                if *mode != vk::CopyAccelerationStructureModeKHR::CLONE.as_raw() as u32 {
+                    return Err(Error::UnsupportedCommand(
+                        "acceleration structure serialization copy",
+                    ));
+                }
+                let source = self.scene.acceleration_structure(*source)?.handle;
+                let destination = self.scene.acceleration_structure(*destination)?.handle;
+                let info = vk::CopyAccelerationStructureInfoKHR::default()
+                    .src(source)
+                    .dst(destination)
+                    .mode(vk::CopyAccelerationStructureModeKHR::CLONE);
+                unsafe {
+                    self.context
+                        .acceleration
+                        .cmd_copy_acceleration_structure(buffer, &info)
+                };
             }
             Command::ResetQueryPool { pool, first, count } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
@@ -1798,6 +1906,103 @@ impl Replayer {
             .and_then(|image| self.scene.image_samples.get(image))
             .copied()
             .unwrap_or(vk::SampleCountFlags::TYPE_1)
+    }
+
+    fn stride_region(
+        &self,
+        region: &SbtRegion,
+    ) -> Result<vk::StridedDeviceAddressRegionKHR, Error> {
+        if region.buffer.is_none() {
+            return Ok(vk::StridedDeviceAddressRegionKHR {
+                device_address: 0,
+                stride: 0,
+                size: 0,
+            });
+        }
+        Ok(vk::StridedDeviceAddressRegionKHR {
+            device_address: self.scene.buffer_address(region.buffer)? + region.offset,
+            stride: region.stride,
+            size: region.size,
+        })
+    }
+
+    fn acceleration_structure_kind(
+        &self,
+        capture: &Capture,
+        id: ObjectId,
+    ) -> Result<vk::AccelerationStructureTypeKHR, Error> {
+        match capture.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::AccelerationStructure(structure)) => Ok(
+                vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32),
+            ),
+            _ => Err(Error::MissingObject(id.raw())),
+        }
+    }
+
+    fn build_acceleration_structure(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        capture: &Capture,
+        build: &AccelerationStructureBuild,
+    ) -> Result<(), Error> {
+        let destination = self.scene.acceleration_structure(build.destination)?.handle;
+        self.execute_acceleration_build(buffer, capture, build, destination)
+    }
+
+    fn execute_acceleration_build(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        capture: &Capture,
+        build: &AccelerationStructureBuild,
+        destination: vk::AccelerationStructureKHR,
+    ) -> Result<(), Error> {
+        let kind = self.acceleration_structure_kind(capture, build.destination)?;
+        let (geometries, counts) = self.scene.build_geometry_infos(&build.geometries)?;
+        let ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> =
+            build.geometries.iter().map(range_info).collect();
+        let source = match build.source {
+            Some(source) => self.scene.acceleration_structure(source)?.handle,
+            None => vk::AccelerationStructureKHR::null(),
+        };
+        let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(kind)
+            .mode(vk::BuildAccelerationStructureModeKHR::from_raw(
+                build.mode as i32,
+            ))
+            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
+                build.flags,
+            ))
+            .dst_acceleration_structure(destination)
+            .geometries(&geometries);
+        if source != vk::AccelerationStructureKHR::null() {
+            info = info.src_acceleration_structure(source);
+        }
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            self.context
+                .acceleration
+                .get_acceleration_structure_build_sizes(
+                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                    &info,
+                    &counts,
+                    &mut sizes,
+                )
+        };
+        let scratch = self
+            .scene
+            .acceleration_scratch(&self.context, sizes.build_scratch_size.max(1))?;
+        info = info.scratch_data(vk::DeviceOrHostAddressKHR {
+            device_address: scratch,
+        });
+        let ranges = [ranges.as_slice()];
+        unsafe {
+            self.context.acceleration.cmd_build_acceleration_structures(
+                buffer,
+                std::slice::from_ref(&info),
+                &ranges,
+            )
+        };
+        Ok(())
     }
 
     fn record_dynamic(&self, buffer: vk::CommandBuffer, state: DynamicState) -> Result<(), Error> {
@@ -2590,6 +2795,7 @@ impl Replayer {
         let layout = match &entry.object {
             lampas_model::vulkan::Object::GraphicsPipeline(pipeline) => pipeline.layout,
             lampas_model::vulkan::Object::ComputePipeline(pipeline) => pipeline.layout,
+            lampas_model::vulkan::Object::RayTracingPipeline(pipeline) => pipeline.layout,
             _ => {
                 return Err(Error::UnsupportedObject {
                     id: pipeline.raw(),
@@ -3278,4 +3484,156 @@ fn trace(message: &str) {
     if std::env::var_os("LAMPAS_REPLAY_TRACE").is_some() {
         eprintln!("lampas replay: {message}");
     }
+}
+
+fn range_info(geometry: &BuildGeometry) -> vk::AccelerationStructureBuildRangeInfoKHR {
+    let range = match geometry {
+        BuildGeometry::Triangles { range, .. }
+        | BuildGeometry::Aabbs { range, .. }
+        | BuildGeometry::Instances { range, .. } => *range,
+    };
+    vk::AccelerationStructureBuildRangeInfoKHR::default()
+        .primitive_count(range.primitive_count)
+        .primitive_offset(range.primitive_offset)
+        .first_vertex(range.first_vertex)
+        .transform_offset(range.transform_offset)
+}
+
+fn collect_builds(capture: &Capture) -> HashMap<ObjectId, AccelerationStructureBuild> {
+    let mut builds = HashMap::new();
+    for commands in capture.commands.values() {
+        for command in commands.iter() {
+            if let Command::BuildAccelerationStructures { builds: group } = command {
+                for build in group {
+                    builds.insert(build.destination, build.clone());
+                }
+            }
+        }
+    }
+    builds
+}
+
+fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
+    let recordings = frame_recordings(capture);
+    let mut builds = BTreeSet::new();
+    for recording in &recordings {
+        let Some(commands) = capture.commands(*recording) else {
+            continue;
+        };
+        for command in commands.iter() {
+            if let Command::BuildAccelerationStructures { builds: group } = command {
+                builds.extend(group.iter().map(|build| build.destination));
+            }
+        }
+    }
+    for bindings in capture.descriptor_snapshots.values() {
+        for binding in bindings {
+            let DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } = &binding.content
+            else {
+                continue;
+            };
+            if acceleration_structure.is_none() || builds.contains(acceleration_structure) {
+                continue;
+            }
+            return Err(Error::UnsupportedCapture(format!(
+                "descriptor set binding {} uses acceleration structure #{acceleration_structure}, which the capture never built inside its frame",
+                binding.binding
+            )));
+        }
+    }
+    let addresses: std::collections::BTreeMap<u64, ObjectId> = capture
+        .objects
+        .iter()
+        .filter_map(|entry| match &entry.object {
+            Object::AccelerationStructure(structure) if structure.device_address != 0 => {
+                Some((structure.device_address, entry.id))
+            }
+            _ => None,
+        })
+        .collect();
+    for recording in &recordings {
+        let Some(commands) = capture.commands(*recording) else {
+            continue;
+        };
+        for command in commands.iter() {
+            let Command::BuildAccelerationStructures { builds: group } = command else {
+                continue;
+            };
+            for build in group {
+                for geometry in &build.geometries {
+                    let BuildGeometry::Instances {
+                        instances, range, ..
+                    } = geometry
+                    else {
+                        continue;
+                    };
+                    let Some(snapshot) = capture
+                        .contents
+                        .get(&instances.buffer)
+                        .and_then(|content| content.preferred())
+                    else {
+                        continue;
+                    };
+                    let Content::Buffer { data, .. } = &snapshot.content else {
+                        continue;
+                    };
+                    for index in 0..u64::from(range.primitive_count) {
+                        let position =
+                            instances.offset + u64::from(range.primitive_offset) + index * 64 + 56;
+                        let Ok(position) = usize::try_from(position) else {
+                            continue;
+                        };
+                        let Some(bytes) = data.get(position..position + 8) else {
+                            continue;
+                        };
+                        let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+                        if reference == 0 {
+                            continue;
+                        }
+                        let Some(id) = addresses.get(&reference) else {
+                            return Err(Error::UnsupportedCapture(format!(
+                                "an instance in acceleration structure #{0} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",
+                                build.destination
+                            )));
+                        };
+                        if builds.contains(id) {
+                            continue;
+                        }
+                        return Err(Error::UnsupportedCapture(format!(
+                            "an instance in acceleration structure #{0} refers to acceleration structure #{id}, which the capture never built inside its frame",
+                            build.destination
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn frame_recordings(capture: &Capture) -> BTreeSet<u32> {
+    let mut recordings = BTreeSet::new();
+    let mut pending: Vec<u32> = capture
+        .submissions()
+        .flat_map(|submission| submission.command_buffers.iter())
+        .map(|recording| recording.recording)
+        .collect();
+    while let Some(recording) = pending.pop() {
+        if !recordings.insert(recording) {
+            continue;
+        }
+        let Some(commands) = capture.commands(recording) else {
+            continue;
+        };
+        for command in commands.iter() {
+            if let Command::ExecuteCommands { command_buffers } = command {
+                for child in command_buffers {
+                    pending.push(child.recording);
+                }
+            }
+        }
+    }
+    recordings
 }

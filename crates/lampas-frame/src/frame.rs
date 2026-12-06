@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use lampas_core::{EventId, ObjectId};
 use lampas_image::ImageAspect;
 use lampas_model::vulkan::{
-    Attachment, AttachmentReference, Command, DescriptorBindingContent, DescriptorContent,
-    DynamicKind, DynamicState, Object, Rect, RenderPassSubpass, Viewport,
+    Attachment, AttachmentReference, BuildGeometry, Command, DescriptorBindingContent,
+    DescriptorContent, DynamicKind, DynamicState, Object, Rect, RenderPassSubpass, Viewport,
 };
 
 const GRAPHICS_BIND_POINT: u32 = 0;
@@ -286,6 +286,15 @@ impl DrawState {
                         0,
                         None,
                     ),
+                    DescriptorContent::AccelerationStructure {
+                        acceleration_structure,
+                    } => (
+                        (!acceleration_structure.is_none()).then_some(*acceleration_structure),
+                        None,
+                        0,
+                        None,
+                    ),
+                    DescriptorContent::InlineUniform { .. } => (None, None, 0, None),
                 };
                 resolved.push(ResolvedBinding {
                     slot: slot.slot,
@@ -1660,11 +1669,57 @@ impl<'a> Walker<'a> {
                 self.events[index].edges = edges;
             }
             Command::TraceRays {
+                raygen,
+                miss,
+                hit,
+                callable,
                 width,
                 height,
                 depth,
             } => {
-                self.push_dispatch(format!("TraceRays({width} x {height} x {depth})"));
+                let mut edges = self.dispatch_edges();
+                for region in [raygen, miss, hit, callable] {
+                    if !region.buffer.is_none() {
+                        edges.push(ResourceEdge::read(region.buffer));
+                    }
+                }
+                let index = self.push_leaf(
+                    EventKind::Dispatch,
+                    format!("TraceRays({width} x {height} x {depth})"),
+                );
+                self.events[index].edges = merge_edges(edges);
+            }
+            Command::BuildAccelerationStructures { builds } => {
+                let mut edges = Vec::new();
+                for build in builds {
+                    for geometry in &build.geometries {
+                        for buffer in geometry_buffers(geometry) {
+                            edges.push(ResourceEdge::read(buffer));
+                        }
+                    }
+                    if !build.destination.is_none() {
+                        edges.push(ResourceEdge::write(build.destination));
+                    }
+                }
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("BuildAccelerationStructures({} builds)", builds.len()),
+                    merge_edges(edges),
+                );
+            }
+            Command::CopyAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => {
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    format!("CopyAccelerationStructure(mode {mode})"),
+                    vec![
+                        ResourceEdge::read(*source),
+                        ResourceEdge::write(*destination),
+                    ],
+                );
             }
             Command::CopyBuffer {
                 source,
@@ -2386,7 +2441,10 @@ impl<'a> Walker<'a> {
             DescriptorContent::Buffer { buffer, .. } => Some(*buffer),
             DescriptorContent::Image { view, .. } => self.capture.image_of_view(*view),
             DescriptorContent::TexelBuffer { view } => self.capture.buffer_of_view(*view),
-            DescriptorContent::Unused => None,
+            DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } => Some(*acceleration_structure),
+            DescriptorContent::InlineUniform { .. } | DescriptorContent::Unused => None,
         };
         if let Some(resource) = resource
             && !resource.is_none()
@@ -2726,4 +2784,28 @@ fn resolve_attachment(subpass: &RenderPassSubpass, attachment: u32) -> Option<At
         .get(position)
         .copied()
         .filter(|reference| reference.attachment != u32::MAX)
+}
+
+fn geometry_buffers(geometry: &BuildGeometry) -> Vec<ObjectId> {
+    match geometry {
+        BuildGeometry::Triangles {
+            vertex,
+            index,
+            transform,
+            ..
+        } => [Some(*vertex), *index, *transform]
+            .into_iter()
+            .flatten()
+            .map(|slice| slice.buffer)
+            .filter(|buffer| !buffer.is_none())
+            .collect(),
+        BuildGeometry::Aabbs { aabbs, .. } => (!aabbs.buffer.is_none())
+            .then_some(aabbs.buffer)
+            .into_iter()
+            .collect(),
+        BuildGeometry::Instances { instances, .. } => (!instances.buffer.is_none())
+            .then_some(instances.buffer)
+            .into_iter()
+            .collect(),
+    }
 }

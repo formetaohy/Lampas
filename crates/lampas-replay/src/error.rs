@@ -70,6 +70,14 @@ pub enum Error {
     UnreadableFormat { id: ObjectId, format: &'static str },
     #[error("replay cannot execute command {0}")]
     UnsupportedCommand(&'static str),
+    #[error("this capture cannot be replayed: {0}")]
+    UnsupportedCapture(String),
+    #[error("buffer {0} has no device address because the capture did not record one")]
+    MissingBufferAddress(ObjectId),
+    #[error("ray tracing pipeline {0} has no captured shader group handles")]
+    MissingShaderGroupHandles(ObjectId),
+    #[error("acceleration structure {0} carries no size and no captured build to size it from")]
+    MissingAccelerationStructureSize(ObjectId),
     #[error("descriptor type {0} is not supported by replay")]
     UnsupportedDescriptorType(u32),
     #[error("no compatible memory type for a replay resource")]

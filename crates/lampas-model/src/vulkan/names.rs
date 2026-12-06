@@ -972,3 +972,47 @@ pub fn depth_bias_representation(value: u32) -> Option<&'static str> {
         _ => None,
     }
 }
+
+pub fn acceleration_structure_type(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("TOP_LEVEL"),
+        1 => Some("BOTTOM_LEVEL"),
+        _ => None,
+    }
+}
+
+pub fn acceleration_structure_geometry(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("TRIANGLES"),
+        1 => Some("AABBS"),
+        2 => Some("INSTANCES"),
+        _ => None,
+    }
+}
+
+pub fn acceleration_structure_copy_mode(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("CLONE"),
+        1 => Some("COMPACT"),
+        2 => Some("SERIALIZE"),
+        3 => Some("DESERIALIZE"),
+        _ => None,
+    }
+}
+
+pub fn acceleration_structure_build_mode(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("BUILD"),
+        1 => Some("UPDATE"),
+        _ => None,
+    }
+}
+
+pub fn ray_tracing_shader_group_type(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("GENERAL"),
+        1 => Some("TRIANGLES_HIT_GROUP"),
+        2 => Some("PROCEDURAL_HIT_GROUP"),
+        _ => None,
+    }
+}

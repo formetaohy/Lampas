@@ -102,6 +102,63 @@ pub struct ImageResolve {
 
 pub const UNSPECIFIED_BIND_POINT: u32 = u32::MAX;
 
+#[derive(Clone, Copy, Debug)]
+pub struct SbtRegion {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub stride: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BufferSlice {
+    pub buffer: ObjectId,
+    pub offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildRange {
+    pub primitive_count: u32,
+    pub primitive_offset: u32,
+    pub first_vertex: u32,
+    pub transform_offset: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum BuildGeometry {
+    Triangles {
+        flags: u32,
+        vertex: BufferSlice,
+        vertex_format: u32,
+        vertex_stride: u64,
+        max_vertex: u32,
+        index: Option<BufferSlice>,
+        index_type: u32,
+        transform: Option<BufferSlice>,
+        range: BuildRange,
+    },
+    Aabbs {
+        flags: u32,
+        aabbs: BufferSlice,
+        stride: u64,
+        range: BuildRange,
+    },
+    Instances {
+        flags: u32,
+        instances: BufferSlice,
+        range: BuildRange,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct AccelerationStructureBuild {
+    pub destination: ObjectId,
+    pub source: Option<ObjectId>,
+    pub flags: u32,
+    pub mode: u32,
+    pub geometries: Vec<BuildGeometry>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryBarrier {
     pub source_stage: u64,
@@ -373,9 +430,21 @@ pub enum Command {
         group_count_z: u32,
     },
     TraceRays {
+        raygen: SbtRegion,
+        miss: SbtRegion,
+        hit: SbtRegion,
+        callable: SbtRegion,
         width: u32,
         height: u32,
         depth: u32,
+    },
+    BuildAccelerationStructures {
+        builds: Vec<AccelerationStructureBuild>,
+    },
+    CopyAccelerationStructure {
+        source: ObjectId,
+        destination: ObjectId,
+        mode: u32,
     },
     PushDescriptorSet {
         bind_point: u32,
@@ -759,6 +828,171 @@ fn get_image_resolve(reader: &mut Reader<'_>) -> Result<ImageResolve> {
         destination_subresource: get_layers(reader)?,
         destination_offset: get_ints(reader)?,
         extent: get_uints(reader)?,
+    })
+}
+
+fn put_sbt_region(writer: &mut Writer, region: &SbtRegion) {
+    put_object(writer, region.buffer);
+    writer.u64(region.offset);
+    writer.u64(region.stride);
+    writer.u64(region.size);
+}
+
+fn get_sbt_region(reader: &mut Reader<'_>) -> Result<SbtRegion> {
+    Ok(SbtRegion {
+        buffer: get_object(reader)?,
+        offset: reader.u64()?,
+        stride: reader.u64()?,
+        size: reader.u64()?,
+    })
+}
+
+fn put_buffer_slice(writer: &mut Writer, slice: &BufferSlice) {
+    put_object(writer, slice.buffer);
+    writer.u64(slice.offset);
+}
+
+fn get_buffer_slice(reader: &mut Reader<'_>) -> Result<BufferSlice> {
+    Ok(BufferSlice {
+        buffer: get_object(reader)?,
+        offset: reader.u64()?,
+    })
+}
+
+fn put_optional_slice(writer: &mut Writer, slice: &Option<BufferSlice>) {
+    match slice {
+        Some(slice) => {
+            writer.bool(true);
+            put_buffer_slice(writer, slice);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_slice(reader: &mut Reader<'_>) -> Result<Option<BufferSlice>> {
+    if reader.bool()? {
+        Ok(Some(get_buffer_slice(reader)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_build_range(writer: &mut Writer, range: &BuildRange) {
+    writer.u32(range.primitive_count);
+    writer.u32(range.primitive_offset);
+    writer.u32(range.first_vertex);
+    writer.u32(range.transform_offset);
+}
+
+fn get_build_range(reader: &mut Reader<'_>) -> Result<BuildRange> {
+    Ok(BuildRange {
+        primitive_count: reader.u32()?,
+        primitive_offset: reader.u32()?,
+        first_vertex: reader.u32()?,
+        transform_offset: reader.u32()?,
+    })
+}
+
+fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) {
+    match geometry {
+        BuildGeometry::Triangles {
+            flags,
+            vertex,
+            vertex_format,
+            vertex_stride,
+            max_vertex,
+            index,
+            index_type,
+            transform,
+            range,
+        } => {
+            writer.u8(0);
+            writer.u32(*flags);
+            put_buffer_slice(writer, vertex);
+            writer.u32(*vertex_format);
+            writer.u64(*vertex_stride);
+            writer.u32(*max_vertex);
+            put_optional_slice(writer, index);
+            writer.u32(*index_type);
+            put_optional_slice(writer, transform);
+            put_build_range(writer, range);
+        }
+        BuildGeometry::Aabbs {
+            flags,
+            aabbs,
+            stride,
+            range,
+        } => {
+            writer.u8(1);
+            writer.u32(*flags);
+            put_buffer_slice(writer, aabbs);
+            writer.u64(*stride);
+            put_build_range(writer, range);
+        }
+        BuildGeometry::Instances {
+            flags,
+            instances,
+            range,
+        } => {
+            writer.u8(2);
+            writer.u32(*flags);
+            put_buffer_slice(writer, instances);
+            put_build_range(writer, range);
+        }
+    }
+}
+
+fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
+    Ok(match reader.u8()? {
+        0 => BuildGeometry::Triangles {
+            flags: reader.u32()?,
+            vertex: get_buffer_slice(reader)?,
+            vertex_format: reader.u32()?,
+            vertex_stride: reader.u64()?,
+            max_vertex: reader.u32()?,
+            index: get_optional_slice(reader)?,
+            index_type: reader.u32()?,
+            transform: get_optional_slice(reader)?,
+            range: get_build_range(reader)?,
+        },
+        1 => BuildGeometry::Aabbs {
+            flags: reader.u32()?,
+            aabbs: get_buffer_slice(reader)?,
+            stride: reader.u64()?,
+            range: get_build_range(reader)?,
+        },
+        2 => BuildGeometry::Instances {
+            flags: reader.u32()?,
+            instances: get_buffer_slice(reader)?,
+            range: get_build_range(reader)?,
+        },
+        value => {
+            return Err(Error::UnknownTag {
+                kind: "acceleration structure geometry",
+                value: u32::from(value),
+            });
+        }
+    })
+}
+
+fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild) -> Result<()> {
+    put_object(writer, build.destination);
+    put_optional_object(writer, build.source);
+    writer.u32(build.flags);
+    writer.u32(build.mode);
+    put_vec(writer, &build.geometries, |writer, geometry| {
+        put_geometry(writer, geometry);
+        Ok(())
+    })
+}
+
+fn get_build(reader: &mut Reader<'_>) -> Result<AccelerationStructureBuild> {
+    Ok(AccelerationStructureBuild {
+        destination: get_object(reader)?,
+        source: get_optional_object(reader)?,
+        flags: reader.u32()?,
+        mode: reader.u32()?,
+        geometries: get_vec(reader, get_geometry)?,
     })
 }
 
@@ -1288,14 +1522,36 @@ impl Command {
                 writer.u32(*group_count_z);
             }
             Self::TraceRays {
+                raygen,
+                miss,
+                hit,
+                callable,
                 width,
                 height,
                 depth,
             } => {
                 writer.u8(38);
+                put_sbt_region(writer, raygen);
+                put_sbt_region(writer, miss);
+                put_sbt_region(writer, hit);
+                put_sbt_region(writer, callable);
                 writer.u32(*width);
                 writer.u32(*height);
                 writer.u32(*depth);
+            }
+            Self::BuildAccelerationStructures { builds } => {
+                writer.u8(54);
+                put_vec(writer, builds, put_build)?;
+            }
+            Self::CopyAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => {
+                writer.u8(55);
+                put_object(writer, *source);
+                put_object(writer, *destination);
+                writer.u32(*mode);
             }
             Self::PushDescriptorSet {
                 bind_point,
@@ -1675,6 +1931,10 @@ impl Command {
                 group_count_z: reader.u32()?,
             },
             38 => Self::TraceRays {
+                raygen: get_sbt_region(reader)?,
+                miss: get_sbt_region(reader)?,
+                hit: get_sbt_region(reader)?,
+                callable: get_sbt_region(reader)?,
                 width: reader.u32()?,
                 height: reader.u32()?,
                 depth: reader.u32()?,
@@ -1785,6 +2045,14 @@ impl Command {
                 buffer: ObjectId::from_raw(reader.u32()?),
                 offset: reader.u64()?,
                 marker: reader.u32()?,
+            },
+            54 => Self::BuildAccelerationStructures {
+                builds: get_vec(reader, get_build)?,
+            },
+            55 => Self::CopyAccelerationStructure {
+                source: get_object(reader)?,
+                destination: get_object(reader)?,
+                mode: reader.u32()?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -2116,7 +2384,32 @@ impl std::fmt::Display for Command {
                 width,
                 height,
                 depth,
-            } => write!(formatter, "TraceRays({width}, {height}, {depth})"),
+                raygen,
+                ..
+            } => write!(
+                formatter,
+                "TraceRays({width}, {height}, {depth}, raygen #{})",
+                raygen.buffer
+            ),
+            Self::BuildAccelerationStructures { builds } => {
+                write!(formatter, "BuildAccelerationStructures(")?;
+                for (index, build) in builds.iter().enumerate() {
+                    if index > 0 {
+                        write!(formatter, ", ")?;
+                    }
+                    write!(formatter, "#{}", build.destination)?;
+                }
+                write!(formatter, ")")
+            }
+            Self::CopyAccelerationStructure {
+                source,
+                destination,
+                mode,
+            } => write!(
+                formatter,
+                "CopyAccelerationStructure(#{source} to #{destination}, {})",
+                crate::vulkan::names::acceleration_structure_copy_mode(*mode).unwrap_or("unknown")
+            ),
             Self::PushDescriptorSet {
                 bind_point,
                 layout,

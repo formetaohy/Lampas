@@ -120,6 +120,12 @@ impl CaptureReader {
         if header[..8] != MAGIC {
             return Err(Error::Magic(header[..8].try_into().expect("magic")));
         }
+        if header[9] != crate::writer::FORMAT_VERSION {
+            return Err(Error::Version {
+                expected: crate::writer::FORMAT_VERSION,
+                found: header[9],
+            });
+        }
         let api = GraphicsApi::from_code(header[8]).ok_or(Error::Api(header[8]))?;
         let mut hasher = Xxh3::new();
         let hashing = verification == Verification::Complete;

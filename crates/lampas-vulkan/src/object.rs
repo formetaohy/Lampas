@@ -1280,7 +1280,7 @@ pub(crate) fn descriptor_writes(
 ) -> Vec<DescriptorBindingContent> {
     let descriptor_type = write.descriptor_type.as_raw() as u32;
     let mut bindings = Vec::new();
-    let Some(kind) = DescriptorKind::from_raw(descriptor_type) else {
+    let Some(kind) = DescriptorKind::from_vulkan(descriptor_type) else {
         layer.warning(format!("descriptor type {descriptor_type} is not captured"));
         return bindings;
     };
@@ -1359,6 +1359,62 @@ pub(crate) fn descriptor_writes(
                     },
                 });
             }
+        }
+        vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
+            let Some(pointer) = (unsafe {
+                crate::ffi::chain_find::<vk::WriteDescriptorSetAccelerationStructureKHR<'_>>(
+                    write.p_next,
+                    vk::StructureType::WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR.as_raw(),
+                )
+            }) else {
+                return bindings;
+            };
+            let info = unsafe { &*pointer };
+            if info.p_acceleration_structures.is_null() {
+                return bindings;
+            }
+            let structures = unsafe {
+                std::slice::from_raw_parts(
+                    info.p_acceleration_structures,
+                    info.acceleration_structure_count as usize,
+                )
+            };
+            for (index, structure) in structures.iter().enumerate() {
+                bindings.push(DescriptorBindingContent {
+                    binding: write.dst_binding,
+                    array_index: write.dst_array_element + index as u32,
+                    descriptor_type: kind,
+                    content: DescriptorContent::AccelerationStructure {
+                        acceleration_structure: layer
+                            .object_id(ObjectKind::AccelerationStructure, handle_of(*structure)),
+                    },
+                });
+            }
+        }
+        vk::DescriptorType::INLINE_UNIFORM_BLOCK => {
+            let Some(pointer) = (unsafe {
+                crate::ffi::chain_find::<vk::WriteDescriptorSetInlineUniformBlock<'_>>(
+                    write.p_next,
+                    vk::StructureType::WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK.as_raw(),
+                )
+            }) else {
+                return bindings;
+            };
+            let info = unsafe { &*pointer };
+            let bytes = if info.p_data.is_null() || info.data_size == 0 {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(info.p_data.cast::<u8>(), info.data_size as usize)
+                }
+                .to_vec()
+            };
+            bindings.push(DescriptorBindingContent {
+                binding: write.dst_binding,
+                array_index: write.dst_array_element,
+                descriptor_type: kind,
+                content: DescriptorContent::InlineUniform { bytes },
+            });
         }
         _ => {
             layer.warning(format!("descriptor type {descriptor_type} is not captured"));
@@ -2297,4 +2353,314 @@ pub unsafe extern "system" fn destroy_event(
     unsafe { (next.destroy_event)(device, event, allocator) };
     let mut layer = state::layer();
     layer.destroy_object(ObjectKind::Event, handle_of(event));
+}
+
+pub unsafe extern "system" fn create_acceleration_structure(
+    device: vk::Device,
+    create_info: *const vk::AccelerationStructureCreateInfoKHR<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    structure: *mut vk::AccelerationStructureKHR,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = next.create_acceleration_structure else {
+        state::missing_function("vkCreateAccelerationStructureKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, structure) };
+    if result != vk::Result::SUCCESS || structure.is_null() || create_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let created = unsafe { *structure };
+    let object =
+        Object::AccelerationStructure(translate::acceleration_structure(unsafe { &*create_info }));
+    layer.register_object(
+        ObjectKind::AccelerationStructure,
+        handle_of(created),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_acceleration_structure(
+    device: vk::Device,
+    structure: vk::AccelerationStructureKHR,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = next.destroy_acceleration_structure else {
+        state::missing_function("vkDestroyAccelerationStructureKHR");
+        return;
+    };
+    unsafe { destroy(device, structure, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_object(ObjectKind::AccelerationStructure, handle_of(structure));
+}
+
+pub unsafe extern "system" fn get_acceleration_structure_device_address(
+    device: vk::Device,
+    info: *const vk::AccelerationStructureDeviceAddressInfoKHR<'_>,
+) -> vk::DeviceAddress {
+    let Some(next) = state::device_next(device) else {
+        return 0;
+    };
+    let Some(address_of) = next.get_acceleration_structure_device_address else {
+        state::missing_function("vkGetAccelerationStructureDeviceAddressKHR");
+        return 0;
+    };
+    let address = unsafe { address_of(device, info) };
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return address;
+    };
+    let mut layer = state::layer();
+    if !layer.capturing() || info.acceleration_structure.is_null() {
+        return address;
+    }
+    let id = layer.object_id(
+        ObjectKind::AccelerationStructure,
+        handle_of(info.acceleration_structure),
+    );
+    layer.set_acceleration_structure_address(id, address);
+    address
+}
+
+pub unsafe extern "system" fn get_buffer_device_address(
+    device: vk::Device,
+    info: *const vk::BufferDeviceAddressInfo<'_>,
+) -> vk::DeviceAddress {
+    let Some(next) = state::device_next(device) else {
+        return 0;
+    };
+    let Some(address_of) = next.get_buffer_device_address else {
+        state::missing_function("vkGetBufferDeviceAddress");
+        return 0;
+    };
+    let address = unsafe { address_of(device, info) };
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return address;
+    };
+    let mut layer = state::layer();
+    if !layer.capturing() || info.buffer.is_null() {
+        return address;
+    }
+    layer.register_buffer_address(handle_of(info.buffer), address);
+    address
+}
+
+pub unsafe extern "system" fn create_ray_tracing_pipelines(
+    device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
+    pipeline_cache: vk::PipelineCache,
+    count: u32,
+    create_infos: *const vk::RayTracingPipelineCreateInfoKHR<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    pipelines: *mut vk::Pipeline,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = next.create_ray_tracing_pipelines else {
+        state::missing_function("vkCreateRayTracingPipelinesKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe {
+        create(
+            device,
+            deferred_operation,
+            pipeline_cache,
+            count,
+            create_infos,
+            allocator,
+            pipelines,
+        )
+    };
+    let completed = matches!(
+        result,
+        vk::Result::SUCCESS | vk::Result::OPERATION_NOT_DEFERRED_KHR
+    );
+    if !completed || pipelines.is_null() || create_infos.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    if !deferred_operation.is_null() {
+        layer.blocker(
+            "vkCreateRayTracingPipelinesKHR used a deferred operation, which lampas cannot replay"
+                .to_owned(),
+        );
+    }
+    let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
+    let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };
+    for (info, pipeline) in infos.iter().zip(created.iter()) {
+        if pipeline.is_null() {
+            continue;
+        }
+        if !info.p_library_interface.is_null() {
+            layer.blocker(
+                "vkCreateRayTracingPipelinesKHR split a pipeline library into a deferred host build, which lampas cannot replay"
+                    .to_owned(),
+            );
+        }
+        let object = Object::RayTracingPipeline(translate::ray_tracing_pipeline(&mut layer, info));
+        layer.register_object(
+            ObjectKind::RayTracingPipeline,
+            handle_of(*pipeline),
+            object,
+            ResourceEntry::Other,
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn get_ray_tracing_shader_group_handles(
+    device: vk::Device,
+    pipeline: vk::Pipeline,
+    first_group: u32,
+    group_count: u32,
+    data_size: usize,
+    data: *mut std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(handles) = next.get_ray_tracing_shader_group_handles else {
+        state::missing_function("vkGetRayTracingShaderGroupHandlesKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { handles(device, pipeline, first_group, group_count, data_size, data) };
+    let mut layer = state::layer();
+    if !layer.capturing() || result != vk::Result::SUCCESS || data.is_null() || data_size == 0 {
+        return result;
+    }
+    let id = layer.object_id(ObjectKind::RayTracingPipeline, handle_of(pipeline));
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size) };
+    layer.record_shader_group_handles(id, first_group, group_count, bytes.to_vec());
+    result
+}
+
+pub unsafe extern "system" fn get_ray_tracing_capture_replay_shader_group_handles(
+    device: vk::Device,
+    pipeline: vk::Pipeline,
+    first_group: u32,
+    group_count: u32,
+    data_size: usize,
+    data: *mut std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(handles) = next.get_ray_tracing_capture_replay_shader_group_handles else {
+        state::missing_function("vkGetRayTracingCaptureReplayShaderGroupHandlesKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { handles(device, pipeline, first_group, group_count, data_size, data) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.blocker(
+            "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR asks for capture replay handles, which lampas cannot rebuild"
+                .to_owned(),
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn build_acceleration_structures(
+    device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
+    build_count: u32,
+    build_infos: *const vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
+    ranges: *const *const vk::AccelerationStructureBuildRangeInfoKHR,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(build) = next.build_acceleration_structures else {
+        state::missing_function("vkBuildAccelerationStructuresKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { build(device, deferred_operation, build_count, build_infos, ranges) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.blocker(
+            "vkBuildAccelerationStructuresKHR built acceleration structures outside a command buffer, which lampas cannot replay"
+                .to_owned(),
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn copy_acceleration_structure(
+    device: vk::Device,
+    info: *const vk::CopyAccelerationStructureInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(copy) = next.copy_acceleration_structure else {
+        state::missing_function("vkCopyAccelerationStructureKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { copy(device, info) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.blocker(
+            "vkCopyAccelerationStructureKHR copied acceleration structures outside a command buffer, which lampas cannot replay"
+                .to_owned(),
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
+    device: vk::Device,
+    info: *const vk::CopyAccelerationStructureToMemoryInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(copy) = next.copy_acceleration_structure_to_memory else {
+        state::missing_function("vkCopyAccelerationStructureToMemoryKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { copy(device, info) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.blocker(
+            "vkCopyAccelerationStructureToMemoryKHR serialized an acceleration structure, which lampas cannot rebuild"
+                .to_owned(),
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
+    device: vk::Device,
+    info: *const vk::CopyMemoryToAccelerationStructureInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(copy) = next.copy_memory_to_acceleration_structure else {
+        state::missing_function("vkCopyMemoryToAccelerationStructureKHR");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { copy(device, info) };
+    let mut layer = state::layer();
+    if layer.capturing() {
+        layer.blocker(
+            "vkCopyMemoryToAccelerationStructureKHR deserialized an acceleration structure, which lampas cannot rebuild"
+                .to_owned(),
+        );
+    }
+    result
 }

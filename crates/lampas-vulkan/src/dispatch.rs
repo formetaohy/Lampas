@@ -271,6 +271,58 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdBindDescriptorSets2KHR" | b"vkCmdBindDescriptorSets2" => {
             entry(crate::command::bind_descriptor_sets2 as *const ())
         }
+        b"vkCreateRayTracingPipelinesKHR" => {
+            entry(crate::object::create_ray_tracing_pipelines as *const ())
+        }
+        b"vkGetRayTracingShaderGroupHandlesKHR" => {
+            entry(crate::object::get_ray_tracing_shader_group_handles as *const ())
+        }
+        b"vkGetRayTracingCaptureReplayShaderGroupHandlesKHR" => {
+            entry(crate::object::get_ray_tracing_capture_replay_shader_group_handles as *const ())
+        }
+        b"vkCreateAccelerationStructureKHR" => {
+            entry(crate::object::create_acceleration_structure as *const ())
+        }
+        b"vkDestroyAccelerationStructureKHR" => {
+            entry(crate::object::destroy_acceleration_structure as *const ())
+        }
+        b"vkGetAccelerationStructureDeviceAddressKHR" => {
+            entry(crate::object::get_acceleration_structure_device_address as *const ())
+        }
+        b"vkGetBufferDeviceAddress"
+        | b"vkGetBufferDeviceAddressKHR"
+        | b"vkGetBufferDeviceAddressEXT" => {
+            entry(crate::object::get_buffer_device_address as *const ())
+        }
+        b"vkBuildAccelerationStructuresKHR" => {
+            entry(crate::object::build_acceleration_structures as *const ())
+        }
+        b"vkCopyAccelerationStructureKHR" => {
+            entry(crate::object::copy_acceleration_structure as *const ())
+        }
+        b"vkCopyAccelerationStructureToMemoryKHR" => {
+            entry(crate::object::copy_acceleration_structure_to_memory as *const ())
+        }
+        b"vkCopyMemoryToAccelerationStructureKHR" => {
+            entry(crate::object::copy_memory_to_acceleration_structure as *const ())
+        }
+        b"vkCmdBuildAccelerationStructuresKHR" => {
+            entry(crate::command::build_acceleration_structures as *const ())
+        }
+        b"vkCmdBuildAccelerationStructuresIndirectKHR" => {
+            entry(crate::command::build_acceleration_structures_indirect as *const ())
+        }
+        b"vkCmdCopyAccelerationStructureKHR" => {
+            entry(crate::command::copy_acceleration_structure as *const ())
+        }
+        b"vkCmdCopyAccelerationStructureToMemoryKHR" => {
+            entry(crate::command::copy_acceleration_structure_to_memory as *const ())
+        }
+        b"vkCmdCopyMemoryToAccelerationStructureKHR" => {
+            entry(crate::command::copy_memory_to_acceleration_structure as *const ())
+        }
+        b"vkCmdTraceRaysIndirectKHR" => entry(crate::command::trace_rays_indirect as *const ()),
+        b"vkCmdTraceRaysIndirect2KHR" => entry(crate::command::trace_rays_indirect2 as *const ()),
         b"vkCmdTraceRaysKHR" => entry(crate::command::trace_rays as *const ()),
         b"vkCmdTraceRaysNV" => entry(crate::command::trace_rays_nv as *const ()),
         b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),

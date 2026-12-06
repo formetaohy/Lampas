@@ -4,13 +4,14 @@ use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
-    AttachmentReference, Buffer, BufferView, ColorBlendAttachment, ComputePipeline,
-    ConservativeRasterization, DepthStencilResolve, DescriptorBinding, DescriptorSetLayout,
-    FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline, Image,
-    ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo, Rect,
-    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
-    SamplerYcbcrConversion, Shader, Specialization, SpecializationConstant, StencilOpState,
-    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
+    AccelerationStructure, AttachmentReference, Buffer, BufferView, ColorBlendAttachment,
+    ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
+    DescriptorSetLayout, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
+    GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage,
+    QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass, RenderPassAttachment, RenderPassSubpass,
+    Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Shader, ShaderGroup, Specialization,
+    SpecializationConstant, StencilOpState, SubpassDependency, Swapchain, VertexAttribute,
+    VertexBinding, Viewport, pipeline_state,
 };
 
 use crate::state::Layer;
@@ -869,6 +870,43 @@ pub fn descriptor_set_layout(
         }
     })
     .unwrap_or_default();
+    let mutable_types = unsafe {
+        crate::ffi::chain_find::<vk::MutableDescriptorTypeCreateInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let mutable = unsafe { &*pointer };
+        if mutable.p_mutable_descriptor_type_lists.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    mutable.p_mutable_descriptor_type_lists,
+                    mutable.mutable_descriptor_type_list_count as usize,
+                )
+            }
+            .iter()
+            .map(|list| {
+                if list.p_descriptor_types.is_null() {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            list.p_descriptor_types,
+                            list.descriptor_type_count as usize,
+                        )
+                    }
+                    .iter()
+                    .map(|value| value.as_raw() as u32)
+                    .collect()
+                }
+            })
+            .collect()
+        }
+    })
+    .unwrap_or_default();
     let bindings = if info.p_bindings.is_null() {
         Vec::new()
     } else {
@@ -882,6 +920,7 @@ pub fn descriptor_set_layout(
                 stages: binding.stage_flags.as_raw(),
                 flags: binding_flags.get(index).copied().unwrap_or(0),
                 immutable_samplers: immutable_samplers(layer, binding),
+                mutable_types: mutable_types.get(index).cloned().unwrap_or_default(),
             })
             .collect()
     };
@@ -1570,6 +1609,102 @@ fn rendering_formats(info: &vk::GraphicsPipelineCreateInfo<'_>) -> (Vec<u32>, u3
         state.stencil_attachment_format.as_raw() as u32,
         state.view_mask,
     )
+}
+
+pub fn acceleration_structure(
+    info: &vk::AccelerationStructureCreateInfoKHR<'_>,
+) -> AccelerationStructure {
+    AccelerationStructure {
+        kind: info.ty.as_raw() as u32,
+        size: info.size,
+        flags: info.create_flags.as_raw(),
+        device_address: 0,
+    }
+}
+
+pub fn ray_tracing_pipeline(
+    layer: &mut Layer,
+    info: &vk::RayTracingPipelineCreateInfoKHR<'_>,
+) -> RayTracingPipeline {
+    let stages = if info.p_stages.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_stages, info.stage_count as usize) }
+            .iter()
+            .map(|stage| PipelineStage {
+                stage: stage.stage.as_raw(),
+                module: layer.object_id(ObjectKind::Shader, stage.module.as_raw() as usize),
+                entry_point: c_string(stage.p_name),
+                specialization: specialization(stage.p_specialization_info),
+            })
+            .collect()
+    };
+    let groups = if info.p_groups.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_groups, info.group_count as usize) }
+            .iter()
+            .map(|group| ShaderGroup {
+                kind: group.ty.as_raw() as u32,
+                general: group.general_shader,
+                closest_hit: group.closest_hit_shader,
+                any_hit: group.any_hit_shader,
+                intersection: group.intersection_shader,
+            })
+            .collect()
+    };
+    unmodeled_chain(
+        layer,
+        "vkCreateRayTracingPipelinesKHR",
+        info.p_next,
+        &[
+            vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw(),
+            vk::StructureType::PIPELINE_DYNAMIC_STATE_CREATE_INFO.as_raw(),
+        ],
+    );
+    let dynamic_states = unsafe {
+        crate::ffi::chain_find::<vk::PipelineDynamicStateCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::PIPELINE_DYNAMIC_STATE_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let state = unsafe { &*pointer };
+        if state.p_dynamic_states.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    state.p_dynamic_states,
+                    state.dynamic_state_count as usize,
+                )
+            }
+            .iter()
+            .map(|value| value.as_raw() as u32)
+            .collect()
+        }
+    })
+    .unwrap_or_default();
+    let libraries = unsafe { info.p_library_info.as_ref() }
+        .filter(|library| !library.p_libraries.is_null() && library.library_count != 0)
+        .map(|library| {
+            unsafe {
+                std::slice::from_raw_parts(library.p_libraries, library.library_count as usize)
+            }
+            .iter()
+            .map(|handle| layer.object_id(ObjectKind::RayTracingPipeline, handle.as_raw() as usize))
+            .collect()
+        })
+        .unwrap_or_default();
+    RayTracingPipeline {
+        layout: layer.object_id(ObjectKind::PipelineLayout, info.layout.as_raw() as usize),
+        stages,
+        groups,
+        flags: info.flags.as_raw(),
+        max_recursion_depth: info.max_pipeline_ray_recursion_depth,
+        dynamic_states,
+        libraries,
+    }
 }
 
 pub fn compute_pipeline(

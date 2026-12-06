@@ -621,6 +621,34 @@ pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
                 capture.object_label(pipeline.stage.module)
             ));
         }
+        Some(Object::RayTracingPipeline(pipeline)) => {
+            output.push_str("ray tracing pipeline\n");
+            for (index, group) in pipeline.groups.iter().enumerate() {
+                output.push_str(&format!(
+                    "  group {index}  {}  shaders {} {} {} {}\n",
+                    names::ray_tracing_shader_group_type(group.kind).unwrap_or("unknown"),
+                    group.general,
+                    group.closest_hit,
+                    group.any_hit,
+                    group.intersection
+                ));
+            }
+            output.push_str(&format!(
+                "  stages     {}\n",
+                pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| format!(
+                        "{}:{} ({})",
+                        names::shader_stage(stage.stage),
+                        stage.entry_point,
+                        capture.object_label(stage.module)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            ));
+            output.push_str(&format!("  recursion  {}\n", pipeline.max_recursion_depth));
+        }
         _ => output.push_str("pipeline   <none>\n"),
     }
     output.push('\n');
@@ -956,8 +984,11 @@ pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
         "shader" => matches!(entry.object, Object::Shader(_)),
         "pipeline" => matches!(
             entry.object,
-            Object::GraphicsPipeline(_) | Object::ComputePipeline(_)
+            Object::GraphicsPipeline(_)
+                | Object::ComputePipeline(_)
+                | Object::RayTracingPipeline(_)
         ),
+        "acceleration" => matches!(entry.object, Object::AccelerationStructure(_)),
         "descriptor" => matches!(
             entry.object,
             Object::DescriptorSet(_) | Object::DescriptorSetLayout(_)
@@ -1079,6 +1110,24 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             names::shader_stage(pipeline.stage.stage),
             pipeline.stage.entry_point
         ),
+        Object::RayTracingPipeline(pipeline) => format!(
+            "{}  {} groups  recursion depth {}",
+            names::shader_stage(
+                pipeline
+                    .stages
+                    .iter()
+                    .fold(0, |mask, stage| mask | stage.stage)
+            ),
+            pipeline.groups.len(),
+            pipeline.max_recursion_depth
+        ),
+        Object::AccelerationStructure(structure) => format!(
+            "{}  flags 0x{:x}  {}  address 0x{:x}",
+            names::acceleration_structure_type(structure.kind).unwrap_or("unknown"),
+            structure.flags,
+            format_bytes(structure.size),
+            structure.device_address
+        ),
         Object::RenderPass(pass) => format!(
             "{} attachments, {} subpasses",
             pass.attachments.len(),
@@ -1195,6 +1244,18 @@ pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String>
                     compute.stage.entry_point,
                     pipeline.id
                 ));
+            }
+            Object::RayTracingPipeline(ray) => {
+                for stage in &ray.stages {
+                    if stage.module == id {
+                        used.push(format!(
+                            "{}:{} ({})",
+                            names::shader_stage(stage.stage),
+                            stage.entry_point,
+                            pipeline.id
+                        ));
+                    }
+                }
             }
             _ => {}
         }
@@ -1314,6 +1375,39 @@ pub fn pipelines(capture: &Capture) -> String {
                 ),
                 format!("layout {}", pipeline.layout),
             ]),
+            Object::RayTracingPipeline(pipeline) => {
+                let stages = pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| {
+                        format!("{}:{}", names::shader_stage(stage.stage), stage.entry_point)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut details = format!(
+                    "layout {}  recursion depth {}  flags 0x{:x}",
+                    pipeline.layout, pipeline.max_recursion_depth, pipeline.flags
+                );
+                if !pipeline.libraries.is_empty() {
+                    let libraries = pipeline
+                        .libraries
+                        .iter()
+                        .map(|library| format!("#{library}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    details.push_str(&format!("  libraries {libraries}"));
+                }
+                table.row([
+                    entry.id.to_string(),
+                    "ray tracing".to_owned(),
+                    if stages.is_empty() {
+                        "libraries".to_owned()
+                    } else {
+                        stages
+                    },
+                    details,
+                ])
+            }
             _ => {}
         }
     }

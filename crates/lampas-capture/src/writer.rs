@@ -16,6 +16,7 @@ use crate::spool::ChunkSpool;
 use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
+pub const FORMAT_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 28;
 
 pub struct Section<'a> {
@@ -138,7 +139,8 @@ fn encode<W: Write>(
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(&MAGIC);
     header.push(api.code());
-    header.extend_from_slice(&[0, 0, 0]);
+    header.push(FORMAT_VERSION);
+    header.extend_from_slice(&[0, 0]);
     header.extend_from_slice(&(HEADER_LEN as u64).to_le_bytes());
     header.extend_from_slice(&(directory_len as u32).to_le_bytes());
     header.extend_from_slice(&0u32.to_le_bytes());

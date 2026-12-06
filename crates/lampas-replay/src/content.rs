@@ -9,6 +9,7 @@ use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, LayoutRange, 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
+use crate::patch::Patcher;
 
 const ALIGNMENT: u64 = 16;
 const STAGING_CHUNK_BYTES: u64 = 64 << 20;
@@ -62,6 +63,7 @@ pub fn upload(
     queue: vk::Queue,
     family: u32,
     warnings: &mut Vec<String>,
+    patcher: &Patcher,
 ) -> Result<(), Error> {
     let contents = std::mem::take(&mut scene.start_contents);
     let mut plan = Plan::build(scene, &contents, warnings)?;
@@ -76,7 +78,7 @@ pub fn upload(
                 .device
                 .map_memory(staging.memory, 0, chunk.bytes, vk::MemoryMapFlags::empty())
         })?;
-        write_chunk(pointer, &chunk, &contents)?;
+        write_chunk(pointer, &chunk, &contents, patcher)?;
         unsafe { context.device.unmap_memory(staging.memory) };
         let recorded = context.one_shot(queue, family, |command_buffer| {
             record_chunk(
@@ -260,6 +262,7 @@ fn write_chunk(
     pointer: *mut std::ffi::c_void,
     chunk: &Chunk,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
+    patcher: &Patcher,
 ) -> Result<(), Error> {
     let base = pointer.cast::<u8>();
     for (job, offset) in &chunk.jobs {
@@ -286,6 +289,16 @@ fn write_chunk(
             unsafe {
                 std::ptr::copy_nonoverlapping(source.as_ptr(), base.add(*offset as usize), length);
             }
+        }
+        if let Job::Buffer {
+            buffer,
+            offset: source_offset,
+            ..
+        } = job
+        {
+            let target =
+                unsafe { std::slice::from_raw_parts_mut(base.add(*offset as usize), length) };
+            patcher.patch(*buffer, *source_offset, target);
         }
     }
     Ok(())

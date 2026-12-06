@@ -2,8 +2,9 @@ use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
-    Attachment, BufferBarrier, BufferCopy, BufferImageCopy, Command, EventDependency, ImageBarrier,
-    ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Object, Rect, SubresourceLayers,
+    AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
+    BufferSlice, BuildGeometry, BuildRange, Command, EventDependency, ImageBarrier, ImageBlit,
+    ImageCopy, ImageResolve, MemoryBarrier, Object, Rect, SbtRegion, SubresourceLayers,
     SubresourceRange, Viewport,
 };
 
@@ -815,6 +816,7 @@ pub unsafe extern "system" fn bind_pipeline(
     let kind = match bind_point {
         vk::PipelineBindPoint::GRAPHICS => ObjectKind::GraphicsPipeline,
         vk::PipelineBindPoint::COMPUTE => ObjectKind::ComputePipeline,
+        vk::PipelineBindPoint::RAY_TRACING_KHR => ObjectKind::RayTracingPipeline,
         _ => {
             layer.warning(format!(
                 "vkCmdBindPipeline used bind point {}, which lampas cannot model, so the binding was not recorded",
@@ -3589,13 +3591,445 @@ pub unsafe extern "system" fn trace_rays(
     if !layer.capturing() {
         return;
     }
+    let raygen = sbt_region(&mut layer, raygen);
+    let miss = sbt_region(&mut layer, miss);
+    let hit = sbt_region(&mut layer, hit);
+    let callable = sbt_region(&mut layer, callable);
     layer.record_command(
         command_buffer,
         Command::TraceRays {
+            raygen,
+            miss,
+            hit,
+            callable,
             width,
             height,
             depth,
         },
+    );
+}
+
+fn sbt_region(layer: &mut Layer, region: *const vk::StridedDeviceAddressRegionKHR) -> SbtRegion {
+    let Some(region) = (unsafe { region.as_ref() }) else {
+        return SbtRegion {
+            buffer: lampas_core::ObjectId::NONE,
+            offset: 0,
+            stride: 0,
+            size: 0,
+        };
+    };
+    let empty = SbtRegion {
+        buffer: lampas_core::ObjectId::NONE,
+        offset: 0,
+        stride: region.stride,
+        size: region.size,
+    };
+    if region.device_address == 0 || region.size == 0 {
+        return empty;
+    }
+    let Some((buffer, offset)) = layer.buffer_at_address(region.device_address) else {
+        layer.blocker(format!(
+            "a shader binding table region at device address 0x{:x} does not belong to a buffer whose address the capture saw, so the table cannot be rebuilt",
+            region.device_address
+        ));
+        return empty;
+    };
+    SbtRegion {
+        buffer,
+        offset,
+        stride: region.stride,
+        size: region.size,
+    }
+}
+
+fn buffer_slice(
+    layer: &mut Layer,
+    address: vk::DeviceAddress,
+    subject: &str,
+) -> Option<BufferSlice> {
+    if address == 0 {
+        return None;
+    }
+    let Some((buffer, offset)) = layer.buffer_at_address(address) else {
+        layer.blocker(format!(
+            "{subject} uses device address 0x{address:x}, which does not belong to a buffer whose address the capture saw, so the build cannot be replayed"
+        ));
+        return Some(BufferSlice {
+            buffer: lampas_core::ObjectId::NONE,
+            offset: 0,
+        });
+    };
+    Some(BufferSlice { buffer, offset })
+}
+
+fn build_geometry(
+    layer: &mut Layer,
+    geometry: &vk::AccelerationStructureGeometryKHR<'_>,
+    range: BuildRange,
+) -> Option<BuildGeometry> {
+    let flags = geometry.flags.as_raw();
+    Some(match geometry.geometry_type {
+        vk::GeometryTypeKHR::TRIANGLES => {
+            let triangles = unsafe { geometry.geometry.triangles };
+            BuildGeometry::Triangles {
+                flags,
+                vertex: buffer_slice(
+                    layer,
+                    unsafe { triangles.vertex_data.device_address },
+                    "acceleration structure triangle vertices",
+                )
+                .unwrap_or(BufferSlice {
+                    buffer: lampas_core::ObjectId::NONE,
+                    offset: 0,
+                }),
+                vertex_format: triangles.vertex_format.as_raw() as u32,
+                vertex_stride: triangles.vertex_stride,
+                max_vertex: triangles.max_vertex,
+                index: buffer_slice(
+                    layer,
+                    unsafe { triangles.index_data.device_address },
+                    "acceleration structure triangle indices",
+                ),
+                index_type: triangles.index_type.as_raw() as u32,
+                transform: buffer_slice(
+                    layer,
+                    unsafe { triangles.transform_data.device_address },
+                    "acceleration structure triangle transforms",
+                ),
+                range,
+            }
+        }
+        vk::GeometryTypeKHR::AABBS => {
+            let aabbs = unsafe { geometry.geometry.aabbs };
+            BuildGeometry::Aabbs {
+                flags,
+                aabbs: buffer_slice(
+                    layer,
+                    unsafe { aabbs.data.device_address },
+                    "acceleration structure bounding boxes",
+                )
+                .unwrap_or(BufferSlice {
+                    buffer: lampas_core::ObjectId::NONE,
+                    offset: 0,
+                }),
+                stride: aabbs.stride,
+                range,
+            }
+        }
+        vk::GeometryTypeKHR::INSTANCES => {
+            let instances = unsafe { geometry.geometry.instances };
+            if instances.array_of_pointers == vk::TRUE {
+                layer.blocker(
+                    "an acceleration structure instance geometry addressed its instances through an array of pointers, which lampas does not model"
+                        .to_owned(),
+                );
+            }
+            BuildGeometry::Instances {
+                flags,
+                instances: buffer_slice(
+                    layer,
+                    unsafe { instances.data.device_address },
+                    "acceleration structure instances",
+                )
+                .unwrap_or(BufferSlice {
+                    buffer: lampas_core::ObjectId::NONE,
+                    offset: 0,
+                }),
+                range,
+            }
+        }
+        other => {
+            layer.blocker(format!(
+                "an acceleration structure build used geometry type {}, which lampas does not model",
+                other.as_raw()
+            ));
+            return None;
+        }
+    })
+}
+
+fn acceleration_structure_build(
+    layer: &mut Layer,
+    info: &vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
+    ranges: *const vk::AccelerationStructureBuildRangeInfoKHR,
+) -> AccelerationStructureBuild {
+    let destination = layer.object_id(
+        ObjectKind::AccelerationStructure,
+        handle_of(info.dst_acceleration_structure),
+    );
+    let source = if info.src_acceleration_structure.is_null() {
+        None
+    } else {
+        Some(layer.object_id(
+            ObjectKind::AccelerationStructure,
+            handle_of(info.src_acceleration_structure),
+        ))
+    };
+    let geometries = if !info.p_geometries.is_null() {
+        unsafe { std::slice::from_raw_parts(info.p_geometries, info.geometry_count as usize) }
+            .iter()
+            .map(|geometry| geometry as *const vk::AccelerationStructureGeometryKHR<'_>)
+            .collect::<Vec<_>>()
+    } else if !info.pp_geometries.is_null() {
+        unsafe {
+            std::slice::from_raw_parts(info.pp_geometries, info.geometry_count as usize).to_vec()
+        }
+    } else {
+        Vec::new()
+    };
+    if !info.p_next.is_null() {
+        layer.blocker(
+            "an acceleration structure build carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
+    let geometries = geometries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, geometry)| {
+            let range = if ranges.is_null() {
+                None
+            } else {
+                unsafe { ranges.add(index).as_ref() }
+            };
+            let captured = build_range_from(layer, range);
+            let geometry = unsafe { geometry.as_ref() }?;
+            if !geometry.p_next.is_null() {
+                layer.blocker(
+                    "an acceleration structure geometry carried pNext structures, which lampas does not model"
+                        .to_owned(),
+                );
+            }
+            build_geometry(layer, geometry, captured)
+        })
+        .collect();
+    AccelerationStructureBuild {
+        destination,
+        source,
+        flags: info.flags.as_raw(),
+        mode: info.mode.as_raw() as u32,
+        geometries,
+    }
+}
+
+fn build_range_from(
+    layer: &mut Layer,
+    range: Option<&vk::AccelerationStructureBuildRangeInfoKHR>,
+) -> BuildRange {
+    let Some(range) = range else {
+        layer.blocker(
+            "an acceleration structure build omitted its range info, so the build cannot be replayed"
+                .to_owned(),
+        );
+        return BuildRange::default();
+    };
+    BuildRange {
+        primitive_count: range.primitive_count,
+        primitive_offset: range.primitive_offset,
+        first_vertex: range.first_vertex,
+        transform_offset: range.transform_offset,
+    }
+}
+
+pub unsafe extern "system" fn build_acceleration_structures(
+    command_buffer: vk::CommandBuffer,
+    build_count: u32,
+    build_infos: *const vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
+    ranges: *const *const vk::AccelerationStructureBuildRangeInfoKHR,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(build) = next.cmd_build_acceleration_structures else {
+        state::missing_function("vkCmdBuildAccelerationStructuresKHR");
+        return;
+    };
+    unsafe { build(command_buffer, build_count, build_infos, ranges) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    if build_infos.is_null() {
+        layer.warning(
+            "vkCmdBuildAccelerationStructuresKHR was recorded with no build infos, so nothing was captured"
+                .to_owned(),
+        );
+        return;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(build_infos, build_count as usize) };
+    let range_pointers = if ranges.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(ranges, build_count as usize) }.to_vec()
+    };
+    let builds = infos
+        .iter()
+        .enumerate()
+        .map(|(index, info)| {
+            let range = range_pointers
+                .get(index)
+                .copied()
+                .unwrap_or(std::ptr::null());
+            acceleration_structure_build(&mut layer, info, range)
+        })
+        .collect();
+    layer.record_command(
+        command_buffer,
+        Command::BuildAccelerationStructures { builds },
+    );
+}
+
+pub unsafe extern "system" fn build_acceleration_structures_indirect(
+    command_buffer: vk::CommandBuffer,
+    build_count: u32,
+    build_infos: *const vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
+    addresses: *const vk::DeviceAddress,
+    strides: *const u32,
+    counts: *const *const u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(build) = next.cmd_build_acceleration_structures_indirect else {
+        state::missing_function("vkCmdBuildAccelerationStructuresIndirectKHR");
+        return;
+    };
+    unsafe {
+        build(
+            command_buffer,
+            build_count,
+            build_infos,
+            addresses,
+            strides,
+            counts,
+        )
+    };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.blocker(
+        "vkCmdBuildAccelerationStructuresIndirectKHR read its build parameters from a device buffer, which lampas does not model"
+            .to_owned(),
+    );
+}
+
+pub unsafe extern "system" fn copy_acceleration_structure(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::CopyAccelerationStructureInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(copy) = next.cmd_copy_acceleration_structure else {
+        state::missing_function("vkCmdCopyAccelerationStructureKHR");
+        return;
+    };
+    unsafe { copy(command_buffer, info) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return;
+    };
+    let source = layer.object_id(ObjectKind::AccelerationStructure, handle_of(info.src));
+    let destination = layer.object_id(ObjectKind::AccelerationStructure, handle_of(info.dst));
+    layer.record_command(
+        command_buffer,
+        Command::CopyAccelerationStructure {
+            source,
+            destination,
+            mode: info.mode.as_raw() as u32,
+        },
+    );
+}
+
+pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::CopyAccelerationStructureToMemoryInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(copy) = next.cmd_copy_acceleration_structure_to_memory else {
+        state::missing_function("vkCmdCopyAccelerationStructureToMemoryKHR");
+        return;
+    };
+    unsafe { copy(command_buffer, info) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.blocker(
+        "vkCmdCopyAccelerationStructureToMemoryKHR serialized an acceleration structure, which lampas cannot rebuild"
+            .to_owned(),
+    );
+}
+
+pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::CopyMemoryToAccelerationStructureInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(copy) = next.cmd_copy_memory_to_acceleration_structure else {
+        state::missing_function("vkCmdCopyMemoryToAccelerationStructureKHR");
+        return;
+    };
+    unsafe { copy(command_buffer, info) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.blocker(
+        "vkCmdCopyMemoryToAccelerationStructureKHR deserialized an acceleration structure, which lampas cannot rebuild"
+            .to_owned(),
+    );
+}
+
+pub unsafe extern "system" fn trace_rays_indirect(
+    command_buffer: vk::CommandBuffer,
+    address: vk::DeviceAddress,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(trace) = next.cmd_trace_rays_indirect else {
+        state::missing_function("vkCmdTraceRaysIndirectKHR");
+        return;
+    };
+    unsafe { trace(command_buffer, address) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.blocker(
+        "vkCmdTraceRaysIndirectKHR read its dispatch size and shader binding tables from a device buffer, which lampas does not model"
+            .to_owned(),
+    );
+}
+
+pub unsafe extern "system" fn trace_rays_indirect2(
+    command_buffer: vk::CommandBuffer,
+    address: vk::DeviceAddress,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(trace) = next.cmd_trace_rays_indirect2 else {
+        state::missing_function("vkCmdTraceRaysIndirect2KHR");
+        return;
+    };
+    unsafe { trace(command_buffer, address) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    layer.blocker(
+        "vkCmdTraceRaysIndirect2KHR read its dispatch size from a device buffer, which lampas does not model"
+            .to_owned(),
     );
 }
 
@@ -3646,8 +4080,8 @@ pub unsafe extern "system" fn trace_rays_nv(
     if !layer.capturing() {
         return;
     }
-    layer.warning(
-        "vkCmdTraceRaysNV was forwarded but NVIDIA ray tracing dispatch is not captured".to_owned(),
+    layer.blocker(
+        "vkCmdTraceRaysNV traced rays through the NVIDIA extension, which lampas does not model".to_owned(),
     );
 }
 
