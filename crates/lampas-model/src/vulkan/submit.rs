@@ -303,3 +303,26 @@ impl Present {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostEvent {
+    pub sequence: u64,
+    pub event: ObjectId,
+    pub set: bool,
+}
+
+impl HostEvent {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.sequence);
+        writer.u32(self.event.raw());
+        writer.bool(self.set);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sequence: reader.u64()?,
+            event: ObjectId::from_raw(reader.u32()?),
+            set: reader.bool()?,
+        })
+    }
+}

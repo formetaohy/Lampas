@@ -45,22 +45,24 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
     let mut external: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); submissions.len()];
     for (index, submission) in submissions.iter().enumerate() {
         for wait in &submission.waits {
-            let candidates = producers.get(&wait.semaphore);
-            let producer = match candidates {
-                Some(candidates) if timeline.contains(&wait.semaphore) => candidates
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.value >= wait.value && candidate.submission < index
-                    })
-                    .min_by_key(|candidate| (candidate.value, candidate.submission)),
-                Some(candidates) => candidates
-                    .iter()
-                    .filter(|candidate| candidate.submission < index)
-                    .max_by_key(|candidate| candidate.submission),
-                None => None,
-            };
+            let producer = producers.get(&wait.semaphore).and_then(|candidates| {
+                if timeline.contains(&wait.semaphore) {
+                    candidates
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.submission != index && candidate.value >= wait.value
+                        })
+                        .min_by_key(|candidate| (candidate.value, candidate.submission))
+                } else {
+                    candidates
+                        .iter()
+                        .filter(|candidate| candidate.submission != index)
+                        .min_by_key(|candidate| {
+                            (candidate.submission.abs_diff(index), candidate.submission)
+                        })
+                }
+            });
             match producer {
-                Some(producer) if producer.submission == index => {}
                 Some(producer) => {
                     waits[index].push(*wait);
                     if !dependencies[index].contains(&producer.submission) {

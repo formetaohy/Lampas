@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use ash::vk;
 use lampas_frame::Capture;
 
-use crate::device::Profile;
+use crate::device::{Profile, REPLAY_API_VERSION};
 use crate::error::{Error, check};
 
 pub fn image_layout(raw: u32) -> vk::ImageLayout {
@@ -223,7 +223,7 @@ impl Context {
         let instance_extension_strings: Vec<std::ffi::CString> = instance_extension_names
             .iter()
             .map(|name| c_string(name))
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let instance_extension_pointers: Vec<*const std::ffi::c_char> = instance_extension_strings
             .iter()
             .map(|name| name.as_ptr())
@@ -273,9 +273,12 @@ impl Context {
             .to_string_lossy()
             .into_owned();
         trace(&format!("device {name}"));
-        if properties.api_version < vk::API_VERSION_1_1 {
+        if properties.api_version < REPLAY_API_VERSION {
             unsafe { instance.destroy_instance(None) };
-            return Err(Error::MissingExtension("Vulkan 1.1"));
+            return Err(Error::VulkanVersion {
+                required: version_text(REPLAY_API_VERSION),
+                available: version_text(properties.api_version),
+            });
         }
         let families = queue_families(&instance, physical, capture)?;
         let family_count =
@@ -322,7 +325,7 @@ impl Context {
         let enabled_extension_names: Vec<std::ffi::CString> = enabled_extensions
             .iter()
             .map(|name| c_string(name))
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let enabled_extension_pointers: Vec<*const std::ffi::c_char> = enabled_extension_names
             .iter()
             .map(|extension| extension.as_ptr())
@@ -585,6 +588,7 @@ impl Context {
         let recorded = record(buffers[0]);
         if let Err(error) = recorded {
             unsafe {
+                let _ = self.device.end_command_buffer(buffers[0]);
                 self.device.free_command_buffers(pool, &buffers);
             }
             return Ok(Err(error));
@@ -597,14 +601,22 @@ impl Context {
             self.device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
         })?;
-        check("vkQueueSubmit", unsafe {
-            self.device.queue_submit(queue, &[submit], fence)
-        })?;
-        check("vkWaitForFences", unsafe {
-            self.device.wait_for_fences(&[fence], true, 10_000_000_000)
-        })?;
+        if let Err(source) = unsafe { self.device.queue_submit(queue, &[submit], fence) } {
+            unsafe {
+                self.device.destroy_fence(fence, None);
+                self.device.free_command_buffers(pool, &buffers);
+            }
+            return Err(Error::Vulkan {
+                call: "vkQueueSubmit",
+                source,
+            });
+        }
+        let waited = unsafe { self.device.wait_for_fences(&[fence], true, 10_000_000_000) };
         unsafe {
             self.device.destroy_fence(fence, None);
+        }
+        check("vkWaitForFences", waited)?;
+        unsafe {
             self.device.free_command_buffers(pool, &buffers);
         }
         Ok(Ok(()))
@@ -764,9 +776,8 @@ fn select_physical_device(
     Ok(device)
 }
 
-pub fn c_string(value: &str) -> std::ffi::CString {
-    std::ffi::CString::new(value)
-        .unwrap_or_else(|_| std::ffi::CString::new("lampas").expect("lampas"))
+pub fn c_string(value: &str) -> Result<std::ffi::CString, Error> {
+    std::ffi::CString::new(value).map_err(|_| Error::InvalidName(value.to_owned()))
 }
 
 pub fn raw_clear(value: lampas_image::ClearValue) -> vk::ClearValue {

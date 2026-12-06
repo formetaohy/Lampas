@@ -5,8 +5,8 @@ pub mod timing;
 pub use capture::{Capture, Error, FrameOp, LossyContent, ObjectEntry, ObjectTable, RecordingInfo};
 pub use frame::{
     AttachmentUsage, DescriptorSlotState, DrawState, Event, EventAttachment, EventKind, Frame,
-    FrameStats, IndexBindingState, PushConstantRange, QueueDependency, QueueTree, ResolvedBinding,
-    ResourceAccess, ResourceEdge, VertexBindingState,
+    FrameStats, HOST_QUEUE, IndexBindingState, PushConstantRange, QueueDependency, QueueTree,
+    ResolvedBinding, ResourceAccess, ResourceEdge, VertexBindingState,
 };
 pub use lampas_model::vulkan::{QueryClock, QueryKind, QueryOrigin, QueryResult};
 pub use timing::{Counter, Marker, Point, QueryAnnotation, QueryPhase, Span, Timing};

@@ -596,6 +596,8 @@ impl VertexAttribute {
     }
 }
 
+pub const LIBRARY_FLAG: u32 = 0x8000_0000;
+
 #[derive(Clone, Debug)]
 pub struct GraphicsPipeline {
     pub layout: ObjectId,
@@ -645,9 +647,48 @@ pub struct GraphicsPipeline {
     pub line_stipple_enable: bool,
     pub line_stipple_factor: u32,
     pub line_stipple_pattern: u32,
+    pub flags: u32,
+    pub library_flags: u32,
+    pub states: u32,
+    pub libraries: Vec<ObjectId>,
+}
+
+pub mod pipeline_state {
+    pub const VERTEX_INPUT: u32 = 1 << 0;
+    pub const INPUT_ASSEMBLY: u32 = 1 << 1;
+    pub const TESSELLATION: u32 = 1 << 2;
+    pub const VIEWPORT: u32 = 1 << 3;
+    pub const RASTERIZATION: u32 = 1 << 4;
+    pub const MULTISAMPLE: u32 = 1 << 5;
+    pub const DEPTH_STENCIL: u32 = 1 << 6;
+    pub const COLOR_BLEND: u32 = 1 << 7;
+    pub const DYNAMIC: u32 = 1 << 8;
+    pub const RENDERING: u32 = 1 << 9;
+    pub const ALL: u32 = VERTEX_INPUT
+        | INPUT_ASSEMBLY
+        | TESSELLATION
+        | VIEWPORT
+        | RASTERIZATION
+        | MULTISAMPLE
+        | DEPTH_STENCIL
+        | COLOR_BLEND
+        | DYNAMIC
+        | RENDERING;
 }
 
 impl GraphicsPipeline {
+    pub fn has_state(&self, state: u32) -> bool {
+        self.states & state != 0
+    }
+
+    pub fn links_libraries(&self) -> bool {
+        !self.libraries.is_empty()
+    }
+
+    pub fn is_library(&self) -> bool {
+        self.flags & LIBRARY_FLAG != 0
+    }
+
     pub fn blend_attachment_mask(&self) -> u32 {
         let mut mask = 0u32;
         for (index, attachment) in self.color_attachments.iter().enumerate() {
@@ -745,7 +786,13 @@ impl GraphicsPipeline {
         writer.bool(self.line_stipple_enable);
         writer.u32(self.line_stipple_factor);
         writer.u32(self.line_stipple_pattern);
-        Ok(())
+        writer.u32(self.flags);
+        writer.u32(self.library_flags);
+        writer.u32(self.states);
+        put_vec(writer, &self.libraries, |writer, library| {
+            writer.u32(library.raw());
+            Ok(())
+        })
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -821,6 +868,10 @@ impl GraphicsPipeline {
         let line_stipple_enable = reader.bool()?;
         let line_stipple_factor = reader.u32()?;
         let line_stipple_pattern = reader.u32()?;
+        let flags = reader.u32()?;
+        let library_flags = reader.u32()?;
+        let states = reader.u32()?;
+        let libraries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
         Ok(Self {
             layout,
             stages,
@@ -869,6 +920,10 @@ impl GraphicsPipeline {
             line_stipple_enable,
             line_stipple_factor,
             line_stipple_pattern,
+            flags,
+            library_flags,
+            states,
+            libraries,
         })
     }
 }

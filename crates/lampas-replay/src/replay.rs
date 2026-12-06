@@ -2523,13 +2523,27 @@ impl Replayer {
             .ok_or(Error::MissingObject(layout.raw()))
     }
 
+    fn apply_host_event(&self, event: &lampas_model::vulkan::HostEvent) -> Result<(), Error> {
+        let handle = self.scene.event(event.event)?;
+        if event.set {
+            check("vkSetEvent", unsafe {
+                self.context.device.set_event(handle)
+            })?;
+        } else {
+            check("vkResetEvent", unsafe {
+                self.context.device.reset_event(handle)
+            })?;
+        }
+        Ok(())
+    }
+
     fn execute(&mut self, capture: &Capture) -> Result<(), Error> {
         let submissions: Vec<&Submission> = capture.submissions().collect();
         let plan = crate::schedule::plan(capture, &submissions)?;
         for (index, waits) in plan.external.iter().enumerate() {
             for wait in waits {
                 self.warnings.push(format!(
-                    "submission {} waits on semaphore #{}, whose signal lies outside the captured frame; replay treats it as already signalled and does not recreate the wait",
+                    "submission {} waits on semaphore #{}, which no submission in this capture signals in a way that satisfies the wait; replay treats it as already satisfied and does not recreate the wait",
                     submissions[index].sequence,
                     wait.semaphore.raw()
                 ));
@@ -2567,9 +2581,23 @@ impl Replayer {
             ));
             trace(&format!("recorded {count} command buffers"));
         }
+        let mut host_events: Vec<lampas_model::vulkan::HostEvent> =
+            capture.host_events().copied().collect();
+        host_events.sort_by_key(|event| event.sequence);
+        let mut pending_host_events = host_events.as_slice();
         for index in &plan.order {
+            let sequence = submissions[*index].sequence;
+            while let Some((event, rest)) = pending_host_events.split_first()
+                && event.sequence < sequence
+            {
+                self.apply_host_event(event)?;
+                pending_host_events = rest;
+            }
             let (item, _) = &recorded[*index];
             self.submit(item, &plan.waits[*index])?;
+        }
+        for event in pending_host_events {
+            self.apply_host_event(event)?;
         }
         check("vkDeviceWaitIdle", unsafe {
             self.context.device.device_wait_idle()

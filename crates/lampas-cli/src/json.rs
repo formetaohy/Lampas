@@ -1165,6 +1165,9 @@ pub struct PipelineJson {
     pub samples: u32,
     pub vertex_attributes: usize,
     pub dynamic_states: Vec<String>,
+    pub libraries: Vec<u32>,
+    pub library_interfaces: u32,
+    pub library: bool,
 }
 
 #[derive(Serialize)]
@@ -1205,6 +1208,13 @@ pub fn pipelines(capture: &Capture) -> PipelinesJson {
                     .iter()
                     .map(|state| names::dynamic_state(*state).unwrap_or("unknown").to_owned())
                     .collect(),
+                libraries: pipeline
+                    .libraries
+                    .iter()
+                    .map(|library| library.raw())
+                    .collect(),
+                library_interfaces: pipeline.library_flags,
+                library: pipeline.is_library(),
             }),
             Object::ComputePipeline(pipeline) => entries.push(PipelineJson {
                 id: entry.id.raw(),
@@ -1223,6 +1233,9 @@ pub fn pipelines(capture: &Capture) -> PipelinesJson {
                 samples: 0,
                 vertex_attributes: 0,
                 dynamic_states: Vec::new(),
+                libraries: Vec::new(),
+                library_interfaces: 0,
+                library: false,
             }),
             _ => {}
         }
@@ -1275,6 +1288,14 @@ pub struct PresentJson {
 pub struct SubmissionsJson {
     pub submissions: Vec<SubmitJson>,
     pub presents: Vec<PresentJson>,
+    pub host_events: Vec<HostEventJson>,
+}
+
+#[derive(Serialize)]
+pub struct HostEventJson {
+    pub sequence: u64,
+    pub event: u32,
+    pub set: bool,
 }
 
 fn semaphore_json(signals: &[SemaphoreSignal]) -> Vec<SemaphoreJson> {
@@ -1330,8 +1351,17 @@ pub fn submissions(capture: &Capture) -> SubmissionsJson {
             waits: semaphore_json(&present.waits),
         })
         .collect();
+    let host_events = capture
+        .host_events()
+        .map(|event| HostEventJson {
+            sequence: event.sequence,
+            event: event.event.raw(),
+            set: event.set,
+        })
+        .collect();
     SubmissionsJson {
         submissions,
         presents,
+        host_events,
     }
 }

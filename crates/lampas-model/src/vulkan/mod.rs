@@ -31,7 +31,7 @@ pub use object::{
     GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineLayout,
     PipelineStage, PushConstantRange, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
     Semaphore, Shader, Specialization, SpecializationConstant, SubpassDependency, Swapchain,
-    VertexAttribute, VertexBinding,
+    VertexAttribute, VertexBinding, pipeline_state,
 };
 pub use query::{
     EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,
@@ -43,6 +43,6 @@ pub use state::{
 };
 pub use stats::CaptureOverhead;
 pub use submit::{
-    Acquire, Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance,
+    Acquire, HostEvent, Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance,
     RenderingInheritance, SemaphoreSignal, Submission,
 };

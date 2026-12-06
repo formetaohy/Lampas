@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use lampas_frame::{Capture, EventKind, Frame, ObjectEntry};
+use lampas_frame::{Capture, EventKind, Frame, FrameOp, ObjectEntry};
 use lampas_model::vulkan::names;
 use lampas_model::vulkan::{DynamicState, MemoryBinding, Object, StencilOpState};
 use lampas_shader::Reflection;
@@ -1136,12 +1136,18 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
 }
 
 fn stage_summary(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> String {
-    pipeline
+    let stages = pipeline
         .stages
         .iter()
         .map(|stage| format!("{}:{}", names::shader_stage(stage.stage), stage.entry_point))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    match (stages.is_empty(), pipeline.links_libraries()) {
+        (false, false) => stages,
+        (true, false) => "none".to_owned(),
+        (false, true) => format!("{stages} + libraries"),
+        (true, true) => "libraries".to_owned(),
+    }
 }
 
 pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String> {
@@ -1246,11 +1252,8 @@ pub fn pipelines(capture: &Capture) -> String {
     let mut table = Table::new(&["id", "kind", "stages", "details"]);
     for entry in capture.objects.iter() {
         match &entry.object {
-            Object::GraphicsPipeline(pipeline) => table.row([
-                entry.id.to_string(),
-                "graphics".to_owned(),
-                stage_summary(pipeline),
-                format!(
+            Object::GraphicsPipeline(pipeline) => {
+                let mut details = format!(
                     "topology {}  cull {}  depth {}/{}/{}  blend {}  samples {}",
                     names::primitive_topology(pipeline.topology).unwrap_or("unknown"),
                     names::cull_mode(pipeline.cull_mode),
@@ -1259,8 +1262,26 @@ pub fn pipelines(capture: &Capture) -> String {
                     names::compare_op(pipeline.depth_compare).unwrap_or("unknown"),
                     pipeline.blend_attachment_mask().count_ones(),
                     pipeline.samples
-                ),
-            ]),
+                );
+                if !pipeline.libraries.is_empty() {
+                    let libraries = pipeline
+                        .libraries
+                        .iter()
+                        .map(|library| format!("#{library}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    details.push_str(&format!("  libraries {libraries}"));
+                }
+                if pipeline.library_flags != 0 {
+                    details.push_str(&format!("  interfaces 0x{:x}", pipeline.library_flags));
+                }
+                table.row([
+                    entry.id.to_string(),
+                    "graphics".to_owned(),
+                    stage_summary(pipeline),
+                    details,
+                ])
+            }
             Object::ComputePipeline(pipeline) => table.row([
                 entry.id.to_string(),
                 "compute".to_owned(),
@@ -1290,58 +1311,71 @@ pub fn submissions(capture: &Capture) -> String {
         "waits",
         "signals",
     ]);
-    for submission in capture.submissions() {
-        let family = capture
-            .queues
-            .get(&submission.queue)
-            .map(|queue| queue.family.to_string())
-            .unwrap_or_else(|| "-".to_owned());
-        table.row([
-            submission.sequence.to_string(),
-            "submit".to_owned(),
-            submission.queue.to_string(),
-            family,
-            submission
-                .command_buffers
-                .iter()
-                .map(|recording| capture.recording_label(*recording))
-                .collect::<Vec<_>>()
-                .join(", "),
-            signals_summary(&submission.waits),
-            signals_summary(&submission.signals),
-        ]);
-    }
-    for present in capture.presents() {
-        let images = present
-            .swapchains
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{} image {}",
-                    capture.object_label(entry.swapchain),
-                    entry.image_index
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        table.row([
-            present.sequence.to_string(),
-            "present".to_owned(),
-            present.queue.to_string(),
-            capture
-                .queues
-                .get(&present.queue)
-                .map(|queue| queue.family.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-            images,
-            signals_summary(&present.waits),
-            format!("frame {}", present.frame_index),
-        ]);
+    for operation in &capture.frame_ops {
+        match operation {
+            FrameOp::Submit(submission) => table.row([
+                submission.sequence.to_string(),
+                "submit".to_owned(),
+                submission.queue.to_string(),
+                queue_family(capture, submission.queue),
+                submission
+                    .command_buffers
+                    .iter()
+                    .map(|recording| capture.recording_label(*recording))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                signals_summary(&submission.waits),
+                signals_summary(&submission.signals),
+            ]),
+            FrameOp::Present(present) => table.row([
+                present.sequence.to_string(),
+                "present".to_owned(),
+                present.queue.to_string(),
+                queue_family(capture, present.queue),
+                present
+                    .swapchains
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{} image {}",
+                            capture.object_label(entry.swapchain),
+                            entry.image_index
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                signals_summary(&present.waits),
+                format!("frame {}", present.frame_index),
+            ]),
+            FrameOp::HostEvent(event) => table.row([
+                event.sequence.to_string(),
+                if event.set {
+                    "set event"
+                } else {
+                    "reset event"
+                }
+                .to_owned(),
+                "host".to_owned(),
+                String::new(),
+                capture.object_label(event.event),
+                String::new(),
+                String::new(),
+            ]),
+            FrameOp::Acquire(_) => {}
+        }
     }
     if table.is_empty() {
         return "no submissions were captured\n".to_owned();
     }
     table.render()
+}
+
+fn queue_family(capture: &Capture, queue: u32) -> String {
+    capture
+        .queues
+        .get(&queue)
+        .map(|info| info.family.to_string())
+        .unwrap_or_else(|| "-".to_owned())
 }
 
 fn signals_summary(signals: &[lampas_model::vulkan::SemaphoreSignal]) -> String {

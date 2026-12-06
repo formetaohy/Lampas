@@ -14,7 +14,9 @@ use crate::capture::{Capture, FrameOp};
 const MAX_EXECUTED_COMMANDS: u32 = 1 << 20;
 use crate::timing::{QueryAnnotation, QueryPhase};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub const HOST_QUEUE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum EventKind {
     Queue,
     Marker,
@@ -716,6 +718,7 @@ impl Frame {
                 FrameOp::Submit(submission) => (submission.queue, submission.sequence),
                 FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
                 FrameOp::Present(present) => (present.queue, present.sequence),
+                FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
             };
             walker.command_ordinal = None;
             walker.enter_queue(queue, submission);
@@ -759,6 +762,13 @@ impl Frame {
                         .map(|entry| ResourceEdge::read(entry.image))
                         .collect();
                     walker.push_leaf_with(EventKind::Present, label, edges);
+                }
+                FrameOp::HostEvent(event) => {
+                    walker.begin_command_buffer();
+                    let action = if event.set { "SetEvent" } else { "ResetEvent" };
+                    let label =
+                        format!("{action} {} on the host", capture.object_label(event.event));
+                    walker.push_leaf_with(EventKind::Event, label, Vec::new());
                 }
             }
         }
@@ -924,6 +934,7 @@ impl<'a> Walker<'a> {
                 "queue {} (family {}, index {})",
                 queue, info.family, info.index
             ),
+            None if queue == HOST_QUEUE => "host".to_owned(),
             None => format!("queue {queue}"),
         };
         let tree = QueueTree {

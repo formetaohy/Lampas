@@ -75,6 +75,8 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkMapMemory" => entry(crate::object::map_memory as *const ()),
         b"vkMapMemory2" | b"vkMapMemory2KHR" => entry(crate::object::map_memory2 as *const ()),
         b"vkUnmapMemory" => entry(crate::object::unmap_memory as *const ()),
+        b"vkSetEvent" => entry(crate::event::set_event as *const ()),
+        b"vkResetEvent" => entry(crate::event::reset_event as *const ()),
         b"vkCreateSemaphore" => entry(crate::object::create_semaphore as *const ()),
         b"vkDestroySemaphore" => entry(crate::object::destroy_semaphore as *const ()),
         b"vkAllocateCommandBuffers" => entry(crate::command::allocate_command_buffers as *const ()),

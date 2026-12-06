@@ -3,8 +3,8 @@ use lampas_core::ObjectKind;
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     Attachment, BufferBarrier, BufferCopy, BufferImageCopy, Command, EventDependency, ImageBarrier,
-    ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Rect, SubresourceLayers, SubresourceRange,
-    Viewport,
+    ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Object, Rect, SubresourceLayers,
+    SubresourceRange, Viewport,
 };
 
 use crate::state::{self, Layer};
@@ -25,7 +25,11 @@ fn sint_clear(value: &vk::ClearColorValue) -> ClearValue {
     ClearValue::Sint(unsafe { value.int32 })
 }
 
-fn clear_attachment_value(value: &vk::ClearValue, aspect: vk::ImageAspectFlags) -> ClearValue {
+fn clear_attachment_value(
+    value: &vk::ClearValue,
+    aspect: vk::ImageAspectFlags,
+    format: Option<lampas_image::PixelFormat>,
+) -> ClearValue {
     if aspect.contains(vk::ImageAspectFlags::DEPTH)
         || aspect.contains(vk::ImageAspectFlags::STENCIL)
     {
@@ -37,8 +41,18 @@ fn clear_attachment_value(value: &vk::ClearValue, aspect: vk::ImageAspectFlags) 
         }
     } else {
         let color = unsafe { value.color };
-        color_clear(&color)
+        typed_color_clear(format, &color)
     }
+}
+
+fn view_pixel_format(
+    layer: &mut Layer,
+    view: lampas_core::ObjectId,
+) -> Option<lampas_image::PixelFormat> {
+    if let Some(Object::ImageView(image_view)) = layer.object(view) {
+        return lampas_image::PixelFormat::from_vulkan_raw(image_view.format);
+    }
+    layer.pixel_format_of_view(view)
 }
 
 fn typed_color_clear(
@@ -303,7 +317,7 @@ fn attachment(
         }
     } else {
         let color = unsafe { info.clear_value.color };
-        typed_color_clear(layer.pixel_format_of_view(view), &color)
+        typed_color_clear(view_pixel_format(layer, view), &color)
     };
     Attachment {
         view,
@@ -821,6 +835,20 @@ pub unsafe extern "system" fn bind_descriptor_sets(
     );
 }
 
+fn bind_points_for_stage_mask(stage_mask: vk::ShaderStageFlags) -> Vec<vk::PipelineBindPoint> {
+    let graphics_stages = vk::ShaderStageFlags::ALL_GRAPHICS
+        | vk::ShaderStageFlags::TASK_EXT
+        | vk::ShaderStageFlags::MESH_EXT;
+    let mut bind_points = Vec::with_capacity(2);
+    if stage_mask.intersects(graphics_stages) {
+        bind_points.push(vk::PipelineBindPoint::GRAPHICS);
+    }
+    if stage_mask.contains(vk::ShaderStageFlags::COMPUTE) {
+        bind_points.push(vk::PipelineBindPoint::COMPUTE);
+    }
+    bind_points
+}
+
 pub unsafe extern "system" fn bind_descriptor_sets2(
     command_buffer: vk::CommandBuffer,
     info: *const vk::BindDescriptorSetsInfoKHR<'_>,
@@ -860,16 +888,7 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
         }
         .to_vec()
     };
-    let graphics_stages = vk::ShaderStageFlags::ALL_GRAPHICS
-        | vk::ShaderStageFlags::TASK_EXT
-        | vk::ShaderStageFlags::MESH_EXT;
-    let mut bind_points = Vec::with_capacity(2);
-    if info.stage_flags.intersects(graphics_stages) {
-        bind_points.push(vk::PipelineBindPoint::GRAPHICS);
-    }
-    if info.stage_flags.contains(vk::ShaderStageFlags::COMPUTE) {
-        bind_points.push(vk::PipelineBindPoint::COMPUTE);
-    }
+    let bind_points = bind_points_for_stage_mask(info.stage_flags);
     if bind_points.is_empty() {
         layer.warning(format!(
             "vkCmdBindDescriptorSets2KHR used stage flags 0x{:x}, which match no pipeline bind point",
@@ -909,7 +928,7 @@ pub unsafe extern "system" fn push_descriptor_set(
     unsafe { push(command_buffer, bind_point, layout, set, write_count, writes) };
     record_push_descriptor_set(
         command_buffer,
-        bind_point.as_raw() as u32,
+        &[bind_point],
         layout,
         set,
         writes,
@@ -933,9 +952,21 @@ pub unsafe extern "system" fn push_descriptor_set2(
         return;
     }
     let info = unsafe { &*info };
+    let bind_points = bind_points_for_stage_mask(info.stage_flags);
+    if bind_points.is_empty() {
+        let mut layer = state::layer();
+        if !layer.capturing() {
+            return;
+        }
+        layer.warning(format!(
+            "vkCmdPushDescriptorSet2KHR used stage flags 0x{:x}, which match no pipeline bind point, so the push descriptor writes were not recorded",
+            info.stage_flags.as_raw()
+        ));
+        return;
+    }
     record_push_descriptor_set(
         command_buffer,
-        info.stage_flags.as_raw(),
+        &bind_points,
         info.layout,
         info.set,
         info.p_descriptor_writes,
@@ -945,7 +976,7 @@ pub unsafe extern "system" fn push_descriptor_set2(
 
 fn record_push_descriptor_set(
     command_buffer: vk::CommandBuffer,
-    bind_point: u32,
+    bind_points: &[vk::PipelineBindPoint],
     layout: vk::PipelineLayout,
     set: u32,
     writes: *const vk::WriteDescriptorSet<'_>,
@@ -963,15 +994,17 @@ fn record_push_descriptor_set(
             bindings.extend(crate::object::descriptor_writes(&mut layer, write));
         }
     }
-    layer.record_command(
-        command_buffer,
-        Command::PushDescriptorSet {
-            bind_point,
-            layout,
-            set,
-            bindings,
-        },
-    );
+    for bind_point in bind_points {
+        layer.record_command(
+            command_buffer,
+            Command::PushDescriptorSet {
+                bind_point: bind_point.as_raw() as u32,
+                layout,
+                set,
+                bindings: bindings.clone(),
+            },
+        );
+    }
 }
 
 pub unsafe extern "system" fn push_descriptor_set_with_template(
@@ -2644,6 +2677,109 @@ pub unsafe extern "system" fn copy_image_to_buffer2(
     );
 }
 
+enum ColorAttachmentSource {
+    Absent,
+    Views(Vec<lampas_core::ObjectId>),
+    RenderPass {
+        render_pass: lampas_core::ObjectId,
+        subpass: u32,
+    },
+    InheritedFormats(Vec<u32>),
+}
+
+fn color_attachment_source(
+    layer: &Layer,
+    command_buffer: vk::CommandBuffer,
+) -> ColorAttachmentSource {
+    let Some(recording) = layer.recording_of(command_buffer) else {
+        return ColorAttachmentSource::Absent;
+    };
+    let Some(buffer) = layer.recordings.get(&recording.recording) else {
+        return ColorAttachmentSource::Absent;
+    };
+    let mut subpass = 0u32;
+    for command in buffer.commands.iter().rev() {
+        match command {
+            Command::EndRenderPass | Command::EndRendering => {
+                return ColorAttachmentSource::Absent;
+            }
+            Command::NextSubpass { .. } => subpass = subpass.saturating_add(1),
+            Command::BeginRenderPass { render_pass, .. } => {
+                return ColorAttachmentSource::RenderPass {
+                    render_pass: *render_pass,
+                    subpass,
+                };
+            }
+            Command::BeginRendering { colors, .. } => {
+                return ColorAttachmentSource::Views(
+                    colors.iter().map(|attachment| attachment.view).collect(),
+                );
+            }
+            _ => {}
+        }
+    }
+    match buffer.begin.inheritance.as_ref() {
+        Some(inheritance) if !inheritance.render_pass.is_none() => {
+            ColorAttachmentSource::RenderPass {
+                render_pass: inheritance.render_pass,
+                subpass: inheritance.subpass,
+            }
+        }
+        Some(inheritance) => match &inheritance.rendering {
+            Some(rendering) => {
+                ColorAttachmentSource::InheritedFormats(rendering.color_formats.clone())
+            }
+            None => ColorAttachmentSource::Absent,
+        },
+        None => ColorAttachmentSource::Absent,
+    }
+}
+
+fn render_pass_color_formats(
+    layer: &Layer,
+    render_pass: lampas_core::ObjectId,
+    subpass: u32,
+) -> Vec<Option<lampas_image::PixelFormat>> {
+    let Some(pass) = layer.render_pass(render_pass) else {
+        return Vec::new();
+    };
+    let Some(described) = pass.subpasses.get(subpass as usize) else {
+        return Vec::new();
+    };
+    described
+        .colors
+        .iter()
+        .map(|reference| {
+            pass.attachments
+                .get(reference.attachment as usize)
+                .and_then(|attachment| {
+                    lampas_image::PixelFormat::from_vulkan_raw(attachment.format)
+                })
+        })
+        .collect()
+}
+
+fn color_attachment_formats(
+    layer: &mut Layer,
+    command_buffer: vk::CommandBuffer,
+) -> Vec<Option<lampas_image::PixelFormat>> {
+    match color_attachment_source(layer, command_buffer) {
+        ColorAttachmentSource::Absent => Vec::new(),
+        ColorAttachmentSource::Views(views) => views
+            .iter()
+            .map(|view| view_pixel_format(layer, *view))
+            .collect(),
+        ColorAttachmentSource::InheritedFormats(formats) => formats
+            .iter()
+            .map(|format| lampas_image::PixelFormat::from_vulkan_raw(*format))
+            .collect(),
+        ColorAttachmentSource::RenderPass {
+            render_pass,
+            subpass,
+        } => render_pass_color_formats(layer, render_pass, subpass),
+    }
+}
+
 pub unsafe extern "system" fn clear_attachments(
     command_buffer: vk::CommandBuffer,
     attachment_count: u32,
@@ -2673,14 +2809,38 @@ pub unsafe extern "system" fn clear_attachments(
     let attachments = if attachments.is_null() || attachment_count == 0 {
         Vec::new()
     } else {
-        unsafe { std::slice::from_raw_parts(attachments, attachment_count as usize) }
-            .iter()
-            .map(|attachment| lampas_model::vulkan::ClearAttachment {
+        let formats = color_attachment_formats(&mut layer, command_buffer);
+        let source = unsafe { std::slice::from_raw_parts(attachments, attachment_count as usize) };
+        let mut recorded = Vec::with_capacity(source.len());
+        for attachment in source {
+            let depth_stencil = attachment
+                .aspect_mask
+                .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+            let format = formats
+                .get(attachment.color_attachment as usize)
+                .copied()
+                .flatten();
+            if !depth_stencil
+                && format
+                    .and_then(lampas_image::PixelFormat::numeric_class)
+                    .is_none()
+            {
+                layer.warning(format!(
+                    "vkCmdClearAttachments cleared color attachment {} but lampas does not know its format, so the clear value was recorded as float",
+                    attachment.color_attachment
+                ));
+            }
+            recorded.push(lampas_model::vulkan::ClearAttachment {
                 aspect: attachment.aspect_mask.as_raw(),
                 color_attachment: attachment.color_attachment,
-                value: clear_attachment_value(&attachment.clear_value, attachment.aspect_mask),
-            })
-            .collect()
+                value: clear_attachment_value(
+                    &attachment.clear_value,
+                    attachment.aspect_mask,
+                    format,
+                ),
+            });
+        }
+        recorded
     };
     let rects = if rects.is_null() || rect_count == 0 {
         Vec::new()

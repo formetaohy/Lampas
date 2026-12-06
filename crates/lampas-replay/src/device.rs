@@ -9,7 +9,7 @@ use crate::error::Error;
 const HEADER_BYTES: usize = 16;
 const HEADER_WORDS: usize = HEADER_BYTES / 8;
 const GUARD_WORDS: usize = 8;
-const REPLAY_API_VERSION: u32 = vk::API_VERSION_1_3;
+pub const REPLAY_API_VERSION: u32 = vk::API_VERSION_1_3;
 const SYNCHRONIZATION_2_TYPE: u32 =
     vk::StructureType::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES.as_raw() as u32;
 const VULKAN_1_3_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES.as_raw() as u32;

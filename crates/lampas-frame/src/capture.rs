@@ -7,9 +7,9 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     Acquire, CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBinding,
-    DescriptorBindingContent, DescriptorContent, DescriptorSetLayout, DeviceInfo, InstanceInfo,
-    LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording,
-    RecordingBegin, Submission,
+    DescriptorBindingContent, DescriptorContent, DescriptorSetLayout, DeviceInfo, HostEvent,
+    InstanceInfo, LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo,
+    Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -187,6 +187,7 @@ pub enum FrameOp {
     Submit(Submission),
     Acquire(Acquire),
     Present(Present),
+    HostEvent(HostEvent),
 }
 
 impl FrameOp {
@@ -195,6 +196,7 @@ impl FrameOp {
             Self::Submit(submission) => submission.sequence,
             Self::Acquire(acquire) => acquire.sequence,
             Self::Present(present) => present.sequence,
+            Self::HostEvent(event) => event.sequence,
         }
     }
 }
@@ -447,6 +449,9 @@ impl Capture {
                 Record::Present(present) => {
                     capture.frame_ops.push(FrameOp::Present(present));
                 }
+                Record::HostEvent(event) => {
+                    capture.frame_ops.push(FrameOp::HostEvent(event));
+                }
                 Record::QueryResult(result) => capture.query_results.push(result),
                 Record::QueryClock(clock) => capture.query_clocks.push(clock),
                 Record::FrameBegin(index) => capture.frame_begin = Some(index),
@@ -505,7 +510,7 @@ impl Capture {
                             waited.contains(&semaphore) && !current.contains(&semaphore)
                         })
                 }
-                FrameOp::Submit(_) | FrameOp::Present(_) => true,
+                FrameOp::Submit(_) | FrameOp::Present(_) | FrameOp::HostEvent(_) => true,
             });
         }
         capture.frame_ops.sort_by_key(FrameOp::sequence);
@@ -566,7 +571,7 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Submit(submission) => Some(submission),
-                FrameOp::Acquire(_) | FrameOp::Present(_) => None,
+                FrameOp::Acquire(_) | FrameOp::Present(_) | FrameOp::HostEvent(_) => None,
             })
     }
     pub fn acquires(&self) -> impl Iterator<Item = &Acquire> {
@@ -574,7 +579,16 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Acquire(acquire) => Some(acquire),
-                FrameOp::Submit(_) | FrameOp::Present(_) => None,
+                FrameOp::Submit(_) | FrameOp::Present(_) | FrameOp::HostEvent(_) => None,
+            })
+    }
+
+    pub fn host_events(&self) -> impl Iterator<Item = &HostEvent> {
+        self.frame_ops
+            .iter()
+            .filter_map(|operation| match operation {
+                FrameOp::HostEvent(event) => Some(event),
+                FrameOp::Submit(_) | FrameOp::Acquire(_) | FrameOp::Present(_) => None,
             })
     }
 
@@ -583,7 +597,7 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Present(present) => Some(present),
-                FrameOp::Submit(_) | FrameOp::Acquire(_) => None,
+                FrameOp::Submit(_) | FrameOp::Acquire(_) | FrameOp::HostEvent(_) => None,
             })
     }
 

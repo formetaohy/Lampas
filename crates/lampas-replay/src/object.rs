@@ -93,6 +93,13 @@ fn align_up(value: u64, alignment: u64) -> u64 {
 }
 
 #[derive(Clone, Copy)]
+struct CapturedMemory {
+    handle: vk::DeviceMemory,
+    size: u64,
+    memory_type: u32,
+}
+
+#[derive(Clone, Copy)]
 enum Resource {
     Buffer(vk::Buffer),
     Image(vk::Image),
@@ -196,10 +203,10 @@ pub struct Scene {
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
     pub families: Vec<u32>,
     pub concurrent_resources: HashSet<ObjectId>,
-    memories: HashMap<ObjectId, vk::DeviceMemory>,
-    memory_sizes: HashMap<ObjectId, u64>,
+    memories: HashMap<ObjectId, CapturedMemory>,
     dedicated_resources: HashMap<ObjectId, ObjectId>,
     owned: HashMap<ObjectId, vk::DeviceMemory>,
+    reallocated_captured_memory: bool,
     arena: Arena,
     pub dummy: DummyResources,
 }
@@ -261,9 +268,9 @@ impl Scene {
             families,
             concurrent_resources: HashSet::new(),
             memories: HashMap::new(),
-            memory_sizes: HashMap::new(),
             dedicated_resources: HashMap::new(),
             owned: HashMap::new(),
+            reallocated_captured_memory: false,
             arena: Arena::default(),
             dummy: DummyResources::default(),
         };
@@ -451,8 +458,14 @@ impl Scene {
                 "memory #{id} recorded a dedicated allocation without a size"
             ));
         }
-        self.memories.insert(id, handle);
-        self.memory_sizes.insert(id, memory.allocation_size);
+        self.memories.insert(
+            id,
+            CapturedMemory {
+                handle,
+                size: memory.allocation_size,
+                memory_type: memory.memory_type_index,
+            },
+        );
         if let Some(dedicated) = memory.dedicated {
             self.dedicated_resources.insert(dedicated.resource(), id);
         }
@@ -500,25 +513,25 @@ impl Scene {
         warnings: &mut Vec<String>,
     ) -> Result<(vk::DeviceMemory, u64), Error> {
         if let Some(memory_id) = binding.memory {
-            match (
-                self.memories.get(&memory_id).copied(),
-                self.memory_sizes.get(&memory_id).copied(),
-            ) {
-                (Some(memory), Some(size)) => {
+            match self.memories.get(&memory_id).copied() {
+                Some(captured) => {
                     let end = binding.offset.saturating_add(requirements.size);
                     let dedicated_to_self = self.dedicated_resources.get(&id) == Some(&memory_id);
-                    if end <= size && (!requires_dedicated || dedicated_to_self) {
-                        return Ok((memory, binding.offset));
+                    if end > captured.size || (requires_dedicated && !dedicated_to_self) {
+                        return Err(Error::MemoryTooSmall {
+                            resource: id.raw(),
+                            memory: memory_id.raw(),
+                            size: captured.size,
+                            offset: binding.offset,
+                            needed: requirements.size,
+                        });
                     }
-                    return Err(Error::MemoryTooSmall {
-                        resource: id.raw(),
-                        memory: memory_id.raw(),
-                        size,
-                        offset: binding.offset,
-                        needed: requirements.size,
-                    });
+                    if requirements.memory_type_bits & (1 << captured.memory_type) != 0 {
+                        return Ok((captured.handle, binding.offset));
+                    }
+                    self.note_captured_memory_reallocation(warnings);
                 }
-                _ => warnings.push(format!(
+                None => warnings.push(format!(
                     "resource #{id} was captured on memory #{memory_id}, which the capture does not describe, so replay allocated its own memory"
                 )),
             }
@@ -535,6 +548,17 @@ impl Scene {
             requirements.alignment,
             linear,
         )
+    }
+
+    fn note_captured_memory_reallocation(&mut self, warnings: &mut Vec<String>) {
+        if self.reallocated_captured_memory {
+            return;
+        }
+        self.reallocated_captured_memory = true;
+        warnings.push(
+            "the captured memory type is not compatible with this device, so replay could not reuse the captured allocations and allocated device-local memory for the affected resources"
+                .to_owned(),
+        );
     }
 
     fn bind_image(
@@ -1365,7 +1389,7 @@ impl Scene {
                 device.free_memory(memory, None);
             }
             for memory in std::mem::take(&mut self.memories).into_values() {
-                device.free_memory(memory, None);
+                device.free_memory(memory.handle, None);
             }
         }
         self.descriptor_sets.clear();

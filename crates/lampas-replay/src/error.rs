@@ -20,6 +20,10 @@ pub enum Error {
     },
     #[error("the captured device does not support {0}")]
     MissingExtension(&'static str),
+    #[error("this device provides Vulkan {available}, but replay requires Vulkan {required}")]
+    VulkanVersion { required: String, available: String },
+    #[error("{0:?} is not a valid Vulkan name because it contains a NUL byte")]
+    InvalidName(String),
     #[error("this device does not support features the captured device enabled: {features}")]
     UnsupportedFeatures { features: String },
     #[error("the capture contains no Vulkan device")]

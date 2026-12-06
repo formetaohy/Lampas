@@ -9,7 +9,7 @@ use lampas_model::vulkan::layout::{
     REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT, aspect_flag,
 };
 use lampas_model::vulkan::{
-    Command, ContentStage, ImageLayout, Object, Present, Recording, RecordingBegin,
+    Command, ContentStage, HostEvent, ImageLayout, Object, Present, Recording, RecordingBegin,
     RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission, SubresourceRange,
 };
 
@@ -280,6 +280,20 @@ impl Layer {
             .as_ref()
             .map(|request| request.frame)
             .unwrap_or(1)
+    }
+
+    pub fn record_host_event(&mut self, event: ObjectId, set: bool) {
+        if !self.capturing() || self.boundary_taken {
+            return;
+        }
+        self.ensure_frame_open();
+        self.referenced.insert(event);
+        let sequence = self.next_sequence();
+        self.extend_frame_stream(Record::HostEvent(HostEvent {
+            sequence,
+            event,
+            set,
+        }));
     }
 
     fn commit_submit(&mut self, recordings: &[Recording]) {

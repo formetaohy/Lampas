@@ -1017,16 +1017,24 @@ impl Layer {
         stride: u64,
         flags: vk::QueryResultFlags,
     ) {
-        let Some(Object::QueryPool(query_pool)) =
-            self.pending.get(&pool).map(|entry| &entry.object)
-        else {
-            return;
-        };
         if !self.capturing() || count == 0 {
             return;
         }
+        let Some(Object::QueryPool(query_pool)) =
+            self.pending.get(&pool).map(|entry| &entry.object)
+        else {
+            self.warning(format!(
+                "query results of pool #{} were not recorded because capture holds no query pool object for it",
+                pool.raw()
+            ));
+            return;
+        };
         let counters = query_pool.counters();
         if counters == 0 {
+            self.warning(format!(
+                "query results of pool #{} were not recorded because the pool stores no counters",
+                pool.raw()
+            ));
             return;
         }
         let physical = self.devices.get(&device).map(|data| data.physical_device);
@@ -1054,9 +1062,17 @@ impl Layer {
                 .unwrap_or(u64::MAX)
         };
         if stride < slot && count > 1 {
+            self.warning(format!(
+                "query results of pool #{} for {count} queries were not recorded because a stride of {stride} bytes cannot hold a {slot} byte slot",
+                pool.raw()
+            ));
             return;
         }
         if u64::try_from(data_size).unwrap_or(0) < extent {
+            self.warning(format!(
+                "query results of pool #{} were not recorded because {data_size} bytes cannot hold the {extent} bytes of {count} queries",
+                pool.raw()
+            ));
             return;
         }
         let base = data.cast::<u8>();

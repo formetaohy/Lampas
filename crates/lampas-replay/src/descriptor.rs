@@ -454,7 +454,7 @@ fn fill_unwritten(
         let info = vk::DescriptorBufferInfo::default()
             .buffer(scene.dummy.buffer)
             .offset(0)
-            .range(256);
+            .range(vk::WHOLE_SIZE);
         let sampler = vk::DescriptorImageInfo::default()
             .image_view(vk::ImageView::null())
             .sampler(scene.dummy.sampler)

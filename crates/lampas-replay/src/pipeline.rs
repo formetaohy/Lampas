@@ -5,6 +5,7 @@ use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
     DescriptorSetLayout, GraphicsPipeline, Object, PipelineLayout, PipelineStage, StencilOpState,
+    pipeline_state,
 };
 
 use crate::context::{Context, c_string, raw_stage_flags};
@@ -139,14 +140,14 @@ impl Scene {
         id: ObjectId,
         pipeline: &GraphicsPipeline,
     ) -> Result<(), Error> {
-        if pipeline.stages.is_empty() {
+        if pipeline.stages.is_empty() && !pipeline.links_libraries() {
             return Err(Error::MissingShaderStages(id));
         }
         let entry_points: Vec<CString> = pipeline
             .stages
             .iter()
             .map(|stage| c_string(&stage.entry_point))
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let specializations: Vec<SpecializationBuild> = pipeline
             .stages
             .iter()
@@ -394,24 +395,64 @@ impl Scene {
             .stencil_attachment_format(vk::Format::from_raw(
                 pipeline.rendering_stencil_format as i32,
             ));
+        let library_handles = pipeline
+            .libraries
+            .iter()
+            .map(|library| {
+                self.graphics_pipelines
+                    .get(library)
+                    .copied()
+                    .ok_or(Error::MissingObject(library.raw()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
+        let mut library_flags = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(
+            vk::GraphicsPipelineLibraryFlagsEXT::from_raw(pipeline.library_flags),
+        );
         let mut info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&rasterization)
-            .multisample_state(&multisample)
-            .depth_stencil_state(&depth_stencil)
-            .color_blend_state(&color_blend)
-            .dynamic_state(&dynamic)
+            .flags(vk::PipelineCreateFlags::from_raw(pipeline.flags))
             .layout(layout)
             .render_pass(render_pass)
             .subpass(pipeline.subpass);
+        if !stages.is_empty() {
+            info = info.stages(&stages);
+        }
+        if pipeline.has_state(pipeline_state::VERTEX_INPUT) {
+            info = info.vertex_input_state(&vertex_input);
+        }
+        if pipeline.has_state(pipeline_state::INPUT_ASSEMBLY) {
+            info = info.input_assembly_state(&input_assembly);
+        }
+        if pipeline.has_state(pipeline_state::VIEWPORT) {
+            info = info.viewport_state(&viewport);
+        }
+        if pipeline.has_state(pipeline_state::RASTERIZATION) {
+            info = info.rasterization_state(&rasterization);
+        }
+        if pipeline.has_state(pipeline_state::MULTISAMPLE) {
+            info = info.multisample_state(&multisample);
+        }
+        if pipeline.has_state(pipeline_state::DEPTH_STENCIL) {
+            info = info.depth_stencil_state(&depth_stencil);
+        }
+        if pipeline.has_state(pipeline_state::COLOR_BLEND) {
+            info = info.color_blend_state(&color_blend);
+        }
+        if pipeline.has_state(pipeline_state::DYNAMIC) {
+            info = info.dynamic_state(&dynamic);
+        }
         if let Some(tessellation) = tessellation.as_ref() {
             info = info.tessellation_state(tessellation);
         }
-        if pipeline.render_pass.is_none() {
+        if pipeline.has_state(pipeline_state::RENDERING) {
             info = info.push_next(&mut rendering_info);
+        }
+        if !library_handles.is_empty() {
+            library_chain = library_chain.libraries(&library_handles);
+            info = info.push_next(&mut library_chain);
+        }
+        if pipeline.library_flags != 0 {
+            info = info.push_next(&mut library_flags);
         }
         let pipelines = unsafe {
             context.device.create_graphics_pipelines(
@@ -444,7 +485,7 @@ impl Scene {
             .get(&pipeline.layout)
             .copied()
             .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
-        let entry = c_string(&pipeline.stage.entry_point);
+        let entry = c_string(&pipeline.stage.entry_point)?;
         let specialization = SpecializationBuild::from(&pipeline.stage);
         let specialization_info = specialization.info();
         let mut info = vk::ComputePipelineCreateInfo::default()

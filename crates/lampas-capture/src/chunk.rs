@@ -67,10 +67,11 @@ pub mod ids {
     pub const QUERY_RESULT: ChunkId = chunk_id(b"QRES");
     pub const QUERY_CLOCK: ChunkId = chunk_id(b"QCLK");
     pub const CAPTURE_OVERHEAD: ChunkId = chunk_id(b"OVER");
+    pub const HOST_EVENT: ChunkId = chunk_id(b"HEVT");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 28] = [
+    pub const KNOWN: [ChunkId; 29] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -97,6 +98,7 @@ pub mod ids {
         QUERY_RESULT,
         QUERY_CLOCK,
         CAPTURE_OVERHEAD,
+        HOST_EVENT,
         SECTION_DIRECTORY,
         END,
     ];

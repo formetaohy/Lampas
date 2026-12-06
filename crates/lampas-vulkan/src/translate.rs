@@ -9,7 +9,7 @@ use lampas_model::vulkan::{
     Image, ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo, Rect,
     RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, Shader, Specialization,
     SpecializationConstant, StencilOpState, SubpassDependency, Swapchain, VertexAttribute,
-    VertexBinding, Viewport,
+    VertexBinding, Viewport, pipeline_state,
 };
 
 use crate::state::Layer;
@@ -781,7 +781,93 @@ pub fn graphics_pipeline(
         line_stipple_enable: rasterization.line_stipple_enable,
         line_stipple_factor: rasterization.line_stipple_factor,
         line_stipple_pattern: rasterization.line_stipple_pattern,
+        flags: info.flags.as_raw(),
+        library_flags: library_flags(info),
+        states: pipeline_states(info),
+        libraries: pipeline_libraries(layer, info),
     }
+}
+
+fn library_flags(info: &vk::GraphicsPipelineCreateInfo<'_>) -> u32 {
+    unsafe {
+        crate::ffi::chain_find::<vk::GraphicsPipelineLibraryCreateInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).flags.as_raw() })
+    .unwrap_or(0)
+}
+
+fn pipeline_libraries(
+    layer: &mut Layer,
+    info: &vk::GraphicsPipelineCreateInfo<'_>,
+) -> Vec<ObjectId> {
+    let Some(library) = (unsafe {
+        crate::ffi::chain_find::<vk::PipelineLibraryCreateInfoKHR<'_>>(
+            info.p_next,
+            vk::StructureType::PIPELINE_LIBRARY_CREATE_INFO_KHR.as_raw(),
+        )
+    }) else {
+        return Vec::new();
+    };
+    let library = unsafe { &*library };
+    if library.p_libraries.is_null() || library.library_count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(library.p_libraries, library.library_count as usize) }
+        .iter()
+        .map(|handle| layer.object_id(ObjectKind::GraphicsPipeline, handle.as_raw() as usize))
+        .collect()
+}
+
+fn pipeline_states(info: &vk::GraphicsPipelineCreateInfo<'_>) -> u32 {
+    let supply = [
+        (
+            pipeline_state::VERTEX_INPUT,
+            !info.p_vertex_input_state.is_null(),
+        ),
+        (
+            pipeline_state::INPUT_ASSEMBLY,
+            !info.p_input_assembly_state.is_null(),
+        ),
+        (
+            pipeline_state::TESSELLATION,
+            !info.p_tessellation_state.is_null(),
+        ),
+        (pipeline_state::VIEWPORT, !info.p_viewport_state.is_null()),
+        (
+            pipeline_state::RASTERIZATION,
+            !info.p_rasterization_state.is_null(),
+        ),
+        (
+            pipeline_state::MULTISAMPLE,
+            !info.p_multisample_state.is_null(),
+        ),
+        (
+            pipeline_state::DEPTH_STENCIL,
+            !info.p_depth_stencil_state.is_null(),
+        ),
+        (
+            pipeline_state::COLOR_BLEND,
+            !info.p_color_blend_state.is_null(),
+        ),
+        (pipeline_state::DYNAMIC, !info.p_dynamic_state.is_null()),
+        (
+            pipeline_state::RENDERING,
+            unsafe {
+                crate::ffi::chain_find::<vk::PipelineRenderingCreateInfo<'_>>(
+                    info.p_next,
+                    vk::StructureType::PIPELINE_RENDERING_CREATE_INFO.as_raw(),
+                )
+            }
+            .is_some(),
+        ),
+    ];
+    supply
+        .into_iter()
+        .filter(|(_, present)| *present)
+        .fold(0, |states, (state, _)| states | state)
 }
 
 fn vertex_input(

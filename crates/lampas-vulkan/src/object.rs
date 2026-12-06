@@ -2018,11 +2018,40 @@ pub unsafe extern "system" fn get_query_pool_results(
             device, query_pool, first, count, data_size, data, stride, flags,
         )
     };
-    if result != vk::Result::SUCCESS {
+    let mut layer = state::layer();
+    if !layer.capturing() || count == 0 {
         return result;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() || data.is_null() || stride == 0 {
+    if result != vk::Result::SUCCESS && result != vk::Result::NOT_READY {
+        layer.warning(format!(
+            "vkGetQueryPoolResults of query pool 0x{:x} returned {result:?}, so the results of queries {first}..{} were not recorded",
+            query_pool.as_raw(),
+            first.saturating_add(count)
+        ));
+        return result;
+    }
+    if data.is_null() {
+        layer.warning(format!(
+            "vkGetQueryPoolResults of query pool 0x{:x} wrote the results of queries {first}..{} to a null pointer, so nothing was recorded",
+            query_pool.as_raw(),
+            first.saturating_add(count)
+        ));
+        return result;
+    }
+    if stride == 0 && count > 1 {
+        layer.warning(format!(
+            "vkGetQueryPoolResults of query pool 0x{:x} read {count} results starting at query {first} with stride 0, which cannot hold more than one result, so nothing was recorded",
+            query_pool.as_raw()
+        ));
+        return result;
+    }
+    let availability = flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY)
+        || flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
+    if result == vk::Result::NOT_READY && !availability {
+        layer.warning(format!(
+            "vkGetQueryPoolResults of query pool 0x{:x} returned VK_NOT_READY without VK_QUERY_RESULT_WITH_AVAILABILITY_BIT or VK_QUERY_RESULT_WITH_STATUS_BIT_KHR, so which of the {count} results starting at query {first} are available is unknown and none were recorded",
+            query_pool.as_raw()
+        ));
         return result;
     }
     let id = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));

@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::vulkan::content::{ContentSamples, ContentSnapshot, ContentStage};
 use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
-    Acquire, CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, InstanceInfo,
+    Acquire, CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, HostEvent, InstanceInfo,
     MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin, Submission,
 };
 
@@ -66,6 +66,7 @@ pub enum Record {
     Submit(Submission),
     Acquire(Acquire),
     Present(Present),
+    HostEvent(HostEvent),
     FrameBegin(u32),
     FrameEnd(u32),
     QueryResult(crate::vulkan::query::QueryResult),
@@ -97,6 +98,7 @@ impl Record {
             Self::Submit(_) => ids::SUBMIT,
             Self::Acquire(_) => ids::ACQUIRE,
             Self::Present(_) => ids::PRESENT,
+            Self::HostEvent(_) => ids::HOST_EVENT,
             Self::FrameBegin(_) => ids::FRAME_BEGIN,
             Self::FrameEnd(_) => ids::FRAME_END,
             Self::QueryResult(_) => ids::QUERY_RESULT,
@@ -188,6 +190,7 @@ impl Record {
             Self::Submit(submission) => submission.encode(&mut writer)?,
             Self::Acquire(acquire) => acquire.encode(&mut writer)?,
             Self::Present(present) => present.encode(&mut writer)?,
+            Self::HostEvent(event) => event.encode(&mut writer),
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
             Self::QueryResult(result) => result.encode(&mut writer)?,
             Self::QueryClock(clock) => clock.encode(&mut writer)?,
@@ -276,6 +279,8 @@ impl Record {
             Self::Acquire(Acquire::decode(&mut reader)?)
         } else if id == ids::PRESENT {
             Self::Present(Present::decode(&mut reader)?)
+        } else if id == ids::HOST_EVENT {
+            Self::HostEvent(HostEvent::decode(&mut reader)?)
         } else if id == ids::FRAME_BEGIN {
             Self::FrameBegin(reader.u32()?)
         } else if id == ids::FRAME_END {
