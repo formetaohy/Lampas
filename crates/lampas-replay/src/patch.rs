@@ -89,29 +89,16 @@ impl Patcher {
                     }
                     Command::BuildAccelerationStructures { builds } => {
                         for build in builds {
-                            for geometry in &build.geometries {
-                                let BuildGeometry::Instances {
-                                    instances, range, ..
-                                } = geometry
-                                else {
-                                    continue;
-                                };
-                                let base = instances.offset + u64::from(range.primitive_offset);
-                                positions.entry(instances.buffer).or_default().extend(
-                                    (0..u64::from(range.primitive_count)).map(|index| {
-                                        PatchPosition {
-                                            offset: base
-                                                + index * INSTANCE_BYTES
-                                                + INSTANCE_REFERENCE_OFFSET,
-                                            kind: PatchKind::Reference,
-                                        }
-                                    }),
-                                );
-                            }
+                            instance_positions(build, &mut positions);
                         }
                     }
                     _ => {}
                 }
+            }
+        }
+        for chain in capture.acceleration_builds.values() {
+            for build in chain {
+                instance_positions(build, &mut positions);
             }
         }
         propagate_copies(capture, recordings, &mut positions);
@@ -173,6 +160,27 @@ impl Patcher {
                 bytes.copy_from_slice(&replacement.to_le_bytes());
             }
         }
+    }
+}
+
+fn instance_positions(
+    build: &lampas_model::vulkan::AccelerationStructureBuild,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) {
+    for geometry in &build.geometries {
+        let BuildGeometry::Instances {
+            instances, range, ..
+        } = geometry
+        else {
+            continue;
+        };
+        let base = instances.offset + u64::from(range.primitive_offset);
+        positions.entry(instances.buffer).or_default().extend(
+            (0..u64::from(range.primitive_count)).map(|index| PatchPosition {
+                offset: base + index * INSTANCE_BYTES + INSTANCE_REFERENCE_OFFSET,
+                kind: PatchKind::Reference,
+            }),
+        );
     }
 }
 

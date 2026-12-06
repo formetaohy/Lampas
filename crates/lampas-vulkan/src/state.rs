@@ -7,10 +7,10 @@ use lampas_core::{ObjectAllocator, ObjectId, ObjectKind};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    Acquire, CaptureInfo, DescriptorBindingContent, DeviceInfo, InstanceInfo, LayoutRange,
-    LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo,
-    QueryCalibration, QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo, Recording,
-    RecordingBegin, SubresourceLayouts, SubresourceMemory, SubresourceRange,
+    AccelerationStructureBuild, Acquire, CaptureInfo, DescriptorBindingContent, DeviceInfo,
+    InstanceInfo, LayoutRange, LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object,
+    PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo,
+    QueueInfo, Recording, RecordingBegin, SubresourceLayouts, SubresourceMemory, SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -339,6 +339,8 @@ pub struct Layer {
     pub descriptor_snapshot_sequences: HashMap<(ObjectId, u32), u64>,
     pub descriptor_sequence: u64,
     pub referenced_descriptor_sets: BTreeMap<u32, BTreeSet<ObjectId>>,
+    pub acceleration_builds:
+        BTreeMap<ObjectId, Vec<lampas_model::vulkan::AccelerationStructureBuild>>,
     pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
     pub handles: HashMap<ObjectId, usize>,
     pub buffer_addresses: BTreeMap<u64, usize>,
@@ -416,6 +418,7 @@ impl Layer {
             descriptor_snapshot_sequences: HashMap::new(),
             descriptor_sequence: 0,
             referenced_descriptor_sets: BTreeMap::new(),
+            acceleration_builds: BTreeMap::new(),
             object_ids: HashMap::new(),
             handles: HashMap::new(),
             buffer_addresses: BTreeMap::new(),
@@ -1085,6 +1088,46 @@ impl Layer {
         }
     }
 
+    pub fn note_acceleration_build(&mut self, build: &AccelerationStructureBuild) {
+        let update = build.mode == vk::BuildAccelerationStructureModeKHR::UPDATE.as_raw() as u32;
+        let chain = self
+            .acceleration_builds
+            .entry(build.destination)
+            .or_default();
+        if !update {
+            chain.clear();
+        }
+        chain.push(build.clone());
+    }
+
+    pub fn note_acceleration_clone(&mut self, source: ObjectId, destination: ObjectId) {
+        let Some(chain) = self.acceleration_builds.get(&source).cloned() else {
+            self.acceleration_builds.remove(&destination);
+            return;
+        };
+        let chain = chain
+            .into_iter()
+            .map(|mut build| {
+                build.destination = destination;
+                build
+            })
+            .collect();
+        self.acceleration_builds.insert(destination, chain);
+    }
+
+    pub fn acceleration_inputs(&self, targets: &mut BTreeSet<ObjectId>) {
+        for (structure, chain) in &self.acceleration_builds {
+            if !self.pending.contains_key(structure) {
+                continue;
+            }
+            for build in chain {
+                for geometry in &build.geometries {
+                    crate::frame::collect_geometry_resources(geometry, targets);
+                }
+            }
+        }
+    }
+
     pub fn blocker(&mut self, message: String) {
         if !self.capturing() {
             return;
@@ -1157,6 +1200,9 @@ impl Layer {
         };
         if kind == ObjectKind::Buffer {
             self.forget_buffer_address(handle);
+        }
+        if kind == ObjectKind::AccelerationStructure {
+            self.acceleration_builds.remove(&id);
         }
         self.write_object(id);
         self.handles.remove(&id);

@@ -6,10 +6,10 @@ use lampas_capture::{CaptureReader, Verification};
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    Acquire, CaptureInfo, Command, Content, ContentSnapshot, ContentStage, DescriptorBinding,
-    DescriptorBindingContent, DescriptorContent, DescriptorSetLayout, DeviceInfo, HostEvent,
-    InstanceInfo, LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo,
-    Recording, RecordingBegin, Submission,
+    AccelerationStructureBuild, Acquire, CaptureInfo, Command, Content, ContentSnapshot,
+    ContentStage, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
+    DescriptorSetLayout, DeviceInfo, HostEvent, InstanceInfo, LayoutRange, MemoryBinding, Object,
+    PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -240,6 +240,7 @@ pub struct Capture {
     pub stats: lampas_capture::CaptureStats,
     pub overhead: Option<lampas_model::vulkan::CaptureOverhead>,
     pub shader_group_handles: BTreeMap<ObjectId, BTreeMap<u32, (u32, Vec<u8>)>>,
+    pub acceleration_builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>,
     pub blockers: Vec<String>,
 }
 
@@ -391,6 +392,7 @@ impl Capture {
             stats: statistics,
             overhead: None,
             shader_group_handles: BTreeMap::new(),
+            acceleration_builds: BTreeMap::new(),
             blockers: Vec::new(),
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
@@ -491,6 +493,9 @@ impl Capture {
                         .entry(pipeline)
                         .or_default()
                         .insert(first, (groups, data));
+                }
+                Record::AccelerationStructureBuilds { structure, builds } => {
+                    capture.acceleration_builds.insert(structure, builds);
                 }
                 Record::ReplayBlocker(reason) => {
                     capture.warnings.push(reason.clone());

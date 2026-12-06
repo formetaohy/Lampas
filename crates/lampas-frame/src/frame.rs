@@ -1689,6 +1689,31 @@ impl<'a> Walker<'a> {
                 );
                 self.events[index].edges = merge_edges(edges);
             }
+            Command::TraceRaysIndirect {
+                raygen,
+                miss,
+                hit,
+                callable,
+                dispatch,
+            } => {
+                let mut edges = self.dispatch_edges();
+                for region in [raygen, miss, hit, callable] {
+                    if !region.buffer.is_none() {
+                        edges.push(ResourceEdge::read(region.buffer));
+                    }
+                }
+                if !dispatch.buffer.is_none() {
+                    edges.push(ResourceEdge::read(dispatch.buffer));
+                }
+                let index = self.push_leaf(
+                    EventKind::Dispatch,
+                    format!(
+                        "TraceRaysIndirect(#{}, +{})",
+                        dispatch.buffer, dispatch.offset
+                    ),
+                );
+                self.events[index].edges = merge_edges(edges);
+            }
             Command::BuildAccelerationStructures { builds } => {
                 let mut edges = Vec::new();
                 for build in builds {

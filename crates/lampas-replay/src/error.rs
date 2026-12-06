@@ -78,6 +78,12 @@ pub enum Error {
     MissingShaderGroupHandles(ObjectId),
     #[error("acceleration structure {0} carries no size and no captured build to size it from")]
     MissingAccelerationStructureSize(ObjectId),
+    #[error("replay holds no acceleration structure scratch buffer")]
+    MissingScratch,
+    #[error(
+        "an acceleration structure build needs {needed} scratch bytes but replay reserved only {available}"
+    )]
+    ScratchTooSmall { needed: u64, available: u64 },
     #[error("descriptor type {0} is not supported by replay")]
     UnsupportedDescriptorType(u32),
     #[error("no compatible memory type for a replay resource")]

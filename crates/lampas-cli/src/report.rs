@@ -410,6 +410,13 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
     if !lossy.is_empty() {
         fact("fidelity", lossy_summary(&lossy));
     }
+    if !capture.acceleration_builds.is_empty() {
+        let builds: usize = capture.acceleration_builds.values().map(Vec::len).sum();
+        fact(
+            "asPrestate",
+            format!("{} builds={builds}", capture.acceleration_builds.len()),
+        );
+    }
     if let Some(overhead) = capture.overhead {
         fact(
             "overhead",

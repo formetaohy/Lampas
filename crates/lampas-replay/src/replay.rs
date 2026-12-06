@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ash::vk;
 use lampas_core::ObjectId;
@@ -108,6 +108,11 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         .boundary
         .map(|boundary| locate(capture, boundary))
         .transpose()?;
+    trace("reserve acceleration scratch");
+    let prestate = prestate_order(capture, &frame_built_structures(capture))?;
+    if let Some(scratch) = scratch_requirement(&scene, &context, capture, &prestate)? {
+        scene.reserve_scratch(&context, scratch)?;
+    }
     let mut replayer = Replayer {
         scene,
         context,
@@ -123,7 +128,10 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         active_attachments: BTreeSet::new(),
         open_queries: Vec::new(),
         builds: collect_builds(capture),
+        scratch_mark: 0,
     };
+    trace("acceleration prestate");
+    replayer.execute_prestate(capture, &prestate)?;
     trace("execute");
     replayer.execute(capture)?;
     trace("queries");
@@ -182,6 +190,7 @@ struct Replayer {
     active_attachments: BTreeSet<ObjectId>,
     open_queries: Vec<(vk::QueryPool, u32)>,
     builds: HashMap<ObjectId, AccelerationStructureBuild>,
+    scratch_mark: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -246,6 +255,7 @@ impl Replayer {
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::from_raw(begin.usage));
         self.active_attachments.clear();
+        self.scratch_mark = self.scene.scratch_mark();
         check("vkBeginCommandBuffer", unsafe {
             self.context
                 .device
@@ -357,6 +367,7 @@ impl Replayer {
         passes: &[PassState],
         family: u32,
     ) -> Result<vk::CommandBuffer, Error> {
+        let outer_mark = self.scratch_mark;
         let pool = self.context.pool(family)?;
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
@@ -473,6 +484,7 @@ impl Replayer {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(flags)
             .inheritance_info(&inheritance);
+        self.scratch_mark = self.scene.scratch_mark();
         check("vkBeginCommandBuffer", unsafe {
             self.context.device.begin_command_buffer(buffer, &begin)
         })?;
@@ -489,6 +501,7 @@ impl Replayer {
         check("vkEndCommandBuffer", unsafe {
             self.context.device.end_command_buffer(buffer)
         })?;
+        self.scratch_mark = outer_mark;
         Ok(buffer)
     }
 
@@ -1334,6 +1347,10 @@ impl Replayer {
                     buffer_barriers,
                     image_barriers,
                 )?;
+                if barrier_orders_builds(memory_barriers, buffer_barriers, image_barriers) {
+                    let mark = self.scratch_mark;
+                    self.scene.scratch_rewind(mark);
+                }
             }
             Command::MarkerBegin { .. } | Command::MarkerEnd | Command::InsertLabel { .. } => {}
             Command::ExecuteCommands { command_buffers } => {
@@ -1497,6 +1514,29 @@ impl Replayer {
                     self.context.ray_tracing.cmd_trace_rays(
                         buffer, &raygen, &miss, &hit, &callable, *width, *height, *depth,
                     )
+                };
+            }
+            Command::TraceRaysIndirect {
+                raygen,
+                miss,
+                hit,
+                callable,
+                dispatch,
+            } => {
+                let raygen = self.stride_region(raygen)?;
+                let miss = self.stride_region(miss)?;
+                let hit = self.stride_region(hit)?;
+                let callable = self.stride_region(callable)?;
+                if let Some(pipeline) = self.bound_pipelines.get(&buffer)
+                    && !self.scene.ray_tracing_handles.contains_key(pipeline)
+                {
+                    return Err(Error::MissingShaderGroupHandles(*pipeline));
+                }
+                let address = self.scene.buffer_address(dispatch.buffer)? + dispatch.offset;
+                unsafe {
+                    self.context
+                        .ray_tracing
+                        .cmd_trace_rays_indirect(buffer, &raygen, &miss, &hit, &callable, address)
                 };
             }
             Command::BuildAccelerationStructures { builds } => {
@@ -1947,7 +1987,14 @@ impl Replayer {
         build: &AccelerationStructureBuild,
     ) -> Result<(), Error> {
         let destination = self.scene.acceleration_structure(build.destination)?.handle;
-        self.execute_acceleration_build(buffer, capture, build, destination)
+        record_acceleration_build(
+            &mut self.scene,
+            &self.context,
+            capture,
+            buffer,
+            build,
+            destination,
+        )
     }
 
     fn execute_acceleration_build(
@@ -1957,53 +2004,14 @@ impl Replayer {
         build: &AccelerationStructureBuild,
         destination: vk::AccelerationStructureKHR,
     ) -> Result<(), Error> {
-        let kind = self.acceleration_structure_kind(capture, build.destination)?;
-        let (geometries, counts) = self.scene.build_geometry_infos(&build.geometries)?;
-        let ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> =
-            build.geometries.iter().map(range_info).collect();
-        let source = match build.source {
-            Some(source) => self.scene.acceleration_structure(source)?.handle,
-            None => vk::AccelerationStructureKHR::null(),
-        };
-        let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(kind)
-            .mode(vk::BuildAccelerationStructureModeKHR::from_raw(
-                build.mode as i32,
-            ))
-            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
-                build.flags,
-            ))
-            .dst_acceleration_structure(destination)
-            .geometries(&geometries);
-        if source != vk::AccelerationStructureKHR::null() {
-            info = info.src_acceleration_structure(source);
-        }
-        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe {
-            self.context
-                .acceleration
-                .get_acceleration_structure_build_sizes(
-                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                    &info,
-                    &counts,
-                    &mut sizes,
-                )
-        };
-        let scratch = self
-            .scene
-            .acceleration_scratch(&self.context, sizes.build_scratch_size.max(1))?;
-        info = info.scratch_data(vk::DeviceOrHostAddressKHR {
-            device_address: scratch,
-        });
-        let ranges = [ranges.as_slice()];
-        unsafe {
-            self.context.acceleration.cmd_build_acceleration_structures(
-                buffer,
-                std::slice::from_ref(&info),
-                &ranges,
-            )
-        };
-        Ok(())
+        record_acceleration_build(
+            &mut self.scene,
+            &self.context,
+            capture,
+            buffer,
+            build,
+            destination,
+        )
     }
 
     fn record_dynamic(&self, buffer: vk::CommandBuffer, state: DynamicState) -> Result<(), Error> {
@@ -2825,6 +2833,40 @@ impl Replayer {
         Ok(())
     }
 
+    fn execute_prestate(
+        &mut self,
+        capture: &Capture,
+        prestate: &[(ObjectId, Vec<AccelerationStructureBuild>)],
+    ) -> Result<(), Error> {
+        if prestate.is_empty() {
+            return Ok(());
+        }
+        let (queue, family) = self.context.upload_queue(capture)?;
+        let Replayer {
+            scene,
+            context,
+            warnings,
+            ..
+        } = self;
+        let recorded = context.one_shot(queue, family, |buffer| {
+            for (_, chain) in prestate {
+                for build in chain {
+                    scene.scratch_release();
+                    let destination = scene.acceleration_structure(build.destination)?.handle;
+                    record_acceleration_build(scene, context, capture, buffer, build, destination)?;
+                    scene.barrier_builds(&context.device, buffer)?;
+                }
+            }
+            Ok::<(), Error>(())
+        });
+        recorded??;
+        warnings.push(format!(
+            "rebuilt {} acceleration structure(s) that the capture built before its frame",
+            prestate.len()
+        ));
+        Ok(())
+    }
+
     fn execute(&mut self, capture: &Capture) -> Result<(), Error> {
         let submissions: Vec<&Submission> = capture.submissions().collect();
         let plan = crate::schedule::plan(capture, &submissions)?;
@@ -3500,8 +3542,177 @@ fn range_info(geometry: &BuildGeometry) -> vk::AccelerationStructureBuildRangeIn
         .transform_offset(range.transform_offset)
 }
 
+fn record_acceleration_build(
+    scene: &mut Scene,
+    context: &Context,
+    capture: &Capture,
+    buffer: vk::CommandBuffer,
+    build: &AccelerationStructureBuild,
+    destination: vk::AccelerationStructureKHR,
+) -> Result<(), Error> {
+    let kind = match capture
+        .objects
+        .get(build.destination)
+        .map(|entry| &entry.object)
+    {
+        Some(Object::AccelerationStructure(structure)) => {
+            vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32)
+        }
+        _ => return Err(Error::MissingObject(build.destination.raw())),
+    };
+    let (geometries, counts) = scene.build_geometry_infos(&build.geometries)?;
+    let ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> =
+        build.geometries.iter().map(range_info).collect();
+    let source = match build.source {
+        Some(source) => scene.acceleration_structure(source)?.handle,
+        None => vk::AccelerationStructureKHR::null(),
+    };
+    let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(kind)
+        .mode(vk::BuildAccelerationStructureModeKHR::from_raw(
+            build.mode as i32,
+        ))
+        .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
+            build.flags,
+        ))
+        .dst_acceleration_structure(destination)
+        .geometries(&geometries);
+    if source != vk::AccelerationStructureKHR::null() {
+        info = info.src_acceleration_structure(source);
+    }
+    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    unsafe {
+        context.acceleration.get_acceleration_structure_build_sizes(
+            vk::AccelerationStructureBuildTypeKHR::DEVICE,
+            &info,
+            &counts,
+            &mut sizes,
+        )
+    };
+    let address = scene.scratch_allocate(sizes.build_scratch_size)?;
+    info = info.scratch_data(vk::DeviceOrHostAddressKHR {
+        device_address: address,
+    });
+    let ranges = [ranges.as_slice()];
+    unsafe {
+        context.acceleration.cmd_build_acceleration_structures(
+            buffer,
+            std::slice::from_ref(&info),
+            &ranges,
+        )
+    };
+    Ok(())
+}
+
+fn build_scratch_size(
+    scene: &Scene,
+    context: &Context,
+    capture: &Capture,
+    build: &AccelerationStructureBuild,
+) -> Result<u64, Error> {
+    let Some(Object::AccelerationStructure(structure)) = capture
+        .objects
+        .get(build.destination)
+        .map(|entry| &entry.object)
+    else {
+        return Ok(0);
+    };
+    let (geometries, counts) = scene.build_geometry_infos(&build.geometries)?;
+    let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::from_raw(
+            structure.kind as i32,
+        ))
+        .mode(vk::BuildAccelerationStructureModeKHR::from_raw(
+            build.mode as i32,
+        ))
+        .geometries(&geometries);
+    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    unsafe {
+        context.acceleration.get_acceleration_structure_build_sizes(
+            vk::AccelerationStructureBuildTypeKHR::DEVICE,
+            &info,
+            &counts,
+            &mut sizes,
+        )
+    };
+    Ok(crate::object::scratch_align(
+        sizes.build_scratch_size.max(1),
+    ))
+}
+
+fn scratch_requirement(
+    scene: &Scene,
+    context: &Context,
+    capture: &Capture,
+    prestate: &[(ObjectId, Vec<AccelerationStructureBuild>)],
+) -> Result<Option<u64>, Error> {
+    let mut total = 0u64;
+    let mut any = false;
+    for (_, chain) in prestate {
+        let mut largest = 0u64;
+        for build in chain {
+            largest = largest.max(build_scratch_size(scene, context, capture, build)?);
+            any = true;
+        }
+        total = total.saturating_add(largest);
+    }
+    for recording in frame_recordings(capture) {
+        let Some(commands) = capture.commands(recording) else {
+            continue;
+        };
+        let mut used = 0u64;
+        let mut largest = 0u64;
+        for command in commands.iter() {
+            match command {
+                Command::BuildAccelerationStructures { builds } => {
+                    for build in builds {
+                        let size = build_scratch_size(scene, context, capture, build)?;
+                        used = crate::object::scratch_align(used).saturating_add(size);
+                        largest = largest.max(used);
+                        any = true;
+                    }
+                }
+                Command::Barrier {
+                    memory_barriers,
+                    buffer_barriers,
+                    image_barriers,
+                    ..
+                } if barrier_orders_builds(memory_barriers, buffer_barriers, image_barriers) => {
+                    used = 0;
+                }
+                _ => {}
+            }
+        }
+        total = total.saturating_add(largest);
+    }
+    Ok(any.then_some(total))
+}
+
+fn barrier_orders_builds(
+    memory: &[MemoryBarrier],
+    buffers: &[BufferBarrier],
+    images: &[ImageBarrier],
+) -> bool {
+    let build = vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw();
+    let ordered = |barrier: &MemoryBarrier| {
+        barrier.source_stage & build != 0 && barrier.destination_stage & build != 0
+    };
+    memory.iter().any(ordered)
+        || buffers.iter().any(|barrier| {
+            barrier.source_stage & build != 0 && barrier.destination_stage & build != 0
+        })
+        || images.iter().any(|barrier| {
+            barrier.source_stage & build != 0 && barrier.destination_stage & build != 0
+        })
+}
+
 fn collect_builds(capture: &Capture) -> HashMap<ObjectId, AccelerationStructureBuild> {
     let mut builds = HashMap::new();
+    for chain in capture.acceleration_builds.values() {
+        for build in chain {
+            builds.insert(build.destination, build.clone());
+        }
+    }
     for commands in capture.commands.values() {
         for command in commands.iter() {
             if let Command::BuildAccelerationStructures { builds: group } = command {
@@ -3514,11 +3725,10 @@ fn collect_builds(capture: &Capture) -> HashMap<ObjectId, AccelerationStructureB
     builds
 }
 
-fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
-    let recordings = frame_recordings(capture);
+fn frame_built_structures(capture: &Capture) -> BTreeSet<ObjectId> {
     let mut builds = BTreeSet::new();
-    for recording in &recordings {
-        let Some(commands) = capture.commands(*recording) else {
+    for recording in frame_recordings(capture) {
+        let Some(commands) = capture.commands(recording) else {
             continue;
         };
         for command in commands.iter() {
@@ -3527,24 +3737,11 @@ fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
             }
         }
     }
-    for bindings in capture.descriptor_snapshots.values() {
-        for binding in bindings {
-            let DescriptorContent::AccelerationStructure {
-                acceleration_structure,
-            } = &binding.content
-            else {
-                continue;
-            };
-            if acceleration_structure.is_none() || builds.contains(acceleration_structure) {
-                continue;
-            }
-            return Err(Error::UnsupportedCapture(format!(
-                "descriptor set binding {} uses acceleration structure #{acceleration_structure}, which the capture never built inside its frame",
-                binding.binding
-            )));
-        }
-    }
-    let addresses: std::collections::BTreeMap<u64, ObjectId> = capture
+    builds
+}
+
+fn acceleration_addresses(capture: &Capture) -> std::collections::BTreeMap<u64, ObjectId> {
+    capture
         .objects
         .iter()
         .filter_map(|entry| match &entry.object {
@@ -3553,9 +3750,67 @@ fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
             }
             _ => None,
         })
-        .collect();
-    for recording in &recordings {
-        let Some(commands) = capture.commands(*recording) else {
+        .collect()
+}
+
+fn instance_references(build: &AccelerationStructureBuild, content: Option<&[u8]>) -> Vec<u64> {
+    let mut references = Vec::new();
+    let Some(data) = content else {
+        return references;
+    };
+    for geometry in &build.geometries {
+        let BuildGeometry::Instances {
+            instances, range, ..
+        } = geometry
+        else {
+            continue;
+        };
+        for index in 0..u64::from(range.primitive_count) {
+            let position = instances.offset + u64::from(range.primitive_offset) + index * 64 + 56;
+            let Ok(position) = usize::try_from(position) else {
+                continue;
+            };
+            let Some(bytes) = data.get(position..position + 8) else {
+                continue;
+            };
+            let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+            if reference != 0 {
+                references.push(reference);
+            }
+        }
+    }
+    references
+}
+
+fn instance_contents<'a>(
+    capture: &'a Capture,
+    build: &AccelerationStructureBuild,
+) -> Option<&'a [u8]> {
+    for geometry in &build.geometries {
+        let BuildGeometry::Instances { instances, .. } = geometry else {
+            continue;
+        };
+        let snapshot = capture
+            .resource_content(instances.buffer)
+            .and_then(|content| content.preferred())?;
+        let Content::Buffer { data, .. } = &snapshot.content else {
+            return None;
+        };
+        return Some(data.as_slice());
+    }
+    None
+}
+
+fn acceleration_dependencies(
+    capture: &Capture,
+) -> Result<BTreeMap<ObjectId, BTreeSet<ObjectId>>, Error> {
+    let addresses = acceleration_addresses(capture);
+    let mut builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
+    for (structure, chain) in &capture.acceleration_builds {
+        builds.insert(*structure, chain.clone());
+    }
+    for recording in frame_recordings(capture) {
+        let Some(commands) = capture.commands(recording) else {
             continue;
         };
         for command in commands.iter() {
@@ -3563,57 +3818,184 @@ fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
                 continue;
             };
             for build in group {
-                for geometry in &build.geometries {
-                    let BuildGeometry::Instances {
-                        instances, range, ..
-                    } = geometry
-                    else {
-                        continue;
-                    };
-                    let Some(snapshot) = capture
-                        .contents
-                        .get(&instances.buffer)
-                        .and_then(|content| content.preferred())
-                    else {
-                        continue;
-                    };
-                    let Content::Buffer { data, .. } = &snapshot.content else {
-                        continue;
-                    };
-                    for index in 0..u64::from(range.primitive_count) {
-                        let position =
-                            instances.offset + u64::from(range.primitive_offset) + index * 64 + 56;
-                        let Ok(position) = usize::try_from(position) else {
-                            continue;
-                        };
-                        let Some(bytes) = data.get(position..position + 8) else {
-                            continue;
-                        };
-                        let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-                        if reference == 0 {
-                            continue;
-                        }
-                        let Some(id) = addresses.get(&reference) else {
-                            return Err(Error::UnsupportedCapture(format!(
-                                "an instance in acceleration structure #{0} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",
-                                build.destination
-                            )));
-                        };
-                        if builds.contains(id) {
-                            continue;
-                        }
+                builds
+                    .entry(build.destination)
+                    .or_default()
+                    .push(build.clone());
+            }
+        }
+    }
+    let mut dependencies: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
+    for (structure, chain) in &builds {
+        let mut needed = BTreeSet::new();
+        for build in chain {
+            let content = instance_contents(capture, build);
+            for reference in instance_references(build, content) {
+                let Some(id) = addresses.get(&reference).copied() else {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "an instance in acceleration structure #{structure} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure"
+                    )));
+                };
+                if id != *structure {
+                    needed.insert(id);
+                }
+            }
+        }
+        dependencies.insert(*structure, needed);
+    }
+    Ok(dependencies)
+}
+
+fn prestate_order(
+    capture: &Capture,
+    built: &BTreeSet<ObjectId>,
+) -> Result<Vec<(ObjectId, Vec<AccelerationStructureBuild>)>, Error> {
+    let dependencies = acceleration_dependencies(capture)?;
+    let mut reachable: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut walking: Vec<ObjectId> = Vec::new();
+    for bindings in capture.descriptor_snapshots.values() {
+        for binding in bindings {
+            let DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } = &binding.content
+            else {
+                continue;
+            };
+            if !acceleration_structure.is_none() && reachable.insert(*acceleration_structure) {
+                walking.push(*acceleration_structure);
+            }
+        }
+    }
+    for structure in built {
+        if reachable.insert(*structure) {
+            walking.push(*structure);
+        }
+    }
+    while let Some(structure) = walking.pop() {
+        let Some(needed) = dependencies.get(&structure) else {
+            continue;
+        };
+        for id in needed {
+            if reachable.insert(*id) {
+                walking.push(*id);
+            }
+        }
+    }
+    let mut restore: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
+    for (structure, chain) in &capture.acceleration_builds {
+        if built.contains(structure)
+            || chain.is_empty()
+            || capture.objects.get(*structure).is_none()
+            || !reachable.contains(structure)
+        {
+            continue;
+        }
+        restore.insert(*structure, chain.clone());
+    }
+    for (structure, needed) in &dependencies {
+        if !restore.contains_key(structure) {
+            continue;
+        }
+        for id in needed {
+            if restore.contains_key(id) {
+                continue;
+            }
+            let rebuilt = if built.contains(id) {
+                "the frame rebuilds it"
+            } else {
+                "the frame never uses it"
+            };
+            return Err(Error::UnsupportedCapture(format!(
+                "acceleration structure #{structure} was built before the captured frame from #{id}, and {rebuilt}, so replay cannot restore the earlier content"
+            )));
+        }
+    }
+    let mut order: Vec<(ObjectId, Vec<AccelerationStructureBuild>)> = Vec::new();
+    let mut placed: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut ready: BTreeSet<ObjectId> = restore
+        .keys()
+        .copied()
+        .filter(|structure| dependencies.get(structure).is_none_or(BTreeSet::is_empty))
+        .collect();
+    while let Some(structure) = ready.pop_first() {
+        placed.insert(structure);
+        let Some(chain) = restore.get(&structure).cloned() else {
+            continue;
+        };
+        order.push((structure, chain));
+        for (candidate, needed) in &dependencies {
+            if placed.contains(candidate) || !needed.is_subset(&placed) {
+                continue;
+            }
+            if restore.contains_key(candidate) {
+                ready.insert(*candidate);
+            }
+        }
+    }
+    if order.len() != restore.len() {
+        return Err(Error::UnsupportedCapture(
+            "the pre-frame acceleration structure instances refer to each other in a cycle"
+                .to_owned(),
+        ));
+    }
+    Ok(order)
+}
+
+fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
+    let built = frame_built_structures(capture);
+    let prestate: BTreeSet<ObjectId> = prestate_order(capture, &built)?
+        .into_iter()
+        .map(|(structure, _)| structure)
+        .collect();
+    let available: BTreeSet<ObjectId> = built.union(&prestate).copied().collect();
+    for bindings in capture.descriptor_snapshots.values() {
+        for binding in bindings {
+            let DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } = &binding.content
+            else {
+                continue;
+            };
+            if acceleration_structure.is_none() || available.contains(acceleration_structure) {
+                continue;
+            }
+            return Err(Error::UnsupportedCapture(format!(
+                "descriptor set binding {} uses acceleration structure #{acceleration_structure}, which the capture never built inside its frame or before it",
+                binding.binding
+            )));
+        }
+    }
+    let addresses = acceleration_addresses(capture);
+    for recording in frame_recordings(capture) {
+        let Some(commands) = capture.commands(recording) else {
+            continue;
+        };
+        for command in commands.iter() {
+            let Command::BuildAccelerationStructures { builds: group } = command else {
+                continue;
+            };
+            for build in group {
+                let content = instance_contents(capture, build);
+                for reference in instance_references(build, content) {
+                    let Some(id) = addresses.get(&reference).copied() else {
                         return Err(Error::UnsupportedCapture(format!(
-                            "an instance in acceleration structure #{0} refers to acceleration structure #{id}, which the capture never built inside its frame",
+                            "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",
                             build.destination
                         )));
+                    };
+                    if available.contains(&id) {
+                        continue;
                     }
+                    return Err(Error::UnsupportedCapture(format!(
+                        "an instance in acceleration structure #{} refers to acceleration structure #{id}, which the capture never built inside its frame or before it",
+                        build.destination
+                    )));
                 }
             }
         }
     }
     Ok(())
 }
-
 fn frame_recordings(capture: &Capture) -> BTreeSet<u32> {
     let mut recordings = BTreeSet::new();
     let mut pending: Vec<u32> = capture

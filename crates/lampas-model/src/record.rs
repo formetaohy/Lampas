@@ -77,6 +77,10 @@ pub enum Record {
         groups: u32,
         data: Vec<u8>,
     },
+    AccelerationStructureBuilds {
+        structure: ObjectId,
+        builds: Vec<crate::vulkan::AccelerationStructureBuild>,
+    },
     ReplayBlocker(String),
     CaptureOverhead(crate::vulkan::CaptureOverhead),
     Warning(String),
@@ -111,6 +115,7 @@ impl Record {
             Self::QueryResult(_) => ids::QUERY_RESULT,
             Self::QueryClock(_) => ids::QUERY_CLOCK,
             Self::ShaderGroupHandles { .. } => ids::SHADER_GROUP_HANDLES,
+            Self::AccelerationStructureBuilds { .. } => ids::ACCELERATION_STRUCTURE_BUILDS,
             Self::ReplayBlocker(_) => ids::REPLAY_BLOCKER,
             Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
@@ -211,6 +216,10 @@ impl Record {
                 writer.u32(*groups);
                 writer.count(data.len())?;
                 writer.bytes(data);
+            }
+            Self::AccelerationStructureBuilds { structure, builds } => {
+                writer.u32(structure.raw());
+                put_vec(&mut writer, builds, crate::vulkan::command::put_build)?;
             }
             Self::ReplayBlocker(reason) => writer.string(reason)?,
             Self::CaptureOverhead(overhead) => overhead.encode(&mut writer),
@@ -314,6 +323,11 @@ impl Record {
                 first: reader.u32()?,
                 groups: reader.u32()?,
                 data: reader.bytes()?,
+            }
+        } else if id == ids::ACCELERATION_STRUCTURE_BUILDS {
+            Self::AccelerationStructureBuilds {
+                structure: ObjectId::from_raw(reader.u32()?),
+                builds: get_vec(&mut reader, crate::vulkan::command::get_build)?,
             }
         } else if id == ids::REPLAY_BLOCKER {
             Self::ReplayBlocker(reader.string()?)

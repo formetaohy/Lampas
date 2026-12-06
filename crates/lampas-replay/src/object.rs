@@ -183,6 +183,20 @@ pub struct AccelerationStructureResources {
     pub address: vk::DeviceAddress,
 }
 
+pub struct ScratchBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub address: vk::DeviceAddress,
+    pub capacity: u64,
+    pub used: u64,
+}
+
+const SCRATCH_ALIGN: u64 = 256;
+
+pub(crate) const fn scratch_align(value: u64) -> u64 {
+    value.div_ceil(SCRATCH_ALIGN) * SCRATCH_ALIGN
+}
+
 pub struct Scene {
     device: ash::Device,
     pub buffers: HashMap<ObjectId, vk::Buffer>,
@@ -222,7 +236,7 @@ pub struct Scene {
     dedicated_resources: HashMap<ObjectId, ObjectId>,
     owned: HashMap<ObjectId, vk::DeviceMemory>,
     reallocated_captured_memory: bool,
-    scratch: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    scratch: Option<ScratchBuffer>,
     temporary: Vec<AccelerationStructureResources>,
     arena: Arena,
     pub dummy: DummyResources,
@@ -293,7 +307,7 @@ impl Scene {
             dedicated_resources: HashMap::new(),
             owned: HashMap::new(),
             reallocated_captured_memory: false,
-            scratch: Vec::new(),
+            scratch: None,
             temporary: Vec::new(),
             arena: Arena::default(),
             dummy: DummyResources::default(),
@@ -683,16 +697,22 @@ impl Scene {
         Ok(self.buffer_address(slice.buffer)? + slice.offset)
     }
 
-    pub fn acceleration_scratch(
-        &mut self,
-        context: &Context,
-        size: u64,
-    ) -> Result<vk::DeviceAddress, Error> {
+    pub fn reserve_scratch(&mut self, context: &Context, size: u64) -> Result<(), Error> {
+        let size = scratch_align(size).max(1);
+        if let Some(scratch) = &self.scratch
+            && scratch.capacity >= size
+        {
+            return Ok(());
+        }
+        if let Some(scratch) = self.scratch.take() {
+            unsafe {
+                context.device.destroy_buffer(scratch.buffer, None);
+                context.device.free_memory(scratch.memory, None);
+            }
+        }
         let usage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        let info = vk::BufferCreateInfo::default()
-            .size(size.max(1))
-            .usage(usage);
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
         let buffer = check("vkCreateBuffer", unsafe {
             context.device.create_buffer(&info, None)
         })?;
@@ -714,8 +734,73 @@ impl Scene {
                 .buffer_device_address
                 .get_buffer_device_address(&address_info)
         };
-        self.scratch.push((buffer, memory));
-        Ok(address)
+        self.scratch = Some(ScratchBuffer {
+            buffer,
+            memory,
+            address,
+            capacity: size,
+            used: 0,
+        });
+        Ok(())
+    }
+
+    pub fn scratch(&self) -> Result<&ScratchBuffer, Error> {
+        self.scratch.as_ref().ok_or(Error::MissingScratch)
+    }
+
+    pub fn scratch_allocate(&mut self, size: u64) -> Result<vk::DeviceAddress, Error> {
+        let scratch = self.scratch.as_mut().ok_or(Error::MissingScratch)?;
+        let offset = scratch_align(scratch.used);
+        let needed = offset
+            .checked_add(size.max(1))
+            .ok_or(Error::ScratchTooSmall {
+                needed: u64::MAX,
+                available: scratch.capacity,
+            })?;
+        if needed > scratch.capacity {
+            return Err(Error::ScratchTooSmall {
+                needed,
+                available: scratch.capacity,
+            });
+        }
+        scratch.used = needed;
+        Ok(scratch.address + offset)
+    }
+
+    pub fn scratch_release(&mut self) {
+        if let Some(scratch) = self.scratch.as_mut() {
+            scratch.used = 0;
+        }
+    }
+
+    pub fn scratch_mark(&self) -> u64 {
+        self.scratch
+            .as_ref()
+            .map(|scratch| scratch.used)
+            .unwrap_or(0)
+    }
+
+    pub fn scratch_rewind(&mut self, mark: u64) {
+        if let Some(scratch) = self.scratch.as_mut() {
+            scratch.used = scratch.used.min(mark);
+        }
+    }
+
+    pub fn barrier_builds(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+    ) -> Result<(), Error> {
+        self.scratch()?;
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+            .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+            .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+            .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR);
+        let dependency =
+            vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+        unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
+        Ok(())
     }
 
     fn create_buffer(
@@ -1858,9 +1943,9 @@ impl Scene {
             for pipeline in std::mem::take(&mut self.compute_pipelines).into_values() {
                 device.destroy_pipeline(pipeline, None);
             }
-            for scratch in std::mem::take(&mut self.scratch) {
-                device.destroy_buffer(scratch.0, None);
-                device.free_memory(scratch.1, None);
+            if let Some(scratch) = self.scratch.take() {
+                device.destroy_buffer(scratch.buffer, None);
+                device.free_memory(scratch.memory, None);
             }
             for layout in std::mem::take(&mut self.pipeline_layouts).into_values() {
                 device.destroy_pipeline_layout(layout, None);

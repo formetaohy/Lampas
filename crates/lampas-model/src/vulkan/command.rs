@@ -438,6 +438,13 @@ pub enum Command {
         height: u32,
         depth: u32,
     },
+    TraceRaysIndirect {
+        raygen: SbtRegion,
+        miss: SbtRegion,
+        hit: SbtRegion,
+        callable: SbtRegion,
+        dispatch: BufferSlice,
+    },
     BuildAccelerationStructures {
         builds: Vec<AccelerationStructureBuild>,
     },
@@ -975,7 +982,7 @@ fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
     })
 }
 
-fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild) -> Result<()> {
+pub(crate) fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild) -> Result<()> {
     put_object(writer, build.destination);
     put_optional_object(writer, build.source);
     writer.u32(build.flags);
@@ -986,7 +993,7 @@ fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild) -> Result<
     })
 }
 
-fn get_build(reader: &mut Reader<'_>) -> Result<AccelerationStructureBuild> {
+pub(crate) fn get_build(reader: &mut Reader<'_>) -> Result<AccelerationStructureBuild> {
     Ok(AccelerationStructureBuild {
         destination: get_object(reader)?,
         source: get_optional_object(reader)?,
@@ -1539,6 +1546,20 @@ impl Command {
                 writer.u32(*height);
                 writer.u32(*depth);
             }
+            Self::TraceRaysIndirect {
+                raygen,
+                miss,
+                hit,
+                callable,
+                dispatch,
+            } => {
+                writer.u8(56);
+                put_sbt_region(writer, raygen);
+                put_sbt_region(writer, miss);
+                put_sbt_region(writer, hit);
+                put_sbt_region(writer, callable);
+                put_buffer_slice(writer, dispatch);
+            }
             Self::BuildAccelerationStructures { builds } => {
                 writer.u8(54);
                 put_vec(writer, builds, put_build)?;
@@ -1938,6 +1959,13 @@ impl Command {
                 width: reader.u32()?,
                 height: reader.u32()?,
                 depth: reader.u32()?,
+            },
+            56 => Self::TraceRaysIndirect {
+                raygen: get_sbt_region(reader)?,
+                miss: get_sbt_region(reader)?,
+                hit: get_sbt_region(reader)?,
+                callable: get_sbt_region(reader)?,
+                dispatch: get_buffer_slice(reader)?,
             },
             39 => Self::PushDescriptorSet {
                 bind_point: reader.u32()?,
@@ -2390,6 +2418,13 @@ impl std::fmt::Display for Command {
                 formatter,
                 "TraceRays({width}, {height}, {depth}, raygen #{})",
                 raygen.buffer
+            ),
+            Self::TraceRaysIndirect {
+                dispatch, raygen, ..
+            } => write!(
+                formatter,
+                "TraceRaysIndirect(#{}, +{}, raygen #{})",
+                dispatch.buffer, dispatch.offset, raygen.buffer
             ),
             Self::BuildAccelerationStructures { builds } => {
                 write!(formatter, "BuildAccelerationStructures(")?;

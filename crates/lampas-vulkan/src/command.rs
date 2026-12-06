@@ -3862,7 +3862,7 @@ pub unsafe extern "system" fn build_acceleration_structures(
     } else {
         unsafe { std::slice::from_raw_parts(ranges, build_count as usize) }.to_vec()
     };
-    let builds = infos
+    let builds: Vec<AccelerationStructureBuild> = infos
         .iter()
         .enumerate()
         .map(|(index, info)| {
@@ -3873,6 +3873,9 @@ pub unsafe extern "system" fn build_acceleration_structures(
             acceleration_structure_build(&mut layer, info, range)
         })
         .collect();
+    for build in &builds {
+        layer.note_acceleration_build(build);
+    }
     layer.record_command(
         command_buffer,
         Command::BuildAccelerationStructures { builds },
@@ -3935,6 +3938,11 @@ pub unsafe extern "system" fn copy_acceleration_structure(
     };
     let source = layer.object_id(ObjectKind::AccelerationStructure, handle_of(info.src));
     let destination = layer.object_id(ObjectKind::AccelerationStructure, handle_of(info.dst));
+    if info.mode == vk::CopyAccelerationStructureModeKHR::CLONE
+        || info.mode == vk::CopyAccelerationStructureModeKHR::COMPACT
+    {
+        layer.note_acceleration_clone(source, destination);
+    }
     layer.record_command(
         command_buffer,
         Command::CopyAccelerationStructure {
@@ -4009,10 +4017,19 @@ pub unsafe extern "system" fn trace_rays_indirect(
     if !layer.capturing() {
         return;
     }
-    layer.blocker(
-        "vkCmdTraceRaysIndirectKHR read its dispatch size and shader binding tables from a device buffer, which lampas does not model"
-            .to_owned(),
-    );
+    let dispatch = buffer_slice(&mut layer, address, "vkCmdTraceRaysIndirectKHR dispatch")
+        .unwrap_or(BufferSlice {
+            buffer: lampas_core::ObjectId::NONE,
+            offset: 0,
+        });
+    let command = Command::TraceRaysIndirect {
+        raygen: sbt_region(&mut layer, raygen),
+        miss: sbt_region(&mut layer, miss),
+        hit: sbt_region(&mut layer, hit),
+        callable: sbt_region(&mut layer, callable),
+        dispatch,
+    };
+    layer.record_command(command_buffer, command);
 }
 
 pub unsafe extern "system" fn trace_rays_indirect2(
@@ -4032,7 +4049,7 @@ pub unsafe extern "system" fn trace_rays_indirect2(
         return;
     }
     layer.blocker(
-        "vkCmdTraceRaysIndirect2KHR read its dispatch size from a device buffer, which lampas does not model"
+        "vkCmdTraceRaysIndirect2KHR read its dispatch size and its shader binding table addresses from a device buffer, which lampas does not model"
             .to_owned(),
     );
 }

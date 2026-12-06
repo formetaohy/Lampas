@@ -501,6 +501,7 @@ impl Layer {
                     targets.insert(id);
                 }
             }
+            self.acceleration_inputs(&mut targets);
             targets
         });
         let descriptor_sequence = self.snapshot_descriptors_for(&recordings);
@@ -743,6 +744,7 @@ impl Layer {
                 | Command::DrawMeshTasksIndirectCount { .. }
                 | Command::DispatchBase { .. }
                 | Command::TraceRays { .. }
+                | Command::TraceRaysIndirect { .. }
                 | Command::PushDescriptorSet { .. }
                 | Command::ResetQueryPool { .. }
                 | Command::BeginQuery { .. }
@@ -957,6 +959,22 @@ impl Layer {
                     if !region.buffer.is_none() {
                         used.insert(region.buffer);
                     }
+                }
+            }
+            Command::TraceRaysIndirect {
+                raygen,
+                miss,
+                hit,
+                callable,
+                dispatch,
+            } => {
+                for region in [raygen, miss, hit, callable] {
+                    if !region.buffer.is_none() {
+                        used.insert(region.buffer);
+                    }
+                }
+                if !dispatch.buffer.is_none() {
+                    used.insert(dispatch.buffer);
                 }
             }
             Command::BuildAccelerationStructures { builds } => {
@@ -1439,6 +1457,37 @@ impl Layer {
         self.finish();
     }
 
+    fn record_acceleration_prestate(&mut self) {
+        let mut structures: Vec<ObjectId> = self
+            .acceleration_builds
+            .keys()
+            .copied()
+            .filter(|structure| self.pending.contains_key(structure))
+            .collect();
+        structures.sort();
+        for structure in structures {
+            let Some(first) = self
+                .acceleration_builds
+                .get(&structure)
+                .and_then(|chain| chain.first())
+            else {
+                continue;
+            };
+            if first.mode == vk::BuildAccelerationStructureModeKHR::UPDATE.as_raw() as u32 {
+                self.blocker(format!(
+                    "acceleration structure #{structure} was only ever updated before the captured frame and the capture holds no build to reconstruct it from"
+                ));
+                continue;
+            }
+            let builds = self
+                .acceleration_builds
+                .get(&structure)
+                .cloned()
+                .unwrap_or_default();
+            self.record(Record::AccelerationStructureBuilds { structure, builds });
+        }
+    }
+
     fn ensure_frame_open(&mut self) {
         if self.frame_open {
             return;
@@ -1464,6 +1513,7 @@ impl Layer {
         if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
+        self.record_acceleration_prestate();
         self.flush_objects();
         let layouts: Vec<ImageLayout> = self
             .resources
@@ -1527,7 +1577,7 @@ impl Layer {
     }
 }
 
-fn collect_geometry_resources(
+pub(crate) fn collect_geometry_resources(
     geometry: &lampas_model::vulkan::BuildGeometry,
     used: &mut BTreeSet<ObjectId>,
 ) {
