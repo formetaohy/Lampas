@@ -545,11 +545,12 @@ impl Replayer {
                     if let Some(attachment) = render_pass_object.attachments.get(index)
                         && let Some((image, range)) = self.view_layout(*view)
                     {
-                        self.ensure_image_layout(
+                        self.ensure_attachment_layouts(
                             buffer,
                             image,
                             &range,
-                            image_layout(attachment.initial_layout),
+                            attachment.initial_layout,
+                            attachment.stencil_initial_layout,
                         )?;
                     }
                 }
@@ -763,7 +764,6 @@ impl Replayer {
             Command::SetDescriptorBufferOffsets {
                 bind_point,
                 layout,
-                first_set,
                 sets,
             } => {
                 let layout = *self
@@ -771,18 +771,14 @@ impl Replayer {
                     .pipeline_layouts
                     .get(layout)
                     .ok_or(Error::MissingObject(layout.raw()))?;
-                let handles: Vec<vk::DescriptorSet> = sets
-                    .iter()
-                    .map(|set| {
-                        self.scene.descriptor_buffer_set(
-                            set.buffer,
-                            set.offset,
-                            set.layout,
-                            self.descriptor_sequence,
-                        )
-                    })
-                    .collect::<Result<_, _>>()?;
+                let point = vk::PipelineBindPoint::from_raw(*bind_point as i32);
                 for set in sets {
+                    let handle = self.scene.descriptor_buffer_set(
+                        set.buffer,
+                        set.offset,
+                        set.layout,
+                        self.descriptor_sequence,
+                    )?;
                     if let Some(bindings) = capture.descriptor_buffer_bindings(
                         set.buffer,
                         set.offset,
@@ -791,17 +787,17 @@ impl Replayer {
                     ) {
                         self.ensure_binding_layouts(buffer, bindings)?;
                     }
+                    unsafe {
+                        self.context.device.cmd_bind_descriptor_sets(
+                            buffer,
+                            point,
+                            layout,
+                            set.set,
+                            std::slice::from_ref(&handle),
+                            &[],
+                        )
+                    };
                 }
-                unsafe {
-                    self.context.device.cmd_bind_descriptor_sets(
-                        buffer,
-                        vk::PipelineBindPoint::from_raw(*bind_point as i32),
-                        layout,
-                        *first_set,
-                        &handles,
-                        &[],
-                    )
-                };
             }
             Command::BindDescriptorBuffers { .. } => {}
             Command::PushDescriptorSet {
@@ -2311,6 +2307,10 @@ impl Replayer {
                     let Some(set) = self.context.optional.set_sample_mask else {
                         return Err(Error::UnsupportedCommand("dynamic sample mask"));
                     };
+                    let needed = samples.div_ceil(32).max(1) as usize;
+                    if masks.len() != needed {
+                        return Err(Error::UnsupportedCommand("dynamic sample mask count"));
+                    }
                     set(
                         buffer,
                         vk::SampleCountFlags::from_raw(samples),
@@ -2644,10 +2644,61 @@ impl Replayer {
         layout: vk::ImageLayout,
     ) -> Result<(), Error> {
         if self.active_pass_attachment(image) {
-            return Ok(());
+            let held = self
+                .scene
+                .layouts
+                .get(&image)
+                .map(|layouts| {
+                    layouts
+                        .runs(
+                            range.aspect,
+                            range.base_mip_level,
+                            range.level_count,
+                            range.base_array_layer,
+                            range.layer_count,
+                        )
+                        .iter()
+                        .all(|entry| entry.layout == layout.as_raw() as u32)
+                })
+                .unwrap_or(false);
+            if held {
+                return Ok(());
+            }
+            return Err(Error::AttachmentLayout {
+                image: image.raw(),
+                layout: layout.as_raw() as u32,
+            });
         }
         self.scene
             .ensure_layout(&self.context.device, buffer, image, range, layout)
+    }
+
+    fn ensure_attachment_layouts(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        image: ObjectId,
+        range: &SubresourceRange,
+        color_or_depth: u32,
+        stencil: Option<u32>,
+    ) -> Result<(), Error> {
+        let (stencil_range, depth_range) = match stencil {
+            Some(_) => (
+                SubresourceRange {
+                    aspect: aspect_flag(lampas_image::ImageAspect::Stencil),
+                    ..*range
+                },
+                SubresourceRange {
+                    aspect: aspect_flag(lampas_image::ImageAspect::Depth),
+                    ..*range
+                },
+            ),
+            None => (*range, *range),
+        };
+        self.ensure_image_layout(buffer, image, &depth_range, image_layout(color_or_depth))?;
+        if let Some(stencil) = stencil {
+            self.ensure_image_layout(buffer, image, &stencil_range, image_layout(stencil))?;
+        }
+        Ok(())
     }
 
     fn finish_render_pass_layouts(
@@ -3056,6 +3107,7 @@ impl Replayer {
                     continue;
                 }
                 let mut recorded = None;
+                let mut compared = 0u32;
                 for counter in 0..counters {
                     let replayed = data[base + counter] & mask;
                     let Some(expected) = result
@@ -3064,10 +3116,15 @@ impl Replayer {
                     else {
                         continue;
                     };
+                    compared += 1;
                     if replayed != expected {
                         recorded = Some((counter, expected, replayed));
                         break;
                     }
+                }
+                if compared == 0 {
+                    comparison.unavailable += 1;
+                    continue;
                 }
                 match recorded {
                     Some((counter, expected, replayed)) => {
@@ -3173,6 +3230,15 @@ impl Replayer {
         };
         let resolved = *samples != lampas_model::vulkan::ContentSamples::Single;
         if resolved && *source_samples <= samples.stored_samples() {
+            return Err(Error::MultisampledReadback(image));
+        }
+        let replayed_samples = self
+            .scene
+            .image_samples
+            .get(&image)
+            .copied()
+            .unwrap_or(vk::SampleCountFlags::TYPE_1);
+        if replayed_samples != vk::SampleCountFlags::TYPE_1 {
             return Err(Error::MultisampledReadback(image));
         }
         let comparison_enabled = compare && self.remaining.is_none();

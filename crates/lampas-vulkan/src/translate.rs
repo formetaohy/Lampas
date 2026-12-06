@@ -7,11 +7,11 @@ use lampas_model::vulkan::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, ColorBlendAttachment,
     ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
     DescriptorSetLayout, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
-    GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage,
-    QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass, RenderPassAttachment, RenderPassSubpass,
-    Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Shader, ShaderGroup, Specialization,
-    SpecializationConstant, StencilOpState, SubpassDependency, Swapchain, VertexAttribute,
-    VertexBinding, Viewport, pipeline_state,
+    GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, Object, PipelineLayout,
+    PipelineStage, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass, RenderPassAttachment,
+    RenderPassSubpass, Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Shader,
+    ShaderGroup, Specialization, SpecializationConstant, StencilOpState, SubpassDependency,
+    Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
 use crate::state::Layer;
@@ -1045,7 +1045,8 @@ pub fn graphics_pipeline(
     let multisample = multisample_state(info);
     let depth_stencil = depth_stencil_state(info);
     let color_blend = color_blend_state(info);
-    let dynamic_states = dynamic_states(info);
+    let libraries = pipeline_libraries(layer, info);
+    let dynamic_states = effective_dynamic_states(layer, dynamic_states(info), &libraries);
     let (
         rendering_color_formats,
         rendering_depth_format,
@@ -1124,7 +1125,7 @@ pub fn graphics_pipeline(
         flags: info.flags.as_raw(),
         library_flags: library_flags(info),
         states: pipeline_states(info),
-        libraries: pipeline_libraries(layer, info),
+        libraries,
         depth_clip_enable: rasterization.depth_clip_enable,
         conservative: rasterization.conservative,
         fragment_shading_rate,
@@ -1162,6 +1163,25 @@ fn pipeline_libraries(
         .iter()
         .map(|handle| layer.object_id(ObjectKind::GraphicsPipeline, handle.as_raw() as usize))
         .collect()
+}
+
+fn effective_dynamic_states(layer: &Layer, own: Vec<u32>, libraries: &[ObjectId]) -> Vec<u32> {
+    let mut states = own;
+    for library in libraries {
+        let Some(Object::GraphicsPipeline(library)) =
+            layer.pending.get(library).map(|entry| &entry.object)
+        else {
+            continue;
+        };
+        for state in &library.dynamic_states {
+            if !states.contains(state) {
+                states.push(*state);
+            }
+        }
+    }
+    states.sort_unstable();
+    states.dedup();
+    states
 }
 
 fn pipeline_states(info: &vk::GraphicsPipelineCreateInfo<'_>) -> u32 {

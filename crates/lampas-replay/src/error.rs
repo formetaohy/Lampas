@@ -109,6 +109,10 @@ pub enum Error {
     },
     #[error("image {0} is multisampled and replay cannot read it back")]
     MultisampledReadback(ObjectId),
+    #[error(
+        "image {image} is a render pass attachment and replay cannot transition it to layout {layout} while the pass records"
+    )]
+    AttachmentLayout { image: u32, layout: u32 },
     #[error("replay cannot emulate push descriptors because descriptor set {0} is missing")]
     MissingPushDescriptorSet(u32),
     #[error("semaphore {semaphore} waited by submission {sequence} has no producer in the capture")]

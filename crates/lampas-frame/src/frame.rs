@@ -1412,16 +1412,11 @@ impl<'a> Walker<'a> {
                 }
             }
             Command::SetDescriptorBufferOffsets {
-                bind_point,
-                first_set,
-                sets,
-                ..
+                bind_point, sets, ..
             } => {
                 let compute = *bind_point != GRAPHICS_BIND_POINT;
-                for (index, set) in sets.iter().enumerate() {
-                    let Some(slot) = first_set.checked_add(index as u32) else {
-                        continue;
-                    };
+                for set in sets.iter() {
+                    let slot = set.set;
                     let target = if compute {
                         &mut self.state.compute_descriptor_sets
                     } else {

@@ -533,7 +533,6 @@ pub enum Command {
     SetDescriptorBufferOffsets {
         bind_point: u32,
         layout: ObjectId,
-        first_set: u32,
         sets: Vec<DescriptorBufferSet>,
     },
 }
@@ -547,6 +546,7 @@ pub struct DescriptorBufferBinding {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DescriptorBufferSet {
+    pub set: u32,
     pub buffer: ObjectId,
     pub offset: u64,
     pub layout: ObjectId,
@@ -1764,14 +1764,13 @@ impl Command {
             Self::SetDescriptorBufferOffsets {
                 bind_point,
                 layout,
-                first_set,
                 sets,
             } => {
                 writer.u8(58);
                 writer.u32(*bind_point);
                 put_object(writer, *layout);
-                writer.u32(*first_set);
                 put_vec(writer, sets, |writer, set| {
+                    writer.u32(set.set);
                     put_object(writer, set.buffer);
                     writer.u64(set.offset);
                     put_object(writer, set.layout);
@@ -2143,9 +2142,9 @@ impl Command {
             58 => Self::SetDescriptorBufferOffsets {
                 bind_point: reader.u32()?,
                 layout: get_object(reader)?,
-                first_set: reader.u32()?,
                 sets: get_vec(reader, |reader| {
                     Ok(DescriptorBufferSet {
+                        set: reader.u32()?,
                         buffer: get_object(reader)?,
                         offset: reader.u64()?,
                         layout: get_object(reader)?,
@@ -2622,14 +2621,16 @@ impl std::fmt::Display for Command {
             Self::SetDescriptorBufferOffsets {
                 bind_point,
                 layout,
-                first_set,
                 sets,
             } => write!(
                 formatter,
-                "SetDescriptorBufferOffsets({bind_point}, #{layout}, {first_set}, {} sets: {})",
+                "SetDescriptorBufferOffsets({bind_point}, #{layout}, {} sets: {})",
                 sets.len(),
                 sets.iter()
-                    .map(|set| format!("#{} +{} as #{}", set.buffer, set.offset, set.layout))
+                    .map(|set| format!(
+                        "{}:#{} +{} as #{}",
+                        set.set, set.buffer, set.offset, set.layout
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),

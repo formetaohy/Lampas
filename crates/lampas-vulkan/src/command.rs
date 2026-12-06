@@ -1067,6 +1067,7 @@ pub unsafe extern "system" fn set_descriptor_buffer_offsets(
             continue;
         };
         sets.push(DescriptorBufferSet {
+            set,
             buffer: binding.buffer,
             offset: binding.offset.saturating_add(*offset),
             layout: set_layout,
@@ -1077,7 +1078,6 @@ pub unsafe extern "system" fn set_descriptor_buffer_offsets(
         Command::SetDescriptorBufferOffsets {
             bind_point: bind_point.as_raw() as u32,
             layout: layout_id,
-            first_set,
             sets,
         },
     );
