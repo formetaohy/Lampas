@@ -1333,7 +1333,7 @@ impl Layer {
                         .then(|| self.host_memory_of_image(id))
                         .flatten();
                     let mut requests = Vec::new();
-                    for aspect in aspects {
+                    for (aspect, layout) in aspects {
                         let mut device = Vec::new();
                         let mut host = Vec::new();
                         for range in layouts.runs(
@@ -1360,7 +1360,7 @@ impl Layer {
                         if device.is_empty() && host.is_empty() {
                             continue;
                         }
-                        requests.push((aspect, device, host));
+                        requests.push((aspect, layout, device, host));
                     }
                     if requests.is_empty() {
                         continue;
@@ -1368,13 +1368,14 @@ impl Layer {
                     let group = grouped.entry((device, family)).or_default();
                     group.note_owner(owner);
                     group.resources.insert(id);
-                    for (aspect, ranges, host) in requests {
+                    for (aspect, layout, ranges, host) in requests {
                         group.images.push(ImageRequest {
                             id,
                             image: vk::Image::from_raw(handle as u64),
                             vk_format: vk::Format::from_raw(vk_format as i32),
                             format,
                             aspect,
+                            layout,
                             extent,
                             mip_levels,
                             array_layers,
@@ -1689,9 +1690,11 @@ pub(crate) fn collect_geometry_resources(
     }
 }
 
-fn image_aspects(format: lampas_image::PixelFormat) -> Vec<lampas_image::ImageAspect> {
+fn image_aspects(
+    format: lampas_image::PixelFormat,
+) -> Vec<(lampas_image::ImageAspect, lampas_image::AspectLayout)> {
     lampas_image::ImageAspect::ALL
         .into_iter()
-        .filter(|aspect| format.aspect_bytes(*aspect).is_some())
+        .filter_map(|aspect| format.aspect_layout(aspect).map(|layout| (aspect, layout)))
         .collect()
 }

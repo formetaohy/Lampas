@@ -22,6 +22,7 @@ enum Job {
     },
     Image {
         image: ObjectId,
+        format: lampas_image::PixelFormat,
         extent: [u32; 3],
         layer: ContentLayer,
     },
@@ -158,6 +159,7 @@ impl Plan {
                     }
                 }
                 Content::Image {
+                    format,
                     extent,
                     source_samples,
                     samples,
@@ -187,6 +189,7 @@ impl Plan {
                         chunk.push(
                             Job::Image {
                                 image: *id,
+                                format: *format,
                                 extent: *extent,
                                 layer: layer.clone(),
                             },
@@ -366,6 +369,7 @@ fn record_chunk(
             }
             Job::Image {
                 image,
+                format,
                 extent,
                 layer,
             } => {
@@ -374,7 +378,12 @@ fn record_chunk(
                     .get(image)
                     .copied()
                     .ok_or(Error::MissingObject(image.raw()))?;
-                let region = upload_region(layer, *offset, mip_extent(*extent, layer.mip_level));
+                let region = upload_region(
+                    *format,
+                    layer,
+                    *offset,
+                    mip_extent(*extent, layer.mip_level),
+                );
                 unsafe {
                     device.cmd_copy_buffer_to_image(
                         command_buffer,
@@ -438,7 +447,13 @@ fn full_range(aspect: ImageAspect) -> SubresourceRange {
     }
 }
 
-fn upload_region(layer: &ContentLayer, offset: u64, extent: [u32; 3]) -> vk::BufferImageCopy {
+fn upload_region(
+    format: lampas_image::PixelFormat,
+    layer: &ContentLayer,
+    offset: u64,
+    extent: [u32; 3],
+) -> vk::BufferImageCopy {
+    let plane = format.aspect_extent(extent, layer.aspect);
     vk::BufferImageCopy::default()
         .buffer_offset(offset)
         .buffer_row_length(0)
@@ -452,9 +467,9 @@ fn upload_region(layer: &ContentLayer, offset: u64, extent: [u32; 3]) -> vk::Buf
         )
         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
         .image_extent(vk::Extent3D {
-            width: extent[0],
-            height: extent[1],
-            depth: extent[2],
+            width: plane[0],
+            height: plane[1],
+            depth: plane[2],
         })
 }
 

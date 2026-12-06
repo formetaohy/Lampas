@@ -6,7 +6,7 @@ use ash::vk::{self, Handle};
 use lampas_capture::{ChunkSpool, SpoolTarget, ids};
 use lampas_core::ObjectId;
 use lampas_core::binary::PayloadSink;
-use lampas_image::{ImageAspect, PixelFormat};
+use lampas_image::{AspectLayout, ImageAspect, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{
     LayoutRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT,
@@ -53,6 +53,7 @@ pub struct ImageRequest {
     pub vk_format: vk::Format,
     pub format: PixelFormat,
     pub aspect: ImageAspect,
+    pub layout: AspectLayout,
     pub extent: [u32; 3],
     pub mip_levels: u32,
     pub array_layers: u32,
@@ -759,13 +760,11 @@ impl Snapshot {
             let first = items.len();
             let mut layers = Vec::with_capacity(group.placements.len());
             for placement in &group.placements {
-                let aspect = placement.request.aspect;
-                let full = mip_extent(group.request.extent, placement.mip_level);
-                let row_pitch = group
-                    .request
-                    .format
-                    .plane_row_pitch(full[0], aspect)
-                    .expect("lampas image request uses a supported aspect");
+                let full = mip_extent(
+                    placement.request.layout.extent(group.request.extent),
+                    placement.mip_level,
+                );
+                let row_pitch = placement.request.layout.row_pitch(full[0]);
                 layers.push(ContentLayer {
                     mip_level: placement.mip_level,
                     array_layer: placement.array_layer,
@@ -1092,15 +1091,11 @@ impl Snapshot {
                         REMAINING_ARRAY_LAYERS,
                     );
                     for mip_level in layout.range.base_mip_level..mip_end {
-                        let size = request
-                            .format
-                            .aspect_size_of_extent(
-                                mip_extent(request.extent, mip_level),
-                                1,
-                                1,
-                                request.aspect,
-                            )
-                            .expect("lampas image request uses a supported aspect");
+                        let size = request.layout.size_of_extent(
+                            mip_extent(request.extent, mip_level),
+                            1,
+                            1,
+                        );
                         for array_layer in layout.range.base_array_layer..layer_end {
                             images.push(Placement {
                                 request: request.clone(),
@@ -2000,21 +1995,12 @@ fn read_host_placement(
         placement.mip_level,
         placement.array_layer,
     )?;
+    let layout = request.layout;
     let extent = aspect_mip_extent(request, placement.mip_level, request.aspect);
-    let block = request.format.block();
-    let full = mip_extent(request.extent, placement.mip_level);
     let pitch = u64::from(
-        request
-            .format
-            .plane_row_pitch(full[0], request.aspect)
-            .unwrap_or_else(|| {
-                request
-                    .format
-                    .aspect_row_pitch(full[0], request.aspect)
-                    .expect("lampas image request uses a supported aspect")
-            }),
+        layout.row_pitch(mip_extent(layout.extent(request.extent), placement.mip_level)[0]),
     );
-    let rows = u64::from(extent[1].div_ceil(block.height));
+    let rows = u64::from(extent[1].div_ceil(layout.subsample_height.max(1)));
     let slices = u64::from(extent[2]);
     let mut data = Vec::with_capacity(usize::try_from(pitch * rows * slices).ok()?);
     for slice in 0..slices {
@@ -2220,10 +2206,15 @@ pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
 }
 
 fn aspect_mip_extent(request: &ImageRequest, mip_level: u32, aspect: ImageAspect) -> [u32; 3] {
-    mip_extent(
-        request.format.aspect_extent(request.extent, aspect),
-        mip_level,
-    )
+    let layout = if aspect == request.aspect {
+        request.layout
+    } else {
+        request
+            .format
+            .aspect_layout(aspect)
+            .expect("lampas readback resolves an aspect the image request carries")
+    };
+    mip_extent(layout.extent(request.extent), mip_level)
 }
 fn target_modes(snapshot: &Snapshot, aspects: &[ImageAspect]) -> ResolveModes {
     ResolveModes::of(snapshot.features, aspects)

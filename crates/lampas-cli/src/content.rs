@@ -340,14 +340,25 @@ impl<'a> Recombined<'a> {
             }
             None => blue,
         };
-        let chroma_pitch = blue.row_pitch;
+        let (Some(luma_layout), Some(chroma_layout)) = (
+            format.aspect_layout(ImageAspect::Plane0),
+            format.aspect_layout(ImageAspect::Plane1),
+        ) else {
+            return Err(Error::MissingAspect {
+                id: id.raw(),
+                aspect: "plane",
+            });
+        };
+        let chroma_extent = chroma_layout.extent(extent);
         Ok(Self {
             format,
             luma: &luma.data,
             chroma_blue: &blue.data,
             chroma_red: &red.data,
-            luma_pitch: luma.row_pitch,
-            chroma_pitch,
+            luma_pitch: luma.row_pitch.max(luma_layout.row_pitch(extent[0])),
+            chroma_pitch: blue
+                .row_pitch
+                .max(chroma_layout.row_pitch(chroma_extent[0])),
             width: extent[0],
             height: extent[1],
         })

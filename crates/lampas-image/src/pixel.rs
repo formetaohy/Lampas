@@ -206,14 +206,6 @@ impl PlaneLayout {
             .saturating_mul(self.element_bytes)
     }
 
-    pub fn plane_row_pitch(self, plane_width: u32) -> u32 {
-        plane_width.max(1).saturating_mul(self.element_bytes)
-    }
-
-    pub fn element_stride(self) -> u32 {
-        self.element_bytes
-    }
-
     pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
         let extent = self.extent(extent);
         let mut level_bytes: u64 = 0;
@@ -245,6 +237,79 @@ impl PlaneLayout {
         let mask = (1u32 << self.channel_bits) - 1;
         let value = (u32::from(raw) >> shift) & mask;
         value as f32 / mask as f32
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AspectLayout {
+    pub subsample_width: u32,
+    pub subsample_height: u32,
+    pub element_bytes: u32,
+    pub element_depth: u32,
+    pub plane: Option<PlaneLayout>,
+}
+
+impl AspectLayout {
+    pub fn of(format: PixelFormat, aspect: ImageAspect) -> Option<Self> {
+        if let Some(plane) = format.plane_layout(aspect) {
+            return Some(Self {
+                subsample_width: plane.subsample_width,
+                subsample_height: plane.subsample_height,
+                element_bytes: plane.element_bytes,
+                element_depth: 1,
+                plane: Some(plane),
+            });
+        }
+        let bytes = format.aspect_bytes(aspect)?;
+        let block = format.block();
+        let compressed = aspect == ImageAspect::Color && format.is_compressed();
+        Some(Self {
+            subsample_width: if compressed { block.width } else { 1 },
+            subsample_height: if compressed { block.height } else { 1 },
+            element_bytes: bytes,
+            element_depth: block.depth,
+            plane: None,
+        })
+    }
+
+    pub fn extent(self, extent: [u32; 3]) -> [u32; 3] {
+        [
+            extent[0].div_ceil(self.subsample_width.max(1)).max(1),
+            extent[1].div_ceil(self.subsample_height.max(1)).max(1),
+            extent[2].div_ceil(self.element_depth.max(1)).max(1),
+        ]
+    }
+
+    pub fn row_pitch(self, width: u32) -> u32 {
+        width
+            .div_ceil(self.subsample_width.max(1))
+            .max(1)
+            .saturating_mul(self.element_bytes)
+    }
+
+    pub fn rows(self, height: u32) -> u32 {
+        height.div_ceil(self.subsample_height.max(1)).max(1)
+    }
+
+    pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
+        let extent = self.extent(extent);
+        let mut level_bytes: u64 = 0;
+        for mip in 0..mip_levels {
+            let width = mip_dimension(extent[0], mip);
+            let height = mip_dimension(extent[1], mip);
+            let depth = mip_dimension(extent[2], mip);
+            level_bytes = level_bytes.saturating_add(
+                width
+                    .saturating_mul(height)
+                    .saturating_mul(depth)
+                    .saturating_mul(u64::from(self.element_bytes)),
+            );
+        }
+        level_bytes.saturating_mul(u64::from(array_layers))
+    }
+
+    pub fn plane(self) -> Option<PlaneLayout> {
+        self.plane
     }
 }
 
@@ -1121,17 +1186,10 @@ impl PixelFormat {
         row_pitch: u32,
         sampler: Sampler<T>,
     ) -> Result<Vec<T>> {
-        let block = self.block();
-        self.decode_blocks(
-            data,
-            width,
-            height,
-            row_pitch,
-            block.width,
-            block.height,
-            block.bytes,
-            sampler,
-        )
+        let layout = self
+            .aspect_layout(ImageAspect::Color)
+            .expect("lampas decodes color pixels only for formats with a color aspect");
+        self.decode_blocks(data, width, height, row_pitch, layout, sampler)
     }
 
     fn decode_blocks<T: Copy>(
@@ -1140,13 +1198,12 @@ impl PixelFormat {
         width: u32,
         height: u32,
         row_pitch: u32,
-        block_width: u32,
-        block_height: u32,
-        block_bytes: u32,
+        layout: AspectLayout,
         sampler: Sampler<T>,
     ) -> Result<Vec<T>> {
-        let columns = width.div_ceil(block_width);
-        let rows = height.div_ceil(block_height);
+        let columns = width.div_ceil(layout.subsample_width.max(1));
+        let rows = height.div_ceil(layout.subsample_height.max(1));
+        let block_bytes = layout.element_bytes;
         let tight_pitch = columns.checked_mul(block_bytes).ok_or(Error::RowPitch {
             format: self.name(),
             width,
@@ -1227,61 +1284,18 @@ impl PixelFormat {
         }
     }
 
+    pub fn aspect_layout(self, aspect: ImageAspect) -> Option<AspectLayout> {
+        AspectLayout::of(self, aspect)
+    }
+
     pub fn aspect_row_pitch(self, width: u32, aspect: ImageAspect) -> Option<u32> {
-        if let Some(plane) = self.plane_layout(aspect) {
-            return Some(plane.row_pitch(width));
-        }
-        let bytes = self.aspect_bytes(aspect)?;
-        if aspect == ImageAspect::Color && self.is_compressed() {
-            return Some(self.row_pitch(width));
-        }
-        Some(width.saturating_mul(bytes))
-    }
-
-    pub fn plane_row_pitch(self, width: u32, aspect: ImageAspect) -> Option<u32> {
-        let plane = self.plane_layout(aspect)?;
-        let plane_width = width.div_ceil(plane.subsample_width).max(1);
-        Some(plane.plane_row_pitch(plane_width))
-    }
-
-    pub fn aspect_size_of_extent(
-        self,
-        extent: [u32; 3],
-        mip_levels: u32,
-        array_layers: u32,
-        aspect: ImageAspect,
-    ) -> Option<u64> {
-        if let Some(plane) = self.plane_layout(aspect) {
-            return Some(plane.size_of_extent(extent, mip_levels, array_layers));
-        }
-        let bytes = u64::from(self.aspect_bytes(aspect)?);
-        let block = self.block();
-        let compressed = aspect == ImageAspect::Color && self.is_compressed();
-        let block_width = u64::from(block.width);
-        let block_height = u64::from(block.height);
-        let mut level_bytes: u64 = 0;
-        for mip in 0..mip_levels {
-            let width = mip_dimension(extent[0], mip);
-            let height = mip_dimension(extent[1], mip);
-            let depth = mip_dimension(extent[2], mip);
-            let texels = if compressed {
-                width
-                    .div_ceil(block_width)
-                    .saturating_mul(height.div_ceil(block_height))
-                    .saturating_mul(depth)
-            } else {
-                width.saturating_mul(height).saturating_mul(depth)
-            };
-            level_bytes = level_bytes.saturating_add(texels.saturating_mul(bytes));
-        }
-        Some(level_bytes.saturating_mul(u64::from(array_layers)))
+        self.aspect_layout(aspect)
+            .map(|layout| layout.row_pitch(width))
     }
 
     pub fn aspect_extent(self, extent: [u32; 3], aspect: ImageAspect) -> [u32; 3] {
-        match self.plane_layout(aspect) {
-            Some(plane) => plane.extent(extent),
-            None => extent,
-        }
+        self.aspect_layout(aspect)
+            .map_or(extent, |layout| layout.extent(extent))
     }
 
     pub fn to_rgba8_aspect(
@@ -1330,24 +1344,11 @@ impl PixelFormat {
         aspect: ImageAspect,
         sampler: Sampler<T>,
     ) -> Result<Vec<T>> {
-        let bytes = self.aspect_bytes(aspect).ok_or(Error::MissingAspect {
+        let layout = self.aspect_layout(aspect).ok_or(Error::MissingAspect {
             format: self.name(),
             aspect: aspect.name(),
         })?;
-        if self.is_compressed() {
-            self.decode_blocks(
-                data,
-                width,
-                height,
-                row_pitch,
-                block::BLOCK_WIDTH,
-                block::BLOCK_HEIGHT,
-                bytes,
-                sampler,
-            )
-        } else {
-            self.decode_blocks(data, width, height, row_pitch, 1, 1, bytes, sampler)
-        }
+        self.decode_blocks(data, width, height, row_pitch, layout, sampler)
     }
 
     fn aspect_rgba8_sampler(self, aspect: ImageAspect) -> Result<Sampler<u8>> {

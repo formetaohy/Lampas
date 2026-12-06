@@ -91,6 +91,18 @@ pub unsafe extern "system" fn create_buffer(
         owner: crate::state::Ownership::of(used.sharing_mode),
     };
     layer.register_object(ObjectKind::Buffer, handle_of(created), object, entry);
+    if used
+        .usage
+        .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        && let (Some(address_of), false) = (
+            next.get_buffer_device_address,
+            created == vk::Buffer::null(),
+        )
+    {
+        let query = vk::BufferDeviceAddressInfo::default().buffer(created);
+        let address = unsafe { address_of(device, &query) };
+        layer.register_buffer_address(handle_of(created), address);
+    }
     result
 }
 
