@@ -87,6 +87,7 @@ pub unsafe extern "system" fn create_buffer(
         device: device.as_raw() as usize,
         size: used.size,
         readable,
+        owner: crate::state::Ownership::of(used.sharing_mode),
     };
     layer.register_object(ObjectKind::Buffer, handle_of(created), object, entry);
     result
@@ -167,6 +168,7 @@ pub unsafe extern "system" fn create_image(
         ),
         swapchain: false,
         readable,
+        owner: crate::state::Ownership::of(used.sharing_mode),
     };
     layer.register_object(
         ObjectKind::Image,
@@ -1540,6 +1542,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             ),
             swapchain: true,
             readable: template.readable,
+            owner: crate::state::Ownership::Unused,
         };
         let id = layer.register_object(ObjectKind::Image, handle, object, entry);
         layer.register_swapchain_image(swapchain, id);

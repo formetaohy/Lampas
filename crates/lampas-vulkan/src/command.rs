@@ -658,6 +658,7 @@ pub unsafe extern "system" fn begin_rendering(
         return;
     }
     let info = unsafe { &*rendering_info };
+    unsupported_rendering_attachment(&mut layer, info.p_next);
     let colors = if info.p_color_attachments.is_null() {
         Vec::new()
     } else {
@@ -708,6 +709,36 @@ pub unsafe extern "system" fn begin_rendering(
             stencil,
         },
     );
+}
+
+fn unsupported_rendering_attachment(
+    layer: &mut crate::state::Layer,
+    next: *const std::ffi::c_void,
+) {
+    let shading_rate = unsafe {
+        crate::ffi::chain_find::<vk::RenderingFragmentShadingRateAttachmentInfoKHR<'_>>(
+            next,
+            vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw(),
+        )
+    };
+    if shading_rate.is_some() {
+        layer.warning(
+            "a dynamic render pass carries a fragment shading rate attachment, which lampas does not model, so the captured frame does not include it"
+                .to_owned(),
+        );
+    }
+    let density_map = unsafe {
+        crate::ffi::chain_find::<vk::RenderingFragmentDensityMapAttachmentInfoEXT<'_>>(
+            next,
+            vk::StructureType::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT.as_raw(),
+        )
+    };
+    if density_map.is_some() {
+        layer.warning(
+            "a dynamic render pass carries a fragment density map attachment, which lampas does not model, so the captured frame does not include it"
+                .to_owned(),
+        );
+    }
 }
 
 pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {

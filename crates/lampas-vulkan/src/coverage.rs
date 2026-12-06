@@ -5,10 +5,10 @@ struct Unmodeled {
     consequence: &'static str,
 }
 
-const UNMODELED: [Unmodeled; 19] = [
+const UNMODELED: [Unmodeled; 15] = [
     Unmodeled {
         extension: "VK_EXT_transform_feedback",
-        consequence: "transform feedback buffers, draw parameters and queries",
+        consequence: "transform feedback buffers, draw parameters and the rasterization stream",
     },
     Unmodeled {
         extension: "VK_EXT_descriptor_buffer",
@@ -32,7 +32,7 @@ const UNMODELED: [Unmodeled; 19] = [
     },
     Unmodeled {
         extension: "VK_EXT_sample_locations",
-        consequence: "custom sample locations",
+        consequence: "the sample location enable flag and the pipeline and render pass sample location tables",
     },
     Unmodeled {
         extension: "VK_KHR_acceleration_structure",
@@ -40,27 +40,15 @@ const UNMODELED: [Unmodeled; 19] = [
     },
     Unmodeled {
         extension: "VK_KHR_ray_tracing_pipeline",
-        consequence: "ray tracing pipelines, shader binding tables and dispatches",
+        consequence: "ray tracing pipelines and shader binding tables",
     },
     Unmodeled {
         extension: "VK_KHR_ray_query",
         consequence: "ray query descriptors",
     },
     Unmodeled {
-        extension: "VK_EXT_mesh_shader",
-        consequence: "mesh shader draws during replay",
-    },
-    Unmodeled {
-        extension: "VK_NV_mesh_shader",
-        consequence: "mesh shader draws during replay",
-    },
-    Unmodeled {
         extension: "VK_EXT_host_image_copy",
         consequence: "host image copy operations and the layouts they set",
-    },
-    Unmodeled {
-        extension: "VK_KHR_multiview",
-        consequence: "multiview render pass masks",
     },
     Unmodeled {
         extension: "VK_EXT_mutable_descriptor_type",
@@ -75,12 +63,8 @@ const UNMODELED: [Unmodeled; 19] = [
         consequence: "inline uniform block contents",
     },
     Unmodeled {
-        extension: "VK_KHR_maintenance6",
-        consequence: "the maintenance6 command variants",
-    },
-    Unmodeled {
         extension: "VK_EXT_extended_dynamic_state3",
-        consequence: "part of the extended dynamic state 3 set",
+        consequence: "the sample location enable, rasterization stream, depth clamp, conservative rasterization, primitives overestimation and advanced blend states",
     },
 ];
 

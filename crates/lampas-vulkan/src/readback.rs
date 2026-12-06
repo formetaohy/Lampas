@@ -22,6 +22,7 @@ use crate::state::DeviceFeatures;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const STAGING_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
+const CONTENT_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BufferRequest {
@@ -355,46 +356,34 @@ impl Pending {
                 }
             }
         }
-        let mut captured = Vec::with_capacity(self.items.len());
+        let mut stream = ChunkStream::new();
         let mut bytes = 0u64;
+        let mut batch: Vec<Vec<lampas_capture::Record>> = Vec::new();
+        let mut batch_bytes = 0usize;
         for item in self.items.into_iter().flatten() {
             let mut item = item;
             item.captured.complete = item.filled();
             bytes = bytes.saturating_add(item.captured.content.byte_len());
-            captured.push(item.captured);
-        }
-        let mut batch = Vec::with_capacity(captured.len());
-        for captured in captured {
-            let resource = captured.content.resource();
-            let snapshot = ContentSnapshot {
-                stage: self.stage,
-                layouts: captured.layouts,
-                content: captured.content,
-                complete: captured.complete,
-            };
-            let mut unit = Vec::with_capacity(3);
-            for record in [
-                Record::ContentHeader {
-                    resource,
-                    stage: self.stage,
-                },
-                Record::ContentSummary {
-                    resource,
-                    stage: self.stage,
-                    bytes: snapshot.byte_len(),
-                    source_samples: snapshot.content.source_samples(),
-                    samples: snapshot.content.samples(),
-                },
-            ] {
-                unit.push(encoded(record));
-            }
-            unit.push(encoded(Record::Content(snapshot)));
+            let unit = content_unit(self.stage, item.captured);
+            batch_bytes = batch_bytes.saturating_add(
+                unit.iter()
+                    .map(|record| record.payload.len())
+                    .fold(0usize, usize::saturating_add),
+            );
             batch.push(unit);
+            if batch_bytes >= CONTENT_BATCH_BYTES {
+                stream
+                    .push_batch(&batch)
+                    .expect("lampas content stream append must succeed");
+                batch.clear();
+                batch_bytes = 0;
+            }
         }
-        let mut stream = ChunkStream::new();
-        stream
-            .push_batch(&batch)
-            .expect("lampas content stream append must succeed");
+        if !batch.is_empty() {
+            stream
+                .push_batch(&batch)
+                .expect("lampas content stream append must succeed");
+        }
         Resolved {
             stage: self.stage,
             sequence: self.sequence,
@@ -412,6 +401,31 @@ impl Pending {
 struct Failure {
     message: String,
     abandoned: bool,
+}
+
+fn content_unit(stage: ContentStage, captured: Captured) -> Vec<lampas_capture::Record> {
+    let resource = captured.content.resource();
+    let snapshot = ContentSnapshot {
+        stage,
+        layouts: captured.layouts,
+        content: captured.content,
+        complete: captured.complete,
+    };
+    let mut unit = Vec::with_capacity(3);
+    for record in [
+        Record::ContentHeader { resource, stage },
+        Record::ContentSummary {
+            resource,
+            stage,
+            bytes: snapshot.byte_len(),
+            source_samples: snapshot.content.source_samples(),
+            samples: snapshot.content.samples(),
+        },
+    ] {
+        unit.push(encoded(record));
+    }
+    unit.push(encoded(Record::Content(snapshot)));
+    unit
 }
 
 impl Filled {
@@ -974,7 +988,12 @@ impl Snapshot {
             warnings.push("content snapshot fence could not be reset".to_owned());
             return None;
         }
-        if unsafe { device.queue_submit(self.queue, &submits, fence) }.is_err() {
+        if unsafe {
+            let _call = crate::gate::driver().enter();
+            device.queue_submit(self.queue, &submits, fence)
+        }
+        .is_err()
+        {
             warnings.push("content snapshot could not be submitted".to_owned());
             return None;
         }

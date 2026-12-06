@@ -167,12 +167,36 @@ pub struct SwapchainTemplate {
     pub readable: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ownership {
+    Unused,
+    Shared,
+    Exclusive(u32),
+}
+
+impl Ownership {
+    pub fn of(sharing_mode: vk::SharingMode) -> Self {
+        match sharing_mode {
+            vk::SharingMode::CONCURRENT => Self::Shared,
+            _ => Self::Unused,
+        }
+    }
+
+    pub fn family(self) -> Option<u32> {
+        match self {
+            Self::Exclusive(family) => Some(family),
+            Self::Unused | Self::Shared => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ResourceEntry {
     Buffer {
         device: usize,
         size: u64,
         readable: bool,
+        owner: Ownership,
     },
     Image {
         device: usize,
@@ -186,6 +210,7 @@ pub enum ResourceEntry {
         layouts: SubresourceLayouts,
         swapchain: bool,
         readable: bool,
+        owner: Ownership,
     },
     View {
         image: ObjectId,
@@ -275,6 +300,7 @@ pub struct Layer {
     pub overhead: lampas_model::vulkan::CaptureOverhead,
     pub readback: HashMap<(usize, u32), crate::readback::Pool>,
     pub executor: Option<crate::executor::Executor>,
+    pub gate: Arc<crate::gate::Gate>,
     pub content_sequence: u64,
     pub discarded: BTreeSet<u64>,
     pub dirty_queues: BTreeSet<usize>,
@@ -344,6 +370,7 @@ impl Layer {
             overhead: lampas_model::vulkan::CaptureOverhead::default(),
             readback: HashMap::new(),
             executor: None,
+            gate: Arc::new(crate::gate::Gate::default()),
             content_sequence: 0,
             discarded: BTreeSet::new(),
             dirty_queues: BTreeSet::new(),
@@ -352,6 +379,13 @@ impl Layer {
 
     pub fn capturing(&self) -> bool {
         self.request.is_some() && !self.finished
+    }
+
+    pub fn begin_submission(&mut self) -> Option<crate::gate::Ticket> {
+        if !self.capturing() {
+            return None;
+        }
+        self.gate.enter()
     }
 
     pub fn record_content_capture(
@@ -1948,6 +1982,13 @@ pub fn instance_for_physical_device(physical_device: vk::PhysicalDevice) -> Opti
     let instance = layer.instance_for_physical_device(physical_device);
     drop(layer);
     instance
+}
+
+pub fn complete_capture() {
+    let gate = Arc::clone(&layer().gate);
+    gate.close();
+    gate.wait_idle();
+    layer().complete();
 }
 
 pub fn detach_capture(

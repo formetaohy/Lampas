@@ -697,9 +697,8 @@ pub unsafe extern "system" fn destroy_device(
     if let Some(job) = job {
         let waits = state::layer().dirty_queues(queue);
         let warnings = crate::queue::drain_queues(waits);
-        let mut layer = state::layer();
-        layer.stage_job(job, warnings);
-        layer.complete();
+        state::layer().stage_job(job, warnings);
+        state::complete_capture();
     }
     unsafe { (next.destroy_device)(device, allocator) };
     let remaining = {

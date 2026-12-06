@@ -214,27 +214,34 @@ pub unsafe extern "system" fn submit(
     let Some(next) = state::queue_next(queue) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    if submits.is_null() || submit_count == 0 {
-        return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
-    }
-    let (plan, captures) = {
+    let prepared = {
         let mut layer = state::layer();
-        if !layer.capturing() {
-            return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
+        if submits.is_null() || submit_count == 0 {
+            None
+        } else {
+            layer.begin_submission().map(|ticket| {
+                let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
+                let captures = capture_submits(&mut layer, submits);
+                let plan = layer.plan_submit(queue, &captures);
+                (ticket, plan, captures)
+            })
         }
-        let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
-        let captures = capture_submits(&mut layer, submits);
-        let plan = layer.plan_submit(queue, &captures);
-        (plan, captures)
     };
-    let mut plan = plan;
+    let Some((ticket, mut plan, captures)) = prepared else {
+        return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
+    };
     stage_job(plan.take_job(), queue);
-    let result = unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
+    let result = unsafe {
+        let _call = crate::gate::driver().enter();
+        (next.queue_submit)(queue, submit_count, submits, fence)
+    };
     if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
     layer.record_submit(&mut plan, captures);
+    drop(layer);
+    drop(ticket);
     result
 }
 
@@ -255,27 +262,34 @@ pub unsafe extern "system" fn submit2(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     drop(layer);
-    if submits.is_null() || submit_count == 0 {
-        return unsafe { next_submit(queue, submit_count, submits, fence) };
-    }
-    let (plan, captures) = {
+    let prepared = {
         let mut layer = state::layer();
-        if !layer.capturing() {
-            return unsafe { next_submit(queue, submit_count, submits, fence) };
+        if submits.is_null() || submit_count == 0 {
+            None
+        } else {
+            layer.begin_submission().map(|ticket| {
+                let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
+                let captures = capture_semaphore_submits(&mut layer, submits);
+                let plan = layer.plan_submit(queue, &captures);
+                (ticket, plan, captures)
+            })
         }
-        let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
-        let captures = capture_semaphore_submits(&mut layer, submits);
-        let plan = layer.plan_submit(queue, &captures);
-        (plan, captures)
     };
-    let mut plan = plan;
+    let Some((ticket, mut plan, captures)) = prepared else {
+        return unsafe { next_submit(queue, submit_count, submits, fence) };
+    };
     stage_job(plan.take_job(), queue);
-    let result = unsafe { next_submit(queue, submit_count, submits, fence) };
+    let result = unsafe {
+        let _call = crate::gate::driver().enter();
+        next_submit(queue, submit_count, submits, fence)
+    };
     if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
     layer.record_submit(&mut plan, captures);
+    drop(layer);
+    drop(ticket);
     result
 }
 
@@ -394,7 +408,10 @@ pub unsafe extern "system" fn present(
         Some((_, crate::frame::PresentOutcome::Ignored)) | None => {}
     }
     let staged = stage_job(job, queue);
-    let result = unsafe { next_present(queue, present_info) };
+    let result = unsafe {
+        let _call = crate::gate::driver().enter();
+        next_present(queue, present_info)
+    };
     let presented = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);
     if !presented {
         if record_only.is_some() || boundary.is_some() {
@@ -415,7 +432,7 @@ pub unsafe extern "system" fn present(
             state::layer().finish_present(present);
         }
         if staged.is_some() {
-            state::layer().complete();
+            state::complete_capture();
         }
     }
     result

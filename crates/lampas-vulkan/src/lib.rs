@@ -8,6 +8,7 @@ mod executor;
 mod feature;
 mod ffi;
 pub mod frame;
+mod gate;
 pub mod host;
 mod io;
 mod memory;

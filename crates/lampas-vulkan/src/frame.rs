@@ -22,6 +22,12 @@ pub enum PresentOutcome {
     Boundary(CaptureJob),
 }
 
+#[derive(Default)]
+struct SnapshotGroup {
+    buffers: Vec<BufferRequest>,
+    images: Vec<ImageRequest>,
+}
+
 fn elapsed_nanos(started: std::time::Instant) -> u64 {
     started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -68,6 +74,7 @@ pub enum SubmitPlan {
     Reserved {
         sequences: Vec<u64>,
         queue: u32,
+        family: Option<u32>,
         descriptor_sequence: u64,
         job: Option<CaptureJob>,
     },
@@ -296,10 +303,53 @@ impl Layer {
         }));
     }
 
-    fn commit_submit(&mut self, recordings: &[Recording]) {
+    fn commit_submit(&mut self, recordings: &[Recording], family: Option<u32>) {
         let mut visited = BTreeSet::new();
         for recording in recordings {
             self.commit_recording_layouts(recording.recording, &mut visited);
+        }
+        self.claim_ownership(recordings, family);
+    }
+
+    fn claim_ownership(&mut self, recordings: &[Recording], family: Option<u32>) {
+        let Some(family) = family else {
+            return;
+        };
+        for id in self.submit_resources(recordings) {
+            let owner = match self.resources.get_mut(&id) {
+                Some(ResourceEntry::Buffer { owner, .. }) => owner,
+                Some(ResourceEntry::Image { owner, .. }) => owner,
+                _ => continue,
+            };
+            if *owner != crate::state::Ownership::Shared {
+                *owner = crate::state::Ownership::Exclusive(family);
+            }
+        }
+    }
+
+    fn note_foreign_owner(
+        &self,
+        device: usize,
+        owner: Option<u32>,
+        trigger: Option<vk::Queue>,
+        foreign: &mut BTreeMap<(usize, u32), usize>,
+    ) {
+        let Some(owner) = owner else {
+            return;
+        };
+        let family = self
+            .queue_for_device(device, trigger)
+            .map(|(_, family)| family);
+        if family != Some(owner) {
+            *foreign.entry((device, owner)).or_default() += 1;
+        }
+    }
+
+    fn ownership(&self, id: ObjectId) -> crate::state::Ownership {
+        match self.resources.get(&id) {
+            Some(ResourceEntry::Buffer { owner, .. })
+            | Some(ResourceEntry::Image { owner, .. }) => *owner,
+            _ => crate::state::Ownership::Unused,
         }
     }
 
@@ -387,6 +437,7 @@ impl Layer {
         for _ in submits {
             sequences.push(self.next_sequence());
         }
+        let family = self.queue_data(queue).map(|data| data.info.family);
         let job = snapshot_targets
             .filter(|targets| !targets.is_empty())
             .map(|targets| {
@@ -395,6 +446,7 @@ impl Layer {
         SubmitPlan::Reserved {
             sequences,
             queue: queue_id,
+            family,
             descriptor_sequence,
             job,
         }
@@ -404,13 +456,14 @@ impl Layer {
         let SubmitPlan::Reserved {
             sequences,
             queue,
+            family,
             descriptor_sequence,
             ..
         } = plan
         else {
             return;
         };
-        if !self.capturing() {
+        if self.finished {
             return;
         }
         if sequences.len() != submits.len() {
@@ -432,7 +485,7 @@ impl Layer {
                 signals: submit.signals,
             }));
         }
-        self.commit_submit(&recordings);
+        self.commit_submit(&recordings, *family);
         for recording in &recordings {
             if let Some(buffer) = self.recordings.get_mut(&recording.recording) {
                 buffer.submitted = true;
@@ -961,13 +1014,16 @@ impl Layer {
         mut warnings: Vec<String>,
         flush: bool,
     ) -> CaptureJob {
-        let mut grouped: BTreeMap<usize, (Vec<BufferRequest>, Vec<ImageRequest>)> = BTreeMap::new();
+        let mut grouped: BTreeMap<usize, SnapshotGroup> = BTreeMap::new();
+        let mut foreign: BTreeMap<(usize, u32), usize> = BTreeMap::new();
         for id in targets {
+            let owner = self.ownership(id).family();
             match self.resources.get(&id).cloned() {
                 Some(ResourceEntry::Buffer {
                     device,
                     size,
                     readable,
+                    ..
                 }) => {
                     if size == 0 || !self.buffer_is_bound(id) {
                         continue;
@@ -981,11 +1037,16 @@ impl Layer {
                     let Some(handle) = self.handles.get(&id).copied() else {
                         continue;
                     };
-                    grouped.entry(device).or_default().0.push(BufferRequest {
-                        id,
-                        buffer: vk::Buffer::from_raw(handle as u64),
-                        size,
-                    });
+                    self.note_foreign_owner(device, owner, trigger, &mut foreign);
+                    grouped
+                        .entry(device)
+                        .or_default()
+                        .buffers
+                        .push(BufferRequest {
+                            id,
+                            buffer: vk::Buffer::from_raw(handle as u64),
+                            size,
+                        });
                 }
                 Some(ResourceEntry::Image {
                     device,
@@ -1061,21 +1122,26 @@ impl Layer {
                     }
 
                     for (aspect, ranges, host) in requests {
-                        grouped.entry(device).or_default().1.push(ImageRequest {
-                            id,
-                            image: vk::Image::from_raw(handle as u64),
-                            vk_format: vk::Format::from_raw(vk_format as i32),
-                            format,
-                            aspect,
-                            extent,
-                            mip_levels,
-                            array_layers,
-                            samples,
-                            device: ranges,
-                            host,
-                            memory: host_memory,
-                            subresources: self.linear_memory.get(&id).cloned(),
-                        });
+                        self.note_foreign_owner(device, owner, trigger, &mut foreign);
+                        grouped
+                            .entry(device)
+                            .or_default()
+                            .images
+                            .push(ImageRequest {
+                                id,
+                                image: vk::Image::from_raw(handle as u64),
+                                vk_format: vk::Format::from_raw(vk_format as i32),
+                                format,
+                                aspect,
+                                extent,
+                                mip_levels,
+                                array_layers,
+                                samples,
+                                device: ranges,
+                                host,
+                                memory: host_memory,
+                                subresources: self.linear_memory.get(&id).cloned(),
+                            });
                     }
                 }
                 Some(ResourceEntry::View { .. })
@@ -1084,8 +1150,17 @@ impl Layer {
                 | None => {}
             }
         }
+        if !foreign.is_empty() {
+            for ((device_handle, family), count) in std::mem::take(&mut foreign) {
+                warnings.push(format!(
+                    "{count} resource(s) on vk device 0x{device_handle:x} are owned by queue family {family} but lampas read them back on another queue family, so an implementation that enforces queue family ownership may reject the copy or return stale content"
+                ));
+            }
+        }
         let mut snapshots = Vec::new();
-        for (device_handle, (buffers, images)) in grouped {
+        for (device_handle, group) in grouped {
+            let buffers = group.buffers;
+            let images = group.images;
             if buffers.is_empty() && images.is_empty() {
                 continue;
             }
