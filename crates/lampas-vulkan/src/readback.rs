@@ -759,11 +759,12 @@ impl Snapshot {
             let first = items.len();
             let mut layers = Vec::with_capacity(group.placements.len());
             for placement in &group.placements {
-                let extent = mip_extent(group.request.extent, placement.mip_level);
+                let aspect = placement.request.aspect;
+                let full = mip_extent(group.request.extent, placement.mip_level);
                 let row_pitch = group
                     .request
                     .format
-                    .aspect_row_pitch(extent[0], placement.request.aspect)
+                    .plane_row_pitch(full[0], aspect)
                     .expect("lampas image request uses a supported aspect");
                 layers.push(ContentLayer {
                     mip_level: placement.mip_level,
@@ -1256,7 +1257,6 @@ impl Snapshot {
             false,
         );
     }
-
     fn record_resolve(
         &self,
         device: &ash::Device,
@@ -1411,7 +1411,7 @@ impl Snapshot {
             return false;
         };
         let request = group.request;
-        let extent = mip_extent(request.extent, placement.mip_level);
+        let extent = aspect_mip_extent(request, placement.mip_level, placement.request.aspect);
         let Some((source_view, target_view)) = target
             .views
             .get(&(placement.mip_level, placement.array_layer))
@@ -1506,7 +1506,7 @@ impl Snapshot {
         placement: &Placement<ImageRequest>,
     ) {
         let request = placement.request.clone();
-        let extent = mip_extent(request.extent, placement.mip_level);
+        let extent = aspect_mip_extent(&request, placement.mip_level, request.aspect);
         let region = vk::BufferImageCopy::default()
             .buffer_offset(placement.block_offset)
             .buffer_row_length(0)
@@ -2000,9 +2000,20 @@ fn read_host_placement(
         placement.mip_level,
         placement.array_layer,
     )?;
-    let extent = mip_extent(request.extent, placement.mip_level);
+    let extent = aspect_mip_extent(request, placement.mip_level, request.aspect);
     let block = request.format.block();
-    let pitch = u64::from(request.format.aspect_row_pitch(extent[0], request.aspect)?);
+    let full = mip_extent(request.extent, placement.mip_level);
+    let pitch = u64::from(
+        request
+            .format
+            .plane_row_pitch(full[0], request.aspect)
+            .unwrap_or_else(|| {
+                request
+                    .format
+                    .aspect_row_pitch(full[0], request.aspect)
+                    .expect("lampas image request uses a supported aspect")
+            }),
+    );
     let rows = u64::from(extent[1].div_ceil(block.height));
     let slices = u64::from(extent[2]);
     let mut data = Vec::with_capacity(usize::try_from(pitch * rows * slices).ok()?);
@@ -2208,6 +2219,12 @@ pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
     [shift(extent[0]), shift(extent[1]), shift(extent[2])]
 }
 
+fn aspect_mip_extent(request: &ImageRequest, mip_level: u32, aspect: ImageAspect) -> [u32; 3] {
+    mip_extent(
+        request.format.aspect_extent(request.extent, aspect),
+        mip_level,
+    )
+}
 fn target_modes(snapshot: &Snapshot, aspects: &[ImageAspect]) -> ResolveModes {
     ResolveModes::of(snapshot.features, aspects)
 }
@@ -2252,6 +2269,7 @@ fn resolve_mode_for(
         ImageAspect::Stencil => {
             common_resolve_mode(modes, false, true).unwrap_or(ResolveMode::SampleZero)
         }
+        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => ResolveMode::Average,
     }
 }
 
@@ -2297,6 +2315,9 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
         ImageAspect::Color => vk::ImageAspectFlags::COLOR,
         ImageAspect::Depth => vk::ImageAspectFlags::DEPTH,
         ImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
+        ImageAspect::Plane0 => vk::ImageAspectFlags::PLANE_0,
+        ImageAspect::Plane1 => vk::ImageAspectFlags::PLANE_1,
+        ImageAspect::Plane2 => vk::ImageAspectFlags::PLANE_2,
     }
 }
 

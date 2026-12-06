@@ -120,14 +120,23 @@ enum AspectArg {
     Color,
     Depth,
     Stencil,
+    Plane0,
+    Plane1,
+    Plane2,
+    /// Recombine every plane of a multi-planar image into RGB.
+    Planes,
 }
 
-impl From<AspectArg> for lampas_image::ImageAspect {
+impl From<AspectArg> for content::AspectChoice {
     fn from(value: AspectArg) -> Self {
         match value {
-            AspectArg::Color => Self::Color,
-            AspectArg::Depth => Self::Depth,
-            AspectArg::Stencil => Self::Stencil,
+            AspectArg::Color => Self::Aspect(lampas_image::ImageAspect::Color),
+            AspectArg::Depth => Self::Aspect(lampas_image::ImageAspect::Depth),
+            AspectArg::Stencil => Self::Aspect(lampas_image::ImageAspect::Stencil),
+            AspectArg::Plane0 => Self::Aspect(lampas_image::ImageAspect::Plane0),
+            AspectArg::Plane1 => Self::Aspect(lampas_image::ImageAspect::Plane1),
+            AspectArg::Plane2 => Self::Aspect(lampas_image::ImageAspect::Plane2),
+            AspectArg::Planes => Self::Recombined,
         }
     }
 }

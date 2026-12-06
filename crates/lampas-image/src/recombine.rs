@@ -1,0 +1,143 @@
+use crate::error::{Error, Result};
+use crate::pixel::{ImageAspect, PixelFormat};
+
+const RED_LUMA: f32 = 0.2126;
+const BLUE_LUMA: f32 = 0.0722;
+
+pub struct Planes<'a> {
+    pub format: PixelFormat,
+    pub luma: &'a [u8],
+    pub luma_pitch: u32,
+    pub chroma_blue: &'a [u8],
+    pub chroma_red: &'a [u8],
+    pub chroma_pitch: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn recombine(planes: &Planes<'_>) -> Result<Vec<u8>> {
+    let Planes {
+        format,
+        luma,
+        luma_pitch,
+        chroma_blue,
+        chroma_red,
+        chroma_pitch,
+        width,
+        height,
+    } = *planes;
+    if width == 0 || height == 0 {
+        return Err(Error::EmptyExtent(width, height));
+    }
+    let luma_layout = format
+        .plane_layout(ImageAspect::Plane0)
+        .ok_or(Error::MissingAspect {
+            format: format.name(),
+            aspect: "plane 0",
+        })?;
+    let chroma_layout = format
+        .plane_layout(ImageAspect::Plane1)
+        .ok_or(Error::MissingAspect {
+            format: format.name(),
+            aspect: "plane 1",
+        })?;
+    let interleaved = format.plane_count() == Some(2);
+    let chroma_width = width.div_ceil(chroma_layout.subsample_width).max(1);
+    let chroma_height = height.div_ceil(chroma_layout.subsample_height).max(1);
+    let luma_row = luma_layout.plane_row_pitch(width);
+    let chroma_row = chroma_layout.plane_row_pitch(chroma_width);
+    let luma_pitch = if luma_pitch < luma_row {
+        luma_row
+    } else {
+        luma_pitch
+    };
+    let chroma_pitch = if chroma_pitch < chroma_row {
+        chroma_row
+    } else {
+        chroma_pitch
+    };
+    let luma_rows = available_rows(luma, luma_pitch, luma_row, height);
+    let chroma_rows = available_rows(chroma_blue, chroma_pitch, chroma_row, chroma_height);
+    if luma_rows < height {
+        return Err(Error::Truncated {
+            format: format.name(),
+            width,
+            height,
+            pitch: luma_pitch,
+            needed: u64::from(luma_row).saturating_mul(u64::from(height)),
+            available: luma.len() as u64,
+        });
+    }
+    if chroma_rows < chroma_height {
+        return Err(Error::Truncated {
+            format: format.name(),
+            width: chroma_width,
+            height: chroma_height,
+            pitch: chroma_pitch,
+            needed: u64::from(chroma_row).saturating_mul(u64::from(chroma_height)),
+            available: chroma_blue.len() as u64,
+        });
+    }
+    let luma_step = luma_layout.element_bytes as usize;
+    let chroma_step = chroma_layout.element_bytes as usize;
+    let component_step = chroma_layout.channel_bytes as usize;
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    for y in 0..height {
+        let luma_base = y as usize * luma_pitch as usize;
+        let chroma_y = (y / chroma_layout.subsample_height) as usize;
+        let chroma_base = chroma_y * chroma_pitch as usize;
+        for x in 0..width {
+            let chroma_x = (x / chroma_layout.subsample_width) as usize;
+            let luma_offset = luma_base + x as usize * luma_step;
+            let chroma_offset = chroma_base + chroma_x * chroma_step;
+            if chroma_offset + component_step * 2 > chroma_blue.len() {
+                return Err(Error::Truncated {
+                    format: format.name(),
+                    width,
+                    height,
+                    pitch: chroma_pitch,
+                    needed: (chroma_offset + component_step * 2) as u64,
+                    available: chroma_blue.len() as u64,
+                });
+            }
+            let luma_value = luma_layout.channel(luma, luma_offset);
+            let blue = chroma_layout.channel(chroma_blue, chroma_offset);
+            let red = if interleaved {
+                chroma_layout.channel(chroma_blue, chroma_offset + component_step)
+            } else {
+                chroma_layout.channel(chroma_red, chroma_offset)
+            };
+            let colour = to_rgb(luma_value, blue, red);
+            let target = (y as usize * width as usize + x as usize) * 4;
+            rgba[target] = colour[0];
+            rgba[target + 1] = colour[1];
+            rgba[target + 2] = colour[2];
+            rgba[target + 3] = 255;
+        }
+    }
+    Ok(rgba)
+}
+
+fn to_rgb(luma: f32, blue_difference: f32, red_difference: f32) -> [u8; 3] {
+    let blue = blue_difference - 0.5;
+    let red = red_difference - 0.5;
+    let green = (luma - RED_LUMA * red - BLUE_LUMA * blue) / (1.0 - RED_LUMA - BLUE_LUMA);
+    [
+        to_unorm8(luma + red),
+        to_unorm8(green),
+        to_unorm8(luma + blue),
+    ]
+}
+
+fn to_unorm8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn available_rows(data: &[u8], pitch: u32, tight: u32, wanted: u32) -> u32 {
+    let stride = pitch.max(tight);
+    if stride == 0 {
+        return 0;
+    }
+    let rows = (data.len() as u64 / u64::from(stride)) as u32;
+    rows.min(wanted)
+}

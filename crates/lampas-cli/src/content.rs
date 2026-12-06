@@ -9,6 +9,13 @@ use lampas_model::vulkan::{Content, ContentLayer, ContentStage};
 use crate::Error;
 use crate::slice::{self, Volume};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectChoice {
+    Aspect(ImageAspect),
+    /// Recombine every plane of a multi-planar image into RGB.
+    Recombined,
+}
+
 pub struct Exported {
     pub bytes: u64,
     pub format: &'static str,
@@ -23,7 +30,7 @@ pub struct ExportedSet {
 pub struct Selection {
     pub mip_level: u32,
     pub array_layer: u32,
-    pub aspect: Option<ImageAspect>,
+    pub aspect: Option<AspectChoice>,
     pub depth_slice: Option<u32>,
 }
 
@@ -88,7 +95,7 @@ pub fn export_presented(
         Selection {
             mip_level: 0,
             array_layer: 0,
-            aspect: Some(ImageAspect::Color),
+            aspect: Some(AspectChoice::Aspect(ImageAspect::Color)),
             depth_slice: None,
         },
         out,
@@ -101,7 +108,7 @@ pub fn export_all(
     capture_path: &Path,
     id: Option<u32>,
     stage: ContentStage,
-    aspect: Option<ImageAspect>,
+    aspect: Option<AspectChoice>,
     depth_slice: Option<u32>,
     directory: &Path,
     force: bool,
@@ -130,7 +137,10 @@ pub fn export_all(
     let mut files = Vec::with_capacity(layers.len());
     let mut bytes = 0u64;
     for layer in layers {
-        if aspect.is_some_and(|chosen| chosen != layer.aspect) {
+        if let Some(requested) = aspect
+            && let AspectChoice::Aspect(chosen) = requested
+            && chosen != layer.aspect
+        {
             continue;
         }
         let subresource = Subresource {
@@ -173,7 +183,7 @@ pub fn export_all(
         }
     }
     if files.is_empty() {
-        if let Some(chosen) = aspect
+        if let Some(AspectChoice::Aspect(chosen)) = aspect
             && layers.iter().any(|layer| layer.aspect != chosen)
         {
             return Err(Error::MissingAspect {
@@ -238,6 +248,23 @@ fn write_content(
             extent,
             ..
         } => {
+            if selection.aspect == Some(AspectChoice::Recombined) {
+                if format.plane_count().is_none() {
+                    return Err(Error::MissingAspect {
+                        id: image.raw(),
+                        aspect: "plane",
+                    });
+                }
+                return Recombined::of(
+                    content,
+                    *image,
+                    *format,
+                    *extent,
+                    selection.mip_level,
+                    selection.array_layer,
+                )?
+                .write(extension, out, force);
+            }
             let subresource = Subresource::select(content, *image, *format, *extent, selection)?;
             match Placement::new(subresource.depth(), selection.depth_slice, extension)? {
                 Placement::Volume => write_raw(out, &subresource.layer.data, force),
@@ -262,6 +289,106 @@ fn write_content(
             }
         }
     }
+}
+
+struct Recombined<'a> {
+    format: PixelFormat,
+    luma: &'a [u8],
+    chroma_blue: &'a [u8],
+    chroma_red: &'a [u8],
+    luma_pitch: u32,
+    chroma_pitch: u32,
+    width: u32,
+    height: u32,
+}
+
+impl<'a> Recombined<'a> {
+    fn of(
+        content: &'a Content,
+        id: ObjectId,
+        format: PixelFormat,
+        extent: [u32; 3],
+        mip_level: u32,
+        array_layer: u32,
+    ) -> Result<Self, Error> {
+        let luma = content
+            .layer_with_aspect(mip_level, array_layer, ImageAspect::Plane0)
+            .ok_or(Error::MissingSubresourceAspect {
+                id: id.raw(),
+                mip: mip_level,
+                layer: array_layer,
+                aspect: "plane 0",
+            })?;
+        let blue = content
+            .layer_with_aspect(mip_level, array_layer, ImageAspect::Plane1)
+            .ok_or(Error::MissingSubresourceAspect {
+                id: id.raw(),
+                mip: mip_level,
+                layer: array_layer,
+                aspect: "plane 1",
+            })?;
+        let extent = format.aspect_extent(mip_extent(extent, mip_level), ImageAspect::Plane0);
+        let red = match content.layer_with_aspect(mip_level, array_layer, ImageAspect::Plane2) {
+            Some(red) => red,
+            None if format.plane_count() == Some(3) => {
+                return Err(Error::MissingSubresourceAspect {
+                    id: id.raw(),
+                    mip: mip_level,
+                    layer: array_layer,
+                    aspect: "plane 2",
+                });
+            }
+            None => blue,
+        };
+        let chroma_pitch = blue.row_pitch;
+        Ok(Self {
+            format,
+            luma: &luma.data,
+            chroma_blue: &blue.data,
+            chroma_red: &red.data,
+            luma_pitch: luma.row_pitch,
+            chroma_pitch,
+            width: extent[0],
+            height: extent[1],
+        })
+    }
+
+    fn write(&self, extension: Extension, out: &Path, force: bool) -> Result<Exported, Error> {
+        let rgba = lampas_image::recombine(&lampas_image::Planes {
+            format: self.format,
+            luma: self.luma,
+            luma_pitch: self.luma_pitch,
+            chroma_blue: self.chroma_blue,
+            chroma_red: self.chroma_red,
+            chroma_pitch: self.chroma_pitch,
+            width: self.width,
+            height: self.height,
+        })?;
+        match extension {
+            Extension::Raw => write_raw(out, &rgba, force),
+            Extension::Png => {
+                let encoded = lampas_image::encode_png(self.width, self.height, &rgba)?;
+                write_file(out, &encoded, force)?;
+                Ok(Exported {
+                    bytes: encoded.len() as u64,
+                    format: "png",
+                })
+            }
+            Extension::Exr => {
+                let floats = rgba_to_float(&rgba);
+                let encoded = lampas_image::encode_exr(self.width, self.height, &floats)?;
+                write_file(out, &encoded, force)?;
+                Ok(Exported {
+                    bytes: encoded.len() as u64,
+                    format: "exr",
+                })
+            }
+        }
+    }
+}
+
+fn rgba_to_float(rgba: &[u8]) -> Vec<f32> {
+    rgba.iter().map(|value| f32::from(*value) / 255.0).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -394,20 +521,19 @@ impl<'a> Subresource<'a> {
         extent: [u32; 3],
         selection: Selection,
     ) -> Result<Self, Error> {
-        let aspect = selection.aspect.unwrap_or_else(|| {
-            content
-                .aspects(selection.mip_level, selection.array_layer)
+        let aspects = content.aspects(selection.mip_level, selection.array_layer);
+        let aspect = match selection.aspect {
+            Some(AspectChoice::Aspect(aspect)) => aspect,
+            Some(AspectChoice::Recombined) | None => aspects
                 .first()
                 .copied()
-                .unwrap_or(ImageAspect::Color)
-        });
+                .or_else(|| format.is_multiplanar().then_some(ImageAspect::Plane0))
+                .unwrap_or(ImageAspect::Color),
+        };
         let layer = content
             .layer_with_aspect(selection.mip_level, selection.array_layer, aspect)
             .ok_or_else(|| {
-                if content
-                    .aspects(selection.mip_level, selection.array_layer)
-                    .is_empty()
-                {
+                if aspects.is_empty() {
                     Error::MissingSubresource {
                         id: id.raw(),
                         mip: selection.mip_level,
@@ -426,7 +552,7 @@ impl<'a> Subresource<'a> {
             id,
             format,
             aspect,
-            extent: mip_extent(extent, selection.mip_level),
+            extent: format.aspect_extent(mip_extent(extent, selection.mip_level), aspect),
             layer,
         })
     }

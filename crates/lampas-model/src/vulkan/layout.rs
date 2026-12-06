@@ -20,9 +20,21 @@ fn subresource_count(mip_levels: u32, array_layers: u32) -> usize {
 pub const ASPECT_COLOR: u32 = 1;
 pub const ASPECT_DEPTH: u32 = 2;
 pub const ASPECT_STENCIL: u32 = 4;
-const ASPECTS: [u32; 3] = [ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL];
-pub const ALL_ASPECTS: u32 = ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL;
+pub const ASPECT_PLANE_0: u32 = 16;
+pub const ASPECT_PLANE_1: u32 = 32;
+pub const ASPECT_PLANE_2: u32 = 64;
+const ASPECTS: [u32; 6] = [
+    ASPECT_COLOR,
+    ASPECT_DEPTH,
+    ASPECT_STENCIL,
+    ASPECT_PLANE_0,
+    ASPECT_PLANE_1,
+    ASPECT_PLANE_2,
+];
+pub const ALL_ASPECTS: u32 =
+    ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL | ASPECT_PLANE_0 | ASPECT_PLANE_1 | ASPECT_PLANE_2;
 pub const ASPECT_DEPTH_STENCIL: u32 = ASPECT_DEPTH | ASPECT_STENCIL;
+pub const ASPECT_PLANES: u32 = ASPECT_PLANE_0 | ASPECT_PLANE_1 | ASPECT_PLANE_2;
 
 const DEPTH_ATTACHMENT_OPTIMAL: u32 = 1_000_241_000;
 const DEPTH_READ_ONLY_OPTIMAL: u32 = 1_000_241_001;
@@ -34,6 +46,9 @@ pub const fn aspect_flag(aspect: ImageAspect) -> u32 {
         ImageAspect::Color => ASPECT_COLOR,
         ImageAspect::Depth => ASPECT_DEPTH,
         ImageAspect::Stencil => ASPECT_STENCIL,
+        ImageAspect::Plane0 => ASPECT_PLANE_0,
+        ImageAspect::Plane1 => ASPECT_PLANE_1,
+        ImageAspect::Plane2 => ASPECT_PLANE_2,
     }
 }
 
@@ -46,7 +61,7 @@ pub fn single_aspect_layout(layout: u32) -> Option<u32> {
 }
 
 pub fn aspect_mask(format: lampas_image::PixelFormat) -> u32 {
-    [ImageAspect::Color, ImageAspect::Depth, ImageAspect::Stencil]
+    ImageAspect::ALL
         .into_iter()
         .filter(|aspect| format.aspect_bytes(*aspect).is_some())
         .fold(0, |mask, aspect| mask | aspect_flag(aspect))
@@ -218,7 +233,7 @@ impl SubresourceLayouts {
             slots: vec![
                 layout;
                 unit_stride
-                    .checked_mul(3)
+                    .checked_mul(6)
                     .expect("lampas layout count fits usize")
             ],
         }
@@ -350,7 +365,7 @@ impl SubresourceLayouts {
 
     pub fn ranges(&self) -> Vec<LayoutRange> {
         self.ranges_in(
-            ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL,
+            ALL_ASPECTS,
             0,
             REMAINING_MIP_LEVELS,
             0,
@@ -558,6 +573,9 @@ fn aspect_index(aspect: u32) -> Option<usize> {
         ASPECT_COLOR => Some(0),
         ASPECT_DEPTH => Some(1),
         ASPECT_STENCIL => Some(2),
+        ASPECT_PLANE_0 => Some(3),
+        ASPECT_PLANE_1 => Some(4),
+        ASPECT_PLANE_2 => Some(5),
         _ => None,
     }
 }

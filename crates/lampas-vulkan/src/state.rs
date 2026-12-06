@@ -18,6 +18,34 @@ struct ImageAspectSet {
     color: bool,
     depth: bool,
     stencil: bool,
+    planes: [bool; 3],
+}
+
+impl ImageAspectSet {
+    fn of(format: PixelFormat) -> Self {
+        Self {
+            color: format
+                .aspect_bytes(lampas_image::ImageAspect::Color)
+                .is_some(),
+            depth: format
+                .aspect_bytes(lampas_image::ImageAspect::Depth)
+                .is_some(),
+            stencil: format
+                .aspect_bytes(lampas_image::ImageAspect::Stencil)
+                .is_some(),
+            planes: [
+                format
+                    .aspect_bytes(lampas_image::ImageAspect::Plane0)
+                    .is_some(),
+                format
+                    .aspect_bytes(lampas_image::ImageAspect::Plane1)
+                    .is_some(),
+                format
+                    .aspect_bytes(lampas_image::ImageAspect::Plane2)
+                    .is_some(),
+            ],
+        }
+    }
 }
 
 use crate::ffi::{DeviceNext, InstanceNext};
@@ -1624,6 +1652,7 @@ impl Layer {
             color,
             depth,
             stencil,
+            planes,
         }) = self.asset_aspects(id)
         else {
             return;
@@ -1660,6 +1689,18 @@ impl Layer {
                 lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Stencil),
                 stencil,
             ),
+            (
+                lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Plane0),
+                planes[0],
+            ),
+            (
+                lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Plane1),
+                planes[1],
+            ),
+            (
+                lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Plane2),
+                planes[2],
+            ),
         ];
         for (aspect, present) in aspects {
             if !present {
@@ -1687,17 +1728,7 @@ impl Layer {
             Some(ResourceEntry::Image { pixel_format, .. }) => (*pixel_format)?,
             _ => return None,
         };
-        Some(ImageAspectSet {
-            color: format
-                .aspect_bytes(lampas_image::ImageAspect::Color)
-                .is_some(),
-            depth: format
-                .aspect_bytes(lampas_image::ImageAspect::Depth)
-                .is_some(),
-            stencil: format
-                .aspect_bytes(lampas_image::ImageAspect::Stencil)
-                .is_some(),
-        })
+        Some(ImageAspectSet::of(format))
     }
 
     pub fn set_image_layouts(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {

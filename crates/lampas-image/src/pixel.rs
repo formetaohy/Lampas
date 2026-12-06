@@ -84,21 +84,57 @@ pixel_formats! {
     125 => X8D24UnormPack32,
     128 => Depth16UnormStencil8,
     127 => S8Uint,
+    1000156002 => G8B8R8Plane3_420,
+    1000156003 => G8B8R8Plane2_420,
+    1000156004 => G8B8R8Plane3_422,
+    1000156005 => G8B8R8Plane2_422,
+    1000156006 => G8B8R8Plane3_444,
+    1000156012 => G10X6B10X6R10X6Plane3_420,
+    1000156013 => G10X6B10X6R10X6Plane2_420,
+    1000156014 => G10X6B10X6R10X6Plane3_422,
+    1000156015 => G10X6B10X6R10X6Plane2_422,
+    1000156016 => G10X6B10X6R10X6Plane3_444,
+    1000156022 => G12X4B12X4R12X4Plane3_420,
+    1000156023 => G12X4B12X4R12X4Plane2_420,
+    1000156024 => G12X4B12X4R12X4Plane3_422,
+    1000156025 => G12X4B12X4R12X4Plane2_422,
+    1000156026 => G12X4B12X4R12X4Plane3_444,
+    1000156029 => G16B16R16Plane3_420,
+    1000156030 => G16B16R16Plane2_420,
+    1000156031 => G16B16R16Plane3_422,
+    1000156032 => G16B16R16Plane2_422,
+    1000156033 => G16B16R16Plane3_444,
+    1000330000 => G8B8R8Plane2_444,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ImageAspect {
     Color,
     Depth,
     Stencil,
+    Plane0,
+    Plane1,
+    Plane2,
 }
 
 impl ImageAspect {
+    pub const ALL: [ImageAspect; 6] = [
+        Self::Color,
+        Self::Depth,
+        Self::Stencil,
+        Self::Plane0,
+        Self::Plane1,
+        Self::Plane2,
+    ];
+
     pub const fn code(self) -> u8 {
         match self {
             Self::Color => 0,
             Self::Depth => 1,
             Self::Stencil => 2,
+            Self::Plane0 => 3,
+            Self::Plane1 => 4,
+            Self::Plane2 => 5,
         }
     }
 
@@ -107,6 +143,9 @@ impl ImageAspect {
             0 => Some(Self::Color),
             1 => Some(Self::Depth),
             2 => Some(Self::Stencil),
+            3 => Some(Self::Plane0),
+            4 => Some(Self::Plane1),
+            5 => Some(Self::Plane2),
             _ => None,
         }
     }
@@ -116,6 +155,18 @@ impl ImageAspect {
             Self::Color => "color",
             Self::Depth => "depth",
             Self::Stencil => "stencil",
+            Self::Plane0 => "plane 0",
+            Self::Plane1 => "plane 1",
+            Self::Plane2 => "plane 2",
+        }
+    }
+
+    pub const fn plane(self) -> Option<u32> {
+        match self {
+            Self::Plane0 => Some(0),
+            Self::Plane1 => Some(1),
+            Self::Plane2 => Some(2),
+            Self::Color | Self::Depth | Self::Stencil => None,
         }
     }
 }
@@ -126,6 +177,75 @@ pub struct BlockSize {
     pub height: u32,
     pub depth: u32,
     pub bytes: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PlaneLayout {
+    pub element_bytes: u32,
+    pub channel_bytes: u32,
+    pub channels: u32,
+    pub subsample_width: u32,
+    pub subsample_height: u32,
+    pub channel_bits: u32,
+    pub channel_shift: u32,
+}
+
+impl PlaneLayout {
+    pub fn extent(self, extent: [u32; 3]) -> [u32; 3] {
+        [
+            extent[0].div_ceil(self.subsample_width).max(1),
+            extent[1].div_ceil(self.subsample_height).max(1),
+            extent[2],
+        ]
+    }
+
+    pub fn row_pitch(self, width: u32) -> u32 {
+        width
+            .div_ceil(self.subsample_width)
+            .max(1)
+            .saturating_mul(self.element_bytes)
+    }
+
+    pub fn plane_row_pitch(self, plane_width: u32) -> u32 {
+        plane_width.max(1).saturating_mul(self.element_bytes)
+    }
+
+    pub fn element_stride(self) -> u32 {
+        self.element_bytes
+    }
+
+    pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
+        let extent = self.extent(extent);
+        let mut level_bytes: u64 = 0;
+        for mip in 0..mip_levels {
+            let width = mip_dimension(extent[0], mip);
+            let height = mip_dimension(extent[1], mip);
+            let depth = mip_dimension(extent[2], mip);
+            level_bytes = level_bytes.saturating_add(
+                width
+                    .saturating_mul(height)
+                    .saturating_mul(depth)
+                    .saturating_mul(u64::from(self.element_bytes)),
+            );
+        }
+        level_bytes.saturating_mul(u64::from(array_layers))
+    }
+
+    pub fn channel(self, bytes: &[u8], offset: usize) -> f32 {
+        let limit = offset.saturating_add(self.channel_bytes as usize);
+        if limit > bytes.len() {
+            return 0.0;
+        }
+        let raw = if self.channel_bytes >= 2 {
+            u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+        } else {
+            u16::from(bytes[offset])
+        };
+        let shift = self.channel_shift;
+        let mask = (1u32 << self.channel_bits) - 1;
+        let value = (u32::from(raw) >> shift) & mask;
+        value as f32 / mask as f32
+    }
 }
 
 impl BlockSize {
@@ -204,6 +324,47 @@ impl PixelFormat {
             Self::X8D24UnormPack32 => "VK_FORMAT_X8_D24_UNORM_PACK32",
             Self::Depth16UnormStencil8 => "VK_FORMAT_D16_UNORM_S8_UINT",
             Self::S8Uint => "VK_FORMAT_S8_UINT",
+            Self::G8B8R8Plane3_420 => "VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM",
+            Self::G8B8R8Plane2_420 => "VK_FORMAT_G8_B8R8_2PLANE_420_UNORM",
+            Self::G8B8R8Plane3_422 => "VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM",
+            Self::G8B8R8Plane2_422 => "VK_FORMAT_G8_B8R8_2PLANE_422_UNORM",
+            Self::G8B8R8Plane3_444 => "VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM",
+            Self::G8B8R8Plane2_444 => "VK_FORMAT_G8_B8R8_2PLANE_444_UNORM",
+            Self::G10X6B10X6R10X6Plane3_420 => {
+                "VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16"
+            }
+            Self::G10X6B10X6R10X6Plane2_420 => {
+                "VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16"
+            }
+            Self::G10X6B10X6R10X6Plane3_422 => {
+                "VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16"
+            }
+            Self::G10X6B10X6R10X6Plane2_422 => {
+                "VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16"
+            }
+            Self::G10X6B10X6R10X6Plane3_444 => {
+                "VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16"
+            }
+            Self::G12X4B12X4R12X4Plane3_420 => {
+                "VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16"
+            }
+            Self::G12X4B12X4R12X4Plane2_420 => {
+                "VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16"
+            }
+            Self::G12X4B12X4R12X4Plane3_422 => {
+                "VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16"
+            }
+            Self::G12X4B12X4R12X4Plane2_422 => {
+                "VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16"
+            }
+            Self::G12X4B12X4R12X4Plane3_444 => {
+                "VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16"
+            }
+            Self::G16B16R16Plane3_420 => "VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM",
+            Self::G16B16R16Plane2_420 => "VK_FORMAT_G16_B16R16_2PLANE_420_UNORM",
+            Self::G16B16R16Plane3_422 => "VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM",
+            Self::G16B16R16Plane2_422 => "VK_FORMAT_G16_B16R16_2PLANE_422_UNORM",
+            Self::G16B16R16Plane3_444 => "VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM",
         }
     }
 
@@ -258,7 +419,135 @@ impl PixelFormat {
             | Self::Bc6hSfloat
             | Self::Bc7RgbaUnorm
             | Self::Bc7RgbaSrgb => BlockSize::new(4, 4, 16),
+            Self::G8B8R8Plane3_420
+            | Self::G8B8R8Plane2_420
+            | Self::G8B8R8Plane3_422
+            | Self::G8B8R8Plane2_422
+            | Self::G8B8R8Plane3_444
+            | Self::G8B8R8Plane2_444 => BlockSize::new(1, 1, 1),
+            Self::G10X6B10X6R10X6Plane3_420
+            | Self::G10X6B10X6R10X6Plane2_420
+            | Self::G10X6B10X6R10X6Plane3_422
+            | Self::G10X6B10X6R10X6Plane2_422
+            | Self::G10X6B10X6R10X6Plane3_444
+            | Self::G12X4B12X4R12X4Plane3_420
+            | Self::G12X4B12X4R12X4Plane2_420
+            | Self::G12X4B12X4R12X4Plane3_422
+            | Self::G12X4B12X4R12X4Plane2_422
+            | Self::G12X4B12X4R12X4Plane3_444
+            | Self::G16B16R16Plane3_420
+            | Self::G16B16R16Plane2_420
+            | Self::G16B16R16Plane3_422
+            | Self::G16B16R16Plane2_422
+            | Self::G16B16R16Plane3_444 => BlockSize::new(1, 1, 2),
         }
+    }
+
+    pub fn is_multiplanar(self) -> bool {
+        self.plane_count().is_some()
+    }
+
+    pub fn plane_count(self) -> Option<u32> {
+        match self {
+            Self::G8B8R8Plane3_420
+            | Self::G8B8R8Plane3_422
+            | Self::G8B8R8Plane3_444
+            | Self::G10X6B10X6R10X6Plane3_420
+            | Self::G10X6B10X6R10X6Plane3_422
+            | Self::G10X6B10X6R10X6Plane3_444
+            | Self::G12X4B12X4R12X4Plane3_420
+            | Self::G12X4B12X4R12X4Plane3_422
+            | Self::G12X4B12X4R12X4Plane3_444
+            | Self::G16B16R16Plane3_420
+            | Self::G16B16R16Plane3_422
+            | Self::G16B16R16Plane3_444 => Some(3),
+            Self::G8B8R8Plane2_420
+            | Self::G8B8R8Plane2_422
+            | Self::G8B8R8Plane2_444
+            | Self::G10X6B10X6R10X6Plane2_420
+            | Self::G10X6B10X6R10X6Plane2_422
+            | Self::G12X4B12X4R12X4Plane2_420
+            | Self::G12X4B12X4R12X4Plane2_422
+            | Self::G16B16R16Plane2_420
+            | Self::G16B16R16Plane2_422 => Some(2),
+            _ => None,
+        }
+    }
+
+    fn subsampling(self) -> (u32, u32) {
+        match self {
+            Self::G8B8R8Plane3_420
+            | Self::G8B8R8Plane2_420
+            | Self::G10X6B10X6R10X6Plane3_420
+            | Self::G10X6B10X6R10X6Plane2_420
+            | Self::G12X4B12X4R12X4Plane3_420
+            | Self::G12X4B12X4R12X4Plane2_420
+            | Self::G16B16R16Plane3_420
+            | Self::G16B16R16Plane2_420 => (2, 2),
+            Self::G8B8R8Plane3_422
+            | Self::G8B8R8Plane2_422
+            | Self::G10X6B10X6R10X6Plane3_422
+            | Self::G10X6B10X6R10X6Plane2_422
+            | Self::G12X4B12X4R12X4Plane3_422
+            | Self::G12X4B12X4R12X4Plane2_422
+            | Self::G16B16R16Plane3_422
+            | Self::G16B16R16Plane2_422 => (2, 1),
+            _ => (1, 1),
+        }
+    }
+
+    fn single_channel_bytes(self) -> u32 {
+        match self {
+            Self::G8B8R8Plane3_420
+            | Self::G8B8R8Plane2_420
+            | Self::G8B8R8Plane3_422
+            | Self::G8B8R8Plane2_422
+            | Self::G8B8R8Plane3_444
+            | Self::G8B8R8Plane2_444 => 1,
+            _ => 2,
+        }
+    }
+
+    fn channel_bits(self) -> (u32, u32) {
+        match self {
+            Self::G10X6B10X6R10X6Plane3_420
+            | Self::G10X6B10X6R10X6Plane2_420
+            | Self::G10X6B10X6R10X6Plane3_422
+            | Self::G10X6B10X6R10X6Plane2_422
+            | Self::G10X6B10X6R10X6Plane3_444 => (10, 6),
+            Self::G12X4B12X4R12X4Plane3_420
+            | Self::G12X4B12X4R12X4Plane2_420
+            | Self::G12X4B12X4R12X4Plane3_422
+            | Self::G12X4B12X4R12X4Plane2_422
+            | Self::G12X4B12X4R12X4Plane3_444 => (12, 4),
+            _ if self.single_channel_bytes() == 1 => (8, 0),
+            _ => (16, 0),
+        }
+    }
+
+    pub fn plane_layout(self, aspect: ImageAspect) -> Option<PlaneLayout> {
+        let plane = aspect.plane()?;
+        let count = self.plane_count()?;
+        if plane >= count {
+            return None;
+        }
+        let single = self.single_channel_bytes();
+        let channels = if plane != 0 && count == 2 { 2 } else { 1 };
+        let (width, height) = if plane == 0 {
+            (1, 1)
+        } else {
+            self.subsampling()
+        };
+        let (channel_bits, channel_shift) = self.channel_bits();
+        Some(PlaneLayout {
+            element_bytes: single * channels,
+            channel_bytes: single,
+            channels,
+            subsample_width: width,
+            subsample_height: height,
+            channel_bits,
+            channel_shift,
+        })
     }
 
     pub fn is_compressed(self) -> bool {
@@ -565,6 +854,30 @@ impl PixelFormat {
                 format: self.name(),
                 aspect: "stencil",
             }),
+            Self::G8B8R8Plane3_420
+            | Self::G8B8R8Plane2_420
+            | Self::G8B8R8Plane3_422
+            | Self::G8B8R8Plane2_422
+            | Self::G8B8R8Plane3_444
+            | Self::G8B8R8Plane2_444
+            | Self::G10X6B10X6R10X6Plane3_420
+            | Self::G10X6B10X6R10X6Plane2_420
+            | Self::G10X6B10X6R10X6Plane3_422
+            | Self::G10X6B10X6R10X6Plane2_422
+            | Self::G10X6B10X6R10X6Plane3_444
+            | Self::G12X4B12X4R12X4Plane3_420
+            | Self::G12X4B12X4R12X4Plane2_420
+            | Self::G12X4B12X4R12X4Plane3_422
+            | Self::G12X4B12X4R12X4Plane2_422
+            | Self::G12X4B12X4R12X4Plane3_444
+            | Self::G16B16R16Plane3_420
+            | Self::G16B16R16Plane2_420
+            | Self::G16B16R16Plane3_422
+            | Self::G16B16R16Plane2_422
+            | Self::G16B16R16Plane3_444 => Err(Error::MissingAspect {
+                format: self.name(),
+                aspect: "plane",
+            }),
         }
     }
 
@@ -773,6 +1086,30 @@ impl PixelFormat {
                 format: self.name(),
                 aspect: "stencil",
             }),
+            Self::G8B8R8Plane3_420
+            | Self::G8B8R8Plane2_420
+            | Self::G8B8R8Plane3_422
+            | Self::G8B8R8Plane2_422
+            | Self::G8B8R8Plane3_444
+            | Self::G8B8R8Plane2_444
+            | Self::G10X6B10X6R10X6Plane3_420
+            | Self::G10X6B10X6R10X6Plane2_420
+            | Self::G10X6B10X6R10X6Plane3_422
+            | Self::G10X6B10X6R10X6Plane2_422
+            | Self::G10X6B10X6R10X6Plane3_444
+            | Self::G12X4B12X4R12X4Plane3_420
+            | Self::G12X4B12X4R12X4Plane2_420
+            | Self::G12X4B12X4R12X4Plane3_422
+            | Self::G12X4B12X4R12X4Plane2_422
+            | Self::G12X4B12X4R12X4Plane3_444
+            | Self::G16B16R16Plane3_420
+            | Self::G16B16R16Plane2_420
+            | Self::G16B16R16Plane3_422
+            | Self::G16B16R16Plane2_422
+            | Self::G16B16R16Plane3_444 => Err(Error::MissingAspect {
+                format: self.name(),
+                aspect: "plane",
+            }),
         }
     }
 
@@ -863,6 +1200,9 @@ impl PixelFormat {
     }
 
     pub fn aspect_bytes(self, aspect: ImageAspect) -> Option<u32> {
+        if self.is_multiplanar() {
+            return self.plane_layout(aspect).map(|plane| plane.channel_bytes);
+        }
         match aspect {
             ImageAspect::Color => {
                 (!self.is_depth() && self != Self::S8Uint).then(|| self.block().bytes)
@@ -883,16 +1223,27 @@ impl PixelFormat {
                     | Self::S8Uint
             )
             .then_some(1),
+            ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => None,
         }
     }
 
     pub fn aspect_row_pitch(self, width: u32, aspect: ImageAspect) -> Option<u32> {
+        if let Some(plane) = self.plane_layout(aspect) {
+            return Some(plane.row_pitch(width));
+        }
         let bytes = self.aspect_bytes(aspect)?;
         if aspect == ImageAspect::Color && self.is_compressed() {
             return Some(self.row_pitch(width));
         }
         Some(width.saturating_mul(bytes))
     }
+
+    pub fn plane_row_pitch(self, width: u32, aspect: ImageAspect) -> Option<u32> {
+        let plane = self.plane_layout(aspect)?;
+        let plane_width = width.div_ceil(plane.subsample_width).max(1);
+        Some(plane.plane_row_pitch(plane_width))
+    }
+
     pub fn aspect_size_of_extent(
         self,
         extent: [u32; 3],
@@ -900,6 +1251,9 @@ impl PixelFormat {
         array_layers: u32,
         aspect: ImageAspect,
     ) -> Option<u64> {
+        if let Some(plane) = self.plane_layout(aspect) {
+            return Some(plane.size_of_extent(extent, mip_levels, array_layers));
+        }
         let bytes = u64::from(self.aspect_bytes(aspect)?);
         let block = self.block();
         let compressed = aspect == ImageAspect::Color && self.is_compressed();
@@ -921,6 +1275,13 @@ impl PixelFormat {
             level_bytes = level_bytes.saturating_add(texels.saturating_mul(bytes));
         }
         Some(level_bytes.saturating_mul(u64::from(array_layers)))
+    }
+
+    pub fn aspect_extent(self, extent: [u32; 3], aspect: ImageAspect) -> [u32; 3] {
+        match self.plane_layout(aspect) {
+            Some(plane) => plane.extent(extent),
+            None => extent,
+        }
     }
 
     pub fn to_rgba8_aspect(
@@ -1013,6 +1374,19 @@ impl PixelFormat {
                 | Self::S8Uint,
                 ImageAspect::Stencil,
             ) => Ok(|pixel| [pixel[0], pixel[0], pixel[0], 255]),
+            (format, aspect) if format.plane_layout(aspect).is_some() => {
+                let plane = format
+                    .plane_layout(aspect)
+                    .expect("plane layout is present for a planar aspect");
+                if plane.element_bytes == 1 {
+                    Ok(|pixel| [pixel[0], pixel[0], pixel[0], 255])
+                } else {
+                    Ok(|pixel| {
+                        let value = narrow_wide_channel(u16_at(pixel, 0));
+                        [value, value, value, 255]
+                    })
+                }
+            }
             _ => Err(Error::MissingAspect {
                 format: self.name(),
                 aspect: aspect.name(),
@@ -1047,6 +1421,22 @@ impl PixelFormat {
                 let value = f32::from(pixel[0]) / 255.0;
                 [value, value, value, 1.0]
             }),
+            (format, aspect) if format.plane_layout(aspect).is_some() => {
+                let plane = format
+                    .plane_layout(aspect)
+                    .expect("plane layout is present for a planar aspect");
+                if plane.element_bytes == 1 {
+                    Ok(|pixel| {
+                        let value = f32::from(pixel[0]) / 255.0;
+                        [value, value, value, 1.0]
+                    })
+                } else {
+                    Ok(|pixel| {
+                        let value = u16_to_float(u16_at(pixel, 0));
+                        [value, value, value, 1.0]
+                    })
+                }
+            }
             _ => Err(Error::MissingAspect {
                 format: self.name(),
                 aspect: aspect.name(),
@@ -1109,6 +1499,16 @@ fn unorm8_to_float(value: u8) -> f32 {
 
 fn unorm16_to_float(value: u16) -> f32 {
     f32::from(value) / 65535.0
+}
+
+fn u16_to_float(value: u16) -> f32 {
+    let depth = value >> 6;
+    f32::from(depth) / 1023.0
+}
+
+fn narrow_wide_channel(value: u16) -> u8 {
+    let depth = value >> 6;
+    ((u32::from(depth) * 255 + 511) / 1023) as u8
 }
 
 fn snorm8_to_float(value: i8) -> f32 {

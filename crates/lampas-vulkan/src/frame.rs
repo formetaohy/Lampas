@@ -1690,8 +1690,7 @@ pub(crate) fn collect_geometry_resources(
 }
 
 fn image_aspects(format: lampas_image::PixelFormat) -> Vec<lampas_image::ImageAspect> {
-    use lampas_image::ImageAspect;
-    [ImageAspect::Color, ImageAspect::Depth, ImageAspect::Stencil]
+    lampas_image::ImageAspect::ALL
         .into_iter()
         .filter(|aspect| format.aspect_bytes(*aspect).is_some())
         .collect()

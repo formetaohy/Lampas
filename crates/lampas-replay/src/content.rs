@@ -472,5 +472,8 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
         ImageAspect::Color => vk::ImageAspectFlags::COLOR,
         ImageAspect::Depth => vk::ImageAspectFlags::DEPTH,
         ImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
+        ImageAspect::Plane0 => vk::ImageAspectFlags::PLANE_0,
+        ImageAspect::Plane1 => vk::ImageAspectFlags::PLANE_1,
+        ImageAspect::Plane2 => vk::ImageAspectFlags::PLANE_2,
     }
 }
