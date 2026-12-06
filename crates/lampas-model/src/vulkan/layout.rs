@@ -18,17 +18,31 @@ fn slot_count(mip_levels: u32, array_layers: u32) -> usize {
         .expect("lampas subresource count fits usize")
 }
 
-const ASPECT_COLOR: u32 = 1;
-const ASPECT_DEPTH: u32 = 2;
-const ASPECT_STENCIL: u32 = 4;
+pub const ASPECT_COLOR: u32 = 1;
+pub const ASPECT_DEPTH: u32 = 2;
+pub const ASPECT_STENCIL: u32 = 4;
 const ASPECTS: [u32; 3] = [ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL];
 pub const ALL_ASPECTS: u32 = ASPECT_COLOR | ASPECT_DEPTH | ASPECT_STENCIL;
+pub const ASPECT_DEPTH_STENCIL: u32 = ASPECT_DEPTH | ASPECT_STENCIL;
+
+const DEPTH_ATTACHMENT_OPTIMAL: u32 = 1_000_241_000;
+const DEPTH_READ_ONLY_OPTIMAL: u32 = 1_000_241_001;
+const STENCIL_ATTACHMENT_OPTIMAL: u32 = 1_000_241_002;
+const STENCIL_READ_ONLY_OPTIMAL: u32 = 1_000_241_003;
 
 pub const fn aspect_flag(aspect: ImageAspect) -> u32 {
     match aspect {
         ImageAspect::Color => ASPECT_COLOR,
         ImageAspect::Depth => ASPECT_DEPTH,
         ImageAspect::Stencil => ASPECT_STENCIL,
+    }
+}
+
+pub fn single_aspect_layout(layout: u32) -> Option<u32> {
+    match layout {
+        DEPTH_ATTACHMENT_OPTIMAL | DEPTH_READ_ONLY_OPTIMAL => Some(ASPECT_DEPTH),
+        STENCIL_ATTACHMENT_OPTIMAL | STENCIL_READ_ONLY_OPTIMAL => Some(ASPECT_STENCIL),
+        _ => None,
     }
 }
 
@@ -174,6 +188,12 @@ pub struct SubresourceLayouts {
     slots: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutTransition {
+    pub range: SubresourceRange,
+    pub from: u32,
+}
+
 impl SubresourceLayouts {
     pub fn new(mip_levels: u32, array_layers: u32) -> Self {
         Self::filled_aspects(mip_levels, array_layers, ALL_ASPECTS, UNDEFINED_LAYOUT)
@@ -187,6 +207,74 @@ impl SubresourceLayouts {
             mip_levels,
             array_layers,
             slots: vec![layout; slot_count(mip_levels, array_layers)],
+        }
+    }
+
+    pub fn aspects(&self) -> u32 {
+        self.aspects
+    }
+
+    pub fn transitions(
+        &self,
+        scope: &SubresourceRange,
+        layout: u32,
+        joint: bool,
+    ) -> Vec<LayoutTransition> {
+        let aspects = self.transition_aspects(scope, layout);
+        if aspects == 0 {
+            return Vec::new();
+        }
+        if joint && aspects & ASPECT_DEPTH_STENCIL == ASPECT_DEPTH_STENCIL {
+            return self
+                .runs(
+                    ASPECT_DEPTH,
+                    scope.base_mip_level,
+                    scope.level_count,
+                    scope.base_array_layer,
+                    scope.layer_count,
+                )
+                .into_iter()
+                .filter(|run| run.layout != layout)
+                .map(|run| LayoutTransition {
+                    range: SubresourceRange {
+                        aspect: ASPECT_DEPTH_STENCIL,
+                        ..run.range
+                    },
+                    from: run.layout,
+                })
+                .collect();
+        }
+        let mut transitions = Vec::new();
+        for aspect in ASPECTS {
+            if aspects & aspect == 0 {
+                continue;
+            }
+            for run in self.runs(
+                aspect,
+                scope.base_mip_level,
+                scope.level_count,
+                scope.base_array_layer,
+                scope.layer_count,
+            ) {
+                if run.layout != layout {
+                    transitions.push(LayoutTransition {
+                        range: run.range,
+                        from: run.layout,
+                    });
+                }
+            }
+        }
+        match single_aspect_layout(layout) {
+            Some(_) => transitions,
+            None => merge_depth_stencil(transitions),
+        }
+    }
+
+    fn transition_aspects(&self, scope: &SubresourceRange, layout: u32) -> u32 {
+        let aspects = scope.aspect & self.aspects;
+        match single_aspect_layout(layout) {
+            Some(single) => aspects & single,
+            None => aspects,
         }
     }
 
@@ -396,6 +484,44 @@ fn resolve_end(base: u32, count: u32, limit: u32, remaining: u32) -> u32 {
     } else {
         base.saturating_add(count).min(limit)
     }
+}
+
+pub fn merge_depth_stencil(transitions: Vec<LayoutTransition>) -> Vec<LayoutTransition> {
+    let mut merged: Vec<LayoutTransition> = Vec::with_capacity(transitions.len());
+    let mut taken = vec![false; transitions.len()];
+    for (index, transition) in transitions.iter().enumerate() {
+        if taken[index] {
+            continue;
+        }
+        if transition.range.aspect == ASPECT_DEPTH {
+            let partner = transitions
+                .iter()
+                .enumerate()
+                .position(|(other, candidate)| {
+                    other != index
+                        && !taken[other]
+                        && candidate.range.aspect == ASPECT_STENCIL
+                        && candidate.from == transition.from
+                        && candidate.range.base_mip_level == transition.range.base_mip_level
+                        && candidate.range.level_count == transition.range.level_count
+                        && candidate.range.base_array_layer == transition.range.base_array_layer
+                        && candidate.range.layer_count == transition.range.layer_count
+                });
+            if let Some(partner) = partner {
+                taken[partner] = true;
+                merged.push(LayoutTransition {
+                    range: SubresourceRange {
+                        aspect: ASPECT_DEPTH_STENCIL,
+                        ..transition.range
+                    },
+                    from: transition.from,
+                });
+                continue;
+            }
+        }
+        merged.push(*transition);
+    }
+    merged
 }
 
 fn aspect_index(aspect: u32) -> Option<usize> {

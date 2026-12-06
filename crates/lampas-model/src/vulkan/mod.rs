@@ -18,7 +18,8 @@ pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, LayerData, ResolveMode,
 };
 pub use layout::{
-    ImageLayout, LayoutRange, LinearImageMemory, SubresourceLayouts, SubresourceMemory,
+    ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,
+    SubresourceMemory, merge_depth_stencil, single_aspect_layout,
 };
 pub use metadata::{
     CaptureInfo, DeviceInfo, FeatureBlock, InstanceInfo, MemoryHeap, MemoryType,

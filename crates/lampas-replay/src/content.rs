@@ -1,29 +1,59 @@
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_image::ImageAspect;
 use lampas_model::vulkan::layout::{REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, aspect_flag};
-use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, SubresourceRange};
+use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, LayoutRange, SubresourceRange};
 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
 const ALIGNMENT: u64 = 16;
+const STAGING_CHUNK_BYTES: u64 = 64 << 20;
 
-enum Placement {
+enum Job {
     Buffer {
-        id: ObjectId,
-        size: u64,
+        buffer: ObjectId,
         offset: u64,
+        size: u64,
     },
     Image {
-        id: ObjectId,
+        image: ObjectId,
         extent: [u32; 3],
-        layers: Vec<(ContentLayer, u64)>,
+        layer: ContentLayer,
     },
+}
+
+struct Chunk {
+    jobs: Vec<(Job, u64)>,
+    bytes: u64,
+}
+
+impl Chunk {
+    fn new() -> Self {
+        Self {
+            jobs: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, job: Job, size: u64) {
+        let offset = self.bytes;
+        self.jobs.push((job, offset));
+        self.bytes = align(offset + size);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+}
+
+struct Plan {
+    chunks: Vec<Chunk>,
+    remaining_layers: BTreeMap<ObjectId, usize>,
+    layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
 }
 
 pub fn upload(
@@ -33,97 +63,152 @@ pub fn upload(
     family: u32,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
-    let mut placements = Vec::new();
-    let mut cursor = 0u64;
-    for (id, snapshot) in &scene.start_contents {
-        if !snapshot.complete {
-            warnings.push(format!(
-                "resource #{id} was captured with incomplete content, so replay starts without it"
-            ));
-            continue;
-        }
-        match &snapshot.content {
-            Content::Buffer { data, .. } => {
-                if data.is_empty() {
-                    continue;
-                }
-                let size = scene
-                    .buffer_sizes
-                    .get(id)
-                    .copied()
-                    .ok_or(Error::MissingObject(id.raw()))?;
-                if data.len() as u64 > size {
-                    return Err(Error::OverflowingContent {
-                        resource: id.raw(),
-                        captured: data.len() as u64,
-                        available: size,
-                    });
-                }
-                placements.push(Placement::Buffer {
-                    id: *id,
-                    size: data.len() as u64,
-                    offset: cursor,
-                });
-                cursor = align(cursor + data.len() as u64);
-            }
-            Content::Image {
-                extent,
-                source_samples,
-                samples,
-                layers,
-                ..
-            } => {
-                if *source_samples > 1 {
-                    warnings.push(format!(
-                        "image #{id} is multisampled and its captured content holds {} instead of the original {source_samples} samples",
-                        samples.describe(*source_samples)
-                    ));
-                    continue;
-                }
-                let mut offset = cursor;
-                let mut placed = Vec::with_capacity(layers.len());
-                for layer in layers {
-                    placed.push((layer.clone(), offset));
-                    offset = align(offset + layer.data.len() as u64);
-                }
-                placements.push(Placement::Image {
-                    id: *id,
-                    extent: *extent,
-                    layers: placed,
-                });
-                cursor = offset;
-            }
-        }
-    }
-    if cursor == 0 {
+    let contents = std::mem::take(&mut scene.start_contents);
+    let mut plan = Plan::build(scene, &contents, warnings)?;
+    if plan.chunks.is_empty() {
+        scene.start_contents = contents;
         return Ok(());
     }
-    let contents = std::mem::take(&mut scene.start_contents);
-    let staging = create_staging(context, cursor)?;
-    let pointer = check("vkMapMemory", unsafe {
-        context
-            .device
-            .map_memory(staging.memory, 0, cursor, vk::MemoryMapFlags::empty())
-    })?;
-    write_contents(pointer, &placements, &contents)?;
-    unsafe { context.device.unmap_memory(staging.memory) };
-    let recorded = context.one_shot(queue, family, |command_buffer| {
-        record_uploads(
-            &context.device,
-            command_buffer,
-            staging.buffer,
-            &placements,
-            &contents,
-            scene,
-        )
-    })?;
-    unsafe {
-        context.device.destroy_buffer(staging.buffer, None);
-        context.device.free_memory(staging.memory, None);
+    for mut chunk in std::mem::take(&mut plan.chunks) {
+        let staging = create_staging(context, chunk.bytes)?;
+        let pointer = check("vkMapMemory", unsafe {
+            context
+                .device
+                .map_memory(staging.memory, 0, chunk.bytes, vk::MemoryMapFlags::empty())
+        })?;
+        write_chunk(pointer, &chunk, &contents)?;
+        unsafe { context.device.unmap_memory(staging.memory) };
+        let recorded = context.one_shot(queue, family, |command_buffer| {
+            record_chunk(
+                &context.device,
+                command_buffer,
+                staging.buffer,
+                &mut chunk,
+                scene,
+                &mut plan,
+                &contents,
+            )
+        })?;
+        unsafe {
+            context.device.destroy_buffer(staging.buffer, None);
+            context.device.free_memory(staging.memory, None);
+        }
+        recorded?;
     }
-    recorded?;
     scene.start_contents = contents;
     Ok(())
+}
+
+impl Plan {
+    fn build(
+        scene: &Scene,
+        contents: &BTreeMap<ObjectId, ContentSnapshot>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, Error> {
+        let mut plan = Self {
+            chunks: Vec::new(),
+            remaining_layers: BTreeMap::new(),
+            layouts: BTreeMap::new(),
+        };
+        let mut chunk = Chunk::new();
+        for (id, snapshot) in contents {
+            if !snapshot.complete {
+                warnings.push(format!(
+                    "resource #{id} was captured with incomplete content, so replay starts without it"
+                ));
+                continue;
+            }
+            match &snapshot.content {
+                Content::Buffer { data, .. } => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let size = scene
+                        .buffer_sizes
+                        .get(id)
+                        .copied()
+                        .ok_or(Error::MissingObject(id.raw()))?;
+                    if data.len() as u64 > size {
+                        return Err(Error::OverflowingContent {
+                            resource: id.raw(),
+                            captured: data.len() as u64,
+                            available: size,
+                        });
+                    }
+                    let mut offset = 0u64;
+                    while offset < data.len() as u64 {
+                        let size = (data.len() as u64 - offset).min(STAGING_CHUNK_BYTES);
+                        if chunk.bytes != 0 && chunk.bytes + size > STAGING_CHUNK_BYTES {
+                            plan.seal(&mut chunk);
+                        }
+                        chunk.push(
+                            Job::Buffer {
+                                buffer: *id,
+                                offset,
+                                size,
+                            },
+                            size,
+                        );
+                        offset += size;
+                        if chunk.bytes >= STAGING_CHUNK_BYTES {
+                            plan.seal(&mut chunk);
+                        }
+                    }
+                }
+                Content::Image {
+                    extent,
+                    source_samples,
+                    samples,
+                    layers,
+                    ..
+                } => {
+                    if *source_samples > 1 {
+                        warnings.push(format!(
+                            "image #{id} is multisampled and its captured content holds {} instead of the original {source_samples} samples",
+                            samples.describe(*source_samples)
+                        ));
+                        continue;
+                    }
+                    if layers.is_empty() {
+                        continue;
+                    }
+                    plan.remaining_layers.insert(*id, layers.len());
+                    if !snapshot.layouts.is_empty() {
+                        plan.layouts.insert(*id, snapshot.layouts.clone());
+                    }
+                    for layer in layers {
+                        if chunk.bytes != 0
+                            && chunk.bytes + layer.data.len() as u64 > STAGING_CHUNK_BYTES
+                        {
+                            plan.seal(&mut chunk);
+                        }
+                        chunk.push(
+                            Job::Image {
+                                image: *id,
+                                extent: *extent,
+                                layer: layer.clone(),
+                            },
+                            layer.data.len() as u64,
+                        );
+                        if chunk.bytes >= STAGING_CHUNK_BYTES {
+                            plan.seal(&mut chunk);
+                        }
+                    }
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            plan.seal(&mut chunk);
+        }
+        Ok(plan)
+    }
+
+    fn seal(&mut self, chunk: &mut Chunk) {
+        let sealed = std::mem::replace(chunk, Chunk::new());
+        if !sealed.is_empty() {
+            self.chunks.push(sealed);
+        }
+    }
 }
 
 struct Staging {
@@ -171,142 +256,160 @@ fn create_staging(context: &Context, size: u64) -> Result<Staging, Error> {
     Err(Error::MemoryType)
 }
 
-fn write_contents(
-    pointer: *mut c_void,
-    placements: &[Placement],
+fn write_chunk(
+    pointer: *mut std::ffi::c_void,
+    chunk: &Chunk,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
 ) -> Result<(), Error> {
     let base = pointer.cast::<u8>();
-    for placement in placements {
-        match placement {
-            Placement::Buffer { id, size, offset } => {
-                let snapshot = contents.get(id).ok_or(Error::MissingObject(id.raw()))?;
+    for (job, offset) in &chunk.jobs {
+        let (source, length) = match job {
+            Job::Buffer {
+                buffer,
+                offset,
+                size,
+            } => {
+                let snapshot = contents
+                    .get(buffer)
+                    .ok_or(Error::MissingObject(buffer.raw()))?;
                 let Content::Buffer { data, .. } = &snapshot.content else {
-                    return Err(Error::MissingContent(*id));
+                    return Err(Error::MissingContent(*buffer));
                 };
-                let length = (*size as usize).min(data.len());
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        base.add(*offset as usize),
-                        length,
-                    );
-                }
+                let start = *offset as usize;
+                let left = data.len().saturating_sub(start);
+                let length = left.min(*size as usize);
+                (&data[start..start + length], length)
             }
-            Placement::Image { id, layers, .. } => {
-                let snapshot = contents.get(id).ok_or(Error::MissingObject(id.raw()))?;
-                let Content::Image { layers: source, .. } = &snapshot.content else {
-                    return Err(Error::MissingContent(*id));
-                };
-                for (layer, offset) in layers {
-                    let data = &source
-                        .iter()
-                        .find(|source| {
-                            source.mip_level == layer.mip_level
-                                && source.array_layer == layer.array_layer
-                                && source.aspect == layer.aspect
-                        })
-                        .ok_or(Error::MissingContent(*id))?
-                        .data;
-                    let length = data.len().min(layer.data.len());
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            data.as_ptr(),
-                            base.add(*offset as usize),
-                            length,
-                        );
-                    }
-                }
+            Job::Image { layer, .. } => (layer.data.as_slice(), layer.data.len()),
+        };
+        if length != 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(source.as_ptr(), base.add(*offset as usize), length);
             }
         }
     }
     Ok(())
 }
 
-fn record_uploads(
+fn record_chunk(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
     staging: vk::Buffer,
-    placements: &[Placement],
-    contents: &BTreeMap<ObjectId, ContentSnapshot>,
+    chunk: &mut Chunk,
     scene: &mut Scene,
+    plan: &mut Plan,
+    contents: &BTreeMap<ObjectId, ContentSnapshot>,
 ) -> Result<(), Error> {
-    for placement in placements {
-        match placement {
-            Placement::Buffer {
-                id, size, offset, ..
+    let mut prepared: Vec<ObjectId> = Vec::new();
+    for (job, _) in &chunk.jobs {
+        let Job::Image { image, .. } = job else {
+            continue;
+        };
+        if prepared.contains(image) {
+            continue;
+        }
+        prepared.push(*image);
+        let Some(snapshot) = contents.get(image) else {
+            continue;
+        };
+        let Content::Image { layers, .. } = &snapshot.content else {
+            continue;
+        };
+        let mut aspects = Vec::new();
+        for layer in layers {
+            if !aspects.contains(&layer.aspect) {
+                aspects.push(layer.aspect);
+            }
+        }
+        for aspect in aspects {
+            scene.ensure_layout(
+                device,
+                command_buffer,
+                *image,
+                &full_range(aspect),
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )?;
+        }
+    }
+    for (job, offset) in &chunk.jobs {
+        match job {
+            Job::Buffer {
+                buffer,
+                offset: source,
+                size,
             } => {
+                let handle = scene
+                    .buffers
+                    .get(buffer)
+                    .copied()
+                    .ok_or(Error::MissingObject(buffer.raw()))?;
                 let region = vk::BufferCopy::default()
                     .src_offset(*offset)
-                    .dst_offset(0)
+                    .dst_offset(*source)
                     .size(*size);
-                let buffer = scene
-                    .buffers
-                    .get(id)
-                    .copied()
-                    .ok_or(Error::MissingObject(id.raw()))?;
                 unsafe {
-                    device.cmd_copy_buffer(command_buffer, staging, buffer, &[region]);
+                    device.cmd_copy_buffer(command_buffer, staging, handle, &[region]);
                 }
             }
-            Placement::Image {
-                id, extent, layers, ..
+            Job::Image {
+                image,
+                extent,
+                layer,
             } => {
-                let image = scene
+                let handle = scene
                     .images
-                    .get(id)
+                    .get(image)
                     .copied()
-                    .ok_or(Error::MissingObject(id.raw()))?;
-                let mut uploaded_aspects = Vec::new();
-                for (layer, _) in layers {
-                    if !uploaded_aspects.contains(&layer.aspect) {
-                        uploaded_aspects.push(layer.aspect);
-                    }
-                }
-                for aspect in &uploaded_aspects {
-                    scene.ensure_layout(
-                        device,
+                    .ok_or(Error::MissingObject(image.raw()))?;
+                let region = upload_region(layer, *offset, mip_extent(*extent, layer.mip_level));
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
                         command_buffer,
-                        *id,
-                        &full_range(*aspect),
+                        staging,
+                        handle,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    )?;
-                }
-                for (layer, offset) in layers {
-                    let region =
-                        upload_region(layer, *offset, mip_extent(*extent, layer.mip_level));
-                    unsafe {
-                        device.cmd_copy_buffer_to_image(
-                            command_buffer,
-                            staging,
-                            image,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &[region],
-                        );
-                    }
-                }
-                let snapshot = contents.get(id).ok_or(Error::MissingObject(id.raw()))?;
-                if snapshot.layouts.is_empty() {
-                    continue;
-                }
-                for aspect in &uploaded_aspects {
-                    if let Some(layouts) = scene.layouts.get_mut(id) {
-                        layouts.set(
-                            &full_range(*aspect),
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32,
-                        );
-                    }
-                }
-                for entry in &snapshot.layouts {
-                    scene.ensure_layout(
-                        device,
-                        command_buffer,
-                        *id,
-                        &entry.range,
-                        image_layout(entry.layout),
-                    )?;
+                        &[region],
+                    );
                 }
             }
+        }
+    }
+    let mut uploaded = BTreeMap::new();
+    for (job, _) in &chunk.jobs {
+        if let Job::Image { image, .. } = job {
+            *uploaded.entry(*image).or_insert(0usize) += 1;
+        }
+    }
+    let mut completed: Vec<ObjectId> = Vec::new();
+    for (image, count) in uploaded {
+        let Some(remaining) = plan.remaining_layers.get_mut(&image) else {
+            continue;
+        };
+        let Some(left) = remaining.checked_sub(count) else {
+            continue;
+        };
+        *remaining = left;
+        if left == 0 {
+            completed.push(image);
+        }
+    }
+    let mut finished = Vec::new();
+    for image in completed {
+        plan.remaining_layers.remove(&image);
+        let Some(records) = plan.layouts.get(&image) else {
+            continue;
+        };
+        finished.push((image, records.clone()));
+    }
+    for (image, records) in finished {
+        for entry in &records {
+            scene.ensure_layout(
+                device,
+                command_buffer,
+                image,
+                &entry.range,
+                image_layout(entry.layout),
+            )?;
         }
     }
     Ok(())

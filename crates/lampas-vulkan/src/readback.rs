@@ -2238,7 +2238,9 @@ fn resolve_mode_for(
 ) -> ResolveMode {
     match aspect {
         ImageAspect::Color => {
-            if samples > 1 && !format.is_integer() {
+            if samples > 1 && format.is_integer() {
+                ResolveMode::AnySample
+            } else if samples > 1 {
                 ResolveMode::Average
             } else {
                 ResolveMode::SampleZero

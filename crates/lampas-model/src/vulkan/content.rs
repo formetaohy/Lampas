@@ -104,6 +104,7 @@ pub enum ResolveMode {
     Minimum,
     Maximum,
     External,
+    AnySample,
 }
 
 impl ResolveMode {
@@ -114,6 +115,7 @@ impl ResolveMode {
             Self::Minimum => 4,
             Self::Maximum => 8,
             Self::External => 16,
+            Self::AnySample => 32,
         }
     }
 
@@ -124,6 +126,7 @@ impl ResolveMode {
             4 => Some(Self::Minimum),
             8 => Some(Self::Maximum),
             16 => Some(Self::External),
+            32 => Some(Self::AnySample),
             _ => None,
         }
     }
@@ -135,6 +138,7 @@ impl ResolveMode {
             Self::Minimum => "minimum",
             Self::Maximum => "maximum",
             Self::External => "external",
+            Self::AnySample => "an implementation chosen sample",
         }
     }
 }

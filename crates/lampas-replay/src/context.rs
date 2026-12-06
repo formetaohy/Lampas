@@ -172,6 +172,7 @@ pub struct Context {
     pub pipeline_cache: vk::PipelineCache,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub buffer_image_granularity: u64,
+    pub separate_depth_stencil_layouts: bool,
     pub name: String,
     pub warnings: Vec<String>,
 }
@@ -543,6 +544,7 @@ impl Context {
             pipeline_cache,
             memory_properties,
             buffer_image_granularity,
+            separate_depth_stencil_layouts: profile.separate_depth_stencil_layouts(),
             name,
             warnings,
         })

@@ -1643,7 +1643,7 @@ impl Replayer {
                             .cmd_wait_events2(buffer, &handles, &infos);
                     }
                     for (image, range, layout) in updates {
-                        self.scene.set_layout(image, &range, layout);
+                        self.scene.apply_layout(image, &range, layout);
                     }
                 } else {
                     let Some(dependency) = dependencies.first() else {
@@ -1720,9 +1720,8 @@ impl Replayer {
                     }
                     for barrier in &dependency.image_barriers {
                         if let Some(image) = barrier.image {
-                            self.scene.layouts.entry(image).and_modify(|layouts| {
-                                layouts.set(&barrier.range, barrier.new_layout)
-                            });
+                            self.scene
+                                .apply_layout(image, &barrier.range, barrier.new_layout);
                         }
                     }
                 }
@@ -2302,9 +2301,12 @@ impl Replayer {
             let Some(view) = views.get(reference.attachment as usize) else {
                 continue;
             };
-            let Some((image, range)) = self.scene.view_range(*view) else {
+            let Some((image, mut range)) = self.scene.view_range(*view) else {
                 continue;
             };
+            if reference.aspect != 0 {
+                range.aspect &= reference.aspect;
+            }
             self.scene.set_layout(image, &range, reference.layout);
         }
     }
@@ -2343,8 +2345,12 @@ impl Replayer {
             let Some((image, range)) = self.scene.view_range(*view) else {
                 continue;
             };
-            self.scene
-                .set_layout(image, &range, attachment.final_layout);
+            self.scene.set_render_pass_layout(
+                image,
+                &range,
+                attachment.final_layout,
+                attachment.stencil_final_layout,
+            );
         }
     }
 
@@ -2366,7 +2372,7 @@ impl Replayer {
         let info = barriers.info(dependency_flags);
         unsafe { self.context.device.cmd_pipeline_barrier2(buffer, &info) };
         for (image, range, layout) in updates {
-            self.scene.set_layout(image, &range, layout);
+            self.scene.apply_layout(image, &range, layout);
         }
         Ok(())
     }
@@ -2441,8 +2447,6 @@ impl Replayer {
                 })
                 .unwrap_or_default();
             let recorded_old = image_layout(barrier.old_layout);
-            let new_layout = image_layout(barrier.new_layout);
-            let mut combined_barrier = false;
             if runs.is_empty() {
                 images.push(self.image_barrier(
                     barrier,
@@ -2450,32 +2454,29 @@ impl Replayer {
                     recorded_old,
                     concurrent,
                 )?);
-            } else {
-                let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
-                for run in runs {
-                    let old = image_layout(run.layout);
-                    let mut range = run.range;
-                    if self
-                        .scene
-                        .combines_depth_stencil_between(image, old, new_layout)
-                    {
-                        range.aspect = crate::object::depth_stencil_aspect();
-                        combined_barrier = true;
-                        if merged.iter().any(|(candidate, _)| *candidate == range) {
-                            continue;
-                        }
-                    }
-                    merged.push((range, old));
-                }
-                for (range, old) in merged {
-                    images.push(self.image_barrier(barrier, &range, old, concurrent)?);
-                }
+                updates.push((image, barrier.range, barrier.new_layout));
+                continue;
             }
-            updates.push((
-                image,
-                crate::object::tracked_range(&barrier.range, combined_barrier),
-                new_layout.as_raw() as u32,
-            ));
+            let transitions: Vec<lampas_model::vulkan::LayoutTransition> = runs
+                .iter()
+                .map(|run| lampas_model::vulkan::LayoutTransition {
+                    range: run.range,
+                    from: run.layout,
+                })
+                .collect();
+            let transitions = match lampas_model::vulkan::single_aspect_layout(barrier.new_layout) {
+                Some(_) => transitions,
+                None => lampas_model::vulkan::merge_depth_stencil(transitions),
+            };
+            for transition in transitions {
+                images.push(self.image_barrier(
+                    barrier,
+                    &transition.range,
+                    image_layout(transition.from),
+                    concurrent,
+                )?);
+                updates.push((image, transition.range, barrier.new_layout));
+            }
         }
         Ok(DependencyBarriers {
             memory: memories,
@@ -2828,41 +2829,25 @@ impl Replayer {
         let buffer = create_readback_buffer(&self.context, total.max(1))?;
         let handle = self.scene.image(image)?;
         let mut transitions = Vec::new();
-        let mut aspects: Vec<u32> = Vec::new();
         for layer in layers {
-            let aspect = aspect_flag(layer.aspect);
-            if !aspects.contains(&aspect) {
-                aspects.push(aspect);
-            }
-        }
-        for layer in layers {
-            let aspect = aspect_flag(layer.aspect);
-            let Some(layouts) = self.scene.layouts.get(&image) else {
-                return Err(Error::ImageLayout(image));
+            let scope = SubresourceRange {
+                aspect: aspect_flag(layer.aspect),
+                base_mip_level: layer.mip_level,
+                level_count: 1,
+                base_array_layer: layer.array_layer,
+                layer_count: 1,
             };
-            for run in layouts.runs(aspect, layer.mip_level, 1, layer.array_layer, 1) {
-                let current = image_layout(run.layout);
-                if current != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
-                    transitions.push((run.range, current));
-                }
-            }
+            transitions.extend(self.scene.transitions(
+                image,
+                &scope,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            )?);
         }
-        if self.scene.combines_depth_stencil(image) {
-            let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
-            for (range, current) in std::mem::take(&mut transitions) {
-                match merged.iter_mut().find(|(candidate, layout)| {
-                    candidate.base_mip_level == range.base_mip_level
-                        && candidate.level_count == range.level_count
-                        && candidate.base_array_layer == range.base_array_layer
-                        && candidate.layer_count == range.layer_count
-                        && *layout == current
-                }) {
-                    Some((candidate, _)) => candidate.aspect |= range.aspect,
-                    None => merged.push((range, current)),
-                }
-            }
-            transitions = merged;
+        let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
+        for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
+            merged.push((transition.range, image_layout(transition.from)));
         }
+        let transitions = merged;
         let (queue, family) = self.context.upload_queue(capture)?;
         unsafe {
             self.context.one_shot(queue, family, |command_buffer| {

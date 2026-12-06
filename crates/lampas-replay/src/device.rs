@@ -15,6 +15,14 @@ const SYNCHRONIZATION_2_TYPE: u32 =
 const VULKAN_1_3_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES.as_raw() as u32;
 const VULKAN_1_3_SYNCHRONIZATION_2_FIELD: usize =
     (std::mem::offset_of!(vk::PhysicalDeviceVulkan13Features, synchronization2) - HEADER_BYTES) / 4;
+const SEPARATE_DEPTH_STENCIL_LAYOUTS_TYPE: u32 =
+    vk::StructureType::PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES.as_raw() as u32;
+const VULKAN_1_2_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
+const VULKAN_1_2_SEPARATE_DEPTH_STENCIL_LAYOUTS_FIELD: usize = (std::mem::offset_of!(
+    vk::PhysicalDeviceVulkan12Features,
+    separate_depth_stencil_layouts
+) - HEADER_BYTES)
+    / 4;
 
 pub struct Profile {
     pub api_version: u32,
@@ -84,6 +92,27 @@ impl Profile {
 
     pub fn chain(&self) -> FeatureChain {
         FeatureChain::build(&self.blocks)
+    }
+
+    pub fn separate_depth_stencil_layouts(&self) -> bool {
+        if let Some(block) = self
+            .blocks
+            .iter()
+            .find(|block| block.structure_type == SEPARATE_DEPTH_STENCIL_LAYOUTS_TYPE)
+        {
+            return block.values.first().copied().unwrap_or(0) != 0;
+        }
+        self.blocks
+            .iter()
+            .find(|block| block.structure_type == VULKAN_1_2_TYPE)
+            .and_then(|block| {
+                block
+                    .values
+                    .get(VULKAN_1_2_SEPARATE_DEPTH_STENCIL_LAYOUTS_FIELD)
+                    .copied()
+            })
+            .unwrap_or(0)
+            != 0
     }
 }
 

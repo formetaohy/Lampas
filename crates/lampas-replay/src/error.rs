@@ -50,8 +50,6 @@ pub enum Error {
     UnsupportedObject { id: u32, operation: &'static str },
     #[error("the capture contains no presented image")]
     NoPresentedImage,
-    #[error("image {0} has no replay layout for readback")]
-    ImageLayout(ObjectId),
     #[error("image {0} has no captured end content")]
     MissingContent(ObjectId),
     #[error("image {0} was captured with incomplete content")]
