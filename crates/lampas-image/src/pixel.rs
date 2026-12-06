@@ -857,6 +857,11 @@ impl PixelFormat {
         Ok(rgba)
     }
 
+    pub fn combines_depth_stencil(self) -> bool {
+        self.aspect_bytes(ImageAspect::Depth).is_some()
+            && self.aspect_bytes(ImageAspect::Stencil).is_some()
+    }
+
     pub fn aspect_bytes(self, aspect: ImageAspect) -> Option<u32> {
         match aspect {
             ImageAspect::Color => {

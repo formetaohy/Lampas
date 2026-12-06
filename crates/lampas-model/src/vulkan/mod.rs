@@ -15,7 +15,8 @@ pub use command::{
     MultiDrawIndexed, Rect, SubresourceLayers, SubresourceRange, Viewport,
 };
 pub use content::{
-    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, LayerData, ResolveMode,
+    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,
+    LayerData, ResolveMode,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,
@@ -41,8 +42,8 @@ pub use query::{
     QueryResult, TimeDomain, statistics_names,
 };
 pub use state::{
-    ColorBlendAttachment, ColorBlendEquation, DynamicKind, DynamicState, SampleLocation,
-    StencilOpState,
+    ColorBlendAdvanced, ColorBlendAttachment, ColorBlendEquation, DynamicKind, DynamicState,
+    SampleLocation, StencilOpState,
 };
 pub use stats::CaptureOverhead;
 pub use submit::{

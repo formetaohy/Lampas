@@ -710,6 +710,12 @@ impl Layer {
         self.executor = None;
     }
 
+    pub fn device_features(&self, device: vk::Device) -> Option<DeviceFeatures> {
+        self.devices
+            .get(&(device.as_raw() as usize))
+            .map(|data| data.features)
+    }
+
     pub fn session_nanos(&self) -> u64 {
         self.session_start
             .elapsed()

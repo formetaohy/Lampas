@@ -52,6 +52,12 @@ pub struct OptionalCommands {
     pub set_sample_locations: Option<FnCmdSetSampleLocations>,
     pub set_rendering_attachment_locations: Option<FnCmdSetRenderingAttachmentLocations>,
     pub set_rendering_input_attachment_indices: Option<FnCmdSetRenderingInputAttachmentIndices>,
+    pub set_depth_clamp_enable: Option<FnCmdSetBool>,
+    pub set_rasterization_stream: Option<FnCmdSetUint>,
+    pub set_conservative_rasterization_mode: Option<FnCmdSetConservativeRasterizationMode>,
+    pub set_extra_primitive_overestimation_size: Option<FnCmdSetExtraPrimitiveOverestimationSize>,
+    pub set_sample_locations_enable: Option<FnCmdSetBool>,
+    pub set_color_blend_advanced: Option<FnCmdSetColorBlendAdvanced>,
     pub draw_mesh_tasks: Option<FnCmdDrawMeshTasks>,
     pub draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
     pub draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
@@ -159,6 +165,12 @@ pub type FnCmdSetColorBlendEquation =
 pub type FnCmdSetTessellationDomainOrigin =
     unsafe extern "system" fn(vk::CommandBuffer, vk::TessellationDomainOrigin);
 pub type FnCmdSetLineStipple = unsafe extern "system" fn(vk::CommandBuffer, u32, u16);
+pub type FnCmdSetConservativeRasterizationMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::ConservativeRasterizationModeEXT);
+pub type FnCmdSetExtraPrimitiveOverestimationSize =
+    unsafe extern "system" fn(vk::CommandBuffer, f32);
+pub type FnCmdSetColorBlendAdvanced =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorBlendAdvancedEXT);
 
 pub struct Context {
     entry: ash::Entry,
@@ -435,6 +447,12 @@ impl Context {
             set_sample_locations: None,
             set_rendering_attachment_locations: None,
             set_rendering_input_attachment_indices: None,
+            set_depth_clamp_enable: None,
+            set_rasterization_stream: None,
+            set_conservative_rasterization_mode: None,
+            set_extra_primitive_overestimation_size: None,
+            set_sample_locations_enable: None,
+            set_color_blend_advanced: None,
             draw_mesh_tasks: None,
             draw_mesh_tasks_indirect: None,
             draw_mesh_tasks_indirect_count: None,
@@ -509,6 +527,21 @@ impl Context {
             )
         })
         .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        extended!(set_depth_clamp_enable, c"vkCmdSetDepthClampEnableEXT");
+        extended!(set_rasterization_stream, c"vkCmdSetRasterizationStreamEXT");
+        extended!(
+            set_conservative_rasterization_mode,
+            c"vkCmdSetConservativeRasterizationModeEXT"
+        );
+        extended!(
+            set_extra_primitive_overestimation_size,
+            c"vkCmdSetExtraPrimitiveOverestimationSizeEXT"
+        );
+        extended!(
+            set_sample_locations_enable,
+            c"vkCmdSetSampleLocationsEnableEXT"
+        );
+        extended!(set_color_blend_advanced, c"vkCmdSetColorBlendAdvancedEXT");
         optional.set_viewport_with_count =
             command_pointer(&instance, handle, c"vkCmdSetViewportWithCount")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdSetViewportWithCountEXT"))

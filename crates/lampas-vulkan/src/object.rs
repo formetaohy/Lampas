@@ -151,6 +151,10 @@ pub unsafe extern "system" fn create_image(
     let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
         lampas_model::vulkan::layout::aspect_mask(format)
     });
+    let joint = layer
+        .device_features(device)
+        .is_some_and(|features| !features.separate_depth_stencil_layouts)
+        && pixel_format.is_some_and(lampas_image::PixelFormat::combines_depth_stencil);
     let entry = ResourceEntry::Image {
         device: device.as_raw() as usize,
         format: used.format.as_raw() as u32,
@@ -160,11 +164,12 @@ pub unsafe extern "system" fn create_image(
         array_layers: used.array_layers,
         samples: used.samples.as_raw(),
         linear: used.tiling == vk::ImageTiling::LINEAR,
-        layouts: lampas_model::vulkan::SubresourceLayouts::filled_aspects(
+        layouts: lampas_model::vulkan::SubresourceLayouts::new(
             used.mip_levels,
             used.array_layers,
             aspects,
             used.initial_layout.as_raw() as u32,
+            joint,
         ),
         swapchain: false,
         readable,
@@ -1694,6 +1699,10 @@ pub unsafe extern "system" fn get_swapchain_images(
         let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
             lampas_model::vulkan::layout::aspect_mask(format)
         });
+        let joint = layer
+            .device_features(device)
+            .is_some_and(|features| !features.separate_depth_stencil_layouts)
+            && pixel_format.is_some_and(lampas_image::PixelFormat::combines_depth_stencil);
         let entry = ResourceEntry::Image {
             device: device.as_raw() as usize,
             format: template.format,
@@ -1703,11 +1712,12 @@ pub unsafe extern "system" fn get_swapchain_images(
             array_layers: template.array_layers,
             samples: 1,
             linear: false,
-            layouts: lampas_model::vulkan::SubresourceLayouts::filled_aspects(
+            layouts: lampas_model::vulkan::SubresourceLayouts::new(
                 1,
                 template.array_layers,
                 aspects,
                 vk::ImageLayout::UNDEFINED.as_raw() as u32,
+                joint,
             ),
             swapchain: true,
             readable: template.readable,

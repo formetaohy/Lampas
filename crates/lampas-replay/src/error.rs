@@ -98,6 +98,8 @@ pub enum Error {
     SubmissionCycle,
     #[error("frame analysis failure: {0}")]
     Frame(#[from] lampas_frame::Error),
+    #[error("capture model failure: {0}")]
+    Model(#[from] lampas_model::Error),
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
     #[error("image encoding failure: {0}")]

@@ -122,6 +122,12 @@ pub enum DynamicKind {
     LineRasterizationMode,
     LineStippleEnable,
     RenderingInputAttachmentIndices,
+    DepthClampEnable,
+    RasterizationStream,
+    ConservativeRasterizationMode,
+    ExtraPrimitiveOverestimationSize,
+    SampleLocationsEnable,
+    ColorBlendAdvanced,
 }
 
 impl DynamicKind {
@@ -170,6 +176,12 @@ impl DynamicKind {
             Self::LineRasterizationMode => 40,
             Self::LineStippleEnable => 41,
             Self::RenderingInputAttachmentIndices => 42,
+            Self::DepthClampEnable => 43,
+            Self::RasterizationStream => 44,
+            Self::ConservativeRasterizationMode => 45,
+            Self::ExtraPrimitiveOverestimationSize => 46,
+            Self::SampleLocationsEnable => 47,
+            Self::ColorBlendAdvanced => 48,
         }
     }
 
@@ -216,6 +228,12 @@ impl DynamicKind {
             Self::LineRasterizationMode => Some(1_000_455_020),
             Self::LineStippleEnable => Some(1_000_455_021),
             Self::RenderingAttachmentLocations | Self::RenderingInputAttachmentIndices => None,
+            Self::DepthClampEnable => Some(1_000_455_003),
+            Self::RasterizationStream => Some(1_000_455_013),
+            Self::ConservativeRasterizationMode => Some(1_000_455_014),
+            Self::ExtraPrimitiveOverestimationSize => Some(1_000_455_015),
+            Self::SampleLocationsEnable => Some(1_000_455_017),
+            Self::ColorBlendAdvanced => Some(1_000_455_018),
         }
     }
 
@@ -264,6 +282,12 @@ impl DynamicKind {
             Self::LineRasterizationMode => "line rasterization mode",
             Self::LineStippleEnable => "line stipple enable",
             Self::RenderingInputAttachmentIndices => "rendering input attachment indices",
+            Self::DepthClampEnable => "depth clamp enable",
+            Self::RasterizationStream => "rasterization stream",
+            Self::ConservativeRasterizationMode => "conservative rasterization mode",
+            Self::ExtraPrimitiveOverestimationSize => "extra primitive overestimation size",
+            Self::SampleLocationsEnable => "sample locations enable",
+            Self::ColorBlendAdvanced => "color blend advanced",
         }
     }
 }
@@ -369,6 +393,24 @@ pub enum DynamicState {
         depth: Option<u32>,
         stencil: Option<u32>,
     },
+    DepthClampEnable(bool),
+    RasterizationStream(u32),
+    ConservativeRasterizationMode(u32),
+    ExtraPrimitiveOverestimationSize(f32),
+    SampleLocationsEnable(bool),
+    ColorBlendAdvanced {
+        first: u32,
+        states: Vec<ColorBlendAdvanced>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorBlendAdvanced {
+    pub src_premultiplied: bool,
+    pub dst_premultiplied: bool,
+    pub advanced_blend_op: u32,
+    pub blend_overlap: u32,
+    pub clamp_results: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -435,6 +477,14 @@ impl DynamicState {
             Self::RenderingInputAttachmentIndices { .. } => {
                 DynamicKind::RenderingInputAttachmentIndices
             }
+            Self::DepthClampEnable(_) => DynamicKind::DepthClampEnable,
+            Self::RasterizationStream(_) => DynamicKind::RasterizationStream,
+            Self::ConservativeRasterizationMode(_) => DynamicKind::ConservativeRasterizationMode,
+            Self::ExtraPrimitiveOverestimationSize(_) => {
+                DynamicKind::ExtraPrimitiveOverestimationSize
+            }
+            Self::SampleLocationsEnable(_) => DynamicKind::SampleLocationsEnable,
+            Self::ColorBlendAdvanced { .. } => DynamicKind::ColorBlendAdvanced,
         }
     }
 
@@ -466,6 +516,8 @@ impl DynamicState {
             | Self::DepthBiasEnable(value)
             | Self::StencilTestEnable(value)
             | Self::RasterizerDiscardEnable(value)
+            | Self::SampleLocationsEnable(value)
+            | Self::DepthClampEnable(value)
             | Self::PrimitiveRestartEnable(value) => {
                 writer.u8(state_tag(self.kind()));
                 writer.bool(*value);
@@ -641,6 +693,30 @@ impl DynamicState {
                 }
                 put_option_u32(writer, *depth);
                 put_option_u32(writer, *stencil);
+            }
+            Self::RasterizationStream(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*value);
+            }
+            Self::ConservativeRasterizationMode(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*value);
+            }
+            Self::ExtraPrimitiveOverestimationSize(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.f32(*value);
+            }
+            Self::ColorBlendAdvanced { first, states } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer.count(states.len())?;
+                for state in states {
+                    writer.bool(state.src_premultiplied);
+                    writer.bool(state.dst_premultiplied);
+                    writer.u32(state.advanced_blend_op);
+                    writer.u32(state.blend_overlap);
+                    writer.bool(state.clamp_results);
+                }
             }
         }
         Ok(())
@@ -829,6 +905,27 @@ impl DynamicState {
                     depth: get_option_u32(reader)?,
                     stencil: get_option_u32(reader)?,
                 }
+            }
+            43 => Self::DepthClampEnable(reader.bool()?),
+            44 => Self::RasterizationStream(reader.u32()?),
+            45 => Self::ConservativeRasterizationMode(reader.u32()?),
+            46 => Self::ExtraPrimitiveOverestimationSize(reader.f32()?),
+            47 => Self::SampleLocationsEnable(reader.bool()?),
+            48 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut states = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    states.push(ColorBlendAdvanced {
+                        src_premultiplied: reader.bool()?,
+                        dst_premultiplied: reader.bool()?,
+                        advanced_blend_op: reader.u32()?,
+                        blend_overlap: reader.u32()?,
+                        clamp_results: reader.bool()?,
+                    });
+                }
+                color_attachment_range(first, states.len())?;
+                Self::ColorBlendAdvanced { first, states }
             }
             value => {
                 return Err(Error::UnknownTag {

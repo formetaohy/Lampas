@@ -19,8 +19,12 @@ pub enum Error {
     },
     #[error("{kind} is zero and cannot describe a resource")]
     MissingDimension { kind: &'static str },
-    #[error("unsupported {kind} for type {type_id}")]
-    UnsupportedLayout { kind: &'static str, type_id: u32 },
+    #[error(
+        "aspect specific layout {layout:#x} cannot apply to a depth/stencil image whose aspects transition together"
+    )]
+    AspectSpecificLayout { layout: u32 },
+    #[error("content payload ends while reading {part}")]
+    TruncatedContent { part: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

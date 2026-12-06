@@ -5014,6 +5014,124 @@ pub unsafe extern "system" fn set_rendering_input_attachment_indices(
     );
 }
 
+pub unsafe extern "system" fn set_depth_clamp_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_depth_clamp_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DepthClampEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_rasterization_stream(
+    command_buffer: vk::CommandBuffer,
+    stream: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_rasterization_stream else {
+        return;
+    };
+    unsafe { set(command_buffer, stream) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::RasterizationStream(stream),
+    );
+}
+
+pub unsafe extern "system" fn set_conservative_rasterization_mode(
+    command_buffer: vk::CommandBuffer,
+    mode: vk::ConservativeRasterizationModeEXT,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_conservative_rasterization_mode else {
+        return;
+    };
+    unsafe { set(command_buffer, mode) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ConservativeRasterizationMode(mode.as_raw() as u32),
+    );
+}
+
+pub unsafe extern "system" fn set_extra_primitive_overestimation_size(
+    command_buffer: vk::CommandBuffer,
+    size: f32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_extra_primitive_overestimation_size else {
+        return;
+    };
+    unsafe { set(command_buffer, size) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ExtraPrimitiveOverestimationSize(size),
+    );
+}
+
+pub unsafe extern "system" fn set_sample_locations_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_sample_locations_enable else {
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::SampleLocationsEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_color_blend_advanced(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    states: *const vk::ColorBlendAdvancedEXT,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_color_blend_advanced else {
+        return;
+    };
+    unsafe { set(command_buffer, first, count, states) };
+    let states = if states.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(states, count as usize) }
+            .iter()
+            .map(|state| lampas_model::vulkan::ColorBlendAdvanced {
+                src_premultiplied: state.src_premultiplied != 0,
+                dst_premultiplied: state.dst_premultiplied != 0,
+                advanced_blend_op: state.advanced_blend_op.as_raw() as u32,
+                blend_overlap: state.blend_overlap.as_raw() as u32,
+                clamp_results: state.clamp_results != 0,
+            })
+            .collect()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ColorBlendAdvanced { first, states },
+    );
+}
+
 pub unsafe extern "system" fn draw_multi(
     command_buffer: vk::CommandBuffer,
     draw_count: u32,

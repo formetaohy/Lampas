@@ -950,6 +950,12 @@ pub type FnCmdSetRenderingInputAttachmentIndices = for<'a> unsafe extern "system
     vk::CommandBuffer,
     *const vk::RenderingInputAttachmentIndexInfoKHR<'a>,
 );
+pub type FnCmdSetConservativeRasterizationMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::ConservativeRasterizationModeEXT);
+pub type FnCmdSetExtraPrimitiveOverestimationSize =
+    unsafe extern "system" fn(vk::CommandBuffer, f32);
+pub type FnCmdSetColorBlendAdvanced =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorBlendAdvancedEXT);
 pub type FnEnumerateDeviceExtensionProperties = for<'a> unsafe extern "system" fn(
     vk::PhysicalDevice,
     *const c_char,
@@ -1356,6 +1362,13 @@ pub struct DeviceNext {
     pub cmd_set_sample_locations: Option<FnCmdSetSampleLocations>,
     pub cmd_set_rendering_attachment_locations: Option<FnCmdSetRenderingAttachmentLocations>,
     pub cmd_set_rendering_input_attachment_indices: Option<FnCmdSetRenderingInputAttachmentIndices>,
+    pub cmd_set_depth_clamp_enable: Option<FnCmdSetBool>,
+    pub cmd_set_rasterization_stream: Option<FnCmdSetUint>,
+    pub cmd_set_conservative_rasterization_mode: Option<FnCmdSetConservativeRasterizationMode>,
+    pub cmd_set_extra_primitive_overestimation_size:
+        Option<FnCmdSetExtraPrimitiveOverestimationSize>,
+    pub cmd_set_sample_locations_enable: Option<FnCmdSetBool>,
+    pub cmd_set_color_blend_advanced: Option<FnCmdSetColorBlendAdvanced>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -1715,6 +1728,18 @@ impl DeviceNext {
                     c"vkCmdSetRenderingInputAttachmentIndicesKHR",
                     c"vkCmdSetRenderingInputAttachmentIndices"
                 ),
+                cmd_set_depth_clamp_enable: load_optional!(c"vkCmdSetDepthClampEnableEXT"),
+                cmd_set_rasterization_stream: load_optional!(c"vkCmdSetRasterizationStreamEXT"),
+                cmd_set_conservative_rasterization_mode: load_optional!(
+                    c"vkCmdSetConservativeRasterizationModeEXT"
+                ),
+                cmd_set_extra_primitive_overestimation_size: load_optional!(
+                    c"vkCmdSetExtraPrimitiveOverestimationSizeEXT"
+                ),
+                cmd_set_sample_locations_enable: load_optional!(
+                    c"vkCmdSetSampleLocationsEnableEXT"
+                ),
+                cmd_set_color_blend_advanced: load_optional!(c"vkCmdSetColorBlendAdvancedEXT"),
                 get_calibrated_timestamps: load_alias!(
                     c"vkGetCalibratedTimestampsKHR",
                     c"vkGetCalibratedTimestampsEXT"

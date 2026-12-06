@@ -3,9 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_model::vulkan::layout::{
-    ALL_ASPECTS, ASPECT_DEPTH_STENCIL, aspect_mask, single_aspect_layout,
-};
+use lampas_model::vulkan::layout::{ALL_ASPECTS, aspect_mask, single_aspect_layout};
 use lampas_model::vulkan::{
     Content, ContentSnapshot, LayoutTransition, Object, SubresourceLayouts, SubresourceRange,
 };
@@ -182,7 +180,6 @@ pub struct Scene {
     pub buffer_sizes: HashMap<ObjectId, u64>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
-    pub image_formats: HashMap<ObjectId, vk::Format>,
     pub image_samples: HashMap<ObjectId, vk::SampleCountFlags>,
     pub views: HashMap<ObjectId, vk::ImageView>,
     pub view_formats: HashMap<ObjectId, vk::Format>,
@@ -205,7 +202,6 @@ pub struct Scene {
     pub events: HashMap<ObjectId, vk::Event>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
-    pub separate_depth_stencil_layouts: bool,
     pub families: Vec<u32>,
     pub concurrent_resources: HashSet<ObjectId>,
     memories: HashMap<ObjectId, CapturedMemory>,
@@ -248,7 +244,6 @@ impl Scene {
             buffer_sizes: HashMap::new(),
             texel_views: HashMap::new(),
             images: HashMap::new(),
-            image_formats: HashMap::new(),
             image_samples: HashMap::new(),
             views: HashMap::new(),
             view_formats: HashMap::new(),
@@ -271,7 +266,6 @@ impl Scene {
             events: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
-            separate_depth_stencil_layouts: context.separate_depth_stencil_layouts,
             families,
             concurrent_resources: HashSet::new(),
             memories: HashMap::new(),
@@ -654,8 +648,6 @@ impl Scene {
         })?;
 
         self.images.insert(id, handle);
-        self.image_formats
-            .insert(id, vk::Format::from_raw(image.format as i32));
         self.image_samples
             .insert(id, vk::SampleCountFlags::from_raw(image.samples));
         if sharing == vk::SharingMode::CONCURRENT {
@@ -663,13 +655,17 @@ impl Scene {
         }
         let aspects = lampas_image::PixelFormat::from_vulkan_raw(image.format)
             .map_or(ALL_ASPECTS, aspect_mask);
+        let joint = !context.separate_depth_stencil_layouts
+            && lampas_image::PixelFormat::from_vulkan_raw(image.format)
+                .is_some_and(lampas_image::PixelFormat::combines_depth_stencil);
         self.layouts.insert(
             id,
-            SubresourceLayouts::filled_aspects(
+            SubresourceLayouts::new(
                 image.mip_levels,
                 image.array_layers,
                 aspects,
                 lampas_model::vulkan::layout::UNDEFINED_LAYOUT,
+                joint,
             ),
         );
         Ok(())
@@ -1256,26 +1252,18 @@ impl Scene {
             .layouts
             .get(&image)
             .ok_or(Error::MissingObject(image.raw()))?;
-        let joint = self.joint_depth_stencil(image);
-        Ok(layouts.transitions(range, layout.as_raw() as u32, joint))
-    }
-
-    pub fn joint_depth_stencil(&self, image: ObjectId) -> bool {
-        !self.separate_depth_stencil_layouts && self.combines_depth_stencil(image)
+        Ok(layouts.transitions(range, layout.as_raw() as u32)?)
     }
 
     pub fn set_layout(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
-        let joint = self.joint_depth_stencil(image);
         let Some(layouts) = self.layouts.get_mut(&image) else {
             return;
         };
         let tracked = layouts.aspects();
         let mut scope = *range;
         scope.aspect &= tracked;
-        match single_aspect_layout(layout) {
-            Some(single) => scope.aspect &= single,
-            None if joint => scope.aspect |= tracked & ASPECT_DEPTH_STENCIL,
-            None => {}
+        if let Some(single) = single_aspect_layout(layout) {
+            scope.aspect &= single;
         }
         layouts.set(&scope, layout);
     }
@@ -1297,20 +1285,6 @@ impl Scene {
         if let Some(layout) = stencil_final_layout {
             self.set_layout(image, range, layout);
         }
-    }
-
-    pub fn combines_depth_stencil(&self, image: ObjectId) -> bool {
-        self.image_formats
-            .get(&image)
-            .and_then(|format| lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32))
-            .is_some_and(|format| {
-                format
-                    .aspect_bytes(lampas_image::ImageAspect::Depth)
-                    .is_some()
-                    && format
-                        .aspect_bytes(lampas_image::ImageAspect::Stencil)
-                        .is_some()
-            })
     }
 
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {

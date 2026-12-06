@@ -94,6 +94,8 @@ pub enum Error {
     },
     #[error("content cannot be read before the capture has been scanned and verified")]
     UnverifiedAccess,
+    #[error("content payload for resource {resource} is invalid: {reason}")]
+    ContentInvalid { resource: u32, reason: String },
     #[error("capture file hash mismatch")]
     HashMismatch,
     #[error("capture declares {declared} chunks but contains {actual}")]

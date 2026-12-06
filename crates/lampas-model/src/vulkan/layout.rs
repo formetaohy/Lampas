@@ -10,11 +10,10 @@ pub const UNDEFINED_LAYOUT: u32 = 0;
 pub const REMAINING_MIP_LEVELS: u32 = u32::MAX;
 pub const REMAINING_ARRAY_LAYERS: u32 = u32::MAX;
 
-fn slot_count(mip_levels: u32, array_layers: u32) -> usize {
+fn subresource_count(mip_levels: u32, array_layers: u32) -> usize {
     let mip = usize::try_from(mip_levels).expect("lampas mip level count fits usize");
     let layer = usize::try_from(array_layers).expect("lampas array layer count fits usize");
     mip.checked_mul(layer)
-        .and_then(|product| product.checked_mul(3))
         .expect("lampas subresource count fits usize")
 }
 
@@ -185,6 +184,8 @@ pub struct SubresourceLayouts {
     aspects: u32,
     mip_levels: u32,
     array_layers: u32,
+    unit_stride: usize,
+    joint_depth_stencil: bool,
     slots: Vec<u32>,
 }
 
@@ -195,18 +196,31 @@ pub struct LayoutTransition {
 }
 
 impl SubresourceLayouts {
-    pub fn new(mip_levels: u32, array_layers: u32) -> Self {
-        Self::filled_aspects(mip_levels, array_layers, ALL_ASPECTS, UNDEFINED_LAYOUT)
-    }
-
-    pub fn filled_aspects(mip_levels: u32, array_layers: u32, aspects: u32, layout: u32) -> Self {
+    pub fn new(
+        mip_levels: u32,
+        array_layers: u32,
+        aspects: u32,
+        layout: u32,
+        joint_depth_stencil: bool,
+    ) -> Self {
         let mip_levels = mip_levels.max(1);
         let array_layers = array_layers.max(1);
+        let aspects = aspects & ALL_ASPECTS;
+        let joint_depth_stencil =
+            joint_depth_stencil && aspects & ASPECT_DEPTH_STENCIL == ASPECT_DEPTH_STENCIL;
+        let unit_stride = subresource_count(mip_levels, array_layers);
         Self {
-            aspects: aspects & ALL_ASPECTS,
+            aspects,
             mip_levels,
             array_layers,
-            slots: vec![layout; slot_count(mip_levels, array_layers)],
+            unit_stride,
+            joint_depth_stencil,
+            slots: vec![
+                layout;
+                unit_stride
+                    .checked_mul(3)
+                    .expect("lampas layout count fits usize")
+            ],
         }
     }
 
@@ -218,14 +232,20 @@ impl SubresourceLayouts {
         &self,
         scope: &SubresourceRange,
         layout: u32,
-        joint: bool,
-    ) -> Vec<LayoutTransition> {
-        let aspects = self.transition_aspects(scope, layout);
-        if aspects == 0 {
-            return Vec::new();
+    ) -> Result<Vec<LayoutTransition>> {
+        if self.joint_depth_stencil
+            && scope.aspect & ASPECT_DEPTH_STENCIL != 0
+            && single_aspect_layout(layout).is_some()
+        {
+            return Err(crate::error::Error::AspectSpecificLayout { layout });
         }
-        if joint && aspects & ASPECT_DEPTH_STENCIL == ASPECT_DEPTH_STENCIL {
-            return self
+        let scope = self.widened(scope);
+        let aspects = self.transition_aspects(&scope, layout);
+        if aspects == 0 {
+            return Ok(Vec::new());
+        }
+        if self.joint_depth_stencil && aspects & ASPECT_DEPTH_STENCIL == ASPECT_DEPTH_STENCIL {
+            return Ok(self
                 .runs(
                     ASPECT_DEPTH,
                     scope.base_mip_level,
@@ -242,7 +262,7 @@ impl SubresourceLayouts {
                     },
                     from: run.layout,
                 })
-                .collect();
+                .collect());
         }
         let mut transitions = Vec::new();
         for aspect in ASPECTS {
@@ -265,9 +285,17 @@ impl SubresourceLayouts {
             }
         }
         match single_aspect_layout(layout) {
-            Some(_) => transitions,
-            None => merge_depth_stencil(transitions),
+            Some(_) => Ok(transitions),
+            None => Ok(merge_depth_stencil(transitions)),
         }
+    }
+
+    fn widened(&self, scope: &SubresourceRange) -> SubresourceRange {
+        let mut scope = *scope;
+        if self.joint_depth_stencil && scope.aspect & ASPECT_DEPTH_STENCIL != 0 {
+            scope.aspect |= ASPECT_DEPTH_STENCIL;
+        }
+        scope
     }
 
     fn transition_aspects(&self, scope: &SubresourceRange, layout: u32) -> u32 {
@@ -289,6 +317,7 @@ impl SubresourceLayouts {
     }
 
     pub fn set(&mut self, range: &SubresourceRange, layout: u32) {
+        let range = self.widened(range);
         let aspects = range.aspect & self.aspects;
         if aspects == 0 {
             return;
@@ -472,7 +501,7 @@ impl SubresourceLayouts {
     }
 
     fn slot(&self, aspect: usize, mip_level: u32, array_layer: u32) -> usize {
-        aspect * self.mip_levels as usize * self.array_layers as usize
+        aspect * self.unit_stride
             + mip_level as usize * self.array_layers as usize
             + array_layer as usize
     }

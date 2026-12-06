@@ -2151,6 +2151,69 @@ impl Replayer {
                     }
                     set(buffer, &info);
                 }
+                DynamicState::DepthClampEnable(value) => {
+                    let Some(set) = self.context.optional.set_depth_clamp_enable else {
+                        return Err(Error::UnsupportedCommand("dynamic depth clamp enable"));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::RasterizationStream(value) => {
+                    let Some(set) = self.context.optional.set_rasterization_stream else {
+                        return Err(Error::UnsupportedCommand("dynamic rasterization stream"));
+                    };
+                    set(buffer, value);
+                }
+                DynamicState::ConservativeRasterizationMode(value) => {
+                    let Some(set) = self.context.optional.set_conservative_rasterization_mode
+                    else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic conservative rasterization mode",
+                        ));
+                    };
+                    set(
+                        buffer,
+                        vk::ConservativeRasterizationModeEXT::from_raw(value as i32),
+                    );
+                }
+                DynamicState::ExtraPrimitiveOverestimationSize(value) => {
+                    let Some(set) = self
+                        .context
+                        .optional
+                        .set_extra_primitive_overestimation_size
+                    else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic extra primitive overestimation size",
+                        ));
+                    };
+                    set(buffer, value);
+                }
+                DynamicState::SampleLocationsEnable(value) => {
+                    let Some(set) = self.context.optional.set_sample_locations_enable else {
+                        return Err(Error::UnsupportedCommand("dynamic sample locations enable"));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::ColorBlendAdvanced { first, states } => {
+                    let Some(set) = self.context.optional.set_color_blend_advanced else {
+                        return Err(Error::UnsupportedCommand("dynamic color blend advanced"));
+                    };
+                    let values: Vec<vk::ColorBlendAdvancedEXT> = states
+                        .iter()
+                        .map(|state| {
+                            vk::ColorBlendAdvancedEXT::default()
+                                .advanced_blend_op(vk::BlendOp::from_raw(
+                                    state.advanced_blend_op as i32,
+                                ))
+                                .blend_overlap(vk::BlendOverlapEXT::from_raw(
+                                    state.blend_overlap as i32,
+                                ))
+                                .src_premultiplied(state.src_premultiplied)
+                                .dst_premultiplied(state.dst_premultiplied)
+                                .clamp_results(state.clamp_results)
+                        })
+                        .collect();
+                    set(buffer, first, values.len() as u32, values.as_ptr());
+                }
             }
         }
         Ok(())
@@ -2845,7 +2908,11 @@ impl Replayer {
         }
         let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
         for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
-            merged.push((transition.range, image_layout(transition.from)));
+            let entry = (transition.range, image_layout(transition.from));
+            if merged.contains(&entry) {
+                continue;
+            }
+            merged.push(entry);
         }
         let transitions = merged;
         let (queue, family) = self.context.upload_queue(capture)?;

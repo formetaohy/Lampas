@@ -429,6 +429,19 @@ pub fn dynamic_label(state: DynamicState) -> String {
         } => format!(
             "rendering input attachment indices color {color:?} depth {depth:?} stencil {stencil:?}"
         ),
+        DynamicState::DepthClampEnable(value) => format!("depth clamp enable {value}"),
+        DynamicState::RasterizationStream(value) => format!("rasterization stream {value}"),
+        DynamicState::ConservativeRasterizationMode(value) => {
+            format!("conservative rasterization mode {value}")
+        }
+        DynamicState::ExtraPrimitiveOverestimationSize(value) => {
+            format!("extra primitive overestimation size {value}")
+        }
+        DynamicState::SampleLocationsEnable(value) => format!("sample locations enable {value}"),
+        DynamicState::ColorBlendAdvanced { first, states } => format!(
+            "color blend advanced from {first}: {} attachments",
+            states.len()
+        ),
     }
 }
 

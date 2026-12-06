@@ -349,6 +349,394 @@ impl ContentSnapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VerifyPhase {
+    Stage,
+    LayoutCount,
+    Layouts,
+    Complete,
+    Tag,
+    BufferId,
+    BufferLength,
+    ImageId,
+    Format,
+    Extent,
+    SourceSamples,
+    SampleKind,
+    SampleCount,
+    ResolveMode,
+    LayerCount,
+    LayerMip,
+    LayerArray,
+    LayerAspect,
+    LayerPitch,
+    LayerLength,
+    Done,
+}
+
+impl VerifyPhase {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Stage => "the content stage",
+            Self::LayoutCount => "the content layout count",
+            Self::Layouts => "the content layouts",
+            Self::Complete => "the content completeness flag",
+            Self::Tag => "the content kind",
+            Self::BufferId | Self::BufferLength => "the captured buffer header",
+            Self::ImageId | Self::Format => "the captured image header",
+            Self::Extent => "the image extent",
+            Self::SourceSamples => "the image sample count",
+            Self::SampleKind | Self::SampleCount | Self::ResolveMode => "the stored sample layout",
+            Self::LayerCount => "the captured layer count",
+            Self::LayerMip | Self::LayerArray | Self::LayerAspect | Self::LayerPitch => {
+                "a captured layer header"
+            }
+            Self::LayerLength => "a captured layer length",
+            Self::Done => "the content payload",
+        }
+    }
+}
+
+pub struct ContentVerifier {
+    data: Vec<u8>,
+    start: usize,
+    skip: u64,
+    phase: VerifyPhase,
+    stage: ContentStage,
+    resource: ObjectId,
+    layouts_left: u32,
+    extent_left: u32,
+    source_samples: u32,
+    samples: Option<ContentSamples>,
+    layers_left: u32,
+    failure: Option<Error>,
+}
+
+impl Default for ContentVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContentVerifier {
+    pub fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            start: 0,
+            skip: 0,
+            phase: VerifyPhase::Stage,
+            stage: ContentStage::Start,
+            resource: ObjectId::NONE,
+            layouts_left: 0,
+            extent_left: 0,
+            source_samples: 1,
+            samples: None,
+            layers_left: 0,
+            failure: None,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if self.failure.is_some() {
+            return;
+        }
+        self.data.extend_from_slice(bytes);
+        if let Err(error) = self.advance() {
+            self.failure = Some(error);
+        }
+    }
+
+    pub fn finish(mut self) -> Result<(ContentStage, ObjectId)> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        self.advance()?;
+        if self.skip != 0 {
+            return Err(Error::TruncatedContent { part: "layer data" });
+        }
+        if self.phase != VerifyPhase::Done {
+            return Err(Error::TruncatedContent {
+                part: self.phase.name(),
+            });
+        }
+        if self.start != self.data.len() {
+            return Err(Error::Binary(lampas_core::binary::Error::Trailing(
+                self.data.len() - self.start,
+            )));
+        }
+        Ok((self.stage, self.resource))
+    }
+
+    fn ready(&self, bytes: usize) -> bool {
+        self.data.len() - self.start >= bytes
+    }
+
+    fn take(&mut self, bytes: usize) -> Option<&[u8]> {
+        if !self.ready(bytes) {
+            return None;
+        }
+        let slice = &self.data[self.start..self.start + bytes];
+        self.start += bytes;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|bytes| bytes[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        loop {
+            if self.skip > 0 {
+                let available = (self.data.len() - self.start) as u64;
+                let consumed = self.skip.min(available);
+                self.start += consumed as usize;
+                self.skip -= consumed;
+                if self.skip > 0 {
+                    self.compact();
+                    return Ok(());
+                }
+                continue;
+            }
+            if self.phase == VerifyPhase::Done {
+                self.compact();
+                return Ok(());
+            }
+            if !self.step()? {
+                self.compact();
+                return Ok(());
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.start > 0 {
+            self.data.drain(..self.start);
+            self.start = 0;
+        }
+    }
+
+    fn step(&mut self) -> Result<bool> {
+        match self.phase {
+            VerifyPhase::Stage => {
+                let Some(code) = self.u8() else {
+                    return Ok(false);
+                };
+                self.stage = ContentStage::from_code(code).ok_or(Error::UnknownTag {
+                    kind: "content stage",
+                    value: u32::from(code),
+                })?;
+                self.phase = VerifyPhase::LayoutCount;
+            }
+            VerifyPhase::LayoutCount => {
+                let Some(count) = self.u32() else {
+                    return Ok(false);
+                };
+                self.layouts_left = count;
+                self.phase = if count == 0 {
+                    VerifyPhase::Complete
+                } else {
+                    VerifyPhase::Layouts
+                };
+            }
+            VerifyPhase::Layouts => {
+                if self.layouts_left == 0 {
+                    self.phase = VerifyPhase::Complete;
+                    return Ok(true);
+                }
+                if self.take(24).is_none() {
+                    return Ok(false);
+                }
+                self.layouts_left -= 1;
+            }
+            VerifyPhase::Complete => {
+                let Some(value) = self.u8() else {
+                    return Ok(false);
+                };
+                if value > 1 {
+                    return Err(Error::UnknownTag {
+                        kind: "content completeness",
+                        value: u32::from(value),
+                    });
+                }
+                self.phase = VerifyPhase::Tag;
+            }
+            VerifyPhase::Tag => {
+                let Some(tag) = self.u8() else {
+                    return Ok(false);
+                };
+                self.phase = match tag {
+                    0 => VerifyPhase::BufferId,
+                    1 => VerifyPhase::ImageId,
+                    value => {
+                        return Err(Error::UnknownTag {
+                            kind: "content",
+                            value: u32::from(value),
+                        });
+                    }
+                };
+            }
+            VerifyPhase::BufferId => {
+                let Some(id) = self.u32() else {
+                    return Ok(false);
+                };
+                self.resource = ObjectId::from_raw(id);
+                self.phase = VerifyPhase::BufferLength;
+            }
+            VerifyPhase::BufferLength => {
+                let Some(length) = self.u32() else {
+                    return Ok(false);
+                };
+                self.skip = u64::from(length);
+                self.phase = VerifyPhase::Done;
+            }
+            VerifyPhase::ImageId => {
+                let Some(id) = self.u32() else {
+                    return Ok(false);
+                };
+                self.resource = ObjectId::from_raw(id);
+                self.phase = VerifyPhase::Format;
+            }
+            VerifyPhase::Format => {
+                let Some(code) = self.u32() else {
+                    return Ok(false);
+                };
+                if PixelFormat::from_vulkan_code(code).is_none() {
+                    return Err(Error::UnknownPixelFormat { code });
+                }
+                self.extent_left = 3;
+                self.phase = VerifyPhase::Extent;
+            }
+            VerifyPhase::Extent => {
+                if self.extent_left == 0 {
+                    self.phase = VerifyPhase::SourceSamples;
+                    return Ok(true);
+                }
+                if self.u32().is_none() {
+                    return Ok(false);
+                }
+                self.extent_left -= 1;
+            }
+            VerifyPhase::SourceSamples => {
+                let Some(samples) = self.u32() else {
+                    return Ok(false);
+                };
+                if samples == 0 {
+                    return Err(Error::OutOfRange {
+                        kind: "source sample count",
+                        value: 0,
+                        limit: u64::from(u32::MAX),
+                    });
+                }
+                self.source_samples = samples;
+                self.phase = VerifyPhase::SampleKind;
+            }
+            VerifyPhase::SampleKind => {
+                let Some(tag) = self.u8() else {
+                    return Ok(false);
+                };
+                self.phase = match tag {
+                    0 => {
+                        self.samples = Some(ContentSamples::Single);
+                        VerifyPhase::LayerCount
+                    }
+                    1 => VerifyPhase::SampleCount,
+                    2 => VerifyPhase::ResolveMode,
+                    value => {
+                        return Err(Error::UnknownTag {
+                            kind: "content samples",
+                            value: u32::from(value),
+                        });
+                    }
+                };
+            }
+            VerifyPhase::SampleCount => {
+                let Some(samples) = self.u32() else {
+                    return Ok(false);
+                };
+                if samples == 0 || samples > self.source_samples {
+                    return Err(Error::OutOfRange {
+                        kind: "stored sample count",
+                        value: u64::from(samples),
+                        limit: u64::from(self.source_samples),
+                    });
+                }
+                self.samples = Some(ContentSamples::Sampled { samples });
+                self.phase = VerifyPhase::LayerCount;
+            }
+            VerifyPhase::ResolveMode => {
+                let Some(code) = self.u8() else {
+                    return Ok(false);
+                };
+                let mode = ResolveMode::from_code(code).ok_or(Error::UnknownTag {
+                    kind: "resolve mode",
+                    value: u32::from(code),
+                })?;
+                self.samples = Some(ContentSamples::Resolved(mode));
+                self.phase = VerifyPhase::LayerCount;
+            }
+            VerifyPhase::LayerCount => {
+                let Some(count) = self.u32() else {
+                    return Ok(false);
+                };
+                self.layers_left = count;
+                self.phase = if count == 0 {
+                    VerifyPhase::Done
+                } else {
+                    VerifyPhase::LayerMip
+                };
+            }
+            VerifyPhase::LayerMip => {
+                if self.u32().is_none() {
+                    return Ok(false);
+                }
+                self.phase = VerifyPhase::LayerArray;
+            }
+            VerifyPhase::LayerArray => {
+                if self.u32().is_none() {
+                    return Ok(false);
+                }
+                self.phase = VerifyPhase::LayerAspect;
+            }
+            VerifyPhase::LayerAspect => {
+                let Some(code) = self.u8() else {
+                    return Ok(false);
+                };
+                if ImageAspect::from_code(code).is_none() {
+                    return Err(Error::UnknownTag {
+                        kind: "image aspect",
+                        value: u32::from(code),
+                    });
+                }
+                self.phase = VerifyPhase::LayerPitch;
+            }
+            VerifyPhase::LayerPitch => {
+                if self.u32().is_none() {
+                    return Ok(false);
+                }
+                self.phase = VerifyPhase::LayerLength;
+            }
+            VerifyPhase::LayerLength => {
+                let Some(length) = self.u32() else {
+                    return Ok(false);
+                };
+                self.skip = u64::from(length);
+                self.phase = VerifyPhase::LayerMip;
+                self.layers_left -= 1;
+                if self.layers_left == 0 {
+                    self.phase = VerifyPhase::Done;
+                }
+            }
+            VerifyPhase::Done => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Content {
     Buffer {

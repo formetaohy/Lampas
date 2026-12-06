@@ -11,7 +11,7 @@ pub mod writer;
 pub use chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, chunk_id, ids};
 pub use error::Error;
 pub use policy::{Category, Policy};
-pub use reader::{CaptureReader, Chunk, ContentLocation, Verification};
+pub use reader::{CaptureReader, Chunk, ContentLocation, ContentSink, Verification};
 pub use section::{SectionDirectory, SectionEntry, SectionKind};
 pub use spool::{ChunkSpool, RecordStream, SpoolTarget};
 pub use stream::{

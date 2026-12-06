@@ -241,6 +241,17 @@ pub fn verify() {
             same(crate::command::set_rendering_attachment_locations);
         let _: vk::PFN_vkCmdSetRenderingInputAttachmentIndicesKHR =
             same(crate::command::set_rendering_input_attachment_indices);
+        let _: vk::PFN_vkCmdSetDepthClampEnableEXT = same(crate::command::set_depth_clamp_enable);
+        let _: vk::PFN_vkCmdSetRasterizationStreamEXT =
+            same(crate::command::set_rasterization_stream);
+        let _: vk::PFN_vkCmdSetConservativeRasterizationModeEXT =
+            same(crate::command::set_conservative_rasterization_mode);
+        let _: vk::PFN_vkCmdSetExtraPrimitiveOverestimationSizeEXT =
+            same(crate::command::set_extra_primitive_overestimation_size);
+        let _: vk::PFN_vkCmdSetSampleLocationsEnableEXT =
+            same(crate::command::set_sample_locations_enable);
+        let _: vk::PFN_vkCmdSetColorBlendAdvancedEXT =
+            same(crate::command::set_color_blend_advanced);
         let _: vk::PFN_vkCmdBeginConditionalRenderingEXT =
             same(crate::command::begin_conditional_rendering);
         let _: vk::PFN_vkCmdEndConditionalRenderingEXT =

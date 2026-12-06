@@ -348,6 +348,24 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::set_line_stipple_enable as *const ())
         }
         b"vkCmdSetSampleLocationsEXT" => entry(crate::command::set_sample_locations as *const ()),
+        b"vkCmdSetDepthClampEnableEXT" => {
+            entry(crate::command::set_depth_clamp_enable as *const ())
+        }
+        b"vkCmdSetRasterizationStreamEXT" => {
+            entry(crate::command::set_rasterization_stream as *const ())
+        }
+        b"vkCmdSetConservativeRasterizationModeEXT" => {
+            entry(crate::command::set_conservative_rasterization_mode as *const ())
+        }
+        b"vkCmdSetExtraPrimitiveOverestimationSizeEXT" => {
+            entry(crate::command::set_extra_primitive_overestimation_size as *const ())
+        }
+        b"vkCmdSetSampleLocationsEnableEXT" => {
+            entry(crate::command::set_sample_locations_enable as *const ())
+        }
+        b"vkCmdSetColorBlendAdvancedEXT" => {
+            entry(crate::command::set_color_blend_advanced as *const ())
+        }
         b"vkCmdSetRenderingAttachmentLocationsKHR" | b"vkCmdSetRenderingAttachmentLocations" => {
             entry(crate::command::set_rendering_attachment_locations as *const ())
         }

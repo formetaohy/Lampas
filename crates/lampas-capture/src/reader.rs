@@ -41,6 +41,14 @@ pub struct Chunk {
     pub offset: u64,
 }
 
+pub trait ContentSink {
+    fn begin(&mut self);
+
+    fn fragment(&mut self, payload: &[u8]);
+
+    fn end(&mut self, resource: u32, stage: u8) -> Result<(), String>;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ContentLocation {
     pub resource: u32,
@@ -92,10 +100,19 @@ pub struct CaptureReader {
     finished: bool,
     content_collected: bool,
     locations: Vec<ContentLocation>,
+    content_sink: Option<Box<dyn ContentSink>>,
 }
 
 impl CaptureReader {
     pub fn open(path: &Path, verification: Verification) -> Result<Self, Error> {
+        Self::open_with_sink(path, verification, None)
+    }
+
+    pub fn open_with_sink(
+        path: &Path,
+        verification: Verification,
+        content_sink: Option<Box<dyn ContentSink>>,
+    ) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         let mut header = [0u8; HEADER_LEN];
@@ -144,6 +161,7 @@ impl CaptureReader {
             finished: false,
             content_collected: false,
             locations: Vec::new(),
+            content_sink,
         })
     }
 
@@ -351,18 +369,28 @@ impl CaptureReader {
                 let stage = payload.u8()?;
                 payload.finish()?;
                 self.content_pending = Some((resource, stage));
+                if let Some(sink) = self.content_sink.as_mut() {
+                    sink.begin();
+                }
                 Ok(None)
             }
             ids::CONTENT => {
-                if self.content_pending.is_none() {
+                let Some((resource, stage)) = self.content_pending else {
                     return Err(Error::ContentPairing { offset });
-                }
+                };
                 let expected = self.content_next_part.unwrap_or(0);
                 if header.part != expected {
                     return Err(Error::TruncatedFragment { id: header.id });
                 }
-                self.read_payload(header)?;
+                let data = self.read_payload(header)?;
+                if let Some(sink) = self.content_sink.as_mut() {
+                    sink.fragment(&data);
+                }
                 if header.last || header.flags & FLAG_FRAGMENT == 0 {
+                    if let Some(sink) = self.content_sink.as_mut() {
+                        sink.end(resource, stage)
+                            .map_err(|reason| Error::ContentInvalid { resource, reason })?;
+                    }
                     self.content_pending = None;
                     self.content_next_part = None;
                 } else {

@@ -5,10 +5,10 @@ struct Unmodeled {
     consequence: &'static str,
 }
 
-const UNMODELED: [Unmodeled; 15] = [
+const UNMODELED: [Unmodeled; 14] = [
     Unmodeled {
         extension: "VK_EXT_transform_feedback",
-        consequence: "transform feedback buffers, draw parameters and the rasterization stream",
+        consequence: "transform feedback buffers and draw parameters",
     },
     Unmodeled {
         extension: "VK_EXT_descriptor_buffer",
@@ -32,7 +32,7 @@ const UNMODELED: [Unmodeled; 15] = [
     },
     Unmodeled {
         extension: "VK_EXT_sample_locations",
-        consequence: "the sample location enable flag and the pipeline and render pass sample location tables",
+        consequence: "the sample location tables a pipeline or render pass declares up front",
     },
     Unmodeled {
         extension: "VK_KHR_acceleration_structure",
@@ -61,10 +61,6 @@ const UNMODELED: [Unmodeled; 15] = [
     Unmodeled {
         extension: "VK_EXT_inline_uniform_block",
         consequence: "inline uniform block contents",
-    },
-    Unmodeled {
-        extension: "VK_EXT_extended_dynamic_state3",
-        consequence: "the sample location enable, rasterization stream, depth clamp, conservative rasterization, primitives overestimation and advanced blend states",
     },
 ];
 

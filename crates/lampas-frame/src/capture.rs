@@ -247,7 +247,12 @@ impl Capture {
     }
 
     pub fn load_verified(path: &Path) -> Result<Self, Error> {
-        Self::load_with(path, Verification::Complete, &[])
+        Self::load_with_sink(
+            path,
+            Verification::Complete,
+            &[],
+            Some(Box::new(ContentCheck::new())),
+        )
     }
 
     pub fn load_catalog(path: &Path) -> Result<Self, Error> {
@@ -334,7 +339,16 @@ impl Capture {
         verification: Verification,
         skipped: &[lampas_capture::SectionKind],
     ) -> Result<Self, Error> {
-        let mut reader = CaptureReader::open(path, verification)?;
+        Self::load_with_sink(path, verification, skipped, None)
+    }
+
+    fn load_with_sink(
+        path: &Path,
+        verification: Verification,
+        skipped: &[lampas_capture::SectionKind],
+        sink: Option<Box<dyn lampas_capture::ContentSink>>,
+    ) -> Result<Self, Error> {
+        let mut reader = CaptureReader::open_with_sink(path, verification, sink)?;
         for kind in skipped {
             reader.skip_section(*kind)?;
         }
@@ -980,6 +994,47 @@ fn is_dynamic(descriptor_type: u32) -> bool {
     const UNIFORM_BUFFER_DYNAMIC: u32 = 8;
     const STORAGE_BUFFER_DYNAMIC: u32 = 9;
     descriptor_type == UNIFORM_BUFFER_DYNAMIC || descriptor_type == STORAGE_BUFFER_DYNAMIC
+}
+
+#[derive(Default)]
+struct ContentCheck {
+    verifier: Option<lampas_model::vulkan::ContentVerifier>,
+}
+
+impl ContentCheck {
+    fn new() -> Self {
+        Self {
+            verifier: Some(lampas_model::vulkan::ContentVerifier::new()),
+        }
+    }
+}
+
+impl lampas_capture::ContentSink for ContentCheck {
+    fn begin(&mut self) {
+        self.verifier = Some(lampas_model::vulkan::ContentVerifier::new());
+    }
+
+    fn fragment(&mut self, payload: &[u8]) {
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.feed(payload);
+        }
+    }
+
+    fn end(&mut self, resource: u32, stage: u8) -> std::result::Result<(), String> {
+        let Some(verifier) = self.verifier.take() else {
+            return Err("content record carries no payload".to_owned());
+        };
+        let (recorded_stage, recorded_resource) =
+            verifier.finish().map_err(|error| error.to_string())?;
+        if recorded_resource.raw() != resource || recorded_stage.code() != stage {
+            return Err(format!(
+                "the record decodes resource {} of stage {}, but its header announces resource {resource} of stage {stage}",
+                recorded_resource.raw(),
+                recorded_stage.code()
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn decode_record(chunk: &lampas_capture::Chunk) -> Result<Option<Record>, Error> {
