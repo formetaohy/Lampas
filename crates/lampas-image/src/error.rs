@@ -5,6 +5,8 @@ pub enum Error {
         format: &'static str,
         aspect: &'static str,
     },
+    #[error("{format} is a compressed format that lampas has no block decoder for")]
+    MissingDecoder { format: &'static str },
     #[error(
         "{format} data is too small: need {needed} bytes for {width}x{height} rows of {pitch} bytes, got {available}"
     )]

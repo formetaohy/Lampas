@@ -90,6 +90,7 @@ pub struct CaptureReader {
     section_counts: BTreeMap<SectionKind, u64>,
     stats: StreamStats,
     finished: bool,
+    content_collected: bool,
     locations: Vec<ContentLocation>,
 }
 
@@ -112,6 +113,15 @@ impl CaptureReader {
         directory.require_layout(cursor)?;
         let end = directory.end();
         let file_len = reader.get_ref().metadata()?.len();
+        if let Some(section) = directory.entries().last()
+            && end > file_len
+        {
+            return Err(Error::SectionBeyondFile {
+                section: section.kind.name(),
+                end,
+                file: file_len,
+            });
+        }
         Ok(Self {
             file: reader,
             api,
@@ -132,12 +142,17 @@ impl CaptureReader {
             section_counts: BTreeMap::new(),
             stats: StreamStats::default(),
             finished: false,
+            content_collected: false,
             locations: Vec::new(),
         })
     }
 
-    pub fn skip_section(&mut self, kind: SectionKind) {
+    pub fn skip_section(&mut self, kind: SectionKind) -> Result<(), Error> {
+        if self.verification == Verification::Complete {
+            return Err(Error::SkippedSectionVerification);
+        }
         self.skipped.insert(kind);
+        Ok(())
     }
 
     pub fn api(&self) -> GraphicsApi {
@@ -161,11 +176,14 @@ impl CaptureReader {
     }
 
     pub fn collect_content(&mut self) -> Result<&[ContentLocation], Error> {
-        if self.finished {
+        if self.content_collected {
             return Ok(&self.locations);
         }
-        if self.verification == Verification::Complete {
+        if self.verification != Verification::Content {
             return Err(Error::UnverifiedAccess);
+        }
+        if self.finished {
+            return Err(Error::ContentAfterScan);
         }
         if let Some(section) = self.directory.find(SectionKind::Contents) {
             self.seek_to(section.offset)?;
@@ -215,6 +233,7 @@ impl CaptureReader {
             return Err(Error::MissingEnd);
         }
         self.read_end(&header)?;
+        self.content_collected = true;
         Ok(&self.locations)
     }
 
@@ -266,6 +285,13 @@ impl CaptureReader {
                 return Err(Error::MissingEnd);
             };
             if header.id == ids::END {
+                let offset = self.position - CHUNK_HEADER_LEN as u64;
+                if offset != self.directory.end() {
+                    return Err(Error::EndNotAtDirectoryEnd {
+                        offset,
+                        expected: self.directory.end(),
+                    });
+                }
                 return self.read_end(&header);
             }
             self.account(&header);
@@ -597,6 +623,7 @@ impl CaptureReader {
     }
 
     fn read_payload(&mut self, header: &RawHeader) -> Result<Vec<u8>, Error> {
+        let start = self.position - CHUNK_HEADER_LEN as u64;
         let mut stored = vec![0u8; header.stored_len as usize];
         read_exact(&mut self.file, &mut stored)?;
         self.position += u64::from(header.stored_len);
@@ -615,10 +642,12 @@ impl CaptureReader {
         if xxhash_rust::xxh3::xxh3_64(&data) != header.checksum {
             return Err(Error::Checksum { id: header.id });
         }
+        self.check_section(start, header.id)?;
         Ok(data)
     }
 
     fn skip_payload(&mut self, header: &RawHeader) -> Result<(), Error> {
+        let start = self.position - CHUNK_HEADER_LEN as u64;
         let length = u64::from(header.stored_len);
         self.position += length;
         if let Some(hasher) = self.hasher.as_mut() {
@@ -632,6 +661,20 @@ impl CaptureReader {
             }
         } else {
             self.file.seek(SeekFrom::Current(length as i64))?;
+        }
+        self.check_section(start, header.id)?;
+        Ok(())
+    }
+
+    fn check_section(&self, start: u64, id: ChunkId) -> Result<(), Error> {
+        if let Some(section) = self.directory.section_of(start)
+            && self.position > section.end()
+        {
+            return Err(Error::ChunkCrossesSection {
+                id,
+                section: section.kind.name(),
+                offset: start,
+            });
         }
         Ok(())
     }

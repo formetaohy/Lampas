@@ -1140,6 +1140,17 @@ pub type FnDestroyCommandPool = for<'a> unsafe extern "system" fn(
     vk::CommandPool,
     *const vk::AllocationCallbacks<'a>,
 );
+pub type FnCreateSamplerYcbcrConversion = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::SamplerYcbcrConversionCreateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::SamplerYcbcrConversion,
+) -> vk::Result;
+pub type FnDestroySamplerYcbcrConversion = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::SamplerYcbcrConversion,
+    *const vk::AllocationCallbacks<'a>,
+);
 
 pub struct DeviceNext {
     pub destroy_device: FnDestroyDevice,
@@ -1150,6 +1161,8 @@ pub struct DeviceNext {
     pub create_image_view: FnCreateImageView,
     pub destroy_image_view: FnDestroyImageView,
     pub create_sampler: FnCreateSampler,
+    pub create_sampler_ycbcr_conversion: Option<FnCreateSamplerYcbcrConversion>,
+    pub destroy_sampler_ycbcr_conversion: Option<FnDestroySamplerYcbcrConversion>,
     pub create_buffer_view: FnCreateBufferView,
     pub destroy_buffer_view: FnDestroyBufferView,
     pub destroy_sampler: FnDestroySampler,
@@ -1377,6 +1390,14 @@ impl DeviceNext {
                 create_image_view: load!(c"vkCreateImageView"),
                 destroy_image_view: load!(c"vkDestroyImageView"),
                 create_sampler: load!(c"vkCreateSampler"),
+                create_sampler_ycbcr_conversion: load_alias!(
+                    c"vkCreateSamplerYcbcrConversion",
+                    c"vkCreateSamplerYcbcrConversionKHR"
+                ),
+                destroy_sampler_ycbcr_conversion: load_alias!(
+                    c"vkDestroySamplerYcbcrConversion",
+                    c"vkDestroySamplerYcbcrConversionKHR"
+                ),
                 create_buffer_view: load!(c"vkCreateBufferView"),
                 destroy_buffer_view: load!(c"vkDestroyBufferView"),
                 destroy_sampler: load!(c"vkDestroySampler"),

@@ -1119,6 +1119,7 @@ impl Layer {
         flush: bool,
     ) -> CaptureJob {
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
+        let mut skipped_presented = false;
         for id in targets {
             let owner = self.ownership(id);
             let family = owner.family();
@@ -1166,6 +1167,7 @@ impl Layer {
                     ..
                 }) => {
                     if swapchain && stage == ContentStage::Start {
+                        skipped_presented = true;
                         continue;
                     }
                     let Some(format) = pixel_format else {
@@ -1300,10 +1302,12 @@ impl Layer {
                         .to_owned(),
                 );
             } else if stage == ContentStage::Start {
-                warnings.push(
-                    "the captured frame starts with no resource content that needs restoring"
-                        .to_owned(),
-                );
+                if !skipped_presented {
+                    warnings.push(
+                        "the captured frame starts with no resource content that needs restoring"
+                            .to_owned(),
+                    );
+                }
             } else {
                 warnings.push("the capture saved no resource content".to_owned());
             }

@@ -487,6 +487,42 @@ pub fn border_color(value: u32) -> Option<&'static str> {
     }
 }
 
+pub fn sampler_ycbcr_model(value: u32) -> &'static str {
+    match value {
+        0 => "RGB_IDENTITY",
+        1000156004 => "YCBCR_IDENTITY",
+        1000156005 => "YCBCR_709",
+        1000156006 => "YCBCR_601",
+        1000156007 => "YCBCR_2020",
+        _ => "unknown",
+    }
+}
+
+pub fn sampler_ycbcr_range(value: u32) -> &'static str {
+    match value {
+        0 => "ITU_FULL",
+        1 => "ITU_NARROW",
+        _ => "unknown",
+    }
+}
+
+pub fn chroma_location(value: u32) -> &'static str {
+    match value {
+        0 => "COSITED_EVEN",
+        1 => "MIDPOINT",
+        _ => "unknown",
+    }
+}
+
+pub fn sampler_reduction_mode(value: u32) -> &'static str {
+    match value {
+        0 => "WEIGHTED_AVERAGE",
+        1 => "MIN",
+        2 => "MAX",
+        _ => "unknown",
+    }
+}
+
 pub fn logic_op(value: u32) -> Option<&'static str> {
     match value {
         0 => Some("CLEAR"),

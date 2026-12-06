@@ -211,8 +211,11 @@ pub unsafe extern "system" fn create_image_view(
         return result;
     }
     let info = unsafe { &*create_info };
-    let image = layer.object_id(ObjectKind::Image, handle_of(info.image));
-    let object = Object::ImageView(translate::image_view(info, image));
+    let object = Object::ImageView(translate::image_view(&mut layer, info));
+    let image = match &object {
+        Object::ImageView(view) => view.image,
+        _ => lampas_core::ObjectId::NONE,
+    };
     layer.register_object(
         ObjectKind::ImageView,
         handle_of(unsafe { *image_view }),
@@ -294,7 +297,7 @@ pub unsafe extern "system" fn create_sampler(
     if !layer.capturing() {
         return result;
     }
-    let object = Object::Sampler(translate::sampler(unsafe { &*create_info }));
+    let object = Object::Sampler(translate::sampler(&mut layer, unsafe { &*create_info }));
     layer.register_object(
         ObjectKind::Sampler,
         handle_of(unsafe { *sampler }),
@@ -302,6 +305,56 @@ pub unsafe extern "system" fn create_sampler(
         ResourceEntry::Other,
     );
     result
+}
+
+pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
+    device: vk::Device,
+    create_info: *const vk::SamplerYcbcrConversionCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    conversion: *mut vk::SamplerYcbcrConversion,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = next.create_sampler_ycbcr_conversion else {
+        state::missing_function("vkCreateSamplerYcbcrConversion");
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, conversion) };
+    if result != vk::Result::SUCCESS || conversion.is_null() || create_info.is_null() {
+        return result;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return result;
+    }
+    let object = Object::SamplerYcbcrConversion(translate::sampler_ycbcr_conversion(unsafe {
+        &*create_info
+    }));
+    layer.register_object(
+        ObjectKind::SamplerYcbcrConversion,
+        handle_of(unsafe { *conversion }),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_sampler_ycbcr_conversion(
+    device: vk::Device,
+    conversion: vk::SamplerYcbcrConversion,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = next.destroy_sampler_ycbcr_conversion else {
+        state::missing_function("vkDestroySamplerYcbcrConversion");
+        return;
+    };
+    unsafe { destroy(device, conversion, allocator) };
+    let mut layer = state::layer();
+    layer.destroy_object(ObjectKind::SamplerYcbcrConversion, handle_of(conversion));
 }
 
 pub unsafe extern "system" fn destroy_sampler(
@@ -455,15 +508,129 @@ pub unsafe extern "system" fn create_framebuffer(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { (next.create_framebuffer)(device, create_info, allocator, framebuffer) };
-    if result != vk::Result::SUCCESS || framebuffer.is_null() || create_info.is_null() {
+    if create_info.is_null() || framebuffer.is_null() {
+        return unsafe { (next.create_framebuffer)(device, create_info, allocator, framebuffer) };
+    }
+    let original = unsafe { &*create_info };
+    let mut patched_infos: Vec<vk::FramebufferAttachmentImageInfo<'_>> = Vec::new();
+    let mut patched_create = vk::FramebufferAttachmentsCreateInfo::default();
+    let mut changed = false;
+    {
+        let mut layer = state::layer();
+        if layer.capturing()
+            && let Some(contract) = unsafe {
+                crate::ffi::chain_find::<vk::FramebufferAttachmentsCreateInfo<'_>>(
+                    original.p_next,
+                    vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO.as_raw(),
+                )
+            }
+        {
+            let contract = unsafe { &*contract };
+            let render_pass = layer.object_id(
+                ObjectKind::RenderPass,
+                original.render_pass.as_raw() as usize,
+            );
+            let attachments: Vec<(u32, u32)> = layer
+                .render_pass(render_pass)
+                .map(|pass| {
+                    pass.attachments
+                        .iter()
+                        .map(|attachment| (attachment.format, attachment.samples))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let images = if contract.p_attachment_image_infos.is_null() {
+                &[][..]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        contract.p_attachment_image_infos,
+                        contract.attachment_image_info_count as usize,
+                    )
+                }
+            };
+            for (index, image) in images.iter().enumerate() {
+                let usage = image.usage;
+                let patched = attachments
+                    .get(index)
+                    .filter(|_| !transient_attachment(usage))
+                    .map(|(format, samples)| {
+                        let wanted = usage | IMAGE_TRANSFER_USAGE;
+                        let info = vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(vk::Format::from_raw(*format as i32))
+                            .extent(vk::Extent3D {
+                                width: image.width,
+                                height: image.height,
+                                depth: 1,
+                            })
+                            .mip_levels(1)
+                            .array_layers(image.layer_count.max(1))
+                            .samples(vk::SampleCountFlags::from_raw(*samples))
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(wanted)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+                        if layer.image_format_supports(device, &info, wanted) {
+                            wanted
+                        } else {
+                            usage
+                        }
+                    })
+                    .unwrap_or(usage);
+                if patched != usage {
+                    changed = true;
+                }
+                let view_formats = if image.p_view_formats.is_null() {
+                    &[][..]
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            image.p_view_formats,
+                            image.view_format_count as usize,
+                        )
+                    }
+                };
+                patched_infos.push(
+                    vk::FramebufferAttachmentImageInfo::default()
+                        .flags(image.flags)
+                        .usage(patched)
+                        .width(image.width)
+                        .height(image.height)
+                        .layer_count(image.layer_count)
+                        .view_formats(view_formats),
+                );
+            }
+            if changed {
+                patched_create = vk::FramebufferAttachmentsCreateInfo::default()
+                    .attachment_image_infos(&patched_infos);
+                patched_create.p_next = contract.p_next;
+            }
+        }
+    }
+    let result = if changed {
+        let mut info = *original;
+        info.p_next = (&patched_create as *const vk::FramebufferAttachmentsCreateInfo<'_>)
+            .cast::<std::ffi::c_void>();
+        unsafe { (next.create_framebuffer)(device, &info, allocator, framebuffer) }
+    } else {
+        unsafe { (next.create_framebuffer)(device, create_info, allocator, framebuffer) }
+    };
+    if result != vk::Result::SUCCESS || framebuffer.is_null() {
         return result;
     }
     let mut layer = state::layer();
     if !layer.capturing() {
         return result;
     }
-    let object = Object::Framebuffer(translate::framebuffer(&mut layer, unsafe { &*create_info }));
+    let usages: Vec<u32> = patched_infos
+        .iter()
+        .map(|image| image.usage.as_raw())
+        .collect();
+    let object = Object::Framebuffer(translate::framebuffer(
+        &mut layer,
+        original,
+        if changed { Some(&usages) } else { None },
+    ));
     let images = match &object {
         Object::Framebuffer(framebuffer) => framebuffer
             .attachments
@@ -1549,6 +1716,11 @@ pub unsafe extern "system" fn get_swapchain_images(
         let id = layer.register_object(ObjectKind::Image, handle, object, entry);
         layer.register_swapchain_image(swapchain, id);
     }
+    let swapchain_id = layer.object_id(ObjectKind::Swapchain, handle_of(swapchain));
+    if let Some(Object::Swapchain(swapchain_object)) = layer.object(swapchain_id) {
+        swapchain_object.image_count = unsafe { *count };
+    }
+    layer.refresh_object(swapchain_id);
     result
 }
 

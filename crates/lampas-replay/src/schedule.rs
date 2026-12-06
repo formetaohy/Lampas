@@ -43,6 +43,7 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
     let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); submissions.len()];
     let mut waits: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); submissions.len()];
     let mut external: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); submissions.len()];
+    let mut consumed: BTreeMap<ObjectId, BTreeSet<usize>> = BTreeMap::new();
     for (index, submission) in submissions.iter().enumerate() {
         for wait in &submission.waits {
             let producer = producers.get(&wait.semaphore).and_then(|candidates| {
@@ -56,14 +57,23 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
                 } else {
                     candidates
                         .iter()
-                        .filter(|candidate| candidate.submission != index)
-                        .min_by_key(|candidate| {
-                            (candidate.submission.abs_diff(index), candidate.submission)
+                        .filter(|candidate| candidate.submission < index)
+                        .filter(|candidate| {
+                            !consumed
+                                .get(&wait.semaphore)
+                                .is_some_and(|used| used.contains(&candidate.submission))
                         })
+                        .max_by_key(|candidate| candidate.submission)
                 }
             });
             match producer {
                 Some(producer) => {
+                    if !timeline.contains(&wait.semaphore) {
+                        consumed
+                            .entry(wait.semaphore)
+                            .or_default()
+                            .insert(producer.submission);
+                    }
                     waits[index].push(*wait);
                     if !dependencies[index].contains(&producer.submission) {
                         dependencies[index].push(producer.submission);

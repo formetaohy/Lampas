@@ -67,6 +67,17 @@ pub enum Error {
     #[error("mip level {mip} layer {layer} is not captured for resource {id}")]
     MissingSubresource { id: u32, mip: u32, layer: u32 },
     #[error(
+        "mip level {mip} layer {layer} of resource {id} was captured without the {aspect} aspect"
+    )]
+    MissingSubresourceAspect {
+        id: u32,
+        mip: u32,
+        layer: u32,
+        aspect: &'static str,
+    },
+    #[error("resource {id} was captured without the {aspect} aspect")]
+    MissingAspect { id: u32, aspect: &'static str },
+    #[error(
         "resource {id} is a {slices} slice volume and cannot be written to {path} as a single image; use --dir, --slice or .raw"
     )]
     MultiSlice { id: u32, slices: u32, path: PathBuf },
@@ -707,6 +718,7 @@ pub fn run() -> Result<(), Error> {
         Command::Timing { capture, json } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data)?;
+            report::issues(&frame);
             if json {
                 json::encode(&json::timing(&data, &frame))?
             } else {
@@ -718,6 +730,8 @@ pub fn run() -> Result<(), Error> {
             let right_data = Capture::load_metadata(&right)?;
             let left_frame = Frame::build(&left_data)?;
             let right_frame = Frame::build(&right_data)?;
+            report::issues(&left_frame);
+            report::issues(&right_frame);
             let difference = report::difference(&left_data, &left_frame, &right_data, &right_frame);
             if json {
                 json::encode(&json::diff(

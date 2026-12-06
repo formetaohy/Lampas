@@ -11,15 +11,17 @@ pub enum BlockCodec {
     Bc2,
     Bc3,
     Bc4,
+    Bc4Snorm,
     Bc5,
+    Bc5Snorm,
     Bc7,
 }
 
 impl BlockCodec {
     pub const fn bytes(self) -> u32 {
         match self {
-            Self::Bc1 | Self::Bc1Rgb | Self::Bc4 => 8,
-            Self::Bc2 | Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
+            Self::Bc1 | Self::Bc1Rgb | Self::Bc4 | Self::Bc4Snorm => 8,
+            Self::Bc2 | Self::Bc3 | Self::Bc5 | Self::Bc5Snorm | Self::Bc7 => 16,
         }
     }
 
@@ -30,7 +32,9 @@ impl BlockCodec {
             Self::Bc2 => "BC2",
             Self::Bc3 => "BC3",
             Self::Bc4 => "BC4",
+            Self::Bc4Snorm => "BC4 SNORM",
             Self::Bc5 => "BC5",
+            Self::Bc5Snorm => "BC5 SNORM",
             Self::Bc7 => "BC7",
         }
     }
@@ -91,7 +95,9 @@ pub fn decode(
                 BlockCodec::Bc2 => decode_bc2(source, &mut block),
                 BlockCodec::Bc3 => decode_bc3(source, &mut block),
                 BlockCodec::Bc4 => decode_bc4(source, &mut block),
+                BlockCodec::Bc4Snorm => decode_bc4_snorm(source, &mut block),
                 BlockCodec::Bc5 => decode_bc5(source, &mut block),
+                BlockCodec::Bc5Snorm => decode_bc5_snorm(source, &mut block),
                 BlockCodec::Bc7 => decode_bc7(source, &mut block),
             }
             let origin_x = column * BLOCK_WIDTH;
@@ -228,7 +234,7 @@ fn smooth_alpha(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
 
 fn decode_bc2(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
     color_block(&source[8..16], block, true);
-    let mut alpha = u64_at(source, 8);
+    let mut alpha = u64_at(source, 0);
     for pixel in block.iter_mut() {
         pixel[3] = ((alpha & 0x0f) as u8) * 17;
         alpha >>= 4;
@@ -265,6 +271,58 @@ fn decode_bc5(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
 fn decode_bc3(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
     color_block(&source[8..16], block, true);
     smooth_alpha(&source[0..8], block);
+}
+
+fn snorm_bytes(value: i16) -> u8 {
+    (((i32::from(value) + 127) * 255 + 127) / 254) as u8
+}
+
+fn signed_alpha_values(source: &[u8]) -> [i16; 8] {
+    let packed = u64_at(source, 0);
+    let first = i16::from((packed & 0xff) as u8 as i8);
+    let second = i16::from(((packed >> 8) & 0xff) as u8 as i8);
+    let mut alpha = [0i16; 8];
+    alpha[0] = first;
+    alpha[1] = second;
+    if first > second {
+        for index in 1..7i16 {
+            alpha[index as usize + 1] = (first * (7 - index) + second * index) / 7;
+        }
+    } else {
+        for index in 1..5i16 {
+            alpha[index as usize + 1] = (first * (5 - index) + second * index) / 5;
+        }
+        alpha[6] = -127;
+        alpha[7] = 127;
+    }
+    alpha
+}
+
+fn decode_bc4_snorm(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
+    let alpha = signed_alpha_values(source);
+    let mut indices = u64_at(source, 0) >> 16;
+    for pixel in block.iter_mut() {
+        let value = snorm_bytes(alpha[(indices & 0x07) as usize]);
+        *pixel = [value, value, value, 255];
+        indices >>= 3;
+    }
+}
+
+fn decode_bc5_snorm(source: &[u8], block: &mut [[u8; 4]; BLOCK_PIXELS]) {
+    let red = signed_alpha_values(&source[0..8]);
+    let green = signed_alpha_values(&source[8..16]);
+    let mut red_indices = u64_at(source, 0) >> 16;
+    let mut green_indices = u64_at(source, 8) >> 16;
+    for pixel in block.iter_mut() {
+        *pixel = [
+            snorm_bytes(red[(red_indices & 0x07) as usize]),
+            snorm_bytes(green[(green_indices & 0x07) as usize]),
+            0,
+            255,
+        ];
+        red_indices >>= 3;
+        green_indices >>= 3;
+    }
 }
 
 struct Bitstream {

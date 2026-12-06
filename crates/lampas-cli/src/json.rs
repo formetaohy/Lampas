@@ -119,6 +119,7 @@ pub struct SummaryJson {
     pub overhead: Option<OverheadJson>,
     pub lossy_content: Vec<LossyJson>,
     pub warnings: Vec<String>,
+    pub frame_warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -300,6 +301,7 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> SummaryJson {
             record_commands: overhead.record_commands,
         }),
         warnings: capture.warnings.clone(),
+        frame_warnings: frame.warnings.clone(),
     }
 }
 
@@ -355,6 +357,10 @@ pub struct UsageEntryJson {
     pub kind: String,
     pub access: &'static str,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_layout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -386,6 +392,12 @@ pub fn usage(capture: &Capture, frame: &Frame, resource: lampas_core::ObjectId) 
                         kind: event.kind.name().to_owned(),
                         access: edge.access.name(),
                         label: event.label.clone(),
+                        previous_layout: edge.previous_layout.map(|layout| {
+                            names::image_layout(layout).unwrap_or("unknown").to_owned()
+                        }),
+                        layout: edge.layout.map(|layout| {
+                            names::image_layout(layout).unwrap_or("unknown").to_owned()
+                        }),
                     })
             })
             .collect(),
@@ -587,10 +599,15 @@ pub fn timing(capture: &Capture, frame: &Frame) -> TimingJson {
         query: entry.query,
     };
     TimingJson {
-        available: true,
-        device: Some(timing.device),
-        period: Some(timing.period),
-        valid_bits: Some(timing.valid_bits),
+        available: !timing.spans.is_empty()
+            || timing
+                .points
+                .iter()
+                .any(|point| point.nanoseconds.is_some())
+            || !timing.counters.is_empty(),
+        device: timing.device,
+        period: timing.period,
+        valid_bits: timing.valid_bits,
         wall_clock_offset_nanoseconds: timing.wall_clock_offset_nanoseconds,
         max_deviation: timing.max_deviation,
         total_nanoseconds: timing.total_nanoseconds(),
@@ -659,6 +676,7 @@ pub struct ValidateJson {
     pub submissions: usize,
     pub presents: usize,
     pub warnings: usize,
+    pub frame_warnings: usize,
     pub categories: Vec<ValidateCategoryJson>,
 }
 
@@ -688,6 +706,7 @@ pub fn validate(
         submissions: validation.submissions,
         presents: validation.presents,
         warnings: validation.warnings,
+        frame_warnings: validation.frame_warnings,
         categories: validation
             .categories
             .iter()

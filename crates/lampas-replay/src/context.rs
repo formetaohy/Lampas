@@ -663,23 +663,6 @@ impl Context {
             .or_else(|| candidates.into_iter().next())
             .map(|(index, _)| index)
     }
-
-    pub fn attachment_usage(&self, format: vk::Format) -> vk::ImageUsageFlags {
-        if matches!(
-            format,
-            vk::Format::D16_UNORM
-                | vk::Format::X8_D24_UNORM_PACK32
-                | vk::Format::D32_SFLOAT
-                | vk::Format::S8_UINT
-                | vk::Format::D16_UNORM_S8_UINT
-                | vk::Format::D24_UNORM_S8_UINT
-                | vk::Format::D32_SFLOAT_S8_UINT
-        ) {
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-        } else {
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-        }
-    }
 }
 
 impl Drop for Context {

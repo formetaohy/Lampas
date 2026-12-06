@@ -16,6 +16,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDestroyBufferView" => entry(crate::object::destroy_buffer_view as *const ()),
         b"vkCreateSampler" => entry(crate::object::create_sampler as *const ()),
         b"vkDestroySampler" => entry(crate::object::destroy_sampler as *const ()),
+        b"vkCreateSamplerYcbcrConversion" | b"vkCreateSamplerYcbcrConversionKHR" => {
+            entry(crate::object::create_sampler_ycbcr_conversion as *const ())
+        }
+        b"vkDestroySamplerYcbcrConversion" | b"vkDestroySamplerYcbcrConversionKHR" => {
+            entry(crate::object::destroy_sampler_ycbcr_conversion as *const ())
+        }
         b"vkCreateShaderModule" => entry(crate::object::create_shader_module as *const ()),
         b"vkDestroyShaderModule" => entry(crate::object::destroy_shader_module as *const ()),
         b"vkCreateRenderPass" => entry(crate::object::create_render_pass as *const ()),

@@ -77,9 +77,6 @@ pub fn create_descriptors(
     context: &Context,
     capture: &Capture,
 ) -> Result<(), Error> {
-    let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut max_sets = 0u32;
-    let mut mutable = false;
     let mut snapshots = Vec::new();
     for ((set, sequence), bindings) in &capture.descriptor_snapshots {
         let Some(Object::DescriptorSet(descriptor_set)) =
@@ -88,37 +85,58 @@ pub fn create_descriptors(
             return Err(Error::MissingObject(set.raw()));
         };
         let layout = descriptor_layout(capture, descriptor_set.layout)?;
-        max_sets += 1;
-        mutable |= count_sizes(&mut sizes, layout, &descriptor_set.variable_counts);
+        let update_after_bind = layout.flags & UPDATE_AFTER_BIND_POOL != 0
+            || layout
+                .bindings
+                .iter()
+                .any(|binding| binding.flags & UPDATE_AFTER_BIND != 0);
         snapshots.push((
             (*set, *sequence),
             descriptor_set.layout,
             descriptor_set.variable_counts.clone(),
             bindings.clone(),
+            update_after_bind,
         ));
     }
-    if max_sets == 0 {
+    if snapshots.is_empty() {
         return Ok(());
     }
-    let pool_sizes: Vec<vk::DescriptorPoolSize> = sizes
-        .into_iter()
-        .map(|(raw, count)| {
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::from_raw(raw as i32))
-                .descriptor_count(count)
-        })
-        .collect();
-    let mut pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(max_sets)
-        .pool_sizes(&pool_sizes);
-    if mutable {
-        pool_info = pool_info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+    let mut pools = [None; 2];
+    for update_after_bind in [false, true] {
+        let selected: Vec<_> = snapshots
+            .iter()
+            .filter(|snapshot| snapshot.4 == update_after_bind)
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
+        for (_, layout_id, counts, _, _) in &selected {
+            count_sizes(&mut sizes, descriptor_layout(capture, *layout_id)?, counts);
+        }
+        let pool_sizes: Vec<vk::DescriptorPoolSize> = sizes
+            .into_iter()
+            .map(|(raw, count)| {
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::from_raw(raw as i32))
+                    .descriptor_count(count)
+            })
+            .collect();
+        let mut pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(selected.len() as u32)
+            .pool_sizes(&pool_sizes);
+        if update_after_bind {
+            pool_info = pool_info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+        }
+        let pool = check("vkCreateDescriptorPool", unsafe {
+            context.device.create_descriptor_pool(&pool_info, None)
+        })?;
+        pools[usize::from(update_after_bind)] = Some(pool);
     }
-    let pool = check("vkCreateDescriptorPool", unsafe {
-        context.device.create_descriptor_pool(&pool_info, None)
-    })?;
-    scene.descriptor_pool = Some(pool);
-    for ((set, sequence), layout_id, counts, bindings) in snapshots {
+    scene.descriptor_pools = pools.iter().flatten().copied().collect();
+    for ((set, sequence), layout_id, counts, bindings, update_after_bind) in snapshots {
+        let pool =
+            pools[usize::from(update_after_bind)].ok_or(Error::MissingObject(layout_id.raw()))?;
         let handle = allocate_set(context, scene, pool, layout_id, &counts)?;
         scene
             .descriptor_sequences
@@ -166,16 +184,11 @@ fn count_sizes(
     sizes: &mut BTreeMap<u32, u32>,
     layout: &DescriptorSetLayout,
     variable_counts: &[u32],
-) -> bool {
-    let mut mutable = layout.flags & UPDATE_AFTER_BIND_POOL != 0;
+) {
     for binding in &layout.bindings {
-        if binding.flags & UPDATE_AFTER_BIND != 0 {
-            mutable = true;
-        }
         *sizes.entry(binding.descriptor_type).or_default() +=
             binding_count(layout, binding, variable_counts);
     }
-    mutable
 }
 
 pub fn push_descriptors(

@@ -679,14 +679,20 @@ fn link_dependencies(capture: &Capture, queues: &mut [QueueTree]) {
         let Some(candidates) = producers.get(&wait.semaphore) else {
             continue;
         };
-        let producer = candidates
-            .iter()
-            .filter(|(candidate_sequence, _, value)| {
-                *candidate_sequence < sequence
-                    && (wait.value == 0 || *value == 0 || *value >= wait.value)
-            })
-            .max_by_key(|(candidate_sequence, _, value)| (*candidate_sequence, *value))
-            .map(|(_, queue, _)| *queue);
+        let producer = if wait.value > 0 {
+            candidates
+                .iter()
+                .filter(|(candidate_sequence, _, value)| {
+                    *candidate_sequence < sequence && *value >= wait.value
+                })
+                .min_by_key(|(candidate_sequence, _, value)| (*value, *candidate_sequence))
+        } else {
+            candidates
+                .iter()
+                .filter(|(candidate_sequence, _, _)| *candidate_sequence < sequence)
+                .max_by_key(|(candidate_sequence, _, _)| *candidate_sequence)
+        }
+        .map(|(_, queue, _)| *queue);
         let Some(producer) = producer else {
             continue;
         };
@@ -857,6 +863,12 @@ struct SavedState {
     serial: u64,
 }
 
+struct PassLayout {
+    image: ObjectId,
+    layout: u32,
+    final_layout: u32,
+}
+
 struct Walker<'a> {
     capture: &'a Capture,
     events: Vec<Event>,
@@ -870,6 +882,7 @@ struct Walker<'a> {
     targets: Vec<ObjectId>,
     depth_target: Option<ObjectId>,
     attachments: Vec<EventAttachment>,
+    pass_layouts: BTreeMap<u32, PassLayout>,
     current_render_pass: Option<ObjectId>,
     current_framebuffer: Option<ObjectId>,
     current_attachments: Vec<ObjectId>,
@@ -904,6 +917,7 @@ impl<'a> Walker<'a> {
             targets: Vec::new(),
             depth_target: None,
             attachments: Vec::new(),
+            pass_layouts: BTreeMap::new(),
             current_render_pass: None,
             current_framebuffer: None,
             current_attachments: Vec::new(),
@@ -1067,11 +1081,6 @@ impl<'a> Walker<'a> {
         self.stack.push((index, kind));
     }
 
-    fn open_subpass(&mut self) {
-        let label = format!("Subpass 0 ({})", self.target_labels());
-        self.open(EventKind::Subpass, label);
-    }
-
     fn open_subpass_with(&mut self, edges: Vec<ResourceEdge>) {
         let label = format!(
             "Subpass {} ({})",
@@ -1182,11 +1191,12 @@ impl<'a> Walker<'a> {
                     attachments,
                 );
                 self.collect_pass_targets();
-                let mut edges = self.pass_begin_transitions();
-                edges.extend(self.attachment_pass_edges());
+                let mut edges = self.record_pass_transitions();
+                edges.extend(self.attachment_load_store_edges());
                 let label = format!("RenderPass ({})", self.target_labels());
                 self.open_with(EventKind::Pass, label, edges);
-                self.open_subpass();
+                let subpass = self.attachment_subpass_edges();
+                self.open_subpass_with(subpass);
             }
             Command::NextSubpass { .. } => {
                 self.current_subpass += 1;
@@ -1195,7 +1205,6 @@ impl<'a> Walker<'a> {
                 {
                     let clear_values = self.pass_clear_values.clone();
                     let attachments = self.current_attachments.clone();
-                    let previous = std::mem::take(&mut self.attachments);
                     self.attachments = self.render_pass_attachments(
                         framebuffer,
                         render_pass,
@@ -1204,17 +1213,34 @@ impl<'a> Walker<'a> {
                         &attachments,
                     );
                     self.collect_pass_targets();
-                    let mut edges = self.subpass_transitions(&previous);
-                    edges.extend(self.attachment_pass_edges());
-                    self.extend_pass_edges(edges.clone());
+                    let fresh: Vec<u32> = self
+                        .attachments
+                        .iter()
+                        .filter(|attachment| !self.pass_layouts.contains_key(&attachment.index))
+                        .map(|attachment| attachment.index)
+                        .collect();
+                    let mut edges = self.record_pass_transitions();
+                    edges.extend(self.attachment_subpass_edges());
+                    if !fresh.is_empty() {
+                        let load_store: Vec<ResourceEdge> = self
+                            .attachment_load_store_edges()
+                            .into_iter()
+                            .filter(|edge| {
+                                self.attachments.iter().any(|attachment| {
+                                    fresh.contains(&attachment.index)
+                                        && attachment.image == edge.resource
+                                })
+                            })
+                            .collect();
+                        self.extend_pass_edges(load_store);
+                    }
                     self.extend_pass_attachments();
                     self.close_if_open(EventKind::Subpass);
                     self.open_subpass_with(edges);
                 }
             }
             Command::EndRenderPass => {
-                let mut edges = self.pass_end_transitions();
-                edges.extend(self.attachment_pass_edges());
+                let edges = self.finish_pass_transitions();
                 self.extend_pass_edges(edges);
                 self.close_if_open(EventKind::Subpass);
                 self.close(EventKind::Pass);
@@ -2047,8 +2073,11 @@ impl<'a> Walker<'a> {
                 .zip(index)
                 .and_then(|(pipeline, index)| pipeline.color_attachments.get(index as usize));
             let mut color_writes = blend.is_none_or(|blend| blend.write_mask != 0);
-            let mut color_reads = blend.is_some_and(|blend| blend.blend_enable)
-                || pipeline.is_some_and(|pipeline| pipeline.logic_op_enable);
+            let logic_op = self
+                .dynamic_flag(DynamicKind::LogicOpEnable)
+                .or_else(|| pipeline.map(|pipeline| pipeline.logic_op_enable))
+                .unwrap_or(false);
+            let mut color_reads = logic_op || blend.is_some_and(|blend| blend.blend_enable);
             if let (Some(index), Some(DynamicState::ColorWriteMask { first, masks })) =
                 (index, self.dynamic_value(DynamicKind::ColorWriteMask))
                 && let Some(value) = index
@@ -2069,12 +2098,7 @@ impl<'a> Walker<'a> {
                     .checked_sub(*first)
                     .and_then(|offset| masks.get(offset as usize))
             {
-                color_reads = *value != 0;
-            }
-            if let Some(DynamicState::LogicOpEnable(enabled)) =
-                self.dynamic_value(DynamicKind::LogicOpEnable)
-            {
-                color_reads |= *enabled;
+                color_reads = logic_op || *value != 0;
             }
             reads |= color_reads;
             writes |= color_writes;
@@ -2157,6 +2181,95 @@ impl<'a> Walker<'a> {
         edges.push(ResourceEdge::accessed(attachment.image, access));
     }
 
+    fn record_pass_transitions(&mut self) -> Vec<ResourceEdge> {
+        let attachments = self.attachments.clone();
+        let mut edges = Vec::new();
+        for attachment in &attachments {
+            if attachment.image.is_none() {
+                continue;
+            }
+            let previous = self
+                .pass_layouts
+                .get(&attachment.index)
+                .map(|entry| entry.layout)
+                .unwrap_or(attachment.initial_layout);
+            if previous != attachment.layout {
+                edges.push(ResourceEdge::transition(
+                    attachment.image,
+                    previous,
+                    attachment.layout,
+                ));
+            }
+            self.pass_layouts.insert(
+                attachment.index,
+                PassLayout {
+                    image: attachment.image,
+                    layout: attachment.layout,
+                    final_layout: attachment.final_layout,
+                },
+            );
+        }
+        merge_edges(edges)
+    }
+
+    fn finish_pass_transitions(&mut self) -> Vec<ResourceEdge> {
+        let mut edges = Vec::new();
+        for (_, entry) in std::mem::take(&mut self.pass_layouts) {
+            if entry.layout != entry.final_layout {
+                edges.push(ResourceEdge::transition(
+                    entry.image,
+                    entry.layout,
+                    entry.final_layout,
+                ));
+            }
+        }
+        merge_edges(edges)
+    }
+
+    fn attachment_load_store_edges(&self) -> Vec<ResourceEdge> {
+        let mut edges = Vec::new();
+        for attachment in &self.attachments {
+            if attachment.image.is_none() {
+                continue;
+            }
+            let loads = [attachment.load_op, attachment.stencil_load_op];
+            let stores = [attachment.store_op, attachment.stencil_store_op];
+            if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
+                edges.push(ResourceEdge::write(attachment.image));
+            }
+            if loads.contains(&ATTACHMENT_LOAD_LOAD) {
+                edges.push(ResourceEdge::read(attachment.image));
+            }
+            if stores.contains(&ATTACHMENT_STORE_STORE) {
+                edges.push(ResourceEdge::write(attachment.image));
+            }
+        }
+        merge_edges(edges)
+    }
+
+    fn attachment_subpass_edges(&self) -> Vec<ResourceEdge> {
+        let mut edges = Vec::new();
+        for attachment in &self.attachments {
+            if attachment.image.is_none() {
+                continue;
+            }
+            if attachment.usage.contains(AttachmentUsage::INPUT) {
+                edges.push(ResourceEdge::read(attachment.image));
+            }
+            if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
+                && depth_read_only(attachment.layout)
+            {
+                edges.push(ResourceEdge::read(attachment.image));
+            }
+            if let Some(resolve) = attachment.resolve
+                && !resolve.is_none()
+            {
+                edges.push(ResourceEdge::write(resolve));
+            }
+        }
+        merge_edges(edges)
+    }
+
     fn attachment_pass_edges(&self) -> Vec<ResourceEdge> {
         let mut edges = Vec::new();
         for attachment in &self.attachments {
@@ -2189,51 +2302,6 @@ impl<'a> Walker<'a> {
             }
         }
         merge_edges(edges)
-    }
-
-    fn pass_begin_transitions(&self) -> Vec<ResourceEdge> {
-        self.attachments
-            .iter()
-            .filter(|attachment| !attachment.image.is_none())
-            .filter(|attachment| attachment.initial_layout != attachment.layout)
-            .map(|attachment| {
-                ResourceEdge::transition(
-                    attachment.image,
-                    attachment.initial_layout,
-                    attachment.layout,
-                )
-            })
-            .collect()
-    }
-
-    fn subpass_transitions(&self, previous: &[EventAttachment]) -> Vec<ResourceEdge> {
-        self.attachments
-            .iter()
-            .filter(|attachment| !attachment.image.is_none())
-            .filter_map(|attachment| {
-                let before = previous
-                    .iter()
-                    .find(|candidate| candidate.index == attachment.index)?
-                    .layout;
-                (before != attachment.layout)
-                    .then(|| ResourceEdge::transition(attachment.image, before, attachment.layout))
-            })
-            .collect()
-    }
-
-    fn pass_end_transitions(&self) -> Vec<ResourceEdge> {
-        self.attachments
-            .iter()
-            .filter(|attachment| !attachment.image.is_none())
-            .filter(|attachment| attachment.layout != attachment.final_layout)
-            .map(|attachment| {
-                ResourceEdge::transition(
-                    attachment.image,
-                    attachment.layout,
-                    attachment.final_layout,
-                )
-            })
-            .collect()
     }
 
     fn extend_pass_attachments(&mut self) {
@@ -2368,6 +2436,7 @@ impl<'a> Walker<'a> {
         self.targets.clear();
         self.depth_target = None;
         self.attachments.clear();
+        self.pass_layouts.clear();
         self.current_render_pass = None;
         self.current_framebuffer = None;
         self.current_attachments.clear();

@@ -303,7 +303,9 @@ impl PixelFormat {
             Self::Bc2Unorm | Self::Bc2Srgb => Some(BlockCodec::Bc2),
             Self::Bc3RgbaUnorm | Self::Bc3RgbaSrgb => Some(BlockCodec::Bc3),
             Self::Bc4Unorm => Some(BlockCodec::Bc4),
+            Self::Bc4Snorm => Some(BlockCodec::Bc4Snorm),
             Self::Bc5Unorm => Some(BlockCodec::Bc5),
+            Self::Bc5Snorm => Some(BlockCodec::Bc5Snorm),
             Self::Bc7RgbaUnorm | Self::Bc7RgbaSrgb => Some(BlockCodec::Bc7),
             _ => None,
         }
@@ -551,13 +553,17 @@ impl PixelFormat {
             | Self::Bc4Snorm
             | Self::Bc5Unorm
             | Self::Bc5Snorm
-            | Self::Bc6hUfloat
-            | Self::Bc6hSfloat
             | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaSrgb
-            | Self::S8Uint => Err(Error::MissingAspect {
+            | Self::Bc7RgbaSrgb => Err(Error::MissingAspect {
                 format: self.name(),
                 aspect: "color",
+            }),
+            Self::Bc6hUfloat | Self::Bc6hSfloat => Err(Error::MissingDecoder {
+                format: self.name(),
+            }),
+            Self::S8Uint => Err(Error::MissingAspect {
+                format: self.name(),
+                aspect: "stencil",
             }),
         }
     }
@@ -755,13 +761,17 @@ impl PixelFormat {
             | Self::Bc4Snorm
             | Self::Bc5Unorm
             | Self::Bc5Snorm
-            | Self::Bc6hUfloat
-            | Self::Bc6hSfloat
             | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaSrgb
-            | Self::S8Uint => Err(Error::MissingAspect {
+            | Self::Bc7RgbaSrgb => Err(Error::MissingAspect {
                 format: self.name(),
                 aspect: "color",
+            }),
+            Self::Bc6hUfloat | Self::Bc6hSfloat => Err(Error::MissingDecoder {
+                format: self.name(),
+            }),
+            Self::S8Uint => Err(Error::MissingAspect {
+                format: self.name(),
+                aspect: "stencil",
             }),
         }
     }

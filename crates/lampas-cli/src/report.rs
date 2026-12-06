@@ -1134,6 +1134,13 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             query_pool.statistics
         ),
         Object::Event(event) => format!("flags {:#x}", event.flags),
+        Object::SamplerYcbcrConversion(conversion) => format!(
+            "{}  {}  {}  {} chroma offsets",
+            names::format(conversion.format).unwrap_or("unknown"),
+            names::sampler_ycbcr_model(conversion.model),
+            names::sampler_ycbcr_range(conversion.range),
+            names::chroma_location(conversion.x_chroma_offset)
+        ),
     }
 }
 
@@ -1439,6 +1446,7 @@ pub struct Validation {
     pub submissions: usize,
     pub presents: usize,
     pub warnings: usize,
+    pub frame_warnings: usize,
     pub categories: Vec<(&'static str, u64)>,
 }
 
@@ -1459,6 +1467,7 @@ impl Validation {
             submissions: capture.submissions().count(),
             presents: capture.presents().count(),
             warnings: capture.warnings.len(),
+            frame_warnings: frame.map(|frame| frame.warnings.len()).unwrap_or(0),
             categories: lampas_capture::Category::ALL
                 .into_iter()
                 .map(|category| (category.name(), stats.category(category)))
@@ -1477,7 +1486,7 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     let mut output = String::new();
     output.push_str(&format!("capture {} is valid\n", path.display()));
     output.push_str(&format!(
-        "  api             {}\n  chunks          {}\n  payload         {} (ratio {:.1}%)\n  compressed      {} chunks\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n",
+        "  api             {}\n  chunks          {}\n  payload         {} (ratio {:.1}%)\n  compressed      {} chunks\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n  frame warnings  {}\n",
         validation.api,
         validation.chunks,
         format_bytes(validation.stored_bytes),
@@ -1489,7 +1498,8 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
         validation.event_text(),
         validation.submissions,
         validation.presents,
-        validation.warnings
+        validation.warnings,
+        validation.frame_warnings
     ));
     let mut table = Table::new(&["category", "chunks"]);
     for (category, chunks) in &validation.categories {
@@ -1607,54 +1617,62 @@ pub fn diff(
     difference: &Difference,
 ) -> String {
     let mut table = Table::new(&["field", "left", "right", "same"]);
-    let mut row = |field: &str, left: String, right: String| {
-        let same = left == right;
+    let mut row = |field: &str, left: String, right: String, same: bool| {
         table.row([field.to_owned(), left, right, same.to_string()]);
     };
     row(
         "api",
         left.api.name().to_owned(),
         right.api.name().to_owned(),
+        left.api == right.api,
     );
     row(
         "submissions",
         difference.submissions.0.to_string(),
         difference.submissions.1.to_string(),
+        difference.submissions.0 == difference.submissions.1,
     );
     row(
         "events",
         difference.events.0.to_string(),
         difference.events.1.to_string(),
+        difference.events.0 == difference.events.1,
     );
     row(
         "draws",
         difference.draws.0.to_string(),
         difference.draws.1.to_string(),
+        difference.draws.0 == difference.draws.1,
     );
     row(
         "dispatches",
         difference.dispatches.0.to_string(),
         difference.dispatches.1.to_string(),
+        difference.dispatches.0 == difference.dispatches.1,
     );
     row(
         "resources",
         difference.resources.0.to_string(),
         difference.resources.1.to_string(),
+        difference.resources.0 == difference.resources.1,
     );
     row(
         "shader bytes",
         format_bytes(difference.shader_bytes.0),
         format_bytes(difference.shader_bytes.1),
+        difference.shader_bytes.0 == difference.shader_bytes.1,
     );
     row(
         "content bytes",
         format_bytes(difference.content_bytes.0),
         format_bytes(difference.content_bytes.1),
+        difference.content_bytes.0 == difference.content_bytes.1,
     );
     row(
         "warnings",
         difference.warnings.0.to_string(),
         difference.warnings.1.to_string(),
+        difference.warnings.0 == difference.warnings.1,
     );
     let mut output = format!(
         "left  {}\nright {}\n",
@@ -1681,10 +1699,19 @@ pub fn timing(capture: &Capture, frame: &Frame) -> String {
     let Some(timing) = lampas_frame::Timing::measure(capture, frame) else {
         return "no query results were captured in this frame\n".to_owned();
     };
-    let mut output = format!(
-        "device {}  period {} ns  valid bits {}\n",
-        timing.device, timing.period, timing.valid_bits
-    );
+    let device = timing
+        .device
+        .map(|device| device.to_string())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    let period = timing
+        .period
+        .map(|period| format!("{period} ns"))
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    let valid_bits = timing
+        .valid_bits
+        .map(|bits| bits.to_string())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    let mut output = format!("device {device}  period {period}  valid bits {valid_bits}\n");
     if let Some(offset) = timing.wall_clock_offset_nanoseconds {
         let deviation = timing
             .max_deviation

@@ -5,11 +5,12 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
     AttachmentReference, Buffer, BufferView, ColorBlendAttachment, ComputePipeline,
-    DepthStencilResolve, DescriptorBinding, DescriptorSetLayout, Framebuffer, GraphicsPipeline,
-    Image, ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo, Rect,
-    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, Shader, Specialization,
-    SpecializationConstant, StencilOpState, SubpassDependency, Swapchain, VertexAttribute,
-    VertexBinding, Viewport, pipeline_state,
+    ConservativeRasterization, DepthStencilResolve, DescriptorBinding, DescriptorSetLayout,
+    FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline, Image,
+    ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo, Rect,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
+    SamplerYcbcrConversion, Shader, Specialization, SpecializationConstant, StencilOpState,
+    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
 use crate::state::Layer;
@@ -249,9 +250,53 @@ pub fn buffer_view(info: &vk::BufferViewCreateInfo<'_>, buffer: ObjectId) -> Buf
     }
 }
 
-pub fn image_view(info: &vk::ImageViewCreateInfo<'_>, image: lampas_core::ObjectId) -> ImageView {
+pub fn image_view(layer: &mut Layer, info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
+    let usage = unsafe {
+        crate::ffi::chain_find::<vk::ImageViewUsageCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::IMAGE_VIEW_USAGE_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).usage.as_raw() });
+    let min_lod = unsafe {
+        crate::ffi::chain_find::<vk::ImageViewMinLodCreateInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).min_lod });
+    let slice = unsafe {
+        crate::ffi::chain_find::<vk::ImageViewSlicedCreateInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::IMAGE_VIEW_SLICED_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { [(*pointer).slice_offset, (*pointer).slice_count] });
+    let ycbcr_conversion = unsafe {
+        crate::ffi::chain_find::<vk::SamplerYcbcrConversionInfo<'_>>(
+            info.p_next,
+            vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        layer.object_id(ObjectKind::SamplerYcbcrConversion, unsafe {
+            (*pointer).conversion.as_raw() as usize
+        })
+    })
+    .filter(|id| !id.is_none());
+    unmodeled_chain(
+        layer,
+        "vkCreateImageView",
+        info.p_next,
+        &[
+            vk::StructureType::IMAGE_VIEW_USAGE_CREATE_INFO.as_raw(),
+            vk::StructureType::IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT.as_raw(),
+            vk::StructureType::IMAGE_VIEW_SLICED_CREATE_INFO_EXT.as_raw(),
+            vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
+        ],
+    );
     ImageView {
-        image,
+        image: layer.object_id(ObjectKind::Image, info.image.as_raw() as usize),
         format: info.format.as_raw() as u32,
         view_type: info.view_type.as_raw() as u32,
         aspects: info.subresource_range.aspect_mask.as_raw(),
@@ -265,10 +310,59 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>, image: lampas_core::Object
             info.components.b.as_raw() as u32,
             info.components.a.as_raw() as u32,
         ],
+        flags: info.flags.as_raw(),
+        usage,
+        min_lod,
+        slice,
+        ycbcr_conversion,
     }
 }
 
-pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
+pub fn sampler(layer: &mut Layer, info: &vk::SamplerCreateInfo<'_>) -> Sampler {
+    let custom_border_color = unsafe {
+        crate::ffi::chain_find::<vk::SamplerCustomBorderColorCreateInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let custom = unsafe { &*pointer };
+        SamplerCustomBorderColor {
+            color: unsafe {
+                std::mem::transmute::<vk::ClearColorValue, [u32; 4]>(custom.custom_border_color)
+            },
+            format: custom.format.as_raw() as u32,
+        }
+    });
+    let reduction_mode = unsafe {
+        crate::ffi::chain_find::<vk::SamplerReductionModeCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::SAMPLER_REDUCTION_MODE_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).reduction_mode.as_raw() as u32 });
+    let ycbcr_conversion = unsafe {
+        crate::ffi::chain_find::<vk::SamplerYcbcrConversionInfo<'_>>(
+            info.p_next,
+            vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        layer.object_id(ObjectKind::SamplerYcbcrConversion, unsafe {
+            (*pointer).conversion.as_raw() as usize
+        })
+    })
+    .filter(|id| !id.is_none());
+    unmodeled_chain(
+        layer,
+        "vkCreateSampler",
+        info.p_next,
+        &[
+            vk::StructureType::SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT.as_raw(),
+            vk::StructureType::SAMPLER_REDUCTION_MODE_CREATE_INFO.as_raw(),
+            vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
+        ],
+    );
     Sampler {
         mag_filter: info.mag_filter.as_raw() as u32,
         min_filter: info.min_filter.as_raw() as u32,
@@ -285,6 +379,61 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
         max_lod: info.max_lod,
         border_color: info.border_color.as_raw() as u32,
         unnormalized: info.unnormalized_coordinates != 0,
+        custom_border_color,
+        reduction_mode,
+        ycbcr_conversion,
+    }
+}
+
+pub fn sampler_ycbcr_conversion(
+    info: &vk::SamplerYcbcrConversionCreateInfo<'_>,
+) -> SamplerYcbcrConversion {
+    let external_format = unsafe {
+        crate::ffi::chain_find::<vk::ExternalFormatANDROID<'_>>(
+            info.p_next,
+            vk::StructureType::EXTERNAL_FORMAT_ANDROID.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).external_format })
+    .filter(|format| *format != 0);
+    SamplerYcbcrConversion {
+        format: info.format.as_raw() as u32,
+        model: info.ycbcr_model.as_raw() as u32,
+        range: info.ycbcr_range.as_raw() as u32,
+        components: [
+            info.components.r.as_raw() as u32,
+            info.components.g.as_raw() as u32,
+            info.components.b.as_raw() as u32,
+            info.components.a.as_raw() as u32,
+        ],
+        x_chroma_offset: info.x_chroma_offset.as_raw() as u32,
+        y_chroma_offset: info.y_chroma_offset.as_raw() as u32,
+        chroma_filter: info.chroma_filter.as_raw() as u32,
+        force_explicit_reconstruction: info.force_explicit_reconstruction != 0,
+        external_format,
+    }
+}
+fn unmodeled_chain(
+    layer: &mut Layer,
+    subject: &str,
+    next: *const std::ffi::c_void,
+    modeled: &[i32],
+) {
+    if next.is_null() {
+        return;
+    }
+    let mut unknown = Vec::new();
+    unsafe {
+        crate::ffi::chain_each(next, |structure_type| {
+            if !modeled.contains(&structure_type) {
+                unknown.push(structure_type);
+            }
+        })
+    };
+    if !unknown.is_empty() {
+        layer.warning(format!(
+            "{subject} carries pNext structures {unknown:?}, which lampas does not model, so the replay ignores them"
+        ));
     }
 }
 
@@ -325,6 +474,35 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
             )
         })
         .unwrap_or_default();
+    let input_aspects = unsafe {
+        crate::ffi::chain_find::<vk::RenderPassInputAttachmentAspectCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let aspects = unsafe { &*pointer };
+        if aspects.p_aspect_references.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    aspects.p_aspect_references,
+                    aspects.aspect_reference_count as usize,
+                )
+            }
+            .iter()
+            .map(|reference| {
+                (
+                    reference.subpass,
+                    reference.input_attachment_index,
+                    reference.aspect_mask.as_raw(),
+                )
+            })
+            .collect::<Vec<_>>()
+        }
+    })
+    .unwrap_or_default();
     let subpasses = if info.p_subpasses.is_null() {
         Vec::new()
     } else {
@@ -333,10 +511,21 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
             .enumerate()
             .map(|(index, subpass)| RenderPassSubpass {
                 view_mask: view_masks.get(index).copied().unwrap_or(0),
-                input: attachment_references(
-                    subpass.p_input_attachments,
-                    subpass.input_attachment_count,
-                ),
+                input: {
+                    let mut references = attachment_references(
+                        subpass.p_input_attachments,
+                        subpass.input_attachment_count,
+                    );
+                    for (aspect_subpass, aspect_index, aspect) in &input_aspects {
+                        if *aspect_subpass != index as u32 {
+                            continue;
+                        }
+                        if let Some(reference) = references.get_mut(*aspect_index as usize) {
+                            reference.aspect = *aspect;
+                        }
+                    }
+                    references
+                },
                 colors: attachment_references(
                     subpass.p_color_attachments,
                     subpass.color_attachment_count,
@@ -586,7 +775,11 @@ fn i32_list(values: *const i32, count: u32) -> Vec<i32> {
     unsafe { std::slice::from_raw_parts(values, count as usize) }.to_vec()
 }
 
-pub fn framebuffer(layer: &mut Layer, info: &vk::FramebufferCreateInfo<'_>) -> Framebuffer {
+pub fn framebuffer(
+    layer: &mut Layer,
+    info: &vk::FramebufferCreateInfo<'_>,
+    patched_usages: Option<&[u32]>,
+) -> Framebuffer {
     let attachments = if info.p_attachments.is_null() {
         Vec::new()
     } else {
@@ -595,10 +788,58 @@ pub fn framebuffer(layer: &mut Layer, info: &vk::FramebufferCreateInfo<'_>) -> F
             .map(|view| layer.object_id(ObjectKind::ImageView, view.as_raw() as usize))
             .collect()
     };
+    let attachment_images = unsafe {
+        crate::ffi::chain_find::<vk::FramebufferAttachmentsCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let attachments = unsafe { &*pointer };
+        if attachments.p_attachment_image_infos.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    attachments.p_attachment_image_infos,
+                    attachments.attachment_image_info_count as usize,
+                )
+            }
+            .iter()
+            .enumerate()
+            .map(|(index, image)| {
+                let view_formats: Vec<u32> = if image.p_view_formats.is_null() {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            image.p_view_formats,
+                            image.view_format_count as usize,
+                        )
+                    }
+                    .iter()
+                    .map(|format| format.as_raw() as u32)
+                    .collect()
+                };
+                FramebufferAttachmentImage {
+                    usage: patched_usages
+                        .and_then(|usages| usages.get(index))
+                        .copied()
+                        .unwrap_or(image.usage.as_raw()),
+                    extent: [image.width, image.height],
+                    layers: image.layer_count,
+                    view_formats,
+                }
+            })
+            .collect()
+        }
+    })
+    .unwrap_or_default();
     Framebuffer {
         flags: info.flags.as_raw(),
         render_pass: layer.object_id(ObjectKind::RenderPass, info.render_pass.as_raw() as usize),
         attachments,
+        attachment_images,
         extent: [info.width, info.height],
         layers: info.layers,
     }
@@ -730,6 +971,33 @@ pub fn graphics_pipeline(
     };
     let (vertex_bindings, vertex_attributes) = vertex_input(info);
     let (topology, primitive_restart) = input_assembly(info);
+    unmodeled_chain(
+        layer,
+        "vkCreateGraphicsPipelines",
+        info.p_next,
+        &[
+            vk::StructureType::PIPELINE_RENDERING_CREATE_INFO.as_raw(),
+            vk::StructureType::GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT.as_raw(),
+            vk::StructureType::PIPELINE_LIBRARY_CREATE_INFO_KHR.as_raw(),
+            vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR.as_raw(),
+            vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw(),
+        ],
+    );
+    if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
+        unmodeled_chain(
+            layer,
+            "VkPipelineRasterizationStateCreateInfo",
+            rasterization.p_next,
+            &[
+                vk::StructureType::PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
+                    .as_raw(),
+                vk::StructureType::PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR.as_raw(),
+                vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT.as_raw(),
+                vk::StructureType::PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT
+                    .as_raw(),
+            ],
+        );
+    }
     let patch_control_points = tessellation_patch_control_points(info);
     let viewports = viewport_state(info);
     let scissors = scissor_state(info);
@@ -749,6 +1017,22 @@ pub fn graphics_pipeline(
     } else {
         Some(layer.object_id(ObjectKind::RenderPass, info.render_pass.as_raw() as usize))
     };
+    let fragment_shading_rate = unsafe {
+        crate::ffi::chain_find::<vk::PipelineFragmentShadingRateStateCreateInfoKHR<'_>>(
+            info.p_next,
+            vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let rate = unsafe { &*pointer };
+        FragmentShadingRate {
+            extent: [rate.fragment_size.width, rate.fragment_size.height],
+            combiner_ops: [
+                rate.combiner_ops[0].as_raw() as u32,
+                rate.combiner_ops[1].as_raw() as u32,
+            ],
+        }
+    });
     GraphicsPipeline {
         layout: layer.object_id(ObjectKind::PipelineLayout, info.layout.as_raw() as usize),
         stages,
@@ -801,6 +1085,9 @@ pub fn graphics_pipeline(
         library_flags: library_flags(info),
         states: pipeline_states(info),
         libraries: pipeline_libraries(layer, info),
+        depth_clip_enable: rasterization.depth_clip_enable,
+        conservative: rasterization.conservative,
+        fragment_shading_rate,
     }
 }
 
@@ -1018,6 +1305,8 @@ struct RasterizationState {
     line_stipple_enable: bool,
     line_stipple_factor: u32,
     line_stipple_pattern: u32,
+    depth_clip_enable: Option<bool>,
+    conservative: Option<ConservativeRasterization>,
 }
 
 fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> RasterizationState {
@@ -1036,6 +1325,8 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
             line_stipple_enable: false,
             line_stipple_factor: 1,
             line_stipple_pattern: 0,
+            depth_clip_enable: None,
+            conservative: None,
         };
     };
     let provoking_vertex_mode = unsafe {
@@ -1054,13 +1345,26 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         )
     }
     .map(|pointer| unsafe { *pointer });
-    let depth_clip = unsafe {
+    let depth_clip_enable = unsafe {
         crate::ffi::chain_find::<vk::PipelineRasterizationDepthClipStateCreateInfoEXT<'_>>(
             state.p_next,
             vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT.as_raw(),
         )
     }
-    .map(|pointer| unsafe { *pointer }.depth_clip_enable == 0);
+    .map(|pointer| unsafe { *pointer }.depth_clip_enable != 0);
+    let conservative = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRasterizationConservativeStateCreateInfoEXT<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let conservative = unsafe { &*pointer };
+        ConservativeRasterization {
+            mode: conservative.conservative_rasterization_mode.as_raw() as u32,
+            overestimation: conservative.extra_primitive_overestimation_size,
+        }
+    });
     RasterizationState {
         polygon_mode: state.polygon_mode.as_raw() as u32,
         cull_mode: state.cull_mode.as_raw(),
@@ -1073,8 +1377,10 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         ],
         depth_bias_enable: state.depth_bias_enable != 0,
         rasterizer_discard: state.rasterizer_discard_enable != 0,
-        depth_clamp: depth_clip.unwrap_or(state.depth_clamp_enable != 0),
+        depth_clamp: state.depth_clamp_enable != 0,
         provoking_vertex_mode,
+        depth_clip_enable,
+        conservative,
         line_rasterization_mode: line
             .map(|line| line.line_rasterization_mode.as_raw() as u32)
             .unwrap_or(0),
@@ -1278,6 +1584,7 @@ pub fn compute_pipeline(
             entry_point: c_string(info.stage.p_name),
             specialization: specialization(info.stage.p_specialization_info),
         },
+        flags: info.flags.as_raw(),
     }
 }
 

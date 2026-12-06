@@ -68,6 +68,24 @@ pub enum Error {
     ContentPairing { offset: u64 },
     #[error("capture section {0} was not read to its declared end")]
     SectionUndersized(&'static str),
+    #[error("capture section {section} ends at {end} bytes, beyond the {file} byte file")]
+    SectionBeyondFile {
+        section: &'static str,
+        end: u64,
+        file: u64,
+    },
+    #[error("chunk {id} at offset {offset} runs past the end of section {section}")]
+    ChunkCrossesSection {
+        id: ChunkId,
+        section: &'static str,
+        offset: u64,
+    },
+    #[error("the end marker sits at offset {offset} but the section directory ends at {expected}")]
+    EndNotAtDirectoryEnd { offset: u64, expected: u64 },
+    #[error("sections cannot be skipped while the capture is fully verified")]
+    SkippedSectionVerification,
+    #[error("content cannot be read after the capture was scanned by another pass")]
+    ContentAfterScan,
     #[error("capture section {section} declares {declared} chunks but carries {actual}")]
     SectionChunks {
         section: &'static str,

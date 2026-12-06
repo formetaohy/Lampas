@@ -143,6 +143,9 @@ pub fn export_all(
         let stem = subresource.stem();
         let depth = subresource.depth();
         if let Some(index) = depth_slice {
+            if depth < 2 {
+                return Err(slice::Error::NotVolumetric { depth }.into());
+            }
             if index >= depth {
                 return Err(slice::Error::OutOfDepth {
                     slice: index,
@@ -170,6 +173,14 @@ pub fn export_all(
         }
     }
     if files.is_empty() {
+        if let Some(chosen) = aspect
+            && layers.iter().any(|layer| layer.aspect != chosen)
+        {
+            return Err(Error::MissingAspect {
+                id: id.raw(),
+                aspect: chosen.name(),
+            });
+        }
         return Err(Error::MissingContent(id.raw(), stage));
     }
     Ok(ExportedSet { files, bytes })
@@ -392,10 +403,24 @@ impl<'a> Subresource<'a> {
         });
         let layer = content
             .layer_with_aspect(selection.mip_level, selection.array_layer, aspect)
-            .ok_or(Error::MissingSubresource {
-                id: id.raw(),
-                mip: selection.mip_level,
-                layer: selection.array_layer,
+            .ok_or_else(|| {
+                if content
+                    .aspects(selection.mip_level, selection.array_layer)
+                    .is_empty()
+                {
+                    Error::MissingSubresource {
+                        id: id.raw(),
+                        mip: selection.mip_level,
+                        layer: selection.array_layer,
+                    }
+                } else {
+                    Error::MissingSubresourceAspect {
+                        id: id.raw(),
+                        mip: selection.mip_level,
+                        layer: selection.array_layer,
+                        aspect: aspect.name(),
+                    }
+                }
             })?;
         Ok(Self {
             id,

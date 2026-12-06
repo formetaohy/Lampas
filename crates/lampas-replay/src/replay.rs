@@ -543,7 +543,7 @@ impl Replayer {
                 });
                 let mut begin_attachments =
                     vk::RenderPassAttachmentBeginInfo::default().attachments(&attachment_handles);
-                if imageless && !attachment_handles.is_empty() {
+                if imageless {
                     info = info.push_next(&mut begin_attachments);
                 }
                 unsafe {

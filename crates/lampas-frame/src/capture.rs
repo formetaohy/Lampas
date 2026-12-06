@@ -336,7 +336,7 @@ impl Capture {
     ) -> Result<Self, Error> {
         let mut reader = CaptureReader::open(path, verification)?;
         for kind in skipped {
-            reader.skip_section(*kind);
+            reader.skip_section(*kind)?;
         }
         let api = reader.api();
         let statistics = lampas_capture::CaptureStats {

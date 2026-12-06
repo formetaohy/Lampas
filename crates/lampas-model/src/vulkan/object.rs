@@ -2,7 +2,10 @@ use lampas_core::ObjectId;
 use lampas_core::ObjectKind;
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::{get_bytes, get_option_u32, get_vec, put_bytes, put_option_u32, put_vec};
+use crate::codec::{
+    get_bytes, get_option_u32, get_option_u64, get_vec, put_bytes, put_option_u32, put_option_u64,
+    put_vec,
+};
 use crate::error::{Error, Result};
 use crate::vulkan::command::{Rect, Viewport};
 use crate::vulkan::query::EventObject;
@@ -67,6 +70,7 @@ pub enum Object {
     CommandPool(CommandPool),
     QueryPool(crate::vulkan::query::QueryPool),
     Event(EventObject),
+    SamplerYcbcrConversion(SamplerYcbcrConversion),
 }
 
 impl Object {
@@ -107,6 +111,7 @@ impl Object {
             Self::CommandBuffer(_) => ObjectKind::CommandBuffer,
             Self::CommandPool(_) => ObjectKind::CommandPool,
             Self::QueryPool(_) => ObjectKind::QueryPool,
+            Self::SamplerYcbcrConversion(_) => ObjectKind::SamplerYcbcrConversion,
             Self::Event(_) => ObjectKind::Event,
         }
     }
@@ -195,6 +200,10 @@ impl Object {
                 value.encode(writer);
                 Ok(())
             }
+            Self::SamplerYcbcrConversion(value) => {
+                writer.u8(20);
+                value.encode(writer)
+            }
         }
     }
 
@@ -220,6 +229,7 @@ impl Object {
             17 => Self::BufferView(BufferView::decode(reader)?),
             18 => Self::QueryPool(crate::vulkan::query::QueryPool::decode(reader)?),
             19 => Self::Event(EventObject::decode(reader)?),
+            20 => Self::SamplerYcbcrConversion(SamplerYcbcrConversion::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -369,6 +379,11 @@ pub struct ImageView {
     pub base_array_layer: u32,
     pub layer_count: u32,
     pub components: [u32; 4],
+    pub flags: u32,
+    pub usage: Option<u32>,
+    pub min_lod: Option<f32>,
+    pub slice: Option<[u32; 2]>,
+    pub ycbcr_conversion: Option<ObjectId>,
 }
 
 impl ImageView {
@@ -384,6 +399,24 @@ impl ImageView {
         for component in self.components {
             writer.u32(component);
         }
+        writer.u32(self.flags);
+        put_option_u32(writer, self.usage);
+        match self.min_lod {
+            Some(min_lod) => {
+                writer.bool(true);
+                writer.f32(min_lod);
+            }
+            None => writer.bool(false),
+        }
+        match self.slice {
+            Some(slice) => {
+                writer.bool(true);
+                writer.u32(slice[0]);
+                writer.u32(slice[1]);
+            }
+            None => writer.bool(false),
+        }
+        put_option_u32(writer, self.ycbcr_conversion.map(ObjectId::raw));
         Ok(())
     }
 
@@ -398,8 +431,71 @@ impl ImageView {
             base_array_layer: reader.u32()?,
             layer_count: reader.u32()?,
             components: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
+            flags: reader.u32()?,
+            usage: get_option_u32(reader)?,
+            min_lod: if reader.bool()? {
+                Some(reader.f32()?)
+            } else {
+                None
+            },
+            slice: if reader.bool()? {
+                Some([reader.u32()?, reader.u32()?])
+            } else {
+                None
+            },
+            ycbcr_conversion: get_option_u32(reader)?.map(ObjectId::from_raw),
         })
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct SamplerYcbcrConversion {
+    pub format: u32,
+    pub model: u32,
+    pub range: u32,
+    pub components: [u32; 4],
+    pub x_chroma_offset: u32,
+    pub y_chroma_offset: u32,
+    pub chroma_filter: u32,
+    pub force_explicit_reconstruction: bool,
+    pub external_format: Option<u64>,
+}
+
+impl SamplerYcbcrConversion {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.format);
+        writer.u32(self.model);
+        writer.u32(self.range);
+        for component in self.components {
+            writer.u32(component);
+        }
+        writer.u32(self.x_chroma_offset);
+        writer.u32(self.y_chroma_offset);
+        writer.u32(self.chroma_filter);
+        writer.bool(self.force_explicit_reconstruction);
+        put_option_u64(writer, self.external_format);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            format: reader.u32()?,
+            model: reader.u32()?,
+            range: reader.u32()?,
+            components: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
+            x_chroma_offset: reader.u32()?,
+            y_chroma_offset: reader.u32()?,
+            chroma_filter: reader.u32()?,
+            force_explicit_reconstruction: reader.bool()?,
+            external_format: get_option_u64(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SamplerCustomBorderColor {
+    pub color: [u32; 4],
+    pub format: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -419,6 +515,9 @@ pub struct Sampler {
     pub max_lod: f32,
     pub border_color: u32,
     pub unnormalized: bool,
+    pub custom_border_color: Option<SamplerCustomBorderColor>,
+    pub reduction_mode: Option<u32>,
+    pub ycbcr_conversion: Option<ObjectId>,
 }
 
 impl Sampler {
@@ -438,26 +537,64 @@ impl Sampler {
         writer.f32(self.max_lod);
         writer.u32(self.border_color);
         writer.bool(self.unnormalized);
+        match &self.custom_border_color {
+            Some(custom) => {
+                writer.bool(true);
+                for component in custom.color {
+                    writer.u32(component);
+                }
+                writer.u32(custom.format);
+            }
+            None => writer.bool(false),
+        }
+        put_option_u32(writer, self.reduction_mode);
+        put_option_u32(writer, self.ycbcr_conversion.map(ObjectId::raw));
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let mag_filter = reader.u32()?;
+        let min_filter = reader.u32()?;
+        let mipmap_mode = reader.u32()?;
+        let address_u = reader.u32()?;
+        let address_v = reader.u32()?;
+        let address_w = reader.u32()?;
+        let anisotropy_enable = reader.bool()?;
+        let anisotropy = reader.f32()?;
+        let compare_enable = reader.bool()?;
+        let compare = reader.u32()?;
+        let mip_lod_bias = reader.f32()?;
+        let min_lod = reader.f32()?;
+        let max_lod = reader.f32()?;
+        let border_color = reader.u32()?;
+        let unnormalized = reader.bool()?;
+        let custom_border_color = if reader.bool()? {
+            Some(SamplerCustomBorderColor {
+                color: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
+                format: reader.u32()?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            mag_filter: reader.u32()?,
-            min_filter: reader.u32()?,
-            mipmap_mode: reader.u32()?,
-            address_u: reader.u32()?,
-            address_v: reader.u32()?,
-            address_w: reader.u32()?,
-            anisotropy_enable: reader.bool()?,
-            anisotropy: reader.f32()?,
-            compare_enable: reader.bool()?,
-            compare: reader.u32()?,
-            mip_lod_bias: reader.f32()?,
-            min_lod: reader.f32()?,
-            max_lod: reader.f32()?,
-            border_color: reader.u32()?,
-            unnormalized: reader.bool()?,
+            mag_filter,
+            min_filter,
+            mipmap_mode,
+            address_u,
+            address_v,
+            address_w,
+            anisotropy_enable,
+            anisotropy,
+            compare_enable,
+            compare,
+            mip_lod_bias,
+            min_lod,
+            max_lod,
+            border_color,
+            unnormalized,
+            custom_border_color,
+            reduction_mode: get_option_u32(reader)?,
+            ycbcr_conversion: get_option_u32(reader)?.map(ObjectId::from_raw),
         })
     }
 }
@@ -598,6 +735,18 @@ impl VertexAttribute {
 
 pub const LIBRARY_FLAG: u32 = 0x0000_0800;
 
+#[derive(Clone, Copy, Debug)]
+pub struct ConservativeRasterization {
+    pub mode: u32,
+    pub overestimation: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentShadingRate {
+    pub extent: [u32; 2],
+    pub combiner_ops: [u32; 2],
+}
+
 #[derive(Clone, Debug)]
 pub struct GraphicsPipeline {
     pub layout: ObjectId,
@@ -651,6 +800,9 @@ pub struct GraphicsPipeline {
     pub library_flags: u32,
     pub states: u32,
     pub libraries: Vec<ObjectId>,
+    pub depth_clip_enable: Option<bool>,
+    pub conservative: Option<ConservativeRasterization>,
+    pub fragment_shading_rate: Option<FragmentShadingRate>,
 }
 
 pub mod pipeline_state {
@@ -792,7 +944,33 @@ impl GraphicsPipeline {
         put_vec(writer, &self.libraries, |writer, library| {
             writer.u32(library.raw());
             Ok(())
-        })
+        })?;
+        match self.depth_clip_enable {
+            Some(enabled) => {
+                writer.bool(true);
+                writer.bool(enabled);
+            }
+            None => writer.bool(false),
+        }
+        match self.conservative {
+            Some(conservative) => {
+                writer.bool(true);
+                writer.u32(conservative.mode);
+                writer.f32(conservative.overestimation);
+            }
+            None => writer.bool(false),
+        }
+        match self.fragment_shading_rate {
+            Some(rate) => {
+                writer.bool(true);
+                writer.u32(rate.extent[0]);
+                writer.u32(rate.extent[1]);
+                writer.u32(rate.combiner_ops[0]);
+                writer.u32(rate.combiner_ops[1]);
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -872,6 +1050,27 @@ impl GraphicsPipeline {
         let library_flags = reader.u32()?;
         let states = reader.u32()?;
         let libraries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
+        let depth_clip_enable = if reader.bool()? {
+            Some(reader.bool()?)
+        } else {
+            None
+        };
+        let conservative = if reader.bool()? {
+            Some(ConservativeRasterization {
+                mode: reader.u32()?,
+                overestimation: reader.f32()?,
+            })
+        } else {
+            None
+        };
+        let fragment_shading_rate = if reader.bool()? {
+            Some(FragmentShadingRate {
+                extent: [reader.u32()?, reader.u32()?],
+                combiner_ops: [reader.u32()?, reader.u32()?],
+            })
+        } else {
+            None
+        };
         Ok(Self {
             layout,
             stages,
@@ -924,6 +1123,9 @@ impl GraphicsPipeline {
             library_flags,
             states,
             libraries,
+            depth_clip_enable,
+            conservative,
+            fragment_shading_rate,
         })
     }
 }
@@ -932,18 +1134,22 @@ impl GraphicsPipeline {
 pub struct ComputePipeline {
     pub layout: ObjectId,
     pub stage: PipelineStage,
+    pub flags: u32,
 }
 
 impl ComputePipeline {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.layout.raw());
-        self.stage.encode(writer)
+        self.stage.encode(writer)?;
+        writer.u32(self.flags);
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             layout: ObjectId::from_raw(reader.u32()?),
             stage: PipelineStage::decode(reader)?,
+            flags: reader.u32()?,
         })
     }
 }
@@ -1169,10 +1375,19 @@ fn get_optional_resolve(reader: &mut Reader<'_>) -> Result<Option<DepthStencilRe
 }
 
 #[derive(Clone, Debug)]
+pub struct FramebufferAttachmentImage {
+    pub usage: u32,
+    pub extent: [u32; 2],
+    pub layers: u32,
+    pub view_formats: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Framebuffer {
     pub flags: u32,
     pub render_pass: ObjectId,
     pub attachments: Vec<ObjectId>,
+    pub attachment_images: Vec<FramebufferAttachmentImage>,
     pub extent: [u32; 2],
     pub layers: u32,
 }
@@ -1185,6 +1400,16 @@ impl Framebuffer {
             writer.u32(id.raw());
             Ok(())
         })?;
+        put_vec(writer, &self.attachment_images, |writer, image| {
+            writer.u32(image.usage);
+            writer.u32(image.extent[0]);
+            writer.u32(image.extent[1]);
+            writer.u32(image.layers);
+            put_vec(writer, &image.view_formats, |writer, format| {
+                writer.u32(*format);
+                Ok(())
+            })
+        })?;
         writer.u32(self.extent[0]);
         writer.u32(self.extent[1]);
         writer.u32(self.layers);
@@ -1196,6 +1421,14 @@ impl Framebuffer {
             flags: reader.u32()?,
             render_pass: ObjectId::from_raw(reader.u32()?),
             attachments: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            attachment_images: get_vec(reader, |reader| {
+                Ok(FramebufferAttachmentImage {
+                    usage: reader.u32()?,
+                    extent: [reader.u32()?, reader.u32()?],
+                    layers: reader.u32()?,
+                    view_formats: get_vec(reader, |reader| Ok(reader.u32()?))?,
+                })
+            })?,
             extent: [reader.u32()?, reader.u32()?],
             layers: reader.u32()?,
         })

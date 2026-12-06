@@ -1024,6 +1024,13 @@ impl Layer {
         self.pending.get_mut(&id).map(|entry| &mut entry.object)
     }
 
+    pub fn refresh_object(&mut self, id: ObjectId) {
+        if let Some(entry) = self.pending.get_mut(&id) {
+            entry.written = false;
+        }
+        self.write_object(id);
+    }
+
     fn write_object(&mut self, id: ObjectId) {
         let Some(entry) = self.pending.get_mut(&id) else {
             return;

@@ -186,6 +186,7 @@ pub struct Scene {
     pub view_images: HashMap<ObjectId, ObjectId>,
     pub view_ranges: HashMap<ObjectId, SubresourceRange>,
     pub samplers: HashMap<ObjectId, vk::Sampler>,
+    pub ycbcr_conversions: HashMap<ObjectId, vk::SamplerYcbcrConversion>,
     pub shaders: HashMap<ObjectId, vk::ShaderModule>,
     pub render_passes: HashMap<ObjectId, vk::RenderPass>,
     pub framebuffers: HashMap<ObjectId, vk::Framebuffer>,
@@ -195,7 +196,7 @@ pub struct Scene {
     pub compute_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub descriptor_sets: HashMap<(ObjectId, u64), vk::DescriptorSet>,
     pub descriptor_sequences: HashMap<ObjectId, Vec<u64>>,
-    pub descriptor_pool: Option<vk::DescriptorPool>,
+    pub descriptor_pools: Vec<vk::DescriptorPool>,
     pub semaphores: HashMap<ObjectId, vk::Semaphore>,
     pub query_pools: HashMap<ObjectId, Option<vk::QueryPool>>,
     pub events: HashMap<ObjectId, vk::Event>,
@@ -250,6 +251,7 @@ impl Scene {
             view_images: HashMap::new(),
             view_ranges: HashMap::new(),
             samplers: HashMap::new(),
+            ycbcr_conversions: HashMap::new(),
             shaders: HashMap::new(),
             render_passes: HashMap::new(),
             framebuffers: HashMap::new(),
@@ -259,7 +261,7 @@ impl Scene {
             compute_pipelines: HashMap::new(),
             descriptor_sets: HashMap::new(),
             descriptor_sequences: HashMap::new(),
-            descriptor_pool: None,
+            descriptor_pools: Vec::new(),
             semaphores: HashMap::new(),
             query_pools: HashMap::new(),
             events: HashMap::new(),
@@ -317,6 +319,11 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if let Object::SamplerYcbcrConversion(conversion) = &entry.object {
+                scene.create_ycbcr_conversion(context, entry.id, conversion)?;
+            }
+        }
+        for entry in capture.objects.iter() {
             match &entry.object {
                 Object::BufferView(view) => {
                     scene.create_buffer_view(context, entry.id, view)?;
@@ -340,7 +347,7 @@ impl Scene {
         }
         for entry in capture.objects.iter() {
             if let Object::Framebuffer(framebuffer) = &entry.object {
-                scene.create_framebuffer(context, capture, entry.id, framebuffer)?;
+                scene.create_framebuffer(context, entry.id, framebuffer)?;
             }
         }
         for entry in capture.objects.iter() {
@@ -517,7 +524,7 @@ impl Scene {
                 Some(captured) => {
                     let end = binding.offset.saturating_add(requirements.size);
                     let dedicated_to_self = self.dedicated_resources.get(&id) == Some(&memory_id);
-                    if end > captured.size || (requires_dedicated && !dedicated_to_self) {
+                    if end > captured.size {
                         return Err(Error::MemoryTooSmall {
                             resource: id.raw(),
                             memory: memory_id.raw(),
@@ -526,10 +533,15 @@ impl Scene {
                             needed: requirements.size,
                         });
                     }
-                    if requirements.memory_type_bits & (1 << captured.memory_type) != 0 {
+                    if requires_dedicated && !dedicated_to_self {
+                        warnings.push(format!(
+                            "resource #{id} needs a dedicated allocation on this device, so its captured memory #{memory_id} was not reused"
+                        ));
+                    } else if requirements.memory_type_bits & (1 << captured.memory_type) != 0 {
                         return Ok((captured.handle, binding.offset));
+                    } else {
+                        self.note_captured_memory_reallocation(warnings);
                     }
-                    self.note_captured_memory_reallocation(warnings);
                 }
                 None => warnings.push(format!(
                     "resource #{id} was captured on memory #{memory_id}, which the capture does not describe, so replay allocated its own memory"
@@ -679,12 +691,46 @@ impl Scene {
             b: vk::ComponentSwizzle::from_raw(view.components[2] as i32),
             a: vk::ComponentSwizzle::from_raw(view.components[3] as i32),
         };
-        let info = vk::ImageViewCreateInfo::default()
+        let mut usage_info = view.usage.map(|usage| {
+            vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::from_raw(usage))
+        });
+        let mut min_lod = view
+            .min_lod
+            .map(|value| vk::ImageViewMinLodCreateInfoEXT::default().min_lod(value));
+        let mut sliced = view.slice.map(|slice| {
+            vk::ImageViewSlicedCreateInfoEXT::default()
+                .slice_offset(slice[0])
+                .slice_count(slice[1])
+        });
+        let mut ycbcr = match view.ycbcr_conversion {
+            Some(conversion) => {
+                let handle = *self
+                    .ycbcr_conversions
+                    .get(&conversion)
+                    .ok_or(Error::MissingObject(conversion.raw()))?;
+                Some(vk::SamplerYcbcrConversionInfo::default().conversion(handle))
+            }
+            None => None,
+        };
+        let mut info = vk::ImageViewCreateInfo::default()
+            .flags(vk::ImageViewCreateFlags::from_raw(view.flags))
             .image(image)
             .view_type(vk::ImageViewType::from_raw(view.view_type as i32))
             .format(format)
             .components(components)
             .subresource_range(range);
+        if let Some(usage) = usage_info.as_mut() {
+            info = info.push_next(usage);
+        }
+        if let Some(min_lod) = min_lod.as_mut() {
+            info = info.push_next(min_lod);
+        }
+        if let Some(sliced) = sliced.as_mut() {
+            info = info.push_next(sliced);
+        }
+        if let Some(ycbcr) = ycbcr.as_mut() {
+            info = info.push_next(ycbcr);
+        }
         let handle = check("vkCreateImageView", unsafe {
             context.device.create_image_view(&info, None)
         })?;
@@ -710,7 +756,7 @@ impl Scene {
         id: ObjectId,
         sampler: &lampas_model::vulkan::Sampler,
     ) -> Result<(), Error> {
-        let info = vk::SamplerCreateInfo::default()
+        let mut info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::from_raw(sampler.mag_filter as i32))
             .min_filter(vk::Filter::from_raw(sampler.min_filter as i32))
             .mipmap_mode(vk::SamplerMipmapMode::from_raw(sampler.mipmap_mode as i32))
@@ -726,10 +772,79 @@ impl Scene {
             .max_lod(sampler.max_lod)
             .border_color(vk::BorderColor::from_raw(sampler.border_color as i32))
             .unnormalized_coordinates(sampler.unnormalized);
+        let mut custom_border = sampler.custom_border_color.as_ref().map(|custom| {
+            vk::SamplerCustomBorderColorCreateInfoEXT::default()
+                .custom_border_color(vk::ClearColorValue {
+                    uint32: custom.color,
+                })
+                .format(vk::Format::from_raw(custom.format as i32))
+        });
+        let mut reduction = sampler.reduction_mode.map(|mode| {
+            vk::SamplerReductionModeCreateInfo::default()
+                .reduction_mode(vk::SamplerReductionMode::from_raw(mode as i32))
+        });
+        let mut ycbcr = match sampler.ycbcr_conversion {
+            Some(conversion) => {
+                let handle = *self
+                    .ycbcr_conversions
+                    .get(&conversion)
+                    .ok_or(Error::MissingObject(conversion.raw()))?;
+                Some(vk::SamplerYcbcrConversionInfo::default().conversion(handle))
+            }
+            None => None,
+        };
+        if let Some(custom) = custom_border.as_mut() {
+            info = info.push_next(custom);
+        }
+        if let Some(reduction) = reduction.as_mut() {
+            info = info.push_next(reduction);
+        }
+        if let Some(ycbcr) = ycbcr.as_mut() {
+            info = info.push_next(ycbcr);
+        }
         let handle = check("vkCreateSampler", unsafe {
             context.device.create_sampler(&info, None)
         })?;
         self.samplers.insert(id, handle);
+        Ok(())
+    }
+
+    fn create_ycbcr_conversion(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        conversion: &lampas_model::vulkan::SamplerYcbcrConversion,
+    ) -> Result<(), Error> {
+        let mut info = vk::SamplerYcbcrConversionCreateInfo::default()
+            .format(vk::Format::from_raw(conversion.format as i32))
+            .ycbcr_model(vk::SamplerYcbcrModelConversion::from_raw(
+                conversion.model as i32,
+            ))
+            .ycbcr_range(vk::SamplerYcbcrRange::from_raw(conversion.range as i32))
+            .components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::from_raw(conversion.components[0] as i32),
+                g: vk::ComponentSwizzle::from_raw(conversion.components[1] as i32),
+                b: vk::ComponentSwizzle::from_raw(conversion.components[2] as i32),
+                a: vk::ComponentSwizzle::from_raw(conversion.components[3] as i32),
+            })
+            .x_chroma_offset(vk::ChromaLocation::from_raw(
+                conversion.x_chroma_offset as i32,
+            ))
+            .y_chroma_offset(vk::ChromaLocation::from_raw(
+                conversion.y_chroma_offset as i32,
+            ))
+            .chroma_filter(vk::Filter::from_raw(conversion.chroma_filter as i32))
+            .force_explicit_reconstruction(conversion.force_explicit_reconstruction);
+        let mut external = conversion
+            .external_format
+            .map(|format| vk::ExternalFormatANDROID::default().external_format(format));
+        if let Some(external) = external.as_mut() {
+            info = info.push_next(external);
+        }
+        let handle = check("vkCreateSamplerYcbcrConversion", unsafe {
+            context.device.create_sampler_ycbcr_conversion(&info, None)
+        })?;
+        self.ycbcr_conversions.insert(id, handle);
         Ok(())
     }
 
@@ -1016,7 +1131,6 @@ impl Scene {
     fn create_framebuffer(
         &mut self,
         context: &Context,
-        capture: &Capture,
         id: ObjectId,
         framebuffer: &lampas_model::vulkan::Framebuffer,
     ) -> Result<(), Error> {
@@ -1025,27 +1139,27 @@ impl Scene {
             .get(&framebuffer.render_pass)
             .ok_or(Error::MissingObject(framebuffer.render_pass.raw()))?;
         let imageless = framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0;
-        let render_pass_object = capture
-            .render_pass(framebuffer.render_pass)
-            .ok_or(Error::MissingObject(framebuffer.render_pass.raw()))?;
-        let view_formats: Vec<[vk::Format; 1]> = render_pass_object
-            .attachments
+        let view_formats: Vec<Vec<vk::Format>> = framebuffer
+            .attachment_images
             .iter()
-            .map(|attachment| [vk::Format::from_raw(attachment.format as i32)])
+            .map(|image| {
+                image
+                    .view_formats
+                    .iter()
+                    .map(|format| vk::Format::from_raw(*format as i32))
+                    .collect()
+            })
             .collect();
-        let attachment_infos: Vec<vk::FramebufferAttachmentImageInfo<'_>> = render_pass_object
-            .attachments
+        let attachment_infos: Vec<vk::FramebufferAttachmentImageInfo<'_>> = framebuffer
+            .attachment_images
             .iter()
             .zip(view_formats.iter())
-            .map(|(attachment, formats)| {
-                let mut usage =
-                    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-                usage |= context.attachment_usage(vk::Format::from_raw(attachment.format as i32));
+            .map(|(image, formats)| {
                 vk::FramebufferAttachmentImageInfo::default()
-                    .usage(usage)
-                    .width(framebuffer.extent[0])
-                    .height(framebuffer.extent[1])
-                    .layer_count(framebuffer.layers.max(1))
+                    .usage(vk::ImageUsageFlags::from_raw(image.usage))
+                    .width(image.extent[0])
+                    .height(image.extent[1])
+                    .layer_count(image.layers)
                     .view_formats(formats)
             })
             .collect();
@@ -1068,9 +1182,10 @@ impl Scene {
             .height(framebuffer.extent[1])
             .layers(framebuffer.layers.max(1));
         if imageless {
-            info = info
-                .attachment_count(render_pass_object.attachments.len() as u32)
-                .push_next(&mut attachments_create);
+            info = info.attachment_count(attachment_infos.len() as u32);
+            if !attachment_infos.is_empty() {
+                info = info.push_next(&mut attachments_create);
+            }
         } else {
             info = info.attachments(&attachments);
         }
@@ -1364,7 +1479,7 @@ impl Scene {
                 device.destroy_buffer(self.dummy.buffer, None);
                 self.dummy.buffer = vk::Buffer::null();
             }
-            if let Some(pool) = self.descriptor_pool.take() {
+            for pool in std::mem::take(&mut self.descriptor_pools) {
                 device.destroy_descriptor_pool(pool, None);
             }
             for semaphore in std::mem::take(&mut self.semaphores).into_values() {

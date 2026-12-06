@@ -47,9 +47,9 @@ pub struct Counter {
 
 #[derive(Clone, Debug)]
 pub struct Timing {
-    pub device: u32,
-    pub period: f32,
-    pub valid_bits: u32,
+    pub device: Option<u32>,
+    pub period: Option<f32>,
+    pub valid_bits: Option<u32>,
     pub wall_clock_offset_nanoseconds: Option<i64>,
     pub max_deviation: Option<u64>,
     pub spans: Vec<Span>,
@@ -103,19 +103,17 @@ impl Timing {
         let anchor = capture.query_results.first();
         let device = anchor
             .map(|anchor| anchor.device)
-            .or_else(|| capture.query_clocks.first().map(|clock| clock.device))
-            .unwrap_or(0);
-        let clock = anchor
-            .and_then(|anchor| capture.query_clock(anchor.device))
-            .or_else(|| capture.query_clock(device));
+            .or_else(|| capture.query_clocks.first().map(|clock| clock.device));
+        let clock = match device {
+            Some(device) => capture.query_clock(device),
+            None => capture.query_clocks.first(),
+        };
         let period = anchor
             .map(|anchor| anchor.period)
-            .or_else(|| clock.map(|clock| clock.period))
-            .unwrap_or(0.0);
+            .or_else(|| clock.map(|clock| clock.period));
         let valid_bits = anchor
             .map(|anchor| anchor.valid_bits)
-            .or_else(|| clock.map(|clock| clock.valid_bits))
-            .unwrap_or(64);
+            .or_else(|| clock.map(|clock| clock.valid_bits));
         let mut spans: Vec<Span> = Vec::new();
         let mut points: Vec<Point> = Vec::new();
         let mut counters: Vec<Counter> = Vec::new();
@@ -212,18 +210,22 @@ fn pairs_of(
     frame: &Frame,
     unpaired: &mut Vec<Marker>,
 ) {
-    let mut open: BTreeMap<(Option<usize>, ObjectId), usize> = BTreeMap::new();
+    let mut open: BTreeMap<(Option<usize>, ObjectId, u64), usize> = BTreeMap::new();
     for (pointer, point) in points.iter().enumerate() {
-        let parent = frame.events[point.event as usize].parent;
-        let key = (parent, point.pool);
+        let event = &frame.events[point.event as usize];
+        let key = (event.parent, point.pool, event.submission);
         let Some(begin) = open.remove(&key) else {
             open.insert(key, pointer);
             continue;
         };
         let start = &points[begin];
         let paired = capture
-            .query_span(start.pool, start.query, point.query)
-            .is_some();
+            .query_result_of(start.pool, start.query)
+            .zip(capture.query_result_of(point.pool, point.query))
+            .is_some_and(|(first, last)| first.sequence == last.sequence)
+            && capture
+                .query_span(start.pool, start.query, point.query)
+                .is_some();
         if !paired {
             unpaired.push(marker_at(start));
             unpaired.push(marker_at(point));

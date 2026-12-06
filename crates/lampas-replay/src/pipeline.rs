@@ -309,6 +309,23 @@ impl Scene {
             .depth_bias_clamp(pipeline.depth_bias[1])
             .depth_bias_slope_factor(pipeline.depth_bias[2])
             .line_width(pipeline.line_width);
+        let mut conservative = pipeline.conservative.map(|conservative| {
+            vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+                .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::from_raw(
+                    conservative.mode as i32,
+                ))
+                .extra_primitive_overestimation_size(conservative.overestimation)
+        });
+        let mut depth_clip = pipeline.depth_clip_enable.map(|enabled| {
+            vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
+                .depth_clip_enable(enabled)
+        });
+        if let Some(conservative) = conservative.as_mut() {
+            rasterization = rasterization.push_next(conservative);
+        }
+        if let Some(depth_clip) = depth_clip.as_mut() {
+            rasterization = rasterization.push_next(depth_clip);
+        }
         if pipeline.provoking_vertex_mode != 0 {
             rasterization = rasterization.push_next(&mut provoking);
         }
@@ -406,6 +423,17 @@ impl Scene {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
+        let mut fragment_shading_rate = pipeline.fragment_shading_rate.map(|rate| {
+            vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
+                .fragment_size(vk::Extent2D {
+                    width: rate.extent[0],
+                    height: rate.extent[1],
+                })
+                .combiner_ops([
+                    vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[0] as i32),
+                    vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[1] as i32),
+                ])
+        });
         let mut library_flags = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(
             vk::GraphicsPipelineLibraryFlagsEXT::from_raw(pipeline.library_flags),
         );
@@ -454,6 +482,9 @@ impl Scene {
         if pipeline.library_flags != 0 {
             info = info.push_next(&mut library_flags);
         }
+        if let Some(rate) = fragment_shading_rate.as_mut() {
+            info = info.push_next(rate);
+        }
         let pipelines = unsafe {
             context.device.create_graphics_pipelines(
                 context.pipeline_cache,
@@ -489,6 +520,7 @@ impl Scene {
         let specialization = SpecializationBuild::from(&pipeline.stage);
         let specialization_info = specialization.info();
         let mut info = vk::ComputePipelineCreateInfo::default()
+            .flags(vk::PipelineCreateFlags::from_raw(pipeline.flags))
             .stage(
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(raw_stage_flags(pipeline.stage.stage))

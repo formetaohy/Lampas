@@ -75,6 +75,7 @@ pub enum ObjectKind {
     CommandBuffer,
     Swapchain,
     QueryPool,
+    SamplerYcbcrConversion,
 }
 
 impl ObjectKind {
@@ -101,6 +102,7 @@ impl ObjectKind {
             Self::CommandBuffer => "command buffer",
             Self::Swapchain => "swapchain",
             Self::QueryPool => "query pool",
+            Self::SamplerYcbcrConversion => "sampler ycbcr conversion",
         }
     }
 }

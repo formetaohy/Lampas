@@ -378,11 +378,11 @@ impl ChunkSpool {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        file.write_all(&self.open)?;
         self.parts.push(Part::File {
             path,
             len: self.open.len() as u64,
         });
+        file.write_all(&self.open)?;
         self.open.clear();
         Ok(())
     }
@@ -394,11 +394,11 @@ impl ChunkSpool {
                 .write(true)
                 .create_new(true)
                 .open(&path)?;
-            file.write_all(bytes)?;
             self.parts.push(Part::File {
                 path,
                 len: bytes.len() as u64,
             });
+            file.write_all(bytes)?;
             return Ok(());
         }
         self.open.extend_from_slice(bytes);

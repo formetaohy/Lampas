@@ -26,12 +26,14 @@ pub use metadata::{
 };
 pub use object::{
     AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool, ComputePipeline,
-    DedicatedMemory, DepthStencilResolve, DescriptorBinding, DescriptorBindingContent,
-    DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout, Framebuffer,
+    ConservativeRasterization, DedicatedMemory, DepthStencilResolve, DescriptorBinding,
+    DescriptorBindingContent, DescriptorContent, DescriptorKind, DescriptorSet,
+    DescriptorSetLayout, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
     GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineLayout,
     PipelineStage, PushConstantRange, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
-    Semaphore, Shader, Specialization, SpecializationConstant, SubpassDependency, Swapchain,
-    VertexAttribute, VertexBinding, pipeline_state,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, Shader, Specialization,
+    SpecializationConstant, SubpassDependency, Swapchain, VertexAttribute, VertexBinding,
+    pipeline_state,
 };
 pub use query::{
     EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,
