@@ -397,6 +397,7 @@ pub enum Command {
     EndQuery {
         pool: ObjectId,
         query: u32,
+        index: u32,
     },
     WriteTimestamp {
         stage: u64,
@@ -1326,10 +1327,11 @@ impl Command {
                 writer.u32(*flags);
                 writer.u32(*index);
             }
-            Self::EndQuery { pool, query } => {
+            Self::EndQuery { pool, query, index } => {
                 writer.u8(42);
                 put_object(writer, *pool);
                 writer.u32(*query);
+                writer.u32(*index);
             }
             Self::WriteTimestamp { stage, pool, query } => {
                 writer.u8(43);
@@ -1700,6 +1702,7 @@ impl Command {
             42 => Self::EndQuery {
                 pool: get_object(reader)?,
                 query: reader.u32()?,
+                index: reader.u32()?,
             },
             43 => Self::WriteTimestamp {
                 stage: reader.u64()?,
@@ -1790,5 +1793,424 @@ impl Command {
                 });
             }
         })
+    }
+}
+
+impl std::fmt::Display for Command {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeginRenderPass {
+                framebuffer,
+                render_pass,
+                render_area,
+                attachments,
+                ..
+            } => {
+                write!(
+                    formatter,
+                    "BeginRenderPass(#{framebuffer}, #{render_pass}, {}x{} at {},{})",
+                    render_area.extent[0],
+                    render_area.extent[1],
+                    render_area.offset[0],
+                    render_area.offset[1]
+                )?;
+                if !attachments.is_empty() {
+                    write!(formatter, " with {} attachment views", attachments.len())?;
+                }
+                Ok(())
+            }
+            Self::NextSubpass { subpass_contents } => {
+                write!(formatter, "NextSubpass({subpass_contents})")
+            }
+            Self::EndRenderPass => formatter.write_str("EndRenderPass"),
+            Self::BeginRendering {
+                area,
+                colors,
+                depth,
+                stencil,
+                ..
+            } => write!(
+                formatter,
+                "BeginRendering({}x{} at {},{}, {} color, depth {}, stencil {})",
+                area.extent[0],
+                area.extent[1],
+                area.offset[0],
+                area.offset[1],
+                colors.len(),
+                depth.is_some(),
+                stencil.is_some()
+            ),
+            Self::EndRendering => formatter.write_str("EndRendering"),
+            Self::BindPipeline {
+                bind_point,
+                pipeline,
+            } => write!(formatter, "BindPipeline({bind_point}, #{pipeline})"),
+            Self::BindDescriptorSets {
+                bind_point,
+                layout,
+                first_set,
+                sets,
+                dynamic_offsets,
+            } => write!(
+                formatter,
+                "BindDescriptorSets({bind_point}, #{layout}, {first_set}, {:?}, {} offsets)",
+                sets.iter().map(|set| set.raw()).collect::<Vec<_>>(),
+                dynamic_offsets.len()
+            ),
+            Self::BindVertexBuffer {
+                binding,
+                buffer,
+                offset,
+                size,
+                stride,
+            } => write!(
+                formatter,
+                "BindVertexBuffer({binding}, #{buffer}, {offset}, {size:?}, {stride:?})"
+            ),
+            Self::BindIndexBuffer {
+                buffer,
+                offset,
+                index_type,
+                size,
+            } => write!(
+                formatter,
+                "BindIndexBuffer(#{buffer}, {offset}, {index_type}, {size:?})"
+            ),
+            Self::PushConstants {
+                layout,
+                stages,
+                offset,
+                data,
+            } => write!(
+                formatter,
+                "PushConstants(#{layout}, {stages:#x}, {offset}, {} bytes)",
+                data.len()
+            ),
+            Self::SetViewport {
+                first,
+                viewports,
+                counted,
+            } => write!(
+                formatter,
+                "SetViewport({first}, {} viewports, counted {counted})",
+                viewports.len()
+            ),
+            Self::SetScissor {
+                first,
+                scissors,
+                counted,
+            } => write!(
+                formatter,
+                "SetScissor({first}, {} scissors, counted {counted})",
+                scissors.len()
+            ),
+            Self::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => write!(
+                formatter,
+                "Draw({vertex_count} vertices, {instance_count} instances, first {first_vertex}, base {first_instance})"
+            ),
+            Self::DrawIndexed {
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => write!(
+                formatter,
+                "DrawIndexed({index_count} indices, {instance_count} instances, first {first_index}, vertex {vertex_offset}, base {first_instance})"
+            ),
+            Self::DrawIndirect {
+                buffer,
+                offset,
+                draw_count,
+                stride,
+                indexed,
+            } => write!(
+                formatter,
+                "DrawIndirect(#{buffer}, {offset}, {draw_count} draws, stride {stride}, indexed {indexed})"
+            ),
+            Self::DrawIndirectCount {
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+                indexed,
+            } => write!(
+                formatter,
+                "DrawIndirectCount(#{buffer}, {offset}, #{count_buffer} + {count_offset}, max {max_draw_count}, stride {stride}, indexed {indexed})"
+            ),
+            Self::Dispatch { x, y, z } => write!(formatter, "Dispatch({x}, {y}, {z})"),
+            Self::DispatchIndirect { buffer, offset } => {
+                write!(formatter, "DispatchIndirect(#{buffer}, {offset})")
+            }
+            Self::DispatchBase {
+                base_x,
+                base_y,
+                base_z,
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => write!(
+                formatter,
+                "DispatchBase({base_x}, {base_y}, {base_z}, {group_count_x}, {group_count_y}, {group_count_z})"
+            ),
+            Self::CopyBuffer {
+                source,
+                destination,
+                regions,
+            } => write!(
+                formatter,
+                "CopyBuffer(#{source}, #{destination}, {} regions)",
+                regions.len()
+            ),
+            Self::CopyBufferImage {
+                buffer,
+                image,
+                to_image,
+                regions,
+                ..
+            } => write!(
+                formatter,
+                "CopyBufferImage(#{buffer}, #{image}, to image {to_image}, {} regions)",
+                regions.len()
+            ),
+            Self::CopyImage {
+                source,
+                destination,
+                regions,
+                ..
+            } => write!(
+                formatter,
+                "CopyImage(#{source}, #{destination}, {} regions)",
+                regions.len()
+            ),
+            Self::BlitImage {
+                source,
+                destination,
+                filter,
+                regions,
+                ..
+            } => write!(
+                formatter,
+                "BlitImage(#{source}, #{destination}, filter {filter}, {} regions)",
+                regions.len()
+            ),
+            Self::ResolveImage {
+                source,
+                destination,
+                regions,
+                ..
+            } => write!(
+                formatter,
+                "ResolveImage(#{source}, #{destination}, {} regions)",
+                regions.len()
+            ),
+            Self::ClearColorImage {
+                image,
+                value,
+                ranges,
+                ..
+            } => write!(
+                formatter,
+                "ClearColorImage(#{image}, {value:?}, {} ranges)",
+                ranges.len()
+            ),
+            Self::ClearDepthStencilImage {
+                image,
+                depth,
+                stencil,
+                ranges,
+                ..
+            } => write!(
+                formatter,
+                "ClearDepthStencilImage(#{image}, depth {depth}, stencil {stencil}, {} ranges)",
+                ranges.len()
+            ),
+            Self::FillBuffer {
+                buffer,
+                offset,
+                size,
+                data,
+            } => write!(
+                formatter,
+                "FillBuffer(#{buffer}, {offset}, {size}, {data:#x})"
+            ),
+            Self::UpdateBuffer {
+                buffer,
+                offset,
+                data,
+            } => write!(
+                formatter,
+                "UpdateBuffer(#{buffer}, {offset}, {} bytes)",
+                data.len()
+            ),
+            Self::Barrier {
+                memory_barriers,
+                buffer_barriers,
+                image_barriers,
+                ..
+            } => write!(
+                formatter,
+                "PipelineBarrier({} buffers, {} images, {} memory)",
+                buffer_barriers.len(),
+                image_barriers.len(),
+                memory_barriers.len()
+            ),
+            Self::MarkerBegin { name, .. } => write!(formatter, "MarkerBegin({name})"),
+            Self::MarkerEnd => formatter.write_str("MarkerEnd"),
+            Self::InsertLabel { name } => write!(formatter, "InsertLabel({name})"),
+            Self::ExecuteCommands { command_buffers } => write!(
+                formatter,
+                "ExecuteCommands({} command buffers)",
+                command_buffers.len()
+            ),
+            Self::SetDynamic(state) => write!(formatter, "SetDynamic({})", state.kind().name()),
+            Self::ClearAttachments { attachments, rects } => write!(
+                formatter,
+                "ClearAttachments({} attachments, {} rects)",
+                attachments.len(),
+                rects.len()
+            ),
+            Self::DrawMeshTasks {
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => write!(
+                formatter,
+                "DrawMeshTasks({group_count_x}, {group_count_y}, {group_count_z})"
+            ),
+            Self::DrawMeshTasksNv {
+                task_count,
+                first_task,
+            } => write!(
+                formatter,
+                "DrawMeshTasksNv({task_count}, first {first_task})"
+            ),
+            Self::DrawMeshTasksIndirect {
+                buffer,
+                offset,
+                draw_count,
+                stride,
+            } => write!(
+                formatter,
+                "DrawMeshTasksIndirect(#{buffer}, {offset}, {draw_count}, stride {stride})"
+            ),
+            Self::DrawMeshTasksIndirectCount {
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_draw_count,
+                stride,
+            } => write!(
+                formatter,
+                "DrawMeshTasksIndirectCount(#{buffer}, {offset}, #{count_buffer} + {count_offset}, max {max_draw_count}, stride {stride})"
+            ),
+            Self::TraceRays {
+                width,
+                height,
+                depth,
+            } => write!(formatter, "TraceRays({width}, {height}, {depth})"),
+            Self::PushDescriptorSet {
+                bind_point,
+                layout,
+                set,
+                bindings,
+            } => write!(
+                formatter,
+                "PushDescriptorSet({bind_point}, #{layout}, {set}, {} bindings)",
+                bindings.len()
+            ),
+            Self::ResetQueryPool { pool, first, count } => {
+                write!(formatter, "ResetQueryPool(#{pool}, {first}, {count})")
+            }
+            Self::BeginQuery {
+                pool,
+                query,
+                flags,
+                index,
+            } => write!(
+                formatter,
+                "BeginQuery(#{pool}, {query}, {flags:#x}, index {index})"
+            ),
+            Self::EndQuery { pool, query, index } => {
+                write!(formatter, "EndQuery(#{pool}, {query}, index {index})")
+            }
+            Self::WriteTimestamp { stage, pool, query } => write!(
+                formatter,
+                "WriteTimestamp(#{pool}, {query}, stage {stage:#x})"
+            ),
+            Self::CopyQueryPoolResults {
+                pool,
+                first,
+                count,
+                destination,
+                offset,
+                stride,
+                flags,
+            } => write!(
+                formatter,
+                "CopyQueryPoolResults(#{pool}, {first}, {count}, #{destination}, {offset}, stride {stride}, {flags:#x})"
+            ),
+            Self::SetEvent { event, sync2, .. } => {
+                write!(formatter, "SetEvent(#{event}, sync2 {sync2})")
+            }
+            Self::ResetEvent { event, sync2, .. } => {
+                write!(formatter, "ResetEvent(#{event}, sync2 {sync2})")
+            }
+            Self::WaitEvents {
+                events,
+                dependencies,
+                sync2,
+            } => write!(
+                formatter,
+                "WaitEvents({:?}, {} dependencies, sync2 {sync2})",
+                events.iter().map(|event| event.raw()).collect::<Vec<_>>(),
+                dependencies.len()
+            ),
+            Self::ConditionalRenderingBegin {
+                buffer,
+                offset,
+                flags,
+            } => write!(
+                formatter,
+                "BeginConditionalRendering(#{buffer}, {offset}, {flags:#x})"
+            ),
+            Self::ConditionalRenderingEnd => formatter.write_str("EndConditionalRendering"),
+            Self::DrawMulti {
+                draws,
+                instances,
+                first_instance,
+            } => write!(
+                formatter,
+                "DrawMulti({} draws, {instances} instances, base {first_instance})",
+                draws.len()
+            ),
+            Self::DrawMultiIndexed {
+                draws,
+                instances,
+                first_instance,
+                vertex_offset,
+            } => write!(
+                formatter,
+                "DrawMultiIndexed({} draws, {instances} instances, base {first_instance}, vertex {vertex_offset:?})",
+                draws.len()
+            ),
+            Self::WriteBufferMarker {
+                stage,
+                buffer,
+                offset,
+                marker,
+            } => write!(
+                formatter,
+                "WriteBufferMarker({stage}, #{buffer}, {offset}, {marker:#x})"
+            ),
+        }
     }
 }

@@ -1451,26 +1451,41 @@ impl Replayer {
                 };
             }
             Command::BeginQuery {
-                pool, query, flags, ..
+                pool,
+                query,
+                flags,
+                index,
             } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
                     return Ok(());
                 };
-                unsafe {
-                    self.context.device.cmd_begin_query(
-                        buffer,
-                        handle,
-                        *query,
-                        vk::QueryControlFlags::from_raw(*flags),
-                    )
-                };
+                let flags = vk::QueryControlFlags::from_raw(*flags);
+                if *index == 0 {
+                    unsafe {
+                        self.context
+                            .device
+                            .cmd_begin_query(buffer, handle, *query, flags)
+                    };
+                } else {
+                    let Some(begin) = self.context.optional.begin_query_indexed else {
+                        return Err(Error::UnsupportedCommand("indexed query begin"));
+                    };
+                    unsafe { begin(buffer, handle, *query, flags, *index) };
+                }
                 self.open_queries.push((handle, *query));
             }
-            Command::EndQuery { pool, query } => {
+            Command::EndQuery { pool, query, index } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
                     return Ok(());
                 };
-                unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
+                if *index == 0 {
+                    unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
+                } else {
+                    let Some(end) = self.context.optional.end_query_indexed else {
+                        return Err(Error::UnsupportedCommand("indexed query end"));
+                    };
+                    unsafe { end(buffer, handle, *query, *index) };
+                }
                 if let Some(position) = self
                     .open_queries
                     .iter()

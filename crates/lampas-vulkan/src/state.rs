@@ -839,6 +839,9 @@ impl Layer {
             self.referenced.insert(id);
             return id;
         }
+        if handle == 0 {
+            return ObjectId::NONE;
+        }
         self.warning(format!(
             "capture referenced an unknown {} handle (vk:0x{handle:x})",
             kind.name()
@@ -1669,7 +1672,6 @@ impl Layer {
             memory: vk::DeviceMemory::from_raw(handle as u64),
             offset: image.memory.offset,
             size: allocation.allocation_size,
-            coherent: flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT),
         })
     }
 

@@ -62,6 +62,8 @@ pub enum Error {
     MissingEnd,
     #[error("capture ends inside record {id}")]
     TruncatedFragment { id: ChunkId },
+    #[error("chunk {id} is fragment part {part}, which overflows the fragment counter")]
+    FragmentOverflow { id: ChunkId, part: u16 },
     #[error("content record at offset {offset} is not paired with a content header")]
     ContentPairing { offset: u64 },
     #[error("capture section {0} was not read to its declared end")]

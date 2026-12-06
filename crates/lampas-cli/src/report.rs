@@ -1678,7 +1678,7 @@ pub fn timing(capture: &Capture) -> String {
         for point in &timing.points {
             let elapsed = point
                 .nanoseconds
-                .map(|value| format!("{value:.3} ns after the earliest sample of the capture"))
+                .map(|value| format!("{value:.3} ns after the capture's earliest timestamp sample"))
                 .unwrap_or_else(|| "<unavailable>".to_owned());
             output.push_str(&format!(
                 "  event {} pool {} query {}: {elapsed}\n",

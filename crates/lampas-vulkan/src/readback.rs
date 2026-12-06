@@ -67,6 +67,7 @@ pub struct Snapshot {
     pub physical_device: vk::PhysicalDevice,
     pub queue: vk::Queue,
     pub family: u32,
+    pub graphics: bool,
     pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
     pub features: DeviceFeatures,
     pub buffers: Vec<BufferRequest>,
@@ -433,16 +434,31 @@ impl Filled {
 impl DeviceRead {
     fn execute(&self, warnings: &mut Vec<String>) -> Result<Vec<Filled>, Failure> {
         let device = &*self.ash;
-        if unsafe { device.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NANOSECONDS) }
-            .is_err()
-        {
-            return Err(Failure {
-                message: format!(
-                    "content snapshot on vk device 0x{:x} did not reach its fence and was abandoned",
-                    self.slot.device
-                ),
-                abandoned: true,
-            });
+        let mut reported = false;
+        loop {
+            match unsafe { device.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NANOSECONDS) }
+            {
+                Ok(()) => break,
+                Err(vk::Result::TIMEOUT) => {
+                    if !reported {
+                        reported = true;
+                        warnings.push(format!(
+                            "content snapshot on vk device 0x{:x} is still executing after {} seconds; the capture waits rather than reading or releasing memory the device still uses",
+                            self.slot.device,
+                            FENCE_TIMEOUT_NANOSECONDS / 1_000_000_000
+                        ));
+                    }
+                }
+                Err(_) => {
+                    return Err(Failure {
+                        message: format!(
+                            "content snapshot on vk device 0x{:x} lost its device and was abandoned",
+                            self.slot.device
+                        ),
+                        abandoned: true,
+                    });
+                }
+            }
         }
         let mut filled = Vec::with_capacity(self.fills.len());
         for (index, block) in self.blocks.iter().enumerate() {
@@ -529,8 +545,19 @@ impl Snapshot {
         };
         let groups = group_images(&images);
         let mut targets = BTreeMap::new();
+        let mut graphics_reported = false;
         for (id, group) in &groups {
             if group.request.samples <= 1 || !group.has_device() {
+                continue;
+            }
+            if !self.graphics {
+                if !graphics_reported {
+                    graphics_reported = true;
+                    warnings.push(format!(
+                        "queue family {} cannot resolve multisampled images, so lampas did not resolve the multisampled content on vk device 0x{:x}",
+                        self.family, self.device.as_raw()
+                    ));
+                }
                 continue;
             }
             match self.create_resolve_target(device, group, warnings) {
@@ -568,6 +595,7 @@ impl Snapshot {
             }
             let samples = if targets.contains_key(id) {
                 ContentSamples::Resolved(resolve_mode_for(
+                    group.request.format,
                     group.request.aspect,
                     group.request.samples,
                     ResolveModes::of(self.features, &group.aspects),
@@ -935,6 +963,7 @@ impl Snapshot {
             };
             recorded.insert(*id, positions);
         }
+        Self::record_host_read_barrier(device, command_buffer);
         if unsafe { device.end_command_buffer(command_buffer) }.is_err() {
             warnings.push("content snapshot command buffer could not be recorded".to_owned());
             return None;
@@ -950,6 +979,23 @@ impl Snapshot {
             return None;
         }
         Some(recorded)
+    }
+
+    fn record_host_read_barrier(device: &ash::Device, command_buffer: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            )
+        };
     }
 
     fn device_positions<'a>(group: &'a ImageGroup<'a>) -> impl Iterator<Item = usize> + 'a {
@@ -973,6 +1019,7 @@ impl Snapshot {
             command_buffer,
             group,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::AccessFlags::TRANSFER_READ,
             true,
         );
         for placement in group.route(Route::Device) {
@@ -983,6 +1030,7 @@ impl Snapshot {
             command_buffer,
             group,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::AccessFlags::TRANSFER_READ,
             false,
         );
     }
@@ -1002,7 +1050,19 @@ impl Snapshot {
         } else {
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL
         };
-        self.record_group_layouts(device, command_buffer, group, source_layout, true);
+        let source_access = if target.depth {
+            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+        } else {
+            vk::AccessFlags::TRANSFER_READ
+        };
+        self.record_group_layouts(
+            device,
+            command_buffer,
+            group,
+            source_layout,
+            source_access,
+            true,
+        );
         let target_layout = if target.depth {
             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
         } else {
@@ -1087,7 +1147,14 @@ impl Snapshot {
             resolved.request.image = target.image;
             self.record_image_copy(device, command_buffer, slot, &resolved);
         }
-        self.record_group_layouts(device, command_buffer, group, source_layout, false);
+        self.record_group_layouts(
+            device,
+            command_buffer,
+            group,
+            source_layout,
+            source_access,
+            false,
+        );
         recorded
     }
 
@@ -1169,6 +1236,7 @@ impl Snapshot {
         command_buffer: vk::CommandBuffer,
         group: &ImageGroup<'_>,
         target: vk::ImageLayout,
+        access: vk::AccessFlags,
         forward: bool,
     ) {
         let request = group.request;
@@ -1186,17 +1254,12 @@ impl Snapshot {
             }
             let recorded = image_layout(layout.layout);
             let (old, new, source_access, destination_access) = if forward {
-                (
-                    recorded,
-                    target,
-                    vk::AccessFlags::MEMORY_WRITE,
-                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::MEMORY_WRITE,
-                )
+                (recorded, target, vk::AccessFlags::MEMORY_WRITE, access)
             } else {
                 (
                     target,
                     recorded,
-                    vk::AccessFlags::TRANSFER_READ,
+                    access | vk::AccessFlags::MEMORY_WRITE,
                     vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
                 )
             };
@@ -1588,17 +1651,6 @@ impl Snapshot {
                 )
             }
         };
-        if !host.coherent {
-            let range = vk::MappedMemoryRange::default()
-                .memory(host.memory)
-                .offset(0)
-                .size(vk::WHOLE_SIZE);
-            if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
-                warnings.push(format!(
-                    "image #{id} host memory invalidate failed: {error}"
-                ));
-            }
-        }
         Some((view, owned))
     }
 }
@@ -1902,10 +1954,15 @@ impl ResolveModes {
     }
 }
 
-fn resolve_mode_for(aspect: ImageAspect, samples: u32, modes: ResolveModes) -> ResolveMode {
+fn resolve_mode_for(
+    format: PixelFormat,
+    aspect: ImageAspect,
+    samples: u32,
+    modes: ResolveModes,
+) -> ResolveMode {
     match aspect {
         ImageAspect::Color => {
-            if samples > 1 {
+            if samples > 1 && !format.is_integer() {
                 ResolveMode::Average
             } else {
                 ResolveMode::SampleZero

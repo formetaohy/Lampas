@@ -1084,6 +1084,7 @@ impl Layer {
             let Some(device_data) = self.devices.get(&device_handle) else {
                 continue;
             };
+            let graphics = self.family_graphics(device_handle, family);
             snapshots.push(Snapshot {
                 device: vk::Device::from_raw(device_handle as u64),
                 next: Arc::clone(&device_data.next),
@@ -1091,6 +1092,7 @@ impl Layer {
                 physical_device: device_data.physical_device,
                 queue,
                 family,
+                graphics,
                 set_device_loader_data: device_data.set_device_loader_data,
                 features: device_data.features,
                 ash: Arc::clone(&device_data.ash),
@@ -1133,8 +1135,23 @@ impl Layer {
         }
         self.queues
             .iter()
-            .find(|(_, data)| data.device == device)
+            .filter(|(_, data)| data.device == device)
+            .max_by_key(|(_, data)| u8::from(self.family_graphics(device, data.info.family)))
             .map(|(handle, data)| (vk::Queue::from_raw(*handle as u64), data.info.family))
+    }
+
+    fn family_flags(&self, device: usize, family: u32) -> Option<u32> {
+        let physical = self.devices.get(&device)?.physical_device;
+        self.physical_device_data(physical)?
+            .queue_families
+            .iter()
+            .find(|candidate| candidate.index == family)
+            .map(|candidate| candidate.flags)
+    }
+
+    fn family_graphics(&self, device: usize, family: u32) -> bool {
+        self.family_flags(device, family)
+            .is_some_and(|flags| flags & vk::QueueFlags::GRAPHICS.as_raw() != 0)
     }
 
     fn buffer_is_bound(&self, id: ObjectId) -> bool {

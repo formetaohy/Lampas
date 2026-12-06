@@ -514,7 +514,14 @@ impl Capture {
     }
 
     fn build_query_index(&mut self) {
-        let mut origin: BTreeMap<u32, f64> = BTreeMap::new();
+        let timestamps: BTreeSet<ObjectId> = self
+            .objects
+            .iter()
+            .filter(|entry| {
+                matches!(&entry.object, Object::QueryPool(pool) if pool.kind == crate::QueryKind::Timestamp)
+            })
+            .map(|entry| entry.id)
+            .collect();
         for (index, result) in self.query_results.iter().enumerate() {
             for query in result.first..result.end() {
                 self.query_index
@@ -522,16 +529,29 @@ impl Capture {
                     .or_default()
                     .push(index);
             }
-            let period = f64::from(result.period);
-            for query in result.first..result.end() {
-                let Some(ticks) = result.ticks(query) else {
-                    continue;
-                };
-                let nanoseconds = ticks as f64 * period;
-                let entry = origin.entry(result.device).or_insert(nanoseconds);
-                if nanoseconds < *entry {
-                    *entry = nanoseconds;
-                }
+        }
+        let mut samples: Vec<(u32, f64)> = Vec::new();
+        for (pool, query) in self.query_index.keys().copied().collect::<Vec<_>>() {
+            if !timestamps.contains(&pool) {
+                continue;
+            }
+            let Some(index) = self.query_index_of(pool, query) else {
+                continue;
+            };
+            let result = &self.query_results[index];
+            let Some(ticks) = result.ticks(query) else {
+                continue;
+            };
+            if ticks == 0 {
+                continue;
+            }
+            samples.push((result.device, ticks as f64 * f64::from(result.period)));
+        }
+        let mut origin: BTreeMap<u32, f64> = BTreeMap::new();
+        for (device, nanoseconds) in samples {
+            let entry = origin.entry(device).or_insert(nanoseconds);
+            if nanoseconds < *entry {
+                *entry = nanoseconds;
             }
         }
         self.query_origin = origin;

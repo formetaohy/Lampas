@@ -37,6 +37,13 @@ impl Scene {
         id: ObjectId,
         layout: &DescriptorSetLayout,
     ) -> Result<(), Error> {
+        if let Some(binding) = layout
+            .bindings
+            .iter()
+            .find(|binding| crate::descriptor::descriptor_type(binding.descriptor_type).is_none())
+        {
+            return Err(Error::UnsupportedDescriptorType(binding.descriptor_type));
+        }
         let immutable: Vec<Vec<vk::Sampler>> = layout
             .bindings
             .iter()

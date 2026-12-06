@@ -190,7 +190,13 @@ pub fn verify() {
         let _: vk::PFN_vkCmdTraceRaysNV = same(crate::command::trace_rays_nv);
         let _: vk::PFN_vkCmdResetQueryPool = same(crate::command::reset_query_pool);
         let _: vk::PFN_vkCmdBeginQuery = same(crate::command::begin_query);
+        let _: vk::PFN_vkCmdBeginQueryIndexedEXT = same(crate::command::begin_query_indexed);
         let _: vk::PFN_vkCmdEndQuery = same(crate::command::end_query);
+        let _: vk::PFN_vkCmdEndQueryIndexedEXT = same(crate::command::end_query_indexed);
+        let _: vk::PFN_vkCmdPushDescriptorSet2KHR = same(crate::command::push_descriptor_set2);
+        let _: vk::PFN_vkCmdPushDescriptorSetWithTemplate2KHR =
+            same(crate::command::push_descriptor_set_with_template2);
+        let _: vk::PFN_vkCmdPushConstants2KHR = same(crate::command::push_constants2);
         let _: vk::PFN_vkCmdWriteTimestamp = same(crate::command::write_timestamp);
         let _: vk::PFN_vkCmdWriteTimestamp2 = same(crate::command::write_timestamp2);
         let _: vk::PFN_vkCmdCopyQueryPoolResults = same(crate::command::copy_query_pool_results);

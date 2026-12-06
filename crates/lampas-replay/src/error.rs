@@ -73,6 +73,16 @@ pub enum Error {
     #[error("no compatible memory type for a replay resource")]
     MemoryType,
     #[error(
+        "resource {resource} needs {needed} bytes at offset {offset} of memory {memory}, but the capture allocated only {size} bytes"
+    )]
+    MemoryTooSmall {
+        resource: u32,
+        memory: u32,
+        size: u64,
+        offset: u64,
+        needed: u64,
+    },
+    #[error(
         "the captured memory type {index} does not exist on this device, which has {available} types"
     )]
     MemoryTypeIndex { index: u32, available: u32 },

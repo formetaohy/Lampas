@@ -29,5 +29,4 @@ pub struct HostMemory {
     pub memory: vk::DeviceMemory,
     pub offset: u64,
     pub size: u64,
-    pub coherent: bool,
 }

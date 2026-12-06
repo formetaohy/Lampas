@@ -54,7 +54,7 @@ fn walk(
             queue,
             recording,
             depth,
-            label: humanize(&format!("{command:?}")),
+            label: command.to_string(),
         });
         if let lampas_model::vulkan::Command::ExecuteCommands { command_buffers } = command {
             for child in command_buffers {
@@ -71,28 +71,6 @@ fn walk(
         }
     }
     visited.remove(&recording);
-}
-
-fn humanize(label: &str) -> String {
-    let mut output = String::with_capacity(label.len());
-    let mut rest = label;
-    while let Some(position) = rest.find("ObjectId(") {
-        output.push_str(&rest[..position]);
-        let tail = &rest[position + "ObjectId(".len()..];
-        match tail.find(')') {
-            Some(end) if end > 0 && tail[..end].bytes().all(|byte| byte.is_ascii_digit()) => {
-                output.push('#');
-                output.push_str(&tail[..end]);
-                rest = &tail[end + 1..];
-            }
-            _ => {
-                output.push_str("ObjectId(");
-                rest = tail;
-            }
-        }
-    }
-    output.push_str(rest);
-    output
 }
 
 pub fn text(capture: &Capture) -> String {

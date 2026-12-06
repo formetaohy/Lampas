@@ -74,9 +74,15 @@ pixel_formats! {
     137 => Bc3RgbaUnorm,
     138 => Bc3RgbaSrgb,
     139 => Bc4Unorm,
+    140 => Bc4Snorm,
     141 => Bc5Unorm,
+    142 => Bc5Snorm,
+    143 => Bc6hUfloat,
+    144 => Bc6hSfloat,
     145 => Bc7RgbaUnorm,
     146 => Bc7RgbaSrgb,
+    125 => X8D24UnormPack32,
+    128 => Depth16UnormStencil8,
     127 => S8Uint,
 }
 
@@ -188,9 +194,15 @@ impl PixelFormat {
             Self::Bc3RgbaUnorm => "VK_FORMAT_BC3_UNORM_BLOCK",
             Self::Bc3RgbaSrgb => "VK_FORMAT_BC3_SRGB_BLOCK",
             Self::Bc4Unorm => "VK_FORMAT_BC4_UNORM_BLOCK",
+            Self::Bc4Snorm => "VK_FORMAT_BC4_SNORM_BLOCK",
             Self::Bc5Unorm => "VK_FORMAT_BC5_UNORM_BLOCK",
+            Self::Bc5Snorm => "VK_FORMAT_BC5_SNORM_BLOCK",
+            Self::Bc6hUfloat => "VK_FORMAT_BC6H_UFLOAT_BLOCK",
+            Self::Bc6hSfloat => "VK_FORMAT_BC6H_SFLOAT_BLOCK",
             Self::Bc7RgbaUnorm => "VK_FORMAT_BC7_UNORM_BLOCK",
             Self::Bc7RgbaSrgb => "VK_FORMAT_BC7_SRGB_BLOCK",
+            Self::X8D24UnormPack32 => "VK_FORMAT_X8_D24_UNORM_PACK32",
+            Self::Depth16UnormStencil8 => "VK_FORMAT_D16_UNORM_S8_UINT",
             Self::S8Uint => "VK_FORMAT_S8_UINT",
         }
     }
@@ -207,7 +219,8 @@ impl PixelFormat {
             | Self::R16Unorm
             | Self::R16Float
             | Self::R16Uint
-            | Self::Depth16Unorm => BlockSize::new(1, 1, 2),
+            | Self::Depth16Unorm
+            | Self::Depth16UnormStencil8 => BlockSize::new(1, 1, 2),
             Self::Rgba8Unorm
             | Self::Rgba8Snorm
             | Self::Rgba8Uint
@@ -223,7 +236,8 @@ impl PixelFormat {
             | Self::Rgb10a2Unorm
             | Self::R11g11b10Float
             | Self::Depth32Float
-            | Self::Depth24UnormStencil8 => BlockSize::new(1, 1, 4),
+            | Self::Depth24UnormStencil8
+            | Self::X8D24UnormPack32 => BlockSize::new(1, 1, 4),
             Self::Rgba16Unorm
             | Self::Rgba16Float
             | Self::Rgba16Uint
@@ -233,12 +247,15 @@ impl PixelFormat {
             Self::Bc1RgbUnorm | Self::Bc1RgbSrgb | Self::Bc1RgbaUnorm | Self::Bc1RgbaSrgb => {
                 BlockSize::new(4, 4, 8)
             }
-            Self::Bc4Unorm => BlockSize::new(4, 4, 8),
+            Self::Bc4Unorm | Self::Bc4Snorm => BlockSize::new(4, 4, 8),
             Self::Bc2Unorm
             | Self::Bc2Srgb
             | Self::Bc3RgbaUnorm
             | Self::Bc3RgbaSrgb
             | Self::Bc5Unorm
+            | Self::Bc5Snorm
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat
             | Self::Bc7RgbaUnorm
             | Self::Bc7RgbaSrgb => BlockSize::new(4, 4, 16),
         }
@@ -256,7 +273,11 @@ impl PixelFormat {
                 | Self::Bc3RgbaUnorm
                 | Self::Bc3RgbaSrgb
                 | Self::Bc4Unorm
+                | Self::Bc4Snorm
                 | Self::Bc5Unorm
+                | Self::Bc5Snorm
+                | Self::Bc6hUfloat
+                | Self::Bc6hSfloat
                 | Self::Bc7RgbaUnorm
                 | Self::Bc7RgbaSrgb
         )
@@ -295,6 +316,25 @@ impl PixelFormat {
                 | Self::Depth32Float
                 | Self::Depth24UnormStencil8
                 | Self::Depth32FloatStencil8
+                | Self::X8D24UnormPack32
+                | Self::Depth16UnormStencil8
+        )
+    }
+
+    pub fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::R8Uint
+                | Self::R8Sint
+                | Self::Rg8Uint
+                | Self::Rg8Sint
+                | Self::Rgba8Uint
+                | Self::Rgba8Sint
+                | Self::R16Uint
+                | Self::Rgba16Uint
+                | Self::R32Uint
+                | Self::R32Sint
+                | Self::Rgba32Uint
         )
     }
 
@@ -479,8 +519,12 @@ impl PixelFormat {
                     255,
                 ]
             }),
-            Self::Depth16Unorm => Ok(|pixel| {
+            Self::Depth16Unorm | Self::Depth16UnormStencil8 => Ok(|pixel| {
                 let depth = unorm16_to_unorm8(u16_at(pixel, 0));
+                [depth, depth, depth, 255]
+            }),
+            Self::X8D24UnormPack32 => Ok(|pixel| {
+                let depth = unorm24_to_unorm8(u32_at(pixel, 0));
                 [depth, depth, depth, 255]
             }),
             Self::Depth32Float => Ok(|pixel| {
@@ -504,7 +548,11 @@ impl PixelFormat {
             | Self::Bc3RgbaUnorm
             | Self::Bc3RgbaSrgb
             | Self::Bc4Unorm
+            | Self::Bc4Snorm
             | Self::Bc5Unorm
+            | Self::Bc5Snorm
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat
             | Self::Bc7RgbaUnorm
             | Self::Bc7RgbaSrgb
             | Self::S8Uint => Err(Error::MissingAspect {
@@ -675,8 +723,12 @@ impl PixelFormat {
                     1.0,
                 ]
             }),
-            Self::Depth16Unorm => Ok(|pixel| {
+            Self::Depth16Unorm | Self::Depth16UnormStencil8 => Ok(|pixel| {
                 let depth = unorm16_to_float(u16_at(pixel, 0));
+                [depth, depth, depth, 1.0]
+            }),
+            Self::X8D24UnormPack32 => Ok(|pixel| {
+                let depth = unorm24_to_float(u32_at(pixel, 0));
                 [depth, depth, depth, 1.0]
             }),
             Self::Depth32Float => Ok(|pixel| {
@@ -700,7 +752,11 @@ impl PixelFormat {
             | Self::Bc3RgbaUnorm
             | Self::Bc3RgbaSrgb
             | Self::Bc4Unorm
+            | Self::Bc4Snorm
             | Self::Bc5Unorm
+            | Self::Bc5Snorm
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat
             | Self::Bc7RgbaUnorm
             | Self::Bc7RgbaSrgb
             | Self::S8Uint => Err(Error::MissingAspect {
@@ -797,15 +853,19 @@ impl PixelFormat {
                 (!self.is_depth() && self != Self::S8Uint).then(|| self.block().bytes)
             }
             ImageAspect::Depth => match self {
-                Self::Depth16Unorm => Some(2),
-                Self::Depth32Float | Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 => {
-                    Some(4)
-                }
+                Self::Depth16Unorm | Self::Depth16UnormStencil8 => Some(2),
+                Self::Depth32Float
+                | Self::Depth24UnormStencil8
+                | Self::Depth32FloatStencil8
+                | Self::X8D24UnormPack32 => Some(4),
                 _ => None,
             },
             ImageAspect::Stencil => matches!(
                 self,
-                Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 | Self::S8Uint
+                Self::Depth24UnormStencil8
+                    | Self::Depth32FloatStencil8
+                    | Self::Depth16UnormStencil8
+                    | Self::S8Uint
             )
             .then_some(1),
         }
@@ -917,7 +977,7 @@ impl PixelFormat {
     fn aspect_rgba8_sampler(self, aspect: ImageAspect) -> Result<Sampler<u8>> {
         match (self, aspect) {
             (format, ImageAspect::Color) => format.rgba8_sampler(),
-            (Self::Depth16Unorm, ImageAspect::Depth) => Ok(|pixel| {
+            (Self::Depth16Unorm | Self::Depth16UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
                 let depth = unorm16_to_unorm8(u16_at(pixel, 0));
                 [depth, depth, depth, 255]
             }),
@@ -925,12 +985,17 @@ impl PixelFormat {
                 let depth = float_to_unorm8(f32_at(pixel, 0));
                 [depth, depth, depth, 255]
             }),
-            (Self::Depth24UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
-                let depth = unorm24_to_unorm8(u32_at(pixel, 0));
-                [depth, depth, depth, 255]
-            }),
+            (Self::Depth24UnormStencil8 | Self::X8D24UnormPack32, ImageAspect::Depth) => {
+                Ok(|pixel| {
+                    let depth = unorm24_to_unorm8(u32_at(pixel, 0));
+                    [depth, depth, depth, 255]
+                })
+            }
             (
-                Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 | Self::S8Uint,
+                Self::Depth24UnormStencil8
+                | Self::Depth32FloatStencil8
+                | Self::Depth16UnormStencil8
+                | Self::S8Uint,
                 ImageAspect::Stencil,
             ) => Ok(|pixel| [pixel[0], pixel[0], pixel[0], 255]),
             _ => Err(Error::MissingAspect {
@@ -943,7 +1008,7 @@ impl PixelFormat {
     fn aspect_rgba32f_sampler(self, aspect: ImageAspect) -> Result<Sampler<f32>> {
         match (self, aspect) {
             (format, ImageAspect::Color) => format.rgba32f_sampler(),
-            (Self::Depth16Unorm, ImageAspect::Depth) => Ok(|pixel| {
+            (Self::Depth16Unorm | Self::Depth16UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
                 let depth = unorm16_to_float(u16_at(pixel, 0));
                 [depth, depth, depth, 1.0]
             }),
@@ -951,12 +1016,17 @@ impl PixelFormat {
                 let depth = f32_at(pixel, 0);
                 [depth, depth, depth, 1.0]
             }),
-            (Self::Depth24UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
-                let depth = unorm24_to_float(u32_at(pixel, 0));
-                [depth, depth, depth, 1.0]
-            }),
+            (Self::Depth24UnormStencil8 | Self::X8D24UnormPack32, ImageAspect::Depth) => {
+                Ok(|pixel| {
+                    let depth = unorm24_to_float(u32_at(pixel, 0));
+                    [depth, depth, depth, 1.0]
+                })
+            }
             (
-                Self::Depth24UnormStencil8 | Self::Depth32FloatStencil8 | Self::S8Uint,
+                Self::Depth24UnormStencil8
+                | Self::Depth32FloatStencil8
+                | Self::Depth16UnormStencil8
+                | Self::S8Uint,
                 ImageAspect::Stencil,
             ) => Ok(|pixel| {
                 let value = f32::from(pixel[0]) / 255.0;

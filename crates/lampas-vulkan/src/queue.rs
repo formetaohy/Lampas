@@ -228,11 +228,11 @@ pub unsafe extern "system" fn submit(
         (plan, captures)
     };
     let mut plan = plan;
-    let _ = stage_job(plan.take_job(), queue);
     let result = unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
     }
+    let _ = stage_job(plan.take_job(), queue);
     let mut layer = state::layer();
     layer.record_submit(&mut plan, captures);
     result
@@ -269,11 +269,11 @@ pub unsafe extern "system" fn submit2(
         (plan, captures)
     };
     let mut plan = plan;
-    let _ = stage_job(plan.take_job(), queue);
     let result = unsafe { next_submit(queue, submit_count, submits, fence) };
     if result != vk::Result::SUCCESS {
         return result;
     }
+    let _ = stage_job(plan.take_job(), queue);
     let mut layer = state::layer();
     layer.record_submit(&mut plan, captures);
     result

@@ -367,11 +367,7 @@ impl Scene {
         let (sharing, families) = self.sharing(buffer.sharing_mode, &buffer.queue_families);
         let info = vk::BufferCreateInfo::default()
             .size(buffer.size)
-            .usage(
-                vk::BufferUsageFlags::from_raw(buffer.usage)
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-            )
+            .usage(vk::BufferUsageFlags::from_raw(buffer.usage))
             .sharing_mode(sharing)
             .queue_family_indices(&families);
         let handle = check("vkCreateBuffer", unsafe {
@@ -514,16 +510,13 @@ impl Scene {
                     if end <= size && (!requires_dedicated || dedicated_to_self) {
                         return Ok((memory, binding.offset));
                     }
-                    warnings.push(format!(
-                        "resource #{id} needs {} bytes{} at offset {} of memory #{memory_id}, which the captured allocation of {size} bytes cannot provide, so replay allocated its own memory",
-                        requirements.size,
-                        if requires_dedicated {
-                            " in a dedicated allocation"
-                        } else {
-                            ""
-                        },
-                        binding.offset,
-                    ));
+                    return Err(Error::MemoryTooSmall {
+                        resource: id.raw(),
+                        memory: memory_id.raw(),
+                        size,
+                        offset: binding.offset,
+                        needed: requirements.size,
+                    });
                 }
                 _ => warnings.push(format!(
                     "resource #{id} was captured on memory #{memory_id}, which the capture does not describe, so replay allocated its own memory"
@@ -611,11 +604,7 @@ impl Scene {
             .samples(vk::SampleCountFlags::from_raw(image.samples))
             .flags(vk::ImageCreateFlags::from_raw(image.flags))
             .tiling(vk::ImageTiling::from_raw(image.tiling as i32))
-            .usage(
-                vk::ImageUsageFlags::from_raw(image.usage)
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
-            )
+            .usage(vk::ImageUsageFlags::from_raw(image.usage))
             .sharing_mode(sharing)
             .queue_family_indices(&families)
             .initial_layout(vk::ImageLayout::UNDEFINED);
@@ -846,6 +835,8 @@ impl Scene {
             input: Vec<vk::AttachmentReference2<'static>>,
             colors: Vec<vk::AttachmentReference2<'static>>,
             depth: Option<vk::AttachmentReference2<'static>>,
+            resolve_depth: Option<vk::AttachmentReference2<'static>>,
+            resolve_modes: Option<(u32, u32)>,
             resolves: Vec<vk::AttachmentReference2<'static>>,
             preserve: Vec<u32>,
         }
@@ -880,6 +871,15 @@ impl Scene {
                         .layout(image_layout(reference.layout))
                         .aspect_mask(vk::ImageAspectFlags::from_raw(reference.aspect))
                 }),
+                resolve_depth: subpass.depth_stencil_resolve.map(|resolve| {
+                    vk::AttachmentReference2::default()
+                        .attachment(resolve.reference.attachment)
+                        .layout(image_layout(resolve.reference.layout))
+                        .aspect_mask(vk::ImageAspectFlags::from_raw(resolve.reference.aspect))
+                }),
+                resolve_modes: subpass
+                    .depth_stencil_resolve
+                    .map(|resolve| (resolve.depth_mode, resolve.stencil_mode)),
                 resolves: subpass
                     .resolves
                     .iter()
@@ -893,7 +893,20 @@ impl Scene {
                 preserve: subpass.preserve.clone(),
             })
             .collect();
-        let descriptions: Vec<vk::SubpassDescription2<'_>> = builds
+        let mut chains: Vec<Option<vk::SubpassDescriptionDepthStencilResolve<'_>>> = builds
+            .iter()
+            .map(|build| {
+                let (depth_mode, stencil_mode) = build.resolve_modes?;
+                let reference = build.resolve_depth.as_ref()?;
+                Some(
+                    vk::SubpassDescriptionDepthStencilResolve::default()
+                        .depth_resolve_mode(vk::ResolveModeFlags::from_raw(depth_mode))
+                        .stencil_resolve_mode(vk::ResolveModeFlags::from_raw(stencil_mode))
+                        .depth_stencil_resolve_attachment(reference),
+                )
+            })
+            .collect();
+        let mut descriptions: Vec<vk::SubpassDescription2<'_>> = builds
             .iter()
             .map(|build| vk::SubpassDescription2 {
                 pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
@@ -916,6 +929,11 @@ impl Scene {
                 ..Default::default()
             })
             .collect();
+        for (description, chain) in descriptions.iter_mut().zip(chains.iter_mut()) {
+            if let Some(chain) = chain {
+                description.p_next = std::ptr::from_ref(chain).cast();
+            }
+        }
         let dependencies: Vec<vk::SubpassDependency2<'_>> = render_pass
             .dependencies
             .iter()

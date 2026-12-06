@@ -705,6 +705,25 @@ pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
         return;
     };
     unsafe { next_end(command_buffer) };
+    record_end_rendering(command_buffer);
+}
+
+pub unsafe extern "system" fn end_rendering2(
+    command_buffer: vk::CommandBuffer,
+    info: *const std::ffi::c_void,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(next_end) = next.cmd_end_rendering2 else {
+        state::missing_function("vkCmdEndRendering2KHR");
+        return;
+    };
+    unsafe { next_end(command_buffer, info) };
+    record_end_rendering(command_buffer);
+}
+
+fn record_end_rendering(command_buffer: vk::CommandBuffer) {
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
@@ -884,9 +903,54 @@ pub unsafe extern "system" fn push_descriptor_set(
         return;
     };
     let Some(push) = next.cmd_push_descriptor_set else {
+        state::missing_function("vkCmdPushDescriptorSet");
         return;
     };
     unsafe { push(command_buffer, bind_point, layout, set, write_count, writes) };
+    record_push_descriptor_set(
+        command_buffer,
+        bind_point.as_raw() as u32,
+        layout,
+        set,
+        writes,
+        write_count,
+    );
+}
+
+pub unsafe extern "system" fn push_descriptor_set2(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::PushDescriptorSetInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(push) = next.cmd_push_descriptor_set2 else {
+        state::missing_function("vkCmdPushDescriptorSet2KHR");
+        return;
+    };
+    unsafe { push(command_buffer, info) };
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    record_push_descriptor_set(
+        command_buffer,
+        info.stage_flags.as_raw(),
+        info.layout,
+        info.set,
+        info.p_descriptor_writes,
+        info.descriptor_write_count,
+    );
+}
+
+fn record_push_descriptor_set(
+    command_buffer: vk::CommandBuffer,
+    bind_point: u32,
+    layout: vk::PipelineLayout,
+    set: u32,
+    writes: *const vk::WriteDescriptorSet<'_>,
+    write_count: u32,
+) {
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
@@ -902,7 +966,7 @@ pub unsafe extern "system" fn push_descriptor_set(
     layer.record_command(
         command_buffer,
         Command::PushDescriptorSet {
-            bind_point: bind_point.as_raw() as u32,
+            bind_point,
             layout,
             set,
             bindings,
@@ -925,6 +989,41 @@ pub unsafe extern "system" fn push_descriptor_set_with_template(
         return;
     };
     unsafe { push(command_buffer, template, layout, set, data) };
+    record_push_descriptor_template(command_buffer, template, layout, set, data);
+}
+
+pub unsafe extern "system" fn push_descriptor_set_with_template2(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::PushDescriptorSetWithTemplateInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(push) = next.cmd_push_descriptor_set_with_template2 else {
+        state::missing_function("vkCmdPushDescriptorSetWithTemplate2KHR");
+        return;
+    };
+    unsafe { push(command_buffer, info) };
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    record_push_descriptor_template(
+        command_buffer,
+        info.descriptor_update_template,
+        info.layout,
+        info.set,
+        info.p_data,
+    );
+}
+
+fn record_push_descriptor_template(
+    command_buffer: vk::CommandBuffer,
+    template: vk::DescriptorUpdateTemplate,
+    layout: vk::PipelineLayout,
+    set: u32,
+    data: *const std::ffi::c_void,
+) {
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
@@ -1122,6 +1221,50 @@ pub unsafe extern "system" fn push_constants(
         return;
     };
     unsafe { (next.cmd_push_constants)(command_buffer, layout, stages, offset, size, values) };
+    record_push_constants(
+        command_buffer,
+        layout,
+        stages.as_raw(),
+        offset,
+        size,
+        values,
+    );
+}
+
+pub unsafe extern "system" fn push_constants2(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::PushConstantsInfoKHR<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(push) = next.cmd_push_constants2 else {
+        state::missing_function("vkCmdPushConstants2KHR");
+        return;
+    };
+    unsafe { push(command_buffer, info) };
+    if info.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    record_push_constants(
+        command_buffer,
+        info.layout,
+        info.stage_flags.as_raw(),
+        info.offset,
+        info.size,
+        info.p_values,
+    );
+}
+
+fn record_push_constants(
+    command_buffer: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    stages: u32,
+    offset: u32,
+    size: u32,
+    values: *const std::ffi::c_void,
+) {
     let data = if values.is_null() || size == 0 {
         Vec::new()
     } else {
@@ -1136,7 +1279,7 @@ pub unsafe extern "system" fn push_constants(
         command_buffer,
         Command::PushConstants {
             layout,
-            stages: stages.as_raw(),
+            stages,
             offset,
             data,
         },
@@ -3576,6 +3719,33 @@ pub unsafe extern "system" fn begin_query(
         return;
     };
     unsafe { begin(command_buffer, query_pool, query, flags) };
+    record_query_begin(command_buffer, query_pool, query, flags, 0);
+}
+
+pub unsafe extern "system" fn begin_query_indexed(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    query: u32,
+    flags: vk::QueryControlFlags,
+    index: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(begin) = next.cmd_begin_query_indexed else {
+        return;
+    };
+    unsafe { begin(command_buffer, query_pool, query, flags, index) };
+    record_query_begin(command_buffer, query_pool, query, flags, index);
+}
+
+fn record_query_begin(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    query: u32,
+    flags: vk::QueryControlFlags,
+    index: u32,
+) {
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
@@ -3587,7 +3757,7 @@ pub unsafe extern "system" fn begin_query(
             pool,
             query,
             flags: flags.as_raw(),
-            index: 0,
+            index,
         },
     );
 }
@@ -3604,12 +3774,37 @@ pub unsafe extern "system" fn end_query(
         return;
     };
     unsafe { end(command_buffer, query_pool, query) };
+    record_query_end(command_buffer, query_pool, query, 0);
+}
+
+pub unsafe extern "system" fn end_query_indexed(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    query: u32,
+    index: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(end) = next.cmd_end_query_indexed else {
+        return;
+    };
+    unsafe { end(command_buffer, query_pool, query, index) };
+    record_query_end(command_buffer, query_pool, query, index);
+}
+
+fn record_query_end(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    query: u32,
+    index: u32,
+) {
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
     }
     let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
-    layer.record_command(command_buffer, Command::EndQuery { pool, query });
+    layer.record_command(command_buffer, Command::EndQuery { pool, query, index });
 }
 
 pub unsafe extern "system" fn write_timestamp(

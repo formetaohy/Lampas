@@ -832,6 +832,10 @@ pub type FnCmdResetQueryPool =
 pub type FnCmdBeginQuery =
     unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, vk::QueryControlFlags);
 pub type FnCmdEndQuery = unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32);
+pub type FnCmdBeginQueryIndexed =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, vk::QueryControlFlags, u32);
+pub type FnCmdEndQueryIndexed =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, u32);
 pub type FnCmdWriteTimestamp =
     unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineStageFlags, vk::QueryPool, u32);
 pub type FnCmdWriteTimestamp2 =
@@ -1076,6 +1080,15 @@ pub type FnCmdPushDescriptorSet = for<'a> unsafe extern "system" fn(
     u32,
     *const vk::WriteDescriptorSet<'a>,
 );
+pub type FnCmdPushDescriptorSet2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::PushDescriptorSetInfoKHR<'a>);
+pub type FnCmdPushDescriptorSetWithTemplate2 = for<'a> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::PushDescriptorSetWithTemplateInfoKHR<'a>,
+);
+pub type FnCmdPushConstants2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::PushConstantsInfoKHR<'a>);
+pub type FnCmdEndRendering2 = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
 pub type FnCmdBindDescriptorSets2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::BindDescriptorSetsInfoKHR<'a>);
 pub type FnCmdTraceRays = for<'a> unsafe extern "system" fn(
@@ -1263,6 +1276,10 @@ pub struct DeviceNext {
     pub cmd_draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
     pub cmd_draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
     pub cmd_push_descriptor_set: Option<FnCmdPushDescriptorSet>,
+    pub cmd_push_descriptor_set2: Option<FnCmdPushDescriptorSet2>,
+    pub cmd_push_descriptor_set_with_template2: Option<FnCmdPushDescriptorSetWithTemplate2>,
+    pub cmd_push_constants2: Option<FnCmdPushConstants2>,
+    pub cmd_end_rendering2: Option<FnCmdEndRendering2>,
     pub cmd_bind_descriptor_sets2: Option<FnCmdBindDescriptorSets2>,
     pub cmd_trace_rays: Option<FnCmdTraceRays>,
     pub cmd_trace_rays_nv: Option<FnCmdTraceRaysNv>,
@@ -1274,6 +1291,8 @@ pub struct DeviceNext {
     pub cmd_reset_query_pool: Option<FnCmdResetQueryPool>,
     pub cmd_begin_query: Option<FnCmdBeginQuery>,
     pub cmd_end_query: Option<FnCmdEndQuery>,
+    pub cmd_begin_query_indexed: Option<FnCmdBeginQueryIndexed>,
+    pub cmd_end_query_indexed: Option<FnCmdEndQueryIndexed>,
     pub cmd_write_timestamp: Option<FnCmdWriteTimestamp>,
     pub cmd_write_timestamp2: Option<FnCmdWriteTimestamp2>,
     pub cmd_copy_query_pool_results: Option<FnCmdCopyQueryPoolResults>,
@@ -1444,11 +1463,13 @@ impl DeviceNext {
                 cmd_draw_indexed_indirect: load!(c"vkCmdDrawIndexedIndirect"),
                 cmd_draw_indirect_count: load_alias!(
                     c"vkCmdDrawIndirectCount",
-                    c"vkCmdDrawIndirectCountKHR"
+                    c"vkCmdDrawIndirectCountKHR",
+                    c"vkCmdDrawIndirectCountAMD"
                 ),
                 cmd_draw_indexed_indirect_count: load_alias!(
                     c"vkCmdDrawIndexedIndirectCount",
-                    c"vkCmdDrawIndexedIndirectCountKHR"
+                    c"vkCmdDrawIndexedIndirectCountKHR",
+                    c"vkCmdDrawIndexedIndirectCountAMD"
                 ),
                 cmd_dispatch: load!(c"vkCmdDispatch"),
                 cmd_dispatch_indirect: load!(c"vkCmdDispatchIndirect"),
@@ -1574,6 +1595,16 @@ impl DeviceNext {
                     c"vkCmdPushDescriptorSetKHR",
                     c"vkCmdPushDescriptorSet"
                 ),
+                cmd_push_descriptor_set2: load_alias!(
+                    c"vkCmdPushDescriptorSet2KHR",
+                    c"vkCmdPushDescriptorSet2"
+                ),
+                cmd_push_descriptor_set_with_template2: load_alias!(
+                    c"vkCmdPushDescriptorSetWithTemplate2KHR",
+                    c"vkCmdPushDescriptorSetWithTemplate2"
+                ),
+                cmd_push_constants2: load_alias!(c"vkCmdPushConstants2KHR", c"vkCmdPushConstants2"),
+                cmd_end_rendering2: load_alias!(c"vkCmdEndRendering2KHR", c"vkCmdEndRendering2EXT"),
                 cmd_bind_descriptor_sets2: load_alias!(
                     c"vkCmdBindDescriptorSets2KHR",
                     c"vkCmdBindDescriptorSets2"
@@ -1588,6 +1619,8 @@ impl DeviceNext {
                 cmd_reset_query_pool: load_optional!(c"vkCmdResetQueryPool"),
                 cmd_begin_query: load_optional!(c"vkCmdBeginQuery"),
                 cmd_end_query: load_optional!(c"vkCmdEndQuery"),
+                cmd_begin_query_indexed: load_optional!(c"vkCmdBeginQueryIndexedEXT"),
+                cmd_end_query_indexed: load_optional!(c"vkCmdEndQueryIndexedEXT"),
                 cmd_write_timestamp: load_optional!(c"vkCmdWriteTimestamp"),
                 cmd_write_timestamp2: load_alias!(
                     c"vkCmdWriteTimestamp2",
@@ -1618,7 +1651,11 @@ impl DeviceNext {
                 cmd_set_depth_clip_negative_one_to_one: load_optional!(
                     c"vkCmdSetDepthClipNegativeOneToOneEXT"
                 ),
-                cmd_set_line_stipple: load_optional!(c"vkCmdSetLineStippleEXT"),
+                cmd_set_line_stipple: load_alias!(
+                    c"vkCmdSetLineStippleKHR",
+                    c"vkCmdSetLineStippleEXT",
+                    c"vkCmdSetLineStipple"
+                ),
                 cmd_set_alpha_to_one_enable: load_optional!(c"vkCmdSetAlphaToOneEnableEXT"),
                 cmd_set_line_stipple_enable: load_optional!(c"vkCmdSetLineStippleEnableEXT"),
                 cmd_draw_multi: load_optional!(c"vkCmdDrawMultiEXT"),

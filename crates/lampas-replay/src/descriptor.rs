@@ -30,7 +30,7 @@ const UPDATE_AFTER_BIND: u32 = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_
 const UPDATE_AFTER_BIND_POOL: u32 =
     vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL.as_raw();
 
-fn descriptor_type(raw: u32) -> Option<vk::DescriptorType> {
+pub fn descriptor_type(raw: u32) -> Option<vk::DescriptorType> {
     SUPPORTED
         .into_iter()
         .find(|candidate| candidate.as_raw() as u32 == raw)
@@ -313,16 +313,23 @@ impl Writes {
                     offset,
                     size,
                 } => {
-                    let handle = scene
-                        .buffers
-                        .get(buffer)
-                        .copied()
-                        .ok_or(Error::MissingObject(buffer.raw()))?;
+                    let handle = if buffer.is_none() {
+                        vk::Buffer::null()
+                    } else {
+                        *scene
+                            .buffers
+                            .get(buffer)
+                            .ok_or(Error::MissingObject(buffer.raw()))?
+                    };
                     writes.buffers.push(
                         vk::DescriptorBufferInfo::default()
                             .buffer(handle)
                             .offset(*offset)
-                            .range(if *size == 0 { vk::WHOLE_SIZE } else { *size }),
+                            .range(if *size == 0 || handle == vk::Buffer::null() {
+                                vk::WHOLE_SIZE
+                            } else {
+                                *size
+                            }),
                     );
                     (InfoKind::Buffer, writes.buffers.len() - 1)
                 }
@@ -356,10 +363,14 @@ impl Writes {
                     (InfoKind::Image, writes.images.len() - 1)
                 }
                 DescriptorContent::TexelBuffer { view } => {
-                    let buffer_view = *scene
-                        .texel_views
-                        .get(view)
-                        .ok_or(Error::MissingObject(view.raw()))?;
+                    let buffer_view = if view.is_none() {
+                        vk::BufferView::null()
+                    } else {
+                        *scene
+                            .texel_views
+                            .get(view)
+                            .ok_or(Error::MissingObject(view.raw()))?
+                    };
                     writes.texels.push(buffer_view);
                     (InfoKind::Texel, writes.texels.len() - 1)
                 }

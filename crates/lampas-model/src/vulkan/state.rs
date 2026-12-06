@@ -691,7 +691,7 @@ impl DynamicState {
             17 => Self::LogicOp(reader.u32()?),
             18 => Self::LineWidth(reader.f32()?),
             19 => Self::ColorWriteEnable {
-                attachment_count: reader.u32()?,
+                attachment_count: color_attachment_count(reader.u32()?)?,
                 mask: reader.u32()?,
             },
             20 => Self::DepthBounds {
@@ -713,6 +713,7 @@ impl DynamicState {
                 for _ in 0..count {
                     masks.push(reader.u32()?);
                 }
+                color_attachment_range(first, masks.len())?;
                 Self::ColorBlendEnable { first, masks }
             }
             24 => {
@@ -729,6 +730,7 @@ impl DynamicState {
                         alpha_op: reader.u32()?,
                     });
                 }
+                color_attachment_range(first, equations.len())?;
                 Self::ColorBlendEquation { first, equations }
             }
             25 => Self::LogicOpEnable(reader.bool()?),
@@ -783,6 +785,7 @@ impl DynamicState {
                 for _ in 0..count {
                     masks.push(reader.u32()?);
                 }
+                color_attachment_range(first, masks.len())?;
                 Self::ColorWriteMask { first, masks }
             }
             37 => Self::AlphaToOneEnable(reader.bool()?),
@@ -829,4 +832,29 @@ impl DynamicState {
 
 const fn state_tag(kind: DynamicKind) -> u8 {
     kind.tag() as u8
+}
+
+pub const MAX_COLOR_ATTACHMENT_SLOTS: u32 = 64;
+
+fn color_attachment_count(count: u32) -> Result<u32> {
+    if count > MAX_COLOR_ATTACHMENT_SLOTS {
+        return Err(Error::OutOfRange {
+            kind: "color attachment count",
+            value: u64::from(count),
+            limit: u64::from(MAX_COLOR_ATTACHMENT_SLOTS),
+        });
+    }
+    Ok(count)
+}
+
+fn color_attachment_range(first: u32, count: usize) -> Result<()> {
+    let end = u64::from(first).saturating_add(count as u64);
+    if end > u64::from(MAX_COLOR_ATTACHMENT_SLOTS) {
+        return Err(Error::OutOfRange {
+            kind: "color attachment slot",
+            value: end,
+            limit: u64::from(MAX_COLOR_ATTACHMENT_SLOTS),
+        });
+    }
+    Ok(())
 }

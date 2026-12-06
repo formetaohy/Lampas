@@ -5,9 +5,9 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
     AttachmentReference, Buffer, BufferView, ColorBlendAttachment, ComputePipeline,
-    DescriptorBinding, DescriptorSetLayout, Framebuffer, GraphicsPipeline, Image, ImageView,
-    MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo, Rect, RenderPass,
-    RenderPassAttachment, RenderPassSubpass, Sampler, Shader, Specialization,
+    DepthStencilResolve, DescriptorBinding, DescriptorSetLayout, Framebuffer, GraphicsPipeline,
+    Image, ImageView, MemoryHeap, MemoryType, PipelineLayout, PipelineStage, QueueFamilyInfo, Rect,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, Shader, Specialization,
     SpecializationConstant, StencilOpState, SubpassDependency, Swapchain, VertexAttribute,
     VertexBinding, Viewport,
 };
@@ -342,6 +342,7 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
                     subpass.color_attachment_count,
                 ),
                 depth_stencil: optional_attachment_reference(subpass.p_depth_stencil_attachment),
+                depth_stencil_resolve: None,
                 resolves: attachment_references(
                     subpass.p_resolve_attachments,
                     subpass.color_attachment_count,
@@ -422,6 +423,7 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
                     subpass.color_attachment_count,
                 ),
                 depth_stencil: optional_attachment_reference2(subpass.p_depth_stencil_attachment),
+                depth_stencil_resolve: depth_stencil_resolve(subpass.p_next),
                 resolves: attachment_references2(
                     subpass.p_resolve_attachments,
                     subpass.color_attachment_count,
@@ -504,6 +506,22 @@ fn optional_attachment_reference2(
         attachment: reference.attachment,
         layout: reference.layout.as_raw() as u32,
         aspect: reference.aspect_mask.as_raw(),
+    })
+}
+
+fn depth_stencil_resolve(p_next: *const std::ffi::c_void) -> Option<DepthStencilResolve> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::SubpassDescriptionDepthStencilResolve<'_>>(
+            p_next,
+            vk::StructureType::SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE.as_raw(),
+        )
+    }?;
+    let resolve = unsafe { &*pointer };
+    let reference = optional_attachment_reference2(resolve.p_depth_stencil_resolve_attachment)?;
+    Some(DepthStencilResolve {
+        reference,
+        depth_mode: resolve.depth_resolve_mode.as_raw(),
+        stencil_mode: resolve.stencil_resolve_mode.as_raw(),
     })
 }
 

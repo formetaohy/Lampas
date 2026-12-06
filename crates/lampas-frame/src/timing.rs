@@ -212,18 +212,18 @@ fn pairs_of(
     frame: &Frame,
     unpaired: &mut Vec<Marker>,
 ) {
-    let mut open: BTreeMap<Option<usize>, usize> = BTreeMap::new();
+    let mut open: BTreeMap<(Option<usize>, ObjectId), usize> = BTreeMap::new();
     for (pointer, point) in points.iter().enumerate() {
         let parent = frame.events[point.event as usize].parent;
-        let Some(begin) = open.remove(&parent) else {
-            open.insert(parent, pointer);
+        let key = (parent, point.pool);
+        let Some(begin) = open.remove(&key) else {
+            open.insert(key, pointer);
             continue;
         };
         let start = &points[begin];
-        let paired = start.pool == point.pool
-            && capture
-                .query_span(start.pool, start.query, point.query)
-                .is_some();
+        let paired = capture
+            .query_span(start.pool, start.query, point.query)
+            .is_some();
         if !paired {
             unpaired.push(marker_at(start));
             unpaired.push(marker_at(point));

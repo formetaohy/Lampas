@@ -123,10 +123,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdDrawIndexed" => entry(crate::command::draw_indexed as *const ()),
         b"vkCmdDrawIndirect" => entry(crate::command::draw_indirect as *const ()),
         b"vkCmdDrawIndexedIndirect" => entry(crate::command::draw_indexed_indirect as *const ()),
-        b"vkCmdDrawIndirectCount" | b"vkCmdDrawIndirectCountKHR" => {
+        b"vkCmdDrawIndirectCount" | b"vkCmdDrawIndirectCountKHR" | b"vkCmdDrawIndirectCountAMD" => {
             entry(crate::command::draw_indirect_count as *const ())
         }
-        b"vkCmdDrawIndexedIndirectCount" | b"vkCmdDrawIndexedIndirectCountKHR" => {
+        b"vkCmdDrawIndexedIndirectCount"
+        | b"vkCmdDrawIndexedIndirectCountKHR"
+        | b"vkCmdDrawIndexedIndirectCountAMD" => {
             entry(crate::command::draw_indexed_indirect_count as *const ())
         }
         b"vkCmdDispatch" => entry(crate::command::dispatch as *const ()),
@@ -243,7 +245,21 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdDrawMeshTasksIndirectCountEXT" | b"vkCmdDrawMeshTasksIndirectCountNV" => {
             entry(crate::command::draw_mesh_tasks_indirect_count as *const ())
         }
-        b"vkCmdPushDescriptorSetKHR" => entry(crate::command::push_descriptor_set as *const ()),
+        b"vkCmdPushDescriptorSetKHR" | b"vkCmdPushDescriptorSet" => {
+            entry(crate::command::push_descriptor_set as *const ())
+        }
+        b"vkCmdPushDescriptorSet2KHR" | b"vkCmdPushDescriptorSet2" => {
+            entry(crate::command::push_descriptor_set2 as *const ())
+        }
+        b"vkCmdPushDescriptorSetWithTemplate2KHR" | b"vkCmdPushDescriptorSetWithTemplate2" => {
+            entry(crate::command::push_descriptor_set_with_template2 as *const ())
+        }
+        b"vkCmdPushConstants2KHR" | b"vkCmdPushConstants2" => {
+            entry(crate::command::push_constants2 as *const ())
+        }
+        b"vkCmdEndRendering2KHR" | b"vkCmdEndRendering2EXT" => {
+            entry(crate::command::end_rendering2 as *const ())
+        }
         b"vkCmdBindDescriptorSets2KHR" | b"vkCmdBindDescriptorSets2" => {
             entry(crate::command::bind_descriptor_sets2 as *const ())
         }
@@ -256,7 +272,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetQueryPoolResults" => entry(crate::object::get_query_pool_results as *const ()),
         b"vkCmdResetQueryPool" => entry(crate::command::reset_query_pool as *const ()),
         b"vkCmdBeginQuery" => entry(crate::command::begin_query as *const ()),
+        b"vkCmdBeginQueryIndexedEXT" => entry(crate::command::begin_query_indexed as *const ()),
         b"vkCmdEndQuery" => entry(crate::command::end_query as *const ()),
+        b"vkCmdEndQueryIndexedEXT" => entry(crate::command::end_query_indexed as *const ()),
         b"vkCmdWriteTimestamp" => entry(crate::command::write_timestamp as *const ()),
         b"vkCmdWriteTimestamp2" | b"vkCmdWriteTimestamp2KHR" => {
             entry(crate::command::write_timestamp2 as *const ())
@@ -296,7 +314,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetDepthClipNegativeOneToOneEXT" => {
             entry(crate::command::set_depth_clip_negative_one_to_one as *const ())
         }
-        b"vkCmdSetLineStippleEXT" => entry(crate::command::set_line_stipple as *const ()),
+        b"vkCmdSetLineStipple" | b"vkCmdSetLineStippleEXT" | b"vkCmdSetLineStippleKHR" => {
+            entry(crate::command::set_line_stipple as *const ())
+        }
+        b"vkCmdSetAlphaToOneEnableEXT" => {
+            entry(crate::command::set_alpha_to_one_enable as *const ())
+        }
         b"vkCmdDrawMultiEXT" => entry(crate::command::draw_multi as *const ()),
         b"vkCmdDrawMultiIndexedEXT" => entry(crate::command::draw_multi_indexed as *const ()),
         b"vkCmdWriteBufferMarkerAMD" => entry(crate::command::write_buffer_marker as *const ()),

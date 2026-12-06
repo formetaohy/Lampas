@@ -913,12 +913,20 @@ pub struct AttachmentReference {
     pub aspect: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DepthStencilResolve {
+    pub reference: AttachmentReference,
+    pub depth_mode: u32,
+    pub stencil_mode: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RenderPassSubpass {
     pub view_mask: u32,
     pub input: Vec<AttachmentReference>,
     pub colors: Vec<AttachmentReference>,
     pub depth_stencil: Option<AttachmentReference>,
+    pub depth_stencil_resolve: Option<DepthStencilResolve>,
     pub resolves: Vec<AttachmentReference>,
     pub preserve: Vec<u32>,
 }
@@ -964,6 +972,7 @@ impl RenderPass {
             put_references(writer, &subpass.input)?;
             put_references(writer, &subpass.colors)?;
             put_optional_reference(writer, subpass.depth_stencil);
+            put_optional_resolve(writer, subpass.depth_stencil_resolve);
             put_references(writer, &subpass.resolves)?;
             put_vec(writer, &subpass.preserve, |writer, value| {
                 writer.u32(*value);
@@ -1009,6 +1018,7 @@ impl RenderPass {
                     input: get_references(reader)?,
                     colors: get_references(reader)?,
                     depth_stencil: get_optional_reference(reader)?,
+                    depth_stencil_resolve: get_optional_resolve(reader)?,
                     resolves: get_references(reader)?,
                     preserve: get_vec(reader, |reader| Ok(reader.u32()?))?,
                 })
@@ -1068,6 +1078,30 @@ fn put_optional_reference(writer: &mut Writer, reference: Option<AttachmentRefer
 fn get_optional_reference(reader: &mut Reader<'_>) -> Result<Option<AttachmentReference>> {
     if reader.bool()? {
         Ok(Some(get_reference(reader)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_optional_resolve(writer: &mut Writer, resolve: Option<DepthStencilResolve>) {
+    match resolve {
+        Some(resolve) => {
+            writer.bool(true);
+            put_reference(writer, &resolve.reference);
+            writer.u32(resolve.depth_mode);
+            writer.u32(resolve.stencil_mode);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_resolve(reader: &mut Reader<'_>) -> Result<Option<DepthStencilResolve>> {
+    if reader.bool()? {
+        Ok(Some(DepthStencilResolve {
+            reference: get_reference(reader)?,
+            depth_mode: reader.u32()?,
+            stencil_mode: reader.u32()?,
+        }))
     } else {
         Ok(None)
     }

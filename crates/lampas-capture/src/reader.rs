@@ -340,12 +340,11 @@ impl CaptureReader {
                     self.content_pending = None;
                     self.content_next_part = None;
                 } else {
-                    self.content_next_part = Some(
-                        header
-                            .part
-                            .checked_add(1)
-                            .expect("lampas content fragments stay below the part limit"),
-                    );
+                    self.content_next_part =
+                        Some(header.part.checked_add(1).ok_or(Error::FragmentOverflow {
+                            id: header.id,
+                            part: header.part,
+                        })?);
                 }
                 Ok(None)
             }

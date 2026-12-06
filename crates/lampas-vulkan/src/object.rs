@@ -8,8 +8,12 @@ use lampas_model::vulkan::{
 use crate::state::{self, Layer, ResourceEntry};
 use crate::translate;
 
-const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::TRANSFER_SRC;
-const IMAGE_TRANSFER_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_SRC;
+const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+);
+const IMAGE_TRANSFER_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::TRANSFER_SRC.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
 
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
@@ -55,9 +59,10 @@ pub unsafe extern "system" fn create_buffer(
     if create_info.is_null() || buffer.is_null() {
         return unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
     }
-    let patches = with_usage(unsafe { &*create_info });
+    let original = unsafe { *create_info };
+    let patches = with_usage(&original);
     let capturing = { state::layer().capturing() };
-    let patched = capturing && patches.usage != unsafe { *create_info }.usage;
+    let patched = capturing && patches.usage != original.usage;
     let mut info = create_info;
     if patched {
         info = &patches;
@@ -66,21 +71,21 @@ pub unsafe extern "system" fn create_buffer(
     if !capturing {
         return result;
     }
-    let mut usage = patches.usage;
+    let mut used = patches;
     if patched && result != vk::Result::SUCCESS {
         result = unsafe { (next.create_buffer)(device, create_info, allocator, buffer) };
-        usage = unsafe { *create_info }.usage;
+        used = original;
     }
     if result != vk::Result::SUCCESS {
         return result;
     }
-    let readable = usage.contains(vk::BufferUsageFlags::TRANSFER_SRC);
+    let readable = used.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC);
     let mut layer = state::layer();
     let created = unsafe { *buffer };
-    let object = Object::Buffer(translate::buffer(unsafe { &*create_info }));
+    let object = Object::Buffer(translate::buffer(&used));
     let entry = ResourceEntry::Buffer {
         device: device.as_raw() as usize,
-        size: patches.size,
+        size: used.size,
         readable,
     };
     layer.register_object(ObjectKind::Buffer, handle_of(created), object, entry);
@@ -113,14 +118,15 @@ pub unsafe extern "system" fn create_image(
     if create_info.is_null() || image.is_null() {
         return unsafe { (next.create_image)(device, create_info, allocator, image) };
     }
+    let original = unsafe { *create_info };
     let capturing = { state::layer().capturing() };
     let patches = if capturing {
         let mut layer = state::layer();
-        safe_image_usage(&mut layer, device, unsafe { &*create_info })
+        safe_image_usage(&mut layer, device, &original)
     } else {
-        unsafe { *create_info }
+        original
     };
-    let patched = capturing && patches.usage != unsafe { *create_info }.usage;
+    let patched = capturing && patches.usage != original.usage;
     let mut info = create_info;
     if patched {
         info = &patches;
@@ -129,40 +135,35 @@ pub unsafe extern "system" fn create_image(
     if !capturing {
         return result;
     }
-    let mut usage = patches.usage;
+    let mut used = patches;
     if patched && result != vk::Result::SUCCESS {
         result = unsafe { (next.create_image)(device, create_info, allocator, image) };
-        usage = unsafe { *create_info }.usage;
+        used = original;
     }
     if result != vk::Result::SUCCESS {
         return result;
     }
     let mut layer = state::layer();
     let created = unsafe { *image };
-    let readable = usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-    let original = unsafe { *create_info };
-    let pixel_format = translate::pixel_format(patches.format);
+    let readable = used.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let pixel_format = translate::pixel_format(used.format);
     let aspects = pixel_format.map_or(lampas_model::vulkan::layout::ALL_ASPECTS, |format| {
         lampas_model::vulkan::layout::aspect_mask(format)
     });
     let entry = ResourceEntry::Image {
         device: device.as_raw() as usize,
-        format: patches.format.as_raw() as u32,
+        format: used.format.as_raw() as u32,
         pixel_format,
-        extent: [
-            patches.extent.width,
-            patches.extent.height,
-            patches.extent.depth,
-        ],
-        mip_levels: patches.mip_levels,
-        array_layers: patches.array_layers,
-        samples: patches.samples.as_raw(),
-        linear: patches.tiling == vk::ImageTiling::LINEAR,
+        extent: [used.extent.width, used.extent.height, used.extent.depth],
+        mip_levels: used.mip_levels,
+        array_layers: used.array_layers,
+        samples: used.samples.as_raw(),
+        linear: used.tiling == vk::ImageTiling::LINEAR,
         layouts: lampas_model::vulkan::SubresourceLayouts::filled_aspects(
-            patches.mip_levels,
-            patches.array_layers,
+            used.mip_levels,
+            used.array_layers,
             aspects,
-            patches.initial_layout.as_raw() as u32,
+            used.initial_layout.as_raw() as u32,
         ),
         swapchain: false,
         readable,
@@ -170,7 +171,7 @@ pub unsafe extern "system" fn create_image(
     layer.register_object(
         ObjectKind::Image,
         handle_of(created),
-        Object::Image(translate::image(&original)),
+        Object::Image(translate::image(&used)),
         entry,
     );
     result

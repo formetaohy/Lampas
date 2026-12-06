@@ -33,6 +33,8 @@ pub struct OptionalCommands {
     pub set_depth_clip_negative_one_to_one: Option<FnCmdSetBool>,
     pub set_line_stipple: Option<FnCmdSetLineStipple>,
     pub push_descriptor_set: Option<FnCmdPushDescriptorSet>,
+    pub begin_query_indexed: Option<FnCmdBeginQueryIndexed>,
+    pub end_query_indexed: Option<FnCmdEndQueryIndexed>,
     pub set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
     pub set_scissor_with_count: Option<FnCmdSetScissorWithCount>,
     pub begin_conditional_rendering: Option<FnCmdBeginConditionalRendering>,
@@ -57,6 +59,10 @@ pub struct OptionalCommands {
 }
 
 pub type FnCmdDrawMeshTasks = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
+pub type FnCmdBeginQueryIndexed =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, vk::QueryControlFlags, u32);
+pub type FnCmdEndQueryIndexed =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, u32);
 pub type FnCmdDrawMeshTasksIndirect =
     unsafe extern "system" fn(vk::CommandBuffer, vk::Buffer, vk::DeviceSize, u32, u32);
 pub type FnCmdDrawMeshTasksIndirectCount = unsafe extern "system" fn(
@@ -399,6 +405,8 @@ impl Context {
             push_descriptor_set: command_pointer(&instance, handle, c"vkCmdPushDescriptorSetKHR")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdPushDescriptorSet"))
                 .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+            begin_query_indexed: None,
+            end_query_indexed: None,
             set_viewport_with_count: None,
             set_scissor_with_count: None,
             begin_conditional_rendering: None,
@@ -445,7 +453,12 @@ impl Context {
             set_depth_clip_negative_one_to_one,
             c"vkCmdSetDepthClipNegativeOneToOneEXT"
         );
-        extended!(set_line_stipple, c"vkCmdSetLineStippleEXT");
+        optional.set_line_stipple = command_pointer(&instance, handle, c"vkCmdSetLineStippleKHR")
+            .or_else(|| command_pointer(&instance, handle, c"vkCmdSetLineStippleEXT"))
+            .or_else(|| command_pointer(&instance, handle, c"vkCmdSetLineStipple"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        extended!(begin_query_indexed, c"vkCmdBeginQueryIndexedEXT");
+        extended!(end_query_indexed, c"vkCmdEndQueryIndexedEXT");
         extended!(set_alpha_to_one_enable, c"vkCmdSetAlphaToOneEnableEXT");
         extended!(set_line_stipple_enable, c"vkCmdSetLineStippleEnableEXT");
         extended!(draw_multi, c"vkCmdDrawMultiEXT");

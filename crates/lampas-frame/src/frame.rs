@@ -19,6 +19,7 @@ pub enum EventKind {
     Queue,
     Marker,
     Pass,
+    Subpass,
     Draw,
     Dispatch,
     Copy,
@@ -39,6 +40,7 @@ impl EventKind {
             Self::Queue => "queue",
             Self::Marker => "marker",
             Self::Pass => "pass",
+            Self::Subpass => "subpass",
             Self::Draw => "draw",
             Self::Dispatch => "dispatch",
             Self::Copy => "copy",
@@ -70,8 +72,12 @@ pub struct EventAttachment {
     pub format: Option<lampas_image::PixelFormat>,
     pub usage: AttachmentUsage,
     pub layout: u32,
+    pub initial_layout: u32,
+    pub final_layout: u32,
     pub load_op: u32,
     pub store_op: u32,
+    pub stencil_load_op: u32,
+    pub stencil_store_op: u32,
     pub clear: lampas_image::ClearValue,
 }
 
@@ -469,7 +475,10 @@ pub struct Event {
 }
 
 const fn carries_pass(kind: EventKind) -> bool {
-    matches!(kind, EventKind::Pass | EventKind::Draw | EventKind::Execute)
+    matches!(
+        kind,
+        EventKind::Pass | EventKind::Subpass | EventKind::Draw | EventKind::Execute
+    )
 }
 
 const ATTACHMENT_LOAD_LOAD: u32 = 0;
@@ -506,7 +515,12 @@ fn stencil_read_only(layout: u32) -> bool {
 fn depth_target_of(attachments: &[EventAttachment]) -> Option<ObjectId> {
     attachments
         .iter()
-        .find(|attachment| attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL))
+        .find(|attachment| {
+            attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
+                && attachment
+                    .format
+                    .is_some_and(|format| format.aspect_bytes(ImageAspect::Depth).is_some())
+        })
         .filter(|attachment| !attachment.image.is_none())
         .map(|attachment| attachment.image)
 }
@@ -793,6 +807,7 @@ impl Frame {
                 | EventKind::Condition
                 | EventKind::Execute
                 | EventKind::Label
+                | EventKind::Subpass
                 | EventKind::Acquire
                 | EventKind::Present => {}
             }
@@ -1024,6 +1039,26 @@ impl<'a> Walker<'a> {
         self.stack.push((index, kind));
     }
 
+    fn open_subpass(&mut self) {
+        let label = format!("Subpass 0 ({})", self.target_labels());
+        self.open(EventKind::Subpass, label);
+    }
+
+    fn open_subpass_with(&mut self, edges: Vec<ResourceEdge>) {
+        let label = format!(
+            "Subpass {} ({})",
+            self.current_subpass,
+            self.target_labels()
+        );
+        self.open_with(EventKind::Subpass, label, edges);
+    }
+
+    fn close_if_open(&mut self, kind: EventKind) {
+        if self.stack.iter().any(|(_, candidate)| *candidate == kind) {
+            self.close(kind);
+        }
+    }
+
     fn close(&mut self, kind: EventKind) {
         match self
             .stack
@@ -1121,9 +1156,11 @@ impl<'a> Walker<'a> {
                     attachments,
                 );
                 self.collect_pass_targets();
-                let edges = self.attachment_pass_edges();
+                let mut edges = self.pass_begin_transitions();
+                edges.extend(self.attachment_pass_edges());
                 let label = format!("RenderPass ({})", self.target_labels());
                 self.open_with(EventKind::Pass, label, edges);
+                self.open_subpass();
             }
             Command::NextSubpass { .. } => {
                 self.current_subpass += 1;
@@ -1132,6 +1169,7 @@ impl<'a> Walker<'a> {
                 {
                     let clear_values = self.pass_clear_values.clone();
                     let attachments = self.current_attachments.clone();
+                    let previous = std::mem::take(&mut self.attachments);
                     self.attachments = self.render_pass_attachments(
                         framebuffer,
                         render_pass,
@@ -1140,11 +1178,19 @@ impl<'a> Walker<'a> {
                         &attachments,
                     );
                     self.collect_pass_targets();
-                    let edges = self.attachment_pass_edges();
-                    self.extend_pass_edges(edges);
+                    let mut edges = self.subpass_transitions(&previous);
+                    edges.extend(self.attachment_pass_edges());
+                    self.extend_pass_edges(edges.clone());
+                    self.extend_pass_attachments();
+                    self.close_if_open(EventKind::Subpass);
+                    self.open_subpass_with(edges);
                 }
             }
             Command::EndRenderPass => {
+                let mut edges = self.pass_end_transitions();
+                edges.extend(self.attachment_pass_edges());
+                self.extend_pass_edges(edges);
+                self.close_if_open(EventKind::Subpass);
                 self.close(EventKind::Pass);
                 self.clear_pass();
             }
@@ -1705,7 +1751,9 @@ impl<'a> Walker<'a> {
                     {
                         let (reads, writes) =
                             access_roles(barrier.source_access, barrier.destination_access);
-                        edges.push(ResourceEdge::synchronize(buffer, reads, writes));
+                        if reads || writes {
+                            edges.push(ResourceEdge::synchronize(buffer, reads, writes));
+                        }
                     }
                 }
                 for barrier in image_barriers {
@@ -1721,7 +1769,9 @@ impl<'a> Walker<'a> {
                         } else {
                             let (reads, writes) =
                                 access_roles(barrier.source_access, barrier.destination_access);
-                            edges.push(ResourceEdge::synchronize(image, reads, writes));
+                            if reads || writes {
+                                edges.push(ResourceEdge::synchronize(image, reads, writes));
+                            }
                         }
                     }
                 }
@@ -1762,7 +1812,7 @@ impl<'a> Walker<'a> {
                 let index = self.push_leaf(EventKind::Query, label);
                 self.annotate_query(index, *pool, *query, QueryPhase::Begin);
             }
-            Command::EndQuery { pool, query } => {
+            Command::EndQuery { pool, query, .. } => {
                 let label = format!(
                     "EndQuery({}, query {query})",
                     self.capture.object_label(*pool)
@@ -1892,9 +1942,17 @@ impl<'a> Walker<'a> {
         const STENCIL: u32 = 0x4;
         let depth_stencil = clear.aspect & (DEPTH | STENCIL) != 0;
         let target = if depth_stencil {
-            self.attachments
-                .iter()
-                .find(|attachment| attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL))
+            self.attachments.iter().find(|attachment| {
+                attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
+                    && attachment.format.is_some_and(|format| {
+                        let aspect = if clear.aspect & STENCIL != 0 {
+                            ImageAspect::Stencil
+                        } else {
+                            ImageAspect::Depth
+                        };
+                        format.aspect_bytes(aspect).is_some()
+                    })
+            })
         } else {
             self.attachments
                 .iter()
@@ -2084,12 +2142,15 @@ impl<'a> Walker<'a> {
             if attachment.image.is_none() {
                 continue;
             }
-            match attachment.load_op {
-                ATTACHMENT_LOAD_CLEAR => edges.push(ResourceEdge::write(attachment.image)),
-                ATTACHMENT_LOAD_LOAD => edges.push(ResourceEdge::read(attachment.image)),
-                _ => {}
+            let loads = [attachment.load_op, attachment.stencil_load_op];
+            let stores = [attachment.store_op, attachment.stencil_store_op];
+            if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
+                edges.push(ResourceEdge::write(attachment.image));
             }
-            if attachment.store_op == ATTACHMENT_STORE_STORE {
+            if loads.contains(&ATTACHMENT_LOAD_LOAD) {
+                edges.push(ResourceEdge::read(attachment.image));
+            }
+            if stores.contains(&ATTACHMENT_STORE_STORE) {
                 edges.push(ResourceEdge::write(attachment.image));
             }
             if attachment.usage.contains(AttachmentUsage::INPUT) {
@@ -2107,6 +2168,87 @@ impl<'a> Walker<'a> {
             }
         }
         merge_edges(edges)
+    }
+
+    fn pass_begin_transitions(&self) -> Vec<ResourceEdge> {
+        self.attachments
+            .iter()
+            .filter(|attachment| !attachment.image.is_none())
+            .filter(|attachment| attachment.initial_layout != attachment.layout)
+            .map(|attachment| {
+                ResourceEdge::transition(
+                    attachment.image,
+                    attachment.initial_layout,
+                    attachment.layout,
+                )
+            })
+            .collect()
+    }
+
+    fn subpass_transitions(&self, previous: &[EventAttachment]) -> Vec<ResourceEdge> {
+        self.attachments
+            .iter()
+            .filter(|attachment| !attachment.image.is_none())
+            .filter_map(|attachment| {
+                let before = previous
+                    .iter()
+                    .find(|candidate| candidate.index == attachment.index)?
+                    .layout;
+                (before != attachment.layout)
+                    .then(|| ResourceEdge::transition(attachment.image, before, attachment.layout))
+            })
+            .collect()
+    }
+
+    fn pass_end_transitions(&self) -> Vec<ResourceEdge> {
+        self.attachments
+            .iter()
+            .filter(|attachment| !attachment.image.is_none())
+            .filter(|attachment| attachment.layout != attachment.final_layout)
+            .map(|attachment| {
+                ResourceEdge::transition(
+                    attachment.image,
+                    attachment.layout,
+                    attachment.final_layout,
+                )
+            })
+            .collect()
+    }
+
+    fn extend_pass_attachments(&mut self) {
+        let Some((index, _)) = self
+            .stack
+            .iter()
+            .rev()
+            .find(|(_, kind)| *kind == EventKind::Pass)
+            .copied()
+        else {
+            return;
+        };
+        let attachments = self.attachments.clone();
+        let depth_target = self.depth_target;
+        let event = &mut self.events[index];
+        for attachment in attachments {
+            if attachment.image.is_none() {
+                continue;
+            }
+            if attachment.usage.contains(AttachmentUsage::COLOR)
+                && !event.targets.contains(&attachment.image)
+            {
+                event.targets.push(attachment.image);
+            }
+            if event
+                .attachments
+                .iter()
+                .any(|existing| existing.index == attachment.index)
+            {
+                continue;
+            }
+            event.attachments.push(attachment);
+        }
+        if event.depth_target.is_none() {
+            event.depth_target = depth_target;
+        }
     }
 
     fn extend_pass_edges(&mut self, extra: Vec<ResourceEdge>) {
@@ -2178,7 +2320,12 @@ impl<'a> Walker<'a> {
             })
             .copied();
         self.depth_target = depth
-            .filter(|attachment| !attachment.image.is_none())
+            .filter(|attachment| {
+                !attachment.image.is_none()
+                    && attachment
+                        .format
+                        .is_some_and(|format| format.aspect_bytes(ImageAspect::Depth).is_some())
+            })
             .map(|attachment| attachment.image);
         self.collect_targets();
     }
@@ -2304,8 +2451,16 @@ impl<'a> Walker<'a> {
                     layout: subpass_layout
                         .or_else(|| description.map(|value| value.initial_layout))
                         .unwrap_or(0),
+                    initial_layout: description
+                        .map(|value| value.initial_layout)
+                        .unwrap_or_else(|| subpass_layout.unwrap_or(0)),
+                    final_layout: description
+                        .map(|value| value.final_layout)
+                        .unwrap_or_else(|| subpass_layout.unwrap_or(0)),
                     load_op: description.map(|value| value.load_op).unwrap_or(0),
                     store_op: description.map(|value| value.store_op).unwrap_or(0),
+                    stencil_load_op: description.map(|value| value.stencil_load_op).unwrap_or(0),
+                    stencil_store_op: description.map(|value| value.stencil_store_op).unwrap_or(0),
                     clear: clear_values
                         .get(index as usize)
                         .copied()
@@ -2357,8 +2512,12 @@ fn rendering_attachment(
         format,
         usage,
         layout: attachment.layout,
+        initial_layout: attachment.layout,
+        final_layout: attachment.layout,
         load_op: attachment.load_op,
         store_op: attachment.store_op,
+        stencil_load_op: attachment.load_op,
+        stencil_store_op: attachment.store_op,
         clear: attachment.clear,
     }
 }
