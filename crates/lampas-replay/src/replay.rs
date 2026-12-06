@@ -248,6 +248,7 @@ impl Replayer {
             &mut visited,
             &mut passes,
             family,
+            false,
         )?;
         check("vkEndCommandBuffer", unsafe {
             self.context.device.end_command_buffer(buffer)
@@ -262,6 +263,7 @@ impl Replayer {
         visited: &mut BTreeSet<u32>,
         passes: &mut Vec<PassState>,
         family: u32,
+        secondary: bool,
     ) -> Result<(), Error> {
         if !visited.insert(recording) {
             self.warnings.push(format!(
@@ -269,6 +271,7 @@ impl Replayer {
             ));
             return Ok(());
         }
+        let query_mark = self.open_queries.len();
         let commands = capture
             .commands_arc(recording)
             .ok_or(Error::MissingObject(recording))?;
@@ -293,7 +296,16 @@ impl Replayer {
                 .remaining
                 .is_some_and(|remaining| remaining.commands == 0)
         {
-            self.close_passes(capture, &buffer, passes);
+            if secondary {
+                while self.open_queries.len() > query_mark {
+                    if let Some((pool, query)) = self.open_queries.pop() {
+                        unsafe { self.context.device.cmd_end_query(buffer, pool, query) };
+                    }
+                }
+                passes.clear();
+            } else {
+                self.close_passes(capture, &buffer, passes);
+            }
         }
         visited.remove(&recording);
         Ok(())
@@ -460,6 +472,7 @@ impl Replayer {
             visited,
             &mut child_passes,
             family,
+            true,
         )?;
         check("vkEndCommandBuffer", unsafe {
             self.context.device.end_command_buffer(buffer)
