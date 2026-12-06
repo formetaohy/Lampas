@@ -12,6 +12,11 @@ use crate::context::{Context, c_string, raw_stage_flags};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
+fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
+    let descriptor_buffer = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT.as_raw();
+    vk::PipelineCreateFlags::from_raw(flags & !descriptor_buffer)
+}
+
 pub fn create_pipelines(
     scene: &mut Scene,
     context: &Context,
@@ -107,8 +112,13 @@ impl Scene {
             .collect();
         let mut flag_info =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+        let descriptor_buffer_only = vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT
+            .as_raw()
+            | vk::DescriptorSetLayoutCreateFlags::EMBEDDED_IMMUTABLE_SAMPLERS_EXT.as_raw();
+        let flags =
+            vk::DescriptorSetLayoutCreateFlags::from_raw(layout.flags & !descriptor_buffer_only);
         let mut info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::from_raw(layout.flags))
+            .flags(flags)
             .bindings(&bindings);
         if layout
             .bindings
@@ -467,7 +477,7 @@ impl Scene {
             vk::GraphicsPipelineLibraryFlagsEXT::from_raw(pipeline.library_flags),
         );
         let mut info = vk::GraphicsPipelineCreateInfo::default()
-            .flags(vk::PipelineCreateFlags::from_raw(pipeline.flags))
+            .flags(replay_pipeline_flags(pipeline.flags))
             .layout(layout)
             .render_pass(render_pass)
             .subpass(pipeline.subpass);
@@ -612,7 +622,7 @@ impl Scene {
             .copied()
             .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
         let mut info = vk::RayTracingPipelineCreateInfoKHR::default()
-            .flags(vk::PipelineCreateFlags::from_raw(pipeline.flags))
+            .flags(replay_pipeline_flags(pipeline.flags))
             .stages(&stages)
             .groups(&groups)
             .max_pipeline_ray_recursion_depth(pipeline.max_recursion_depth)
@@ -696,7 +706,7 @@ impl Scene {
         let specialization = SpecializationBuild::from(&pipeline.stage);
         let specialization_info = specialization.info();
         let mut info = vk::ComputePipelineCreateInfo::default()
-            .flags(vk::PipelineCreateFlags::from_raw(pipeline.flags))
+            .flags(replay_pipeline_flags(pipeline.flags))
             .stage(
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(raw_stage_flags(pipeline.stage.stage))

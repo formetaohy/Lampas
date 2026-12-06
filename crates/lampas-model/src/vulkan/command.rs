@@ -527,6 +527,29 @@ pub enum Command {
         offset: u64,
         marker: u32,
     },
+    BindDescriptorBuffers {
+        buffers: Vec<DescriptorBufferBinding>,
+    },
+    SetDescriptorBufferOffsets {
+        bind_point: u32,
+        layout: ObjectId,
+        first_set: u32,
+        sets: Vec<DescriptorBufferSet>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DescriptorBufferBinding {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub usage: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DescriptorBufferSet {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub layout: ObjectId,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1729,6 +1752,32 @@ impl Command {
                 writer.u64(*offset);
                 writer.u32(*marker);
             }
+            Self::BindDescriptorBuffers { buffers } => {
+                writer.u8(57);
+                put_vec(writer, buffers, |writer, binding| {
+                    put_object(writer, binding.buffer);
+                    writer.u64(binding.offset);
+                    writer.u32(binding.usage);
+                    Ok(())
+                })?;
+            }
+            Self::SetDescriptorBufferOffsets {
+                bind_point,
+                layout,
+                first_set,
+                sets,
+            } => {
+                writer.u8(58);
+                writer.u32(*bind_point);
+                put_object(writer, *layout);
+                writer.u32(*first_set);
+                put_vec(writer, sets, |writer, set| {
+                    put_object(writer, set.buffer);
+                    writer.u64(set.offset);
+                    put_object(writer, set.layout);
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -2081,6 +2130,27 @@ impl Command {
                 source: get_object(reader)?,
                 destination: get_object(reader)?,
                 mode: reader.u32()?,
+            },
+            57 => Self::BindDescriptorBuffers {
+                buffers: get_vec(reader, |reader| {
+                    Ok(DescriptorBufferBinding {
+                        buffer: get_object(reader)?,
+                        offset: reader.u64()?,
+                        usage: reader.u32()?,
+                    })
+                })?,
+            },
+            58 => Self::SetDescriptorBufferOffsets {
+                bind_point: reader.u32()?,
+                layout: get_object(reader)?,
+                first_set: reader.u32()?,
+                sets: get_vec(reader, |reader| {
+                    Ok(DescriptorBufferSet {
+                        buffer: get_object(reader)?,
+                        offset: reader.u64()?,
+                        layout: get_object(reader)?,
+                    })
+                })?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -2538,6 +2608,30 @@ impl std::fmt::Display for Command {
             } => write!(
                 formatter,
                 "WriteBufferMarker({stage}, #{buffer}, {offset}, {marker:#x})"
+            ),
+            Self::BindDescriptorBuffers { buffers } => write!(
+                formatter,
+                "BindDescriptorBuffers({} buffers: {})",
+                buffers.len(),
+                buffers
+                    .iter()
+                    .map(|binding| format!("#{} +{}", binding.buffer, binding.offset))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::SetDescriptorBufferOffsets {
+                bind_point,
+                layout,
+                first_set,
+                sets,
+            } => write!(
+                formatter,
+                "SetDescriptorBufferOffsets({bind_point}, #{layout}, {first_set}, {} sets: {})",
+                sets.len(),
+                sets.iter()
+                    .map(|set| format!("#{} +{} as #{}", set.buffer, set.offset, set.layout))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }

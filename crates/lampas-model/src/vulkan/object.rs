@@ -1565,6 +1565,13 @@ pub struct DescriptorBinding {
 pub struct DescriptorSetLayout {
     pub flags: u32,
     pub bindings: Vec<DescriptorBinding>,
+    pub descriptor_buffer: Option<DescriptorBufferLayout>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DescriptorBufferLayout {
+    pub size: u64,
+    pub binding_offsets: Vec<u64>,
 }
 
 impl DescriptorSetLayout {
@@ -1584,7 +1591,21 @@ impl DescriptorSetLayout {
                 writer.u32(*value);
                 Ok(())
             })
-        })
+        })?;
+        match &self.descriptor_buffer {
+            Some(layout) => {
+                writer.bool(true);
+                writer.u64(layout.size);
+                put_vec(writer, &layout.binding_offsets, |writer, offset| {
+                    writer.u64(*offset);
+                    Ok(())
+                })
+            }
+            None => {
+                writer.bool(false);
+                Ok(())
+            }
+        }
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -1603,6 +1624,14 @@ impl DescriptorSetLayout {
                     mutable_types: get_vec(reader, |reader| Ok(reader.u32()?))?,
                 })
             })?,
+            descriptor_buffer: if reader.bool()? {
+                Some(DescriptorBufferLayout {
+                    size: reader.u64()?,
+                    binding_offsets: get_vec(reader, |reader| Ok(reader.u64()?))?,
+                })
+            } else {
+                None
+            },
         })
     }
 }
@@ -1671,6 +1700,12 @@ pub enum DescriptorContent {
     },
     TexelBuffer {
         view: ObjectId,
+    },
+    TexelBufferRange {
+        buffer: ObjectId,
+        offset: u64,
+        size: u64,
+        format: u32,
     },
     AccelerationStructure {
         acceleration_structure: ObjectId,
@@ -1815,6 +1850,18 @@ impl DescriptorBindingContent {
                 writer.u8(3);
                 writer.u32(view.raw());
             }
+            DescriptorContent::TexelBufferRange {
+                buffer,
+                offset,
+                size,
+                format,
+            } => {
+                writer.u8(6);
+                writer.u32(buffer.raw());
+                writer.u64(*offset);
+                writer.u64(*size);
+                writer.u32(*format);
+            }
             DescriptorContent::AccelerationStructure {
                 acceleration_structure,
             } => {
@@ -1851,6 +1898,12 @@ impl DescriptorBindingContent {
             },
             3 => DescriptorContent::TexelBuffer {
                 view: ObjectId::from_raw(reader.u32()?),
+            },
+            6 => DescriptorContent::TexelBufferRange {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                size: reader.u64()?,
+                format: reader.u32()?,
             },
             4 => DescriptorContent::AccelerationStructure {
                 acceleration_structure: ObjectId::from_raw(reader.u32()?),

@@ -165,10 +165,20 @@ pub struct IndexBindingState {
     pub size: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum DescriptorSource {
+    Set(ObjectId),
+    Buffer {
+        buffer: ObjectId,
+        offset: u64,
+        layout: ObjectId,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct DescriptorSlotState {
     pub slot: u32,
-    pub set: ObjectId,
+    pub source: DescriptorSource,
     pub pushed: BTreeMap<(u32, u32), DescriptorBindingContent>,
     pub dynamic_offsets: Vec<u32>,
 }
@@ -180,9 +190,15 @@ impl DescriptorSlotState {
         sequence: u64,
     ) -> Vec<&'a DescriptorBindingContent> {
         let mut entries: Vec<&DescriptorBindingContent> = Vec::new();
-        if !self.set.is_none()
-            && let Some(bound) = capture.descriptor_bindings(self.set, sequence)
-        {
+        let bound = match self.source {
+            DescriptorSource::Set(set) => capture.descriptor_bindings(set, sequence),
+            DescriptorSource::Buffer {
+                buffer,
+                offset,
+                layout,
+            } => capture.descriptor_buffer_bindings(buffer, offset, layout, sequence),
+        };
+        if let Some(bound) = bound {
             entries.extend(bound.iter().filter(|entry| {
                 !self
                     .pushed
@@ -236,7 +252,10 @@ impl DrawState {
         binding: u32,
         array_index: u32,
     ) -> Option<u32> {
-        let index = capture.dynamic_index(slot.set, binding, array_index)?;
+        let DescriptorSource::Set(set) = slot.source else {
+            return None;
+        };
+        let index = capture.dynamic_index(set, binding, array_index)?;
         slot.dynamic_offsets.get(index as usize).copied()
     }
 
@@ -285,6 +304,17 @@ impl DrawState {
                         None,
                         0,
                         None,
+                    ),
+                    DescriptorContent::TexelBufferRange {
+                        buffer,
+                        offset,
+                        size,
+                        ..
+                    } => (
+                        (!buffer.is_none()).then_some(*buffer),
+                        None,
+                        *offset,
+                        (*size != 0 && *size != u64::MAX).then_some(*size),
                     ),
                     DescriptorContent::AccelerationStructure {
                         acceleration_structure,
@@ -591,6 +621,7 @@ const fn mutates_state(command: &Command) -> bool {
         command,
         Command::BindPipeline { .. }
             | Command::BindDescriptorSets { .. }
+            | Command::SetDescriptorBufferOffsets { .. }
             | Command::PushDescriptorSet { .. }
             | Command::BindVertexBuffer { .. }
             | Command::BindIndexBuffer { .. }
@@ -1373,9 +1404,42 @@ impl<'a> Walker<'a> {
                         position,
                         DescriptorSlotState {
                             slot,
-                            set: *set,
+                            source: DescriptorSource::Set(*set),
                             pushed: BTreeMap::new(),
                             dynamic_offsets: offsets,
+                        },
+                    );
+                }
+            }
+            Command::SetDescriptorBufferOffsets {
+                bind_point,
+                first_set,
+                sets,
+                ..
+            } => {
+                let compute = *bind_point != GRAPHICS_BIND_POINT;
+                for (index, set) in sets.iter().enumerate() {
+                    let Some(slot) = first_set.checked_add(index as u32) else {
+                        continue;
+                    };
+                    let target = if compute {
+                        &mut self.state.compute_descriptor_sets
+                    } else {
+                        &mut self.state.descriptor_sets
+                    };
+                    target.retain(|existing| existing.slot != slot);
+                    let position = target.partition_point(|existing| existing.slot < slot);
+                    target.insert(
+                        position,
+                        DescriptorSlotState {
+                            slot,
+                            source: DescriptorSource::Buffer {
+                                buffer: set.buffer,
+                                offset: set.offset,
+                                layout: set.layout,
+                            },
+                            pushed: BTreeMap::new(),
+                            dynamic_offsets: Vec::new(),
                         },
                     );
                 }
@@ -1407,7 +1471,7 @@ impl<'a> Walker<'a> {
                             position,
                             DescriptorSlotState {
                                 slot,
-                                set: ObjectId::NONE,
+                                source: DescriptorSource::Set(ObjectId::NONE),
                                 pushed: bindings
                                     .iter()
                                     .map(|write| {
@@ -2049,6 +2113,7 @@ impl<'a> Walker<'a> {
                 );
             }
             Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
+            Command::BindDescriptorBuffers { .. } => {}
         }
     }
 
@@ -2466,6 +2531,7 @@ impl<'a> Walker<'a> {
             DescriptorContent::Buffer { buffer, .. } => Some(*buffer),
             DescriptorContent::Image { view, .. } => self.capture.image_of_view(*view),
             DescriptorContent::TexelBuffer { view } => self.capture.buffer_of_view(*view),
+            DescriptorContent::TexelBufferRange { buffer, .. } => Some(*buffer),
             DescriptorContent::AccelerationStructure {
                 acceleration_structure,
             } => Some(*acceleration_structure),

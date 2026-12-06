@@ -1259,6 +1259,27 @@ pub type FnDestroySamplerYcbcrConversion = for<'a> unsafe extern "system" fn(
     *const vk::AllocationCallbacks<'a>,
 );
 
+pub type FnGetDescriptorSetLayoutSize =
+    unsafe extern "system" fn(vk::Device, vk::DescriptorSetLayout, *mut vk::DeviceSize);
+pub type FnGetDescriptorSetLayoutBindingOffset =
+    unsafe extern "system" fn(vk::Device, vk::DescriptorSetLayout, u32, *mut vk::DeviceSize);
+pub type FnGetDescriptor =
+    unsafe extern "system" fn(vk::Device, *const vk::DescriptorGetInfoEXT<'_>, usize, *mut c_void);
+pub type FnCmdBindDescriptorBuffers = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::DescriptorBufferBindingInfoEXT<'_>,
+);
+pub type FnCmdSetDescriptorBufferOffsets = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::PipelineBindPoint,
+    vk::PipelineLayout,
+    u32,
+    u32,
+    *const u32,
+    *const vk::DeviceSize,
+);
+
 pub struct DeviceNext {
     pub destroy_device: FnDestroyDevice,
     pub create_buffer: FnCreateBuffer,
@@ -1493,6 +1514,11 @@ pub struct DeviceNext {
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
+    pub get_descriptor_set_layout_size: Option<FnGetDescriptorSetLayoutSize>,
+    pub get_descriptor_set_layout_binding_offset: Option<FnGetDescriptorSetLayoutBindingOffset>,
+    pub get_descriptor: Option<FnGetDescriptor>,
+    pub cmd_bind_descriptor_buffers: Option<FnCmdBindDescriptorBuffers>,
+    pub cmd_set_descriptor_buffer_offsets: Option<FnCmdSetDescriptorBufferOffsets>,
 }
 
 impl DeviceNext {
@@ -1910,6 +1936,15 @@ impl DeviceNext {
                     c"vkGetCalibratedTimestampsEXT"
                 ),
                 get_image_subresource_layout: load_optional!(c"vkGetImageSubresourceLayout"),
+                get_descriptor_set_layout_size: load_optional!(c"vkGetDescriptorSetLayoutSizeEXT"),
+                get_descriptor_set_layout_binding_offset: load_optional!(
+                    c"vkGetDescriptorSetLayoutBindingOffsetEXT"
+                ),
+                get_descriptor: load_optional!(c"vkGetDescriptorEXT"),
+                cmd_bind_descriptor_buffers: load_optional!(c"vkCmdBindDescriptorBuffersEXT"),
+                cmd_set_descriptor_buffer_offsets: load_optional!(
+                    c"vkCmdSetDescriptorBufferOffsetsEXT"
+                ),
                 get_device_proc_addr,
             }
         }

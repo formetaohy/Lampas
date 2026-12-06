@@ -420,6 +420,27 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             ),
         );
     }
+    if !capture.descriptor_buffer_sets.is_empty() {
+        let layouts: BTreeSet<u32> = capture
+            .descriptor_buffer_sets
+            .keys()
+            .map(|(_, _, layout, _)| layout.raw())
+            .collect();
+        let buffers: BTreeSet<u32> = capture
+            .descriptor_buffer_sets
+            .keys()
+            .map(|(buffer, _, _, _)| buffer.raw())
+            .collect();
+        fact(
+            "descriptorBuffers",
+            format!(
+                "buffers={} layouts={} sets={}",
+                buffers.len(),
+                layouts.len(),
+                capture.descriptor_buffer_sets.len()
+            ),
+        );
+    }
     if let Some(overhead) = capture.overhead {
         fact(
             "overhead",

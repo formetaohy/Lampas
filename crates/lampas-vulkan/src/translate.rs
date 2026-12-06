@@ -927,6 +927,7 @@ pub fn descriptor_set_layout(
     DescriptorSetLayout {
         flags: info.flags.as_raw(),
         bindings,
+        descriptor_buffer: None,
     }
 }
 

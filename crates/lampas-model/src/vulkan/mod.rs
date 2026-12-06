@@ -11,9 +11,10 @@ pub mod submit;
 
 pub use command::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
-    BufferSlice, BuildGeometry, BuildRange, ClearAttachment, ClearRect, Command, EventDependency,
-    ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, MultiDraw, MultiDrawIndexed,
-    Rect, SbtRegion, SubresourceLayers, SubresourceRange, Viewport,
+    BufferSlice, BuildGeometry, BuildRange, ClearAttachment, ClearRect, Command,
+    DescriptorBufferBinding, DescriptorBufferSet, EventDependency, ImageBarrier, ImageBlit,
+    ImageCopy, ImageResolve, MemoryBarrier, MultiDraw, MultiDrawIndexed, Rect, SbtRegion,
+    SubresourceLayers, SubresourceRange, Viewport,
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,
@@ -30,13 +31,13 @@ pub use metadata::{
 pub use object::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, CommandBuffer, CommandPool,
     ComputePipeline, ConservativeRasterization, DedicatedMemory, DepthStencilResolve,
-    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorKind, DescriptorSet,
-    DescriptorSetLayout, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
-    GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineLayout,
-    PipelineStage, PushConstantRange, RayTracingPipeline, RenderPass, RenderPassAttachment,
-    RenderPassSubpass, Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore,
-    Shader, ShaderGroup, Specialization, SpecializationConstant, SubpassDependency, Swapchain,
-    VertexAttribute, VertexBinding, pipeline_state,
+    DescriptorBinding, DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent,
+    DescriptorKind, DescriptorSet, DescriptorSetLayout, FragmentShadingRate, Framebuffer,
+    FramebufferAttachmentImage, GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object,
+    PipelineLayout, PipelineStage, PushConstantRange, RayTracingPipeline, RenderPass,
+    RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
+    SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, Specialization, SpecializationConstant,
+    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, pipeline_state,
 };
 pub use query::{
     EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,

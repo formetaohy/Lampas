@@ -40,6 +40,15 @@ pub enum Error {
     MissingDescriptorSnapshot(ObjectId),
     #[error("capture object {0} is missing for replay")]
     MissingObject(u32),
+    #[error(
+        "buffer {id} holds {limit} bytes, but a captured texel descriptor reads {size} bytes from offset {offset}"
+    )]
+    DescriptorRange {
+        id: u32,
+        offset: u64,
+        size: u64,
+        limit: u64,
+    },
     #[error("no event {0}")]
     MissingEvent(u32),
     #[error(

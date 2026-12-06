@@ -3,9 +3,9 @@ use lampas_core::ObjectKind;
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
-    BufferSlice, BuildGeometry, BuildRange, Command, EventDependency, ImageBarrier, ImageBlit,
-    ImageCopy, ImageResolve, MemoryBarrier, Object, Rect, SbtRegion, SubresourceLayers,
-    SubresourceRange, Viewport,
+    BufferSlice, BuildGeometry, BuildRange, Command, DescriptorBufferBinding, DescriptorBufferSet,
+    EventDependency, ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Object, Rect,
+    SbtRegion, SubresourceLayers, SubresourceRange, Viewport,
 };
 
 use crate::state::{self, Layer};
@@ -964,6 +964,123 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
             },
         );
     }
+}
+
+pub unsafe extern "system" fn bind_descriptor_buffers(
+    command_buffer: vk::CommandBuffer,
+    buffer_count: u32,
+    infos: *const vk::DescriptorBufferBindingInfoEXT<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(bind) = next.cmd_bind_descriptor_buffers else {
+        state::missing_function("vkCmdBindDescriptorBuffersEXT");
+        return;
+    };
+    unsafe { bind(command_buffer, buffer_count, infos) };
+    if infos.is_null() || buffer_count == 0 {
+        return;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let mut buffers = Vec::with_capacity(buffer_count as usize);
+    let infos = unsafe { std::slice::from_raw_parts(infos, buffer_count as usize) };
+    for info in infos {
+        match layer.buffer_at_address(info.address) {
+            Some((buffer, offset)) => buffers.push(DescriptorBufferBinding {
+                buffer,
+                offset,
+                usage: info.usage.as_raw(),
+            }),
+            None => {
+                layer.warning(format!(
+                    "vkCmdBindDescriptorBuffersEXT bound device address {:#x}, which belongs to no captured buffer",
+                    info.address
+                ));
+                buffers.push(DescriptorBufferBinding {
+                    buffer: lampas_core::ObjectId::NONE,
+                    offset: 0,
+                    usage: info.usage.as_raw(),
+                });
+            }
+        }
+    }
+    layer.set_descriptor_buffers(command_buffer, buffers.clone());
+    layer.record_command(command_buffer, Command::BindDescriptorBuffers { buffers });
+}
+
+pub unsafe extern "system" fn set_descriptor_buffer_offsets(
+    command_buffer: vk::CommandBuffer,
+    bind_point: vk::PipelineBindPoint,
+    layout: vk::PipelineLayout,
+    first_set: u32,
+    set_count: u32,
+    buffer_indices: *const u32,
+    offsets: *const vk::DeviceSize,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(bind) = next.cmd_set_descriptor_buffer_offsets else {
+        state::missing_function("vkCmdSetDescriptorBufferOffsetsEXT");
+        return;
+    };
+    unsafe {
+        bind(
+            command_buffer,
+            bind_point,
+            layout,
+            first_set,
+            set_count,
+            buffer_indices,
+            offsets,
+        )
+    };
+    if set_count == 0 || buffer_indices.is_null() || offsets.is_null() {
+        return;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let layout_id = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
+    let set_layouts = layer.pipeline_layout_sets(layout_id);
+    let bound = layer.command_buffer_descriptor_buffers(command_buffer);
+    let indices = unsafe { std::slice::from_raw_parts(buffer_indices, set_count as usize) };
+    let offsets = unsafe { std::slice::from_raw_parts(offsets, set_count as usize) };
+    let mut sets = Vec::with_capacity(set_count as usize);
+    for (index, (buffer_index, offset)) in indices.iter().zip(offsets.iter()).enumerate() {
+        let set = first_set.saturating_add(index as u32);
+        let Some(set_layout) = set_layouts.get(set as usize).copied() else {
+            layer.warning(format!(
+                "vkCmdSetDescriptorBufferOffsetsEXT bound set {set}, which pipeline layout #{layout_id} does not declare"
+            ));
+            continue;
+        };
+        let Some(binding) = bound.get(*buffer_index as usize) else {
+            layer.warning(format!(
+                "vkCmdSetDescriptorBufferOffsetsEXT bound set {set} to descriptor buffer {buffer_index}, which the command buffer never bound"
+            ));
+            continue;
+        };
+        sets.push(DescriptorBufferSet {
+            buffer: binding.buffer,
+            offset: binding.offset.saturating_add(*offset),
+            layout: set_layout,
+        });
+    }
+    layer.record_command(
+        command_buffer,
+        Command::SetDescriptorBufferOffsets {
+            bind_point: bind_point.as_raw() as u32,
+            layout: layout_id,
+            first_set,
+            sets,
+        },
+    );
 }
 
 pub unsafe extern "system" fn push_descriptor_set(

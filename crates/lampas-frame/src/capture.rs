@@ -219,6 +219,8 @@ pub struct Capture {
     pub objects: ObjectTable,
     pub recordings: BTreeMap<u32, RecordingInfo>,
     pub descriptor_snapshots: BTreeMap<(ObjectId, u64), Vec<DescriptorBindingContent>>,
+    pub descriptor_buffer_sets:
+        BTreeMap<(ObjectId, u64, ObjectId, u64), Vec<DescriptorBindingContent>>,
     pub descriptor_sequences: BTreeMap<u64, u64>,
     pub commands: BTreeMap<u32, Arc<[Command]>>,
     pub contents: BTreeMap<ObjectId, ResourceContent>,
@@ -371,6 +373,7 @@ impl Capture {
             objects: ObjectTable::default(),
             recordings: BTreeMap::new(),
             descriptor_snapshots: BTreeMap::new(),
+            descriptor_buffer_sets: BTreeMap::new(),
             descriptor_sequences: BTreeMap::new(),
             commands: BTreeMap::new(),
             contents: BTreeMap::new(),
@@ -433,6 +436,17 @@ impl Capture {
                     capture
                         .descriptor_snapshots
                         .insert((set, sequence), bindings);
+                }
+                Record::DescriptorBufferSet {
+                    buffer,
+                    offset,
+                    layout,
+                    sequence,
+                    bindings,
+                } => {
+                    capture
+                        .descriptor_buffer_sets
+                        .insert((buffer, offset, layout, sequence), bindings);
                 }
                 Record::ImageLayout(layout) => {
                     capture.image_layouts.insert(layout.image, layout.ranges);
@@ -848,6 +862,19 @@ impl Capture {
             .map(|(_, bindings)| bindings.as_slice())
     }
 
+    pub fn descriptor_buffer_bindings(
+        &self,
+        buffer: ObjectId,
+        offset: u64,
+        layout: ObjectId,
+        sequence: u64,
+    ) -> Option<&[DescriptorBindingContent]> {
+        self.descriptor_buffer_sets
+            .range((buffer, offset, layout, 0)..=(buffer, offset, layout, sequence))
+            .next_back()
+            .map(|(_, bindings)| bindings.as_slice())
+    }
+
     pub fn descriptor_sequence(&self, submission: u64) -> u64 {
         self.descriptor_sequences
             .get(&submission)
@@ -941,6 +968,22 @@ impl Capture {
                 format!("{}{sampler}", self.object_label(*view))
             }
             DescriptorContent::TexelBuffer { view } => self.object_label(*view),
+            DescriptorContent::TexelBufferRange {
+                buffer,
+                offset,
+                size,
+                format,
+            } => {
+                let range = if *size == u64::MAX || *size == 0 {
+                    "whole".to_owned()
+                } else {
+                    format!("{size} B")
+                };
+                format!(
+                    "{} +{offset} ({range}, format {format})",
+                    self.object_label(*buffer)
+                )
+            }
             DescriptorContent::AccelerationStructure {
                 acceleration_structure,
             } => self.object_label(*acceleration_structure),

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ash::vk;
 use lampas_core::ObjectId;
@@ -77,6 +77,19 @@ pub fn binding_count(
     variable_counts.get(index).copied().unwrap_or(binding.count)
 }
 
+enum SnapshotSource {
+    Set(ObjectId, u64),
+    Buffer(ObjectId, u64, ObjectId, u64),
+}
+
+struct Snapshot {
+    source: SnapshotSource,
+    layout: ObjectId,
+    variable_counts: Vec<u32>,
+    bindings: Vec<DescriptorBindingContent>,
+    update_after_bind: bool,
+}
+
 pub fn create_descriptors(
     scene: &mut Scene,
     context: &Context,
@@ -89,37 +102,40 @@ pub fn create_descriptors(
         else {
             return Err(Error::MissingObject(set.raw()));
         };
-        let layout = descriptor_layout(capture, descriptor_set.layout)?;
-        let update_after_bind = layout.flags & UPDATE_AFTER_BIND_POOL != 0
-            || layout
-                .bindings
-                .iter()
-                .any(|binding| binding.flags & UPDATE_AFTER_BIND != 0);
-        snapshots.push((
-            (*set, *sequence),
+        snapshots.push(snapshot(
+            capture,
+            SnapshotSource::Set(*set, *sequence),
             descriptor_set.layout,
             descriptor_set.variable_counts.clone(),
             bindings.clone(),
-            update_after_bind,
-        ));
+        )?);
+    }
+    for ((buffer, offset, layout, sequence), bindings) in &capture.descriptor_buffer_sets {
+        snapshots.push(snapshot(
+            capture,
+            SnapshotSource::Buffer(*buffer, *offset, *layout, *sequence),
+            *layout,
+            Vec::new(),
+            bindings.clone(),
+        )?);
     }
     if snapshots.is_empty() {
         return Ok(());
     }
     let mut pools = [None; 2];
     for update_after_bind in [false, true] {
-        let selected: Vec<_> = snapshots
+        let selected: Vec<&Snapshot> = snapshots
             .iter()
-            .filter(|snapshot| snapshot.4 == update_after_bind)
+            .filter(|snapshot| snapshot.update_after_bind == update_after_bind)
             .collect();
         if selected.is_empty() {
             continue;
         }
         let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
         let mut inline_bindings = 0u32;
-        for (_, layout_id, counts, _, _) in &selected {
-            let layout = descriptor_layout(capture, *layout_id)?;
-            count_sizes(&mut sizes, layout, counts);
+        for snapshot in &selected {
+            let layout = descriptor_layout(capture, snapshot.layout)?;
+            count_sizes(&mut sizes, layout, &snapshot.variable_counts);
             inline_bindings += layout
                 .bindings
                 .iter()
@@ -151,24 +167,126 @@ pub fn create_descriptors(
         pools[usize::from(update_after_bind)] = Some(pool);
     }
     scene.descriptor_pools = pools.iter().flatten().copied().collect();
-    for ((set, sequence), layout_id, counts, bindings, update_after_bind) in snapshots {
-        let pool =
-            pools[usize::from(update_after_bind)].ok_or(Error::MissingObject(layout_id.raw()))?;
-        let handle = allocate_set(context, scene, pool, layout_id, &counts)?;
-        scene
-            .descriptor_sequences
-            .entry(set)
-            .or_default()
-            .push(sequence);
-        scene.descriptor_sets.insert((set, sequence), handle);
+    create_descriptor_views(scene, context, capture, &snapshots)?;
+    for snapshot in snapshots {
+        let pool = pools[usize::from(snapshot.update_after_bind)]
+            .ok_or(Error::MissingObject(snapshot.layout.raw()))?;
+        let handle = allocate_set(
+            context,
+            scene,
+            pool,
+            snapshot.layout,
+            &snapshot.variable_counts,
+        )?;
+        match snapshot.source {
+            SnapshotSource::Set(set, sequence) => {
+                scene
+                    .descriptor_sequences
+                    .entry(set)
+                    .or_default()
+                    .push(sequence);
+                scene.descriptor_sets.insert((set, sequence), handle);
+            }
+            SnapshotSource::Buffer(buffer, offset, layout, sequence) => {
+                scene
+                    .descriptor_buffer_sets
+                    .insert((buffer, offset, layout, sequence), handle);
+            }
+        }
         write_set(
-            context, scene, capture, handle, layout_id, &counts, &bindings,
+            context,
+            scene,
+            capture,
+            handle,
+            snapshot.layout,
+            &snapshot.variable_counts,
+            &snapshot.bindings,
         )?;
     }
     for sequences in scene.descriptor_sequences.values_mut() {
         sequences.sort_unstable();
     }
     Ok(())
+}
+
+fn create_descriptor_views(
+    scene: &mut Scene,
+    context: &Context,
+    capture: &Capture,
+    snapshots: &[Snapshot],
+) -> Result<(), Error> {
+    let mut wanted: BTreeSet<(ObjectId, u64, u64, u32)> = BTreeSet::new();
+    for snapshot in snapshots {
+        for binding in &snapshot.bindings {
+            if let DescriptorContent::TexelBufferRange {
+                buffer,
+                offset,
+                size,
+                format,
+            } = &binding.content
+            {
+                wanted.insert((*buffer, *offset, *size, *format));
+            }
+        }
+    }
+    for (buffer, offset, size, format) in wanted {
+        let handle = *scene
+            .buffers
+            .get(&buffer)
+            .ok_or(Error::MissingObject(buffer.raw()))?;
+        let declared = match capture.objects.get(buffer).map(|entry| &entry.object) {
+            Some(Object::Buffer(buffer)) => buffer.size,
+            _ => return Err(Error::MissingObject(buffer.raw())),
+        };
+        let range = if size == 0 || size == u64::MAX {
+            vk::WHOLE_SIZE
+        } else {
+            let end = offset.saturating_add(size);
+            if end > declared {
+                return Err(Error::DescriptorRange {
+                    id: buffer.raw(),
+                    offset,
+                    size,
+                    limit: declared,
+                });
+            }
+            size
+        };
+        let info = vk::BufferViewCreateInfo::default()
+            .buffer(handle)
+            .format(vk::Format::from_raw(format as i32))
+            .offset(offset)
+            .range(range);
+        let view = check("vkCreateBufferView", unsafe {
+            context.device.create_buffer_view(&info, None)
+        })?;
+        scene
+            .descriptor_views
+            .insert((buffer, offset, size, format), view);
+    }
+    Ok(())
+}
+
+fn snapshot(
+    capture: &Capture,
+    source: SnapshotSource,
+    layout: ObjectId,
+    variable_counts: Vec<u32>,
+    bindings: Vec<DescriptorBindingContent>,
+) -> Result<Snapshot, Error> {
+    let layout_object = descriptor_layout(capture, layout)?;
+    let update_after_bind = layout_object.flags & UPDATE_AFTER_BIND_POOL != 0
+        || layout_object
+            .bindings
+            .iter()
+            .any(|binding| binding.flags & UPDATE_AFTER_BIND != 0);
+    Ok(Snapshot {
+        source,
+        layout,
+        variable_counts,
+        bindings,
+        update_after_bind,
+    })
 }
 
 fn allocate_set(
@@ -462,6 +580,19 @@ impl Writes {
                             .get(view)
                             .ok_or(Error::MissingObject(view.raw()))?
                     };
+                    writes.texels.push(buffer_view);
+                    (InfoKind::Texel, writes.texels.len() - 1)
+                }
+                DescriptorContent::TexelBufferRange {
+                    buffer,
+                    offset,
+                    size,
+                    format,
+                } => {
+                    let buffer_view = *scene
+                        .descriptor_views
+                        .get(&(*buffer, *offset, *size, *format))
+                        .ok_or(Error::MissingObject(buffer.raw()))?;
                     writes.texels.push(buffer_view);
                     (InfoKind::Texel, writes.texels.len() - 1)
                 }

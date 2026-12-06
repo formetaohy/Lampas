@@ -156,6 +156,7 @@ impl Layer {
                 recording: 0,
                 level,
                 pool,
+                descriptor_buffers: Vec::new(),
             },
         );
     }
@@ -228,6 +229,37 @@ impl Layer {
         );
         if let Some(data) = self.command_buffers.get_mut(&handle) {
             data.recording = recording;
+            data.descriptor_buffers.clear();
+        }
+    }
+
+    pub fn set_descriptor_buffers(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        buffers: Vec<lampas_model::vulkan::DescriptorBufferBinding>,
+    ) {
+        if let Some(data) = self
+            .command_buffers
+            .get_mut(&(command_buffer.as_raw() as usize))
+        {
+            data.descriptor_buffers = buffers;
+        }
+    }
+
+    pub fn command_buffer_descriptor_buffers(
+        &self,
+        command_buffer: vk::CommandBuffer,
+    ) -> Vec<lampas_model::vulkan::DescriptorBufferBinding> {
+        self.command_buffers
+            .get(&(command_buffer.as_raw() as usize))
+            .map(|data| data.descriptor_buffers.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn pipeline_layout_sets(&self, layout: ObjectId) -> Vec<ObjectId> {
+        match self.pending.get(&layout).map(|entry| &entry.object) {
+            Some(Object::PipelineLayout(layout)) => layout.set_layouts.clone(),
+            _ => Vec::new(),
         }
     }
 
@@ -237,6 +269,7 @@ impl Layer {
             .get_mut(&(command_buffer.as_raw() as usize))
         {
             data.recording = 0;
+            data.descriptor_buffers.clear();
         }
     }
 
@@ -304,6 +337,17 @@ impl Layer {
                     .entry(recording)
                     .or_default();
                 referenced.extend(sets.iter().copied().filter(|set| !set.is_none()));
+            }
+            Command::SetDescriptorBufferOffsets { sets, .. } => {
+                let referenced = self
+                    .referenced_descriptor_buffers
+                    .entry(recording)
+                    .or_default();
+                referenced.extend(
+                    sets.iter()
+                        .filter(|set| !set.buffer.is_none())
+                        .map(|set| (set.buffer, set.offset, set.layout)),
+                );
             }
             Command::ExecuteCommands { command_buffers } => {
                 let children = self.recording_children.entry(recording).or_default();
@@ -504,7 +548,8 @@ impl Layer {
             self.acceleration_inputs(&mut targets);
             targets
         });
-        let descriptor_sequence = self.snapshot_descriptors_for(&recordings);
+        self.snapshot_descriptors_for(&recordings);
+        let descriptor_sequence = self.snapshot_descriptor_buffers_for(&recordings);
         let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
         if captures_frame
             && let Some(device) = self.queue_data(queue).map(|data| data.device)
@@ -759,7 +804,9 @@ impl Layer {
                 | Command::DrawMultiIndexed { .. }
                 | Command::BuildAccelerationStructures { .. }
                 | Command::CopyAccelerationStructure { .. }
-                | Command::WriteBufferMarker { .. } => {}
+                | Command::WriteBufferMarker { .. }
+                | Command::BindDescriptorBuffers { .. }
+                | Command::SetDescriptorBufferOffsets { .. } => {}
             }
         }
     }
@@ -822,6 +869,14 @@ impl Layer {
         visited: &mut BTreeSet<u32>,
     ) {
         match command {
+            Command::BindDescriptorBuffers { buffers } => {
+                used.extend(
+                    buffers
+                        .iter()
+                        .filter(|binding| !binding.buffer.is_none())
+                        .map(|binding| binding.buffer),
+                );
+            }
             Command::BeginRenderPass {
                 framebuffer,
                 attachments,
@@ -852,6 +907,18 @@ impl Layer {
             Command::BindDescriptorSets { sets, .. } => {
                 for set in sets {
                     self.collect_descriptor_resources(*set, used);
+                }
+            }
+            Command::SetDescriptorBufferOffsets { sets, .. } => {
+                for set in sets {
+                    if !set.buffer.is_none() {
+                        used.insert(set.buffer);
+                    }
+                    if let Ok(resolved) =
+                        self.resolve_descriptor_buffer_set(set.buffer, set.offset, set.layout)
+                    {
+                        self.collect_binding_resources(&resolved.bindings, used);
+                    }
                 }
             }
             Command::PushDescriptorSet { bindings, .. } => {
@@ -1075,6 +1142,9 @@ impl Layer {
                         used.insert(buffer);
                     }
                 }
+                lampas_model::vulkan::DescriptorContent::TexelBufferRange { buffer, .. } => {
+                    used.insert(*buffer);
+                }
                 lampas_model::vulkan::DescriptorContent::AccelerationStructure {
                     acceleration_structure,
                 } => {
@@ -1155,6 +1225,12 @@ impl Layer {
                             if let Some(buffer) = self.buffer_of_view(*view) {
                                 targets.insert(buffer);
                             }
+                        }
+                        lampas_model::vulkan::DescriptorContent::TexelBufferRange {
+                            buffer,
+                            ..
+                        } => {
+                            targets.insert(*buffer);
                         }
                         lampas_model::vulkan::DescriptorContent::AccelerationStructure {
                             ..
@@ -1565,6 +1641,11 @@ impl Layer {
         self.descriptor_sets.clear();
         self.descriptor_snapshot_sequences.clear();
         self.referenced_descriptor_sets.clear();
+        self.descriptor_writes.clear();
+        self.descriptor_buffer_sequences.clear();
+        self.referenced_descriptor_buffers.clear();
+        self.mapping_starts.clear();
+        self.acceleration_structures.clear();
         self.framebuffer_images.clear();
         self.render_pass_final_layouts.clear();
         self.swapchains.clear();

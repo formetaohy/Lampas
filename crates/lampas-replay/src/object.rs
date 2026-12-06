@@ -223,6 +223,8 @@ pub struct Scene {
     pub graphics_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub compute_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub descriptor_sets: HashMap<(ObjectId, u64), vk::DescriptorSet>,
+    pub descriptor_buffer_sets: BTreeMap<(ObjectId, u64, ObjectId, u64), vk::DescriptorSet>,
+    pub descriptor_views: HashMap<(ObjectId, u64, u64, u32), vk::BufferView>,
     pub descriptor_sequences: HashMap<ObjectId, Vec<u64>>,
     pub descriptor_pools: Vec<vk::DescriptorPool>,
     pub semaphores: HashMap<ObjectId, vk::Semaphore>,
@@ -294,6 +296,8 @@ impl Scene {
             graphics_pipelines: HashMap::new(),
             compute_pipelines: HashMap::new(),
             descriptor_sets: HashMap::new(),
+            descriptor_buffer_sets: BTreeMap::new(),
+            descriptor_views: HashMap::new(),
             descriptor_sequences: HashMap::new(),
             descriptor_pools: Vec::new(),
             semaphores: HashMap::new(),
@@ -1767,6 +1771,20 @@ impl Scene {
             .ok_or(Error::MissingDescriptorSnapshot(set))
     }
 
+    pub fn descriptor_buffer_set(
+        &self,
+        buffer: ObjectId,
+        offset: u64,
+        layout: ObjectId,
+        sequence: u64,
+    ) -> Result<vk::DescriptorSet, Error> {
+        self.descriptor_buffer_sets
+            .range((buffer, offset, layout, 0)..=(buffer, offset, layout, sequence))
+            .next_back()
+            .map(|(_, set)| *set)
+            .ok_or(Error::MissingDescriptorSnapshot(layout))
+    }
+
     fn create_dummies(&mut self, context: &Context) -> Result<(), Error> {
         const SIZE: u64 = 256;
         let device = &context.device;
@@ -1960,6 +1978,9 @@ impl Scene {
                 device.destroy_descriptor_set_layout(layout, None);
             }
             for view in std::mem::take(&mut self.texel_views).into_values() {
+                device.destroy_buffer_view(view, None);
+            }
+            for view in std::mem::take(&mut self.descriptor_views).into_values() {
                 device.destroy_buffer_view(view, None);
             }
             for view in std::mem::take(&mut self.views).into_values() {

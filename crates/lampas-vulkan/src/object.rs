@@ -1,8 +1,9 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 use lampas_model::vulkan::{
-    CommandPool, DedicatedMemory, DescriptorBindingContent, DescriptorContent, DescriptorKind,
-    DescriptorSet, Memory, Object, QueryKind, Semaphore,
+    CommandPool, DedicatedMemory, DescriptorBindingContent, DescriptorBufferLayout,
+    DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout, Memory, Object,
+    QueryKind, Semaphore,
 };
 
 use crate::state::{self, Layer, ResourceEntry};
@@ -693,10 +694,17 @@ pub unsafe extern "system" fn create_descriptor_set_layout(
     if !layer.capturing() {
         return result;
     }
-    let object =
+    let mut object =
         Object::DescriptorSetLayout(translate::descriptor_set_layout(&mut layer, unsafe {
             &*create_info
         }));
+    if let Object::DescriptorSetLayout(layout_object) = &mut object
+        && unsafe { (*create_info).flags }
+            .contains(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+    {
+        layout_object.descriptor_buffer =
+            descriptor_buffer_layout(&next, device, unsafe { *layout }, layout_object);
+    }
     layer.register_object(
         ObjectKind::DescriptorSetLayout,
         handle_of(unsafe { *layout }),
@@ -704,6 +712,230 @@ pub unsafe extern "system" fn create_descriptor_set_layout(
         ResourceEntry::Other,
     );
     result
+}
+
+fn descriptor_buffer_layout(
+    next: &crate::ffi::DeviceNext,
+    device: vk::Device,
+    layout: vk::DescriptorSetLayout,
+    object: &DescriptorSetLayout,
+) -> Option<DescriptorBufferLayout> {
+    let size_query = next.get_descriptor_set_layout_size?;
+    let offset_query = next.get_descriptor_set_layout_binding_offset?;
+    let mut size = 0u64;
+    unsafe { size_query(device, layout, &mut size) };
+    let mut binding_offsets = Vec::with_capacity(object.bindings.len());
+    for binding in &object.bindings {
+        let mut offset = 0u64;
+        unsafe { offset_query(device, layout, binding.binding, &mut offset) };
+        binding_offsets.push(offset);
+    }
+    Some(DescriptorBufferLayout {
+        size,
+        binding_offsets,
+    })
+}
+
+pub unsafe extern "system" fn get_descriptor_set_layout_size(
+    device: vk::Device,
+    layout: vk::DescriptorSetLayout,
+    size: *mut vk::DeviceSize,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(query) = next.get_descriptor_set_layout_size else {
+        state::missing_function("vkGetDescriptorSetLayoutSizeEXT");
+        return;
+    };
+    unsafe { query(device, layout, size) };
+}
+
+pub unsafe extern "system" fn get_descriptor_set_layout_binding_offset(
+    device: vk::Device,
+    layout: vk::DescriptorSetLayout,
+    binding: u32,
+    offset: *mut vk::DeviceSize,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(query) = next.get_descriptor_set_layout_binding_offset else {
+        state::missing_function("vkGetDescriptorSetLayoutBindingOffsetEXT");
+        return;
+    };
+    unsafe { query(device, layout, binding, offset) };
+}
+
+pub unsafe extern "system" fn get_descriptor(
+    device: vk::Device,
+    info: *const vk::DescriptorGetInfoEXT<'_>,
+    data_size: usize,
+    descriptor: *mut std::ffi::c_void,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(query) = next.get_descriptor else {
+        state::missing_function("vkGetDescriptorEXT");
+        return;
+    };
+    unsafe { query(device, info, data_size, descriptor) };
+    if info.is_null() || descriptor.is_null() {
+        return;
+    }
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let info = unsafe { &*info };
+    let Some((kind, content)) = descriptor_get_info(&mut layer, info) else {
+        return;
+    };
+    layer.record_descriptor_write(descriptor as usize, data_size as u64, kind, content);
+}
+
+fn descriptor_buffer_content(
+    layer: &mut Layer,
+    address: u64,
+    range: u64,
+    format: u32,
+    texel: bool,
+) -> DescriptorContent {
+    let Some((buffer, offset)) = layer.buffer_at_address(address) else {
+        if address != 0 {
+            layer.warning(format!(
+                "a descriptor buffer write names device address {address:#x}, which belongs to no captured buffer"
+            ));
+        }
+        return DescriptorContent::Unused;
+    };
+    if texel {
+        DescriptorContent::TexelBufferRange {
+            buffer,
+            offset,
+            size: range,
+            format,
+        }
+    } else {
+        DescriptorContent::Buffer {
+            buffer,
+            offset,
+            size: range,
+        }
+    }
+}
+
+fn descriptor_get_info(
+    layer: &mut Layer,
+    info: &vk::DescriptorGetInfoEXT<'_>,
+) -> Option<(DescriptorKind, DescriptorContent)> {
+    let content = unsafe {
+        match info.ty {
+            vk::DescriptorType::SAMPLER => {
+                let pointer = info.data.p_sampler;
+                if pointer.is_null() {
+                    return None;
+                }
+                let sampler = *pointer;
+                if sampler.is_null() {
+                    return None;
+                }
+                let sampler = layer.object_id(ObjectKind::Sampler, handle_of(sampler));
+                DescriptorContent::Image {
+                    view: lampas_core::ObjectId::NONE,
+                    sampler: Some(sampler),
+                    layout: 0,
+                }
+            }
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+            | vk::DescriptorType::SAMPLED_IMAGE
+            | vk::DescriptorType::STORAGE_IMAGE
+            | vk::DescriptorType::INPUT_ATTACHMENT => {
+                let pointer = match info.ty {
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
+                        info.data.p_combined_image_sampler
+                    }
+                    vk::DescriptorType::SAMPLED_IMAGE => info.data.p_sampled_image,
+                    vk::DescriptorType::STORAGE_IMAGE => info.data.p_storage_image,
+                    _ => info.data.p_input_attachment_image,
+                };
+                if pointer.is_null() {
+                    return None;
+                }
+                let image = &*pointer;
+                let view = layer.object_id(ObjectKind::ImageView, handle_of(image.image_view));
+                let sampler = if image.sampler.is_null() {
+                    None
+                } else {
+                    Some(layer.object_id(ObjectKind::Sampler, handle_of(image.sampler)))
+                };
+                DescriptorContent::Image {
+                    view,
+                    sampler,
+                    layout: image.image_layout.as_raw() as u32,
+                }
+            }
+            vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER => {
+                let pointer = if info.ty == vk::DescriptorType::UNIFORM_BUFFER {
+                    info.data.p_uniform_buffer
+                } else {
+                    info.data.p_storage_buffer
+                };
+                if pointer.is_null() {
+                    return None;
+                }
+                let address = *pointer;
+                descriptor_buffer_content(layer, address.address, address.range, 0, false)
+            }
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                let pointer = if info.ty == vk::DescriptorType::UNIFORM_TEXEL_BUFFER {
+                    info.data.p_uniform_texel_buffer
+                } else {
+                    info.data.p_storage_texel_buffer
+                };
+                if pointer.is_null() {
+                    return None;
+                }
+                let address = *pointer;
+                descriptor_buffer_content(
+                    layer,
+                    address.address,
+                    address.range,
+                    address.format.as_raw() as u32,
+                    true,
+                )
+            }
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
+                let address = info.data.acceleration_structure;
+                let structure = if address == 0 {
+                    lampas_core::ObjectId::NONE
+                } else {
+                    match layer.acceleration_structure_at_address(address) {
+                        Some(structure) => structure,
+                        None => {
+                            layer.warning(format!(
+                                "a descriptor buffer write names acceleration structure address {address:#x}, which belongs to no captured structure"
+                            ));
+                            return None;
+                        }
+                    }
+                };
+                DescriptorContent::AccelerationStructure {
+                    acceleration_structure: structure,
+                }
+            }
+            other => {
+                layer.warning(format!(
+                    "descriptor buffer write of type {} is not captured",
+                    other.as_raw()
+                ));
+                return None;
+            }
+        }
+    };
+    let kind = DescriptorKind::from_vulkan(info.ty.as_raw() as u32)?;
+    Some((kind, content))
 }
 
 pub unsafe extern "system" fn destroy_descriptor_set_layout(
@@ -1934,6 +2166,10 @@ pub unsafe extern "system" fn free_memory(
     unsafe { (next.free_memory)(device, memory, allocator) };
     let mut layer = state::layer();
     layer.forget_map(memory);
+    if layer.object_known(ObjectKind::Memory, handle_of(memory)) {
+        let id = layer.object_id(ObjectKind::Memory, handle_of(memory));
+        layer.forget_memory_writes(id);
+    }
     layer.destroy_object(ObjectKind::Memory, handle_of(memory));
 }
 

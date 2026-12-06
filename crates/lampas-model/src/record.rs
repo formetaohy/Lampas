@@ -39,6 +39,13 @@ pub enum Record {
         sequence: u64,
         bindings: Vec<DescriptorBindingContent>,
     },
+    DescriptorBufferSet {
+        buffer: ObjectId,
+        offset: u64,
+        layout: ObjectId,
+        sequence: u64,
+        bindings: Vec<DescriptorBindingContent>,
+    },
     ImageLayout(ImageLayout),
     LinearImageMemory(crate::vulkan::layout::LinearImageMemory),
     Content(ContentSnapshot),
@@ -99,6 +106,7 @@ impl Record {
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::ObjectMemory { .. } => ids::OBJECT_MEMORY,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
+            Self::DescriptorBufferSet { .. } => ids::DESCRIPTOR_BUFFER_SET,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
             Self::LinearImageMemory(_) => ids::IMAGE_MEMORY,
             Self::Content(_) => ids::CONTENT,
@@ -158,6 +166,21 @@ impl Record {
                 bindings,
             } => {
                 writer.u32(set.raw());
+                writer.u64(*sequence);
+                put_vec(&mut writer, bindings, |writer, binding| {
+                    binding.encode(writer)
+                })?;
+            }
+            Self::DescriptorBufferSet {
+                buffer,
+                offset,
+                layout,
+                sequence,
+                bindings,
+            } => {
+                writer.u32(buffer.raw());
+                writer.u64(*offset);
+                writer.u32(layout.raw());
                 writer.u64(*sequence);
                 put_vec(&mut writer, bindings, |writer, binding| {
                     binding.encode(writer)
@@ -261,6 +284,14 @@ impl Record {
         } else if id == ids::DESCRIPTOR_WRITE {
             Self::DescriptorSetSnapshot {
                 set: ObjectId::from_raw(reader.u32()?),
+                sequence: reader.u64()?,
+                bindings: get_vec(&mut reader, DescriptorBindingContent::decode)?,
+            }
+        } else if id == ids::DESCRIPTOR_BUFFER_SET {
+            Self::DescriptorBufferSet {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                offset: reader.u64()?,
+                layout: ObjectId::from_raw(reader.u32()?),
                 sequence: reader.u64()?,
                 bindings: get_vec(&mut reader, DescriptorBindingContent::decode)?,
             }

@@ -760,6 +760,50 @@ impl Replayer {
                     )
                 };
             }
+            Command::SetDescriptorBufferOffsets {
+                bind_point,
+                layout,
+                first_set,
+                sets,
+            } => {
+                let layout = *self
+                    .scene
+                    .pipeline_layouts
+                    .get(layout)
+                    .ok_or(Error::MissingObject(layout.raw()))?;
+                let handles: Vec<vk::DescriptorSet> = sets
+                    .iter()
+                    .map(|set| {
+                        self.scene.descriptor_buffer_set(
+                            set.buffer,
+                            set.offset,
+                            set.layout,
+                            self.descriptor_sequence,
+                        )
+                    })
+                    .collect::<Result<_, _>>()?;
+                for set in sets {
+                    if let Some(bindings) = capture.descriptor_buffer_bindings(
+                        set.buffer,
+                        set.offset,
+                        set.layout,
+                        self.descriptor_sequence,
+                    ) {
+                        self.ensure_binding_layouts(buffer, bindings)?;
+                    }
+                }
+                unsafe {
+                    self.context.device.cmd_bind_descriptor_sets(
+                        buffer,
+                        vk::PipelineBindPoint::from_raw(*bind_point as i32),
+                        layout,
+                        *first_set,
+                        &handles,
+                        &[],
+                    )
+                };
+            }
+            Command::BindDescriptorBuffers { .. } => {}
             Command::PushDescriptorSet {
                 bind_point,
                 layout,

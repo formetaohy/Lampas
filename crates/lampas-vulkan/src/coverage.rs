@@ -5,14 +5,10 @@ struct Unmodeled {
     consequence: &'static str,
 }
 
-const UNMODELED: [Unmodeled; 8] = [
+const UNMODELED: [Unmodeled; 7] = [
     Unmodeled {
         extension: "VK_EXT_transform_feedback",
         consequence: "transform feedback buffers and draw parameters",
-    },
-    Unmodeled {
-        extension: "VK_EXT_descriptor_buffer",
-        consequence: "descriptor buffer bindings and their resources",
     },
     Unmodeled {
         extension: "VK_EXT_shader_object",

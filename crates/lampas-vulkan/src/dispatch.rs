@@ -431,6 +431,19 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdEndConditionalRenderingEXT" => {
             entry(crate::command::end_conditional_rendering as *const ())
         }
+        b"vkGetDescriptorSetLayoutSizeEXT" => {
+            entry(crate::object::get_descriptor_set_layout_size as *const ())
+        }
+        b"vkGetDescriptorSetLayoutBindingOffsetEXT" => {
+            entry(crate::object::get_descriptor_set_layout_binding_offset as *const ())
+        }
+        b"vkGetDescriptorEXT" => entry(crate::object::get_descriptor as *const ()),
+        b"vkCmdBindDescriptorBuffersEXT" => {
+            entry(crate::command::bind_descriptor_buffers as *const ())
+        }
+        b"vkCmdSetDescriptorBufferOffsetsEXT" => {
+            entry(crate::command::set_descriptor_buffer_offsets as *const ())
+        }
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),

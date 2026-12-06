@@ -7,10 +7,11 @@ use lampas_core::{ObjectAllocator, ObjectId, ObjectKind};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Acquire, CaptureInfo, DescriptorBindingContent, DeviceInfo,
-    InstanceInfo, LayoutRange, LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object,
-    PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo,
-    QueueInfo, Recording, RecordingBegin, SubresourceLayouts, SubresourceMemory, SubresourceRange,
+    AccelerationStructureBuild, Acquire, CaptureInfo, DescriptorBindingContent, DescriptorContent,
+    DescriptorKind, DeviceInfo, InstanceInfo, LayoutRange, LinearImageMemory, MemoryBinding,
+    MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin,
+    QueryResult, QueueFamilyInfo, QueueInfo, Recording, RecordingBegin, SubresourceLayouts,
+    SubresourceMemory, SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -71,6 +72,7 @@ pub struct CommandBufferData {
     pub recording: u32,
     pub level: u32,
     pub pool: usize,
+    pub descriptor_buffers: Vec<lampas_model::vulkan::DescriptorBufferBinding>,
 }
 
 #[derive(Default)]
@@ -78,6 +80,18 @@ pub struct DescriptorSetState {
     pub bindings: Vec<DescriptorBindingContent>,
     pub generation: u32,
     pub pool: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct DescriptorWrite {
+    pub size: u64,
+    pub kind: DescriptorKind,
+    pub content: DescriptorContent,
+}
+
+pub struct DescriptorBufferSetResolve {
+    pub bindings: Vec<DescriptorBindingContent>,
+    pub missing: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -339,6 +353,12 @@ pub struct Layer {
     pub descriptor_snapshot_sequences: HashMap<(ObjectId, u32), u64>,
     pub descriptor_sequence: u64,
     pub referenced_descriptor_sets: BTreeMap<u32, BTreeSet<ObjectId>>,
+    pub descriptor_writes: BTreeMap<(ObjectId, u64), DescriptorWrite>,
+    pub descriptor_write_generation: u64,
+    pub descriptor_buffer_sequences: HashMap<(ObjectId, u64, ObjectId), (u64, u64)>,
+    pub referenced_descriptor_buffers: BTreeMap<u32, BTreeSet<(ObjectId, u64, ObjectId)>>,
+    pub mapping_starts: BTreeMap<usize, usize>,
+    pub acceleration_structures: BTreeMap<u64, ObjectId>,
     pub acceleration_builds:
         BTreeMap<ObjectId, Vec<lampas_model::vulkan::AccelerationStructureBuild>>,
     pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
@@ -418,6 +438,12 @@ impl Layer {
             descriptor_snapshot_sequences: HashMap::new(),
             descriptor_sequence: 0,
             referenced_descriptor_sets: BTreeMap::new(),
+            descriptor_writes: BTreeMap::new(),
+            descriptor_write_generation: 0,
+            descriptor_buffer_sequences: HashMap::new(),
+            referenced_descriptor_buffers: BTreeMap::new(),
+            mapping_starts: BTreeMap::new(),
+            acceleration_structures: BTreeMap::new(),
             acceleration_builds: BTreeMap::new(),
             object_ids: HashMap::new(),
             handles: HashMap::new(),
@@ -1075,17 +1101,30 @@ impl Layer {
     }
 
     pub fn set_acceleration_structure_address(&mut self, id: ObjectId, address: u64) {
-        let changed = match self.object(id) {
+        let previous = match self.object(id) {
             Some(Object::AccelerationStructure(structure)) => {
-                let changed = structure.device_address != address;
+                let previous = structure.device_address;
                 structure.device_address = address;
-                changed
+                previous
             }
-            _ => false,
+            _ => 0,
         };
-        if changed {
-            self.refresh_object(id);
+        if previous == address {
+            return;
         }
+        if previous != 0 {
+            self.acceleration_structures.remove(&previous);
+        }
+        if address != 0 {
+            self.acceleration_structures.insert(address, id);
+        }
+        self.refresh_object(id);
+    }
+
+    pub fn acceleration_structure_at_address(&mut self, address: u64) -> Option<ObjectId> {
+        let id = self.acceleration_structures.get(&address).copied()?;
+        self.referenced.insert(id);
+        Some(id)
     }
 
     pub fn note_acceleration_build(&mut self, build: &AccelerationStructureBuild) {
@@ -1922,7 +1961,23 @@ impl Layer {
                 pointer: pointer as usize,
             },
         );
+        self.mapping_starts
+            .insert(pointer as usize, memory.as_raw() as usize);
         self.memory_map_counts.insert(memory.as_raw() as usize, 1);
+    }
+
+    pub fn memory_at_pointer(&self, pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
+        let (start, memory) = self.mapping_starts.range(..=pointer).next_back()?;
+        let mapping = self.memory_maps.get(memory)?;
+        let offset = pointer - start;
+        if u64::try_from(offset).ok()? + len > mapping.size {
+            return None;
+        }
+        let id = self
+            .object_ids
+            .get(&(ObjectKind::Memory, *memory))
+            .copied()?;
+        Some((id, mapping.offset + offset as u64))
     }
 
     pub fn allocation_size(&self, memory: vk::DeviceMemory) -> Option<u64> {
@@ -1939,7 +1994,9 @@ impl Layer {
     pub fn forget_map(&mut self, memory: vk::DeviceMemory) {
         let key = memory.as_raw() as usize;
         let Some(count) = self.memory_map_counts.get_mut(&key) else {
-            self.memory_maps.remove(&key);
+            if let Some(mapping) = self.memory_maps.remove(&key) {
+                self.mapping_starts.remove(&mapping.pointer);
+            }
             return;
         };
         if *count > 1 {
@@ -1947,7 +2004,9 @@ impl Layer {
             return;
         }
         self.memory_map_counts.remove(&key);
-        self.memory_maps.remove(&key);
+        if let Some(mapping) = self.memory_maps.remove(&key) {
+            self.mapping_starts.remove(&mapping.pointer);
+        }
     }
 
     pub fn host_memory_of_image(&self, id: ObjectId) -> Option<crate::memory::HostMemory> {
@@ -2150,6 +2209,197 @@ impl Layer {
         self.objects
             .push(record.chunk_id(), record.category(), &payload)
             .expect("lampas capture stream append must succeed");
+    }
+
+    pub fn record_descriptor_write(
+        &mut self,
+        pointer: usize,
+        size: u64,
+        kind: DescriptorKind,
+        content: DescriptorContent,
+    ) {
+        let Some((memory, offset)) = self.memory_at_pointer(pointer, size) else {
+            return;
+        };
+        self.descriptor_writes.insert(
+            (memory, offset),
+            DescriptorWrite {
+                size,
+                kind,
+                content,
+            },
+        );
+        self.descriptor_write_generation = self.descriptor_write_generation.saturating_add(1);
+    }
+
+    pub fn forget_memory_writes(&mut self, memory: ObjectId) {
+        let stale: Vec<(ObjectId, u64)> = self
+            .descriptor_writes
+            .range((memory, 0)..=(memory, u64::MAX))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in stale {
+            self.descriptor_writes.remove(&key);
+        }
+    }
+
+    pub fn resolve_descriptor_buffer_set(
+        &self,
+        buffer: ObjectId,
+        offset: u64,
+        layout: ObjectId,
+    ) -> Result<DescriptorBufferSetResolve, String> {
+        let Some(Object::Buffer(buffer_object)) =
+            self.pending.get(&buffer).map(|entry| &entry.object)
+        else {
+            return Err(format!("buffer #{buffer} is not part of the capture"));
+        };
+        let Some(memory) = buffer_object.memory.memory else {
+            return Err(format!("buffer #{buffer} has no memory binding"));
+        };
+        let Some(Object::DescriptorSetLayout(layout_object)) =
+            self.pending.get(&layout).map(|entry| &entry.object)
+        else {
+            return Err(format!("set layout #{layout} is not part of the capture"));
+        };
+        let Some(descriptor_buffer) = layout_object.descriptor_buffer.as_ref() else {
+            return Err(format!(
+                "set layout #{layout} carries no descriptor buffer layout, so its content cannot be read back"
+            ));
+        };
+        if descriptor_buffer.binding_offsets.len() != layout_object.bindings.len() {
+            return Err(format!(
+                "set layout #{layout} records {} binding offsets for {} bindings",
+                descriptor_buffer.binding_offsets.len(),
+                layout_object.bindings.len()
+            ));
+        }
+        let base = buffer_object.memory.offset.saturating_add(offset);
+        let mut slots: Vec<(u64, usize)> = descriptor_buffer
+            .binding_offsets
+            .iter()
+            .enumerate()
+            .map(|(index, binding_offset)| (*binding_offset, index))
+            .collect();
+        slots.sort_unstable();
+        let mut bindings = Vec::new();
+        let mut missing = 0usize;
+        let mut unsupported = None;
+        for (position, (start, index)) in slots.iter().enumerate() {
+            let binding = &layout_object.bindings[*index];
+            let end = slots
+                .get(position + 1)
+                .map(|(next, _)| *next)
+                .unwrap_or(descriptor_buffer.size);
+            let Some(declared) = DescriptorKind::from_vulkan(binding.descriptor_type) else {
+                unsupported = Some(binding.descriptor_type);
+                continue;
+            };
+            if declared == DescriptorKind::Mutable {
+                unsupported = Some(binding.descriptor_type);
+                continue;
+            }
+            let count = binding.count.max(1);
+            let lower = base.saturating_add(*start);
+            let upper = base.saturating_add(end).max(lower);
+            let mut written = 0u32;
+            let mut stride = 0u64;
+            for (key, write) in self
+                .descriptor_writes
+                .range((memory, lower)..(memory, upper))
+            {
+                if stride == 0 {
+                    stride = write.size.max(1);
+                }
+                let relative = key.1.saturating_sub(lower);
+                let array_index = u32::try_from(relative / stride).unwrap_or(u32::MAX);
+                if array_index >= count || write.kind != declared {
+                    continue;
+                }
+                bindings.push(DescriptorBindingContent {
+                    binding: binding.binding,
+                    array_index,
+                    descriptor_type: declared,
+                    content: write.content.clone(),
+                });
+                written += 1;
+            }
+            missing += count.saturating_sub(written) as usize;
+        }
+        if let Some(code) = unsupported {
+            return Err(format!(
+                "set layout #{layout} declares descriptor type {code}, which a descriptor buffer capture cannot express"
+            ));
+        }
+        bindings.sort_by_key(|binding| (binding.binding, binding.array_index));
+        bindings.dedup_by_key(|binding| (binding.binding, binding.array_index));
+        Ok(DescriptorBufferSetResolve { bindings, missing })
+    }
+
+    pub fn referenced_descriptor_buffers(
+        &self,
+        recordings: &[Recording],
+    ) -> BTreeSet<(ObjectId, u64, ObjectId)> {
+        let mut entries = BTreeSet::new();
+        for recording in recordings {
+            for reachable in self.reachable_recordings(recording.recording) {
+                if let Some(referenced) = self.referenced_descriptor_buffers.get(&reachable) {
+                    entries.extend(referenced.iter().copied());
+                }
+            }
+        }
+        entries
+    }
+
+    pub fn snapshot_descriptor_buffers_for(&mut self, recordings: &[Recording]) -> u64 {
+        if !self.capturing() {
+            return self.descriptor_sequence;
+        }
+        for (buffer, offset, layout) in self.referenced_descriptor_buffers(recordings) {
+            if let Some((generation, _)) = self
+                .descriptor_buffer_sequences
+                .get(&(buffer, offset, layout))
+                && *generation == self.descriptor_write_generation
+            {
+                continue;
+            }
+            let resolved = match self.resolve_descriptor_buffer_set(buffer, offset, layout) {
+                Ok(resolved) => resolved,
+                Err(reason) => {
+                    self.blocker(reason);
+                    continue;
+                }
+            };
+            if resolved.bindings.is_empty() {
+                self.blocker(format!(
+                    "descriptor buffer #{buffer} at offset {offset} holds no captured descriptor writes, so its content cannot be replayed"
+                ));
+                continue;
+            }
+            if resolved.missing != 0 {
+                self.warning(format!(
+                    "descriptor buffer #{buffer} at offset {offset} leaves {} of the descriptors of set layout #{layout} unwritten",
+                    resolved.missing
+                ));
+            }
+            self.descriptor_sequence = self
+                .descriptor_sequence
+                .checked_add(1)
+                .expect("lampas descriptor snapshot ids exhausted");
+            let sequence = self.descriptor_sequence;
+            self.descriptor_buffer_sequences.insert(
+                (buffer, offset, layout),
+                (self.descriptor_write_generation, sequence),
+            );
+            self.record(Record::DescriptorBufferSet {
+                buffer,
+                offset,
+                layout,
+                sequence,
+                bindings: resolved.bindings,
+            });
+        }
+        self.descriptor_sequence
     }
 }
 
