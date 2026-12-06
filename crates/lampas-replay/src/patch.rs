@@ -30,7 +30,11 @@ pub struct Patcher {
 }
 
 impl Patcher {
-    pub fn build(capture: &Capture, scene: &Scene) -> Result<Self, Error> {
+    pub fn build(
+        capture: &Capture,
+        scene: &Scene,
+        recordings: &BTreeSet<u32>,
+    ) -> Result<Self, Error> {
         let mut handles = BTreeMap::new();
         let mut handle_size = 0usize;
         for table in scene.ray_tracing_handles.values() {
@@ -58,7 +62,10 @@ impl Patcher {
             }
         }
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::new();
-        for commands in capture.commands.values() {
+        for recording in recordings {
+            let Some(commands) = capture.commands(*recording) else {
+                continue;
+            };
             for command in commands.iter() {
                 match command {
                     Command::TraceRays {
@@ -107,7 +114,7 @@ impl Patcher {
                 }
             }
         }
-        propagate_copies(capture, &mut positions);
+        propagate_copies(capture, recordings, &mut positions);
         verify_contents(capture, &positions, handle_size)?;
         Ok(Self {
             handles,
@@ -224,11 +231,18 @@ fn verify_contents(
     Ok(())
 }
 
-fn propagate_copies(capture: &Capture, positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>) {
+fn propagate_copies(
+    capture: &Capture,
+    recordings: &BTreeSet<u32>,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) {
     let mut changed = true;
     while changed {
         changed = false;
-        for commands in capture.commands.values() {
+        for recording in recordings {
+            let Some(commands) = capture.commands(*recording) else {
+                continue;
+            };
             for command in commands.iter() {
                 let Command::CopyBuffer {
                     source,

@@ -91,7 +91,8 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         scene.transition_dummy(&context.device, command_buffer);
         Ok::<(), Error>(())
     })??;
-    let patcher = crate::patch::Patcher::build(capture, &scene)?;
+    let recordings = frame_recordings(capture);
+    let patcher = crate::patch::Patcher::build(capture, &scene, &recordings)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture)?;
     trace("upload contents");
