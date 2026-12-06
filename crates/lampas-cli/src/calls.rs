@@ -72,49 +72,17 @@ fn walk<'a>(
 }
 
 pub fn text(capture: &Capture) -> String {
-    let mut output = String::new();
+    let mut output = String::from("seq queue depth call\n");
+    let mut count = 0usize;
     visit(capture, &mut |call| {
         output.push_str(&format!(
-            "{:>6} q{:<3} {}{}\n",
-            call.sequence,
-            call.queue,
-            "  ".repeat(call.depth as usize),
-            call.command
+            "{} q{} {} {}\n",
+            call.sequence, call.queue, call.depth, call.command
         ));
+        count += 1;
     });
-    if output.is_empty() {
-        output.push_str("no recorded command buffers were submitted in this frame\n");
+    if count == 0 {
+        output.push_str("calls 0\n");
     }
     output
-}
-
-#[derive(serde::Serialize)]
-pub struct CallJson<'a> {
-    pub submission: u64,
-    pub queue: u32,
-    pub recording: u32,
-    pub depth: u32,
-    pub command: Rendered<'a>,
-}
-
-pub struct Rendered<'a>(pub &'a lampas_model::vulkan::Command);
-
-impl serde::Serialize for Rendered<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self.0)
-    }
-}
-
-pub fn json(capture: &Capture) -> Vec<CallJson<'_>> {
-    let mut calls = Vec::new();
-    visit(capture, &mut |call| {
-        calls.push(CallJson {
-            submission: call.sequence,
-            queue: call.queue,
-            recording: call.recording,
-            depth: call.depth,
-            command: Rendered(call.command),
-        });
-    });
-    calls
 }

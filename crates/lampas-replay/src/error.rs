@@ -4,29 +4,29 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Vulkan loader failure: {0}")]
+    #[error("loader: {0}")]
     Loader(String),
-    #[error("Vulkan call {call} failed: {source}")]
+    #[error("{call}: {source}")]
     Vulkan {
         call: &'static str,
         #[source]
         source: vk::Result,
     },
-    #[error("submission {sequence} on queue {queue} failed: {source}")]
+    #[error("submit {sequence} q{queue}: {source}")]
     Submission {
         sequence: u64,
         queue: u32,
         source: vk::Result,
     },
-    #[error("the captured device does not support {0}")]
+    #[error("unsupported: {0}")]
     MissingExtension(&'static str),
-    #[error("this device provides Vulkan {available}, but replay requires Vulkan {required}")]
+    #[error("vulkan {available} < required {required}")]
     VulkanVersion { required: String, available: String },
     #[error("{0:?} is not a valid Vulkan name because it contains a NUL byte")]
     InvalidName(String),
     #[error("this device does not support features the captured device enabled: {features}")]
     UnsupportedFeatures { features: String },
-    #[error("the capture contains no Vulkan device")]
+    #[error("no Vulkan device")]
     NoDevice,
     #[error("no physical device matches the captured device")]
     NoPhysicalDevice,
@@ -34,13 +34,13 @@ pub enum Error {
     MissingQueueFamily(u32),
     #[error("the captured queue {0} is not available")]
     MissingQueue(u32),
-    #[error("the capture contains no queue to replay")]
+    #[error("no replay queue")]
     NoQueue,
     #[error("the capture contains no descriptor set snapshot for set {0}")]
     MissingDescriptorSnapshot(ObjectId),
     #[error("capture object {0} is missing for replay")]
     MissingObject(u32),
-    #[error("the capture contains no event {0}")]
+    #[error("no event {0}")]
     MissingEvent(u32),
     #[error(
         "event {0} runs inside a secondary command buffer, which replay cannot stop at; replay the whole frame instead"
@@ -48,9 +48,9 @@ pub enum Error {
     SecondaryEventBoundary(u32),
     #[error("object {id} has an unsupported kind for {operation}")]
     UnsupportedObject { id: u32, operation: &'static str },
-    #[error("the capture contains no presented image")]
+    #[error("no presented image")]
     NoPresentedImage,
-    #[error("image {0} has no captured end content")]
+    #[error("image {0} has no end content")]
     MissingContent(ObjectId),
     #[error("image {0} was captured with incomplete content")]
     IncompleteContent(ObjectId),

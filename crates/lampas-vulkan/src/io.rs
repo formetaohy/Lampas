@@ -128,16 +128,24 @@ fn start() -> Writer {
 fn serve(receiver: &Receiver<Message>) {
     while let Ok(message) = receiver.recv() {
         match message {
-            Message::Write(payload) => report(payload.write()),
+            Message::Write(payload) => write_reported(*payload),
             Message::Stop => return,
         }
     }
 }
 
-fn report(result: Result<PathBuf, lampas_capture::Error>) {
+fn write_reported(payload: CapturePayload) {
+    let path = payload.path.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| payload.write()));
     match result {
-        Ok(path) => eprintln!("lampas: capture written to {}", path.display()),
-        Err(error) => eprintln!("lampas: capture failed: {error}"),
+        Ok(outcome) => report(outcome),
+        Err(_) => eprintln!("w capture write failed {}", path.display()),
+    }
+}
+
+fn report(result: Result<PathBuf, lampas_capture::Error>) {
+    if let Err(error) = result {
+        eprintln!("w capture failed: {error}");
     }
 }
 
@@ -146,17 +154,17 @@ pub fn submit(payload: CapturePayload) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let worker = slot.get_or_insert_with(start);
-    if worker
-        .sender
-        .send(Message::Write(Box::new(payload)))
-        .is_err()
-    {
-        let finished = slot.take().expect("lampas capture writer is present");
-        let _ = finished.handle.join();
-        let restarted = start();
-        let _ = restarted.sender.send(Message::Stop);
-        *slot = Some(restarted);
-    }
+    let message = Message::Write(Box::new(payload));
+    let Err(std::sync::mpsc::SendError(message)) = worker.sender.send(message) else {
+        return;
+    };
+    let Message::Write(payload) = message else {
+        return;
+    };
+    let finished = slot.take().expect("lampas capture writer is present");
+    let _ = finished.handle.join();
+    write_reported(*payload);
+    *slot = Some(start());
 }
 
 pub fn drain() {

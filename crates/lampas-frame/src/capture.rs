@@ -15,13 +15,13 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("capture failure: {0}")]
+    #[error("capture: {0}")]
     Capture(#[from] lampas_capture::Error),
-    #[error("capture record failure: {0}")]
+    #[error("record: {0}")]
     Model(#[from] lampas_model::Error),
-    #[error("io failure: {0}")]
+    #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("record {chunk} failed to decode: {source}")]
+    #[error("record {chunk}: {source}")]
     Record {
         chunk: lampas_capture::ChunkId,
         source: lampas_model::Error,

@@ -2601,6 +2601,7 @@ pub unsafe extern "system" fn build_acceleration_structures(
 
 pub unsafe extern "system" fn copy_acceleration_structure(
     device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
     info: *const vk::CopyAccelerationStructureInfoKHR<'_>,
 ) -> vk::Result {
     let Some(next) = state::device_next(device) else {
@@ -2610,7 +2611,7 @@ pub unsafe extern "system" fn copy_acceleration_structure(
         state::missing_function("vkCopyAccelerationStructureKHR");
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let result = unsafe { copy(device, info) };
+    let result = unsafe { copy(device, deferred_operation, info) };
     let mut layer = state::layer();
     if layer.capturing() {
         layer.blocker(
@@ -2623,6 +2624,7 @@ pub unsafe extern "system" fn copy_acceleration_structure(
 
 pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
     device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
     info: *const vk::CopyAccelerationStructureToMemoryInfoKHR<'_>,
 ) -> vk::Result {
     let Some(next) = state::device_next(device) else {
@@ -2632,7 +2634,7 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
         state::missing_function("vkCopyAccelerationStructureToMemoryKHR");
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let result = unsafe { copy(device, info) };
+    let result = unsafe { copy(device, deferred_operation, info) };
     let mut layer = state::layer();
     if layer.capturing() {
         layer.blocker(
@@ -2645,6 +2647,7 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
 
 pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
     device: vk::Device,
+    deferred_operation: vk::DeferredOperationKHR,
     info: *const vk::CopyMemoryToAccelerationStructureInfoKHR<'_>,
 ) -> vk::Result {
     let Some(next) = state::device_next(device) else {
@@ -2654,7 +2657,7 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
         state::missing_function("vkCopyMemoryToAccelerationStructureKHR");
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let result = unsafe { copy(device, info) };
+    let result = unsafe { copy(device, deferred_operation, info) };
     let mut layer = state::layer();
     if layer.capturing() {
         layer.blocker(

@@ -50,6 +50,7 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         .timeout
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
     let mut killed = false;
+    let mut timed_out = false;
     let status = loop {
         if args.exit_after_capture && complete_capture(&output) {
             child.kill()?;
@@ -64,14 +65,15 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         {
             child.kill()?;
             killed = true;
+            timed_out = true;
             break child.wait()?;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(layer_directory);
     remove_spool_files(&output);
-    if killed {
-        eprintln!("lampas: program was terminated");
+    if killed && timed_out {
+        eprintln!("w timeout");
     }
     if !output.is_file() {
         return Err(Error::NoCapture {

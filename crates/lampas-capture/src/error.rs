@@ -7,7 +7,7 @@ use crate::section::SectionKind;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("io failure: {0}")]
+    #[error("io: {0}")]
     Io(#[from] io::Error),
     #[error("not a Lampas capture: magic {0:?}")]
     Magic([u8; 8]),

@@ -13,7 +13,7 @@ pub fn combine(flags: &[(u32, &'static str)], value: u32) -> String {
     if parts.is_empty() {
         return "none".to_owned();
     }
-    parts.join(" | ")
+    parts.join("|")
 }
 
 pub fn format(value: u32) -> Option<&'static str> {

@@ -188,6 +188,38 @@ pub fn verify() {
         let _: vk::PFN_vkCmdBindDescriptorSets2KHR = same(crate::command::bind_descriptor_sets2);
         let _: vk::PFN_vkCmdTraceRaysKHR = same(crate::command::trace_rays);
         let _: vk::PFN_vkCmdTraceRaysNV = same(crate::command::trace_rays_nv);
+        let _: vk::PFN_vkCmdTraceRaysIndirectKHR = same(crate::command::trace_rays_indirect);
+        let _: vk::PFN_vkCmdTraceRaysIndirect2KHR = same(crate::command::trace_rays_indirect2);
+        let _: vk::PFN_vkCmdBuildAccelerationStructuresKHR =
+            same(crate::command::build_acceleration_structures);
+        let _: vk::PFN_vkCmdBuildAccelerationStructuresIndirectKHR =
+            same(crate::command::build_acceleration_structures_indirect);
+        let _: vk::PFN_vkCmdCopyAccelerationStructureKHR =
+            same(crate::command::copy_acceleration_structure);
+        let _: vk::PFN_vkCmdCopyAccelerationStructureToMemoryKHR =
+            same(crate::command::copy_acceleration_structure_to_memory);
+        let _: vk::PFN_vkCmdCopyMemoryToAccelerationStructureKHR =
+            same(crate::command::copy_memory_to_acceleration_structure);
+        let _: vk::PFN_vkCreateAccelerationStructureKHR =
+            same(crate::object::create_acceleration_structure);
+        let _: vk::PFN_vkDestroyAccelerationStructureKHR =
+            same(crate::object::destroy_acceleration_structure);
+        let _: vk::PFN_vkGetAccelerationStructureDeviceAddressKHR =
+            same(crate::object::get_acceleration_structure_device_address);
+        let _: vk::PFN_vkCreateRayTracingPipelinesKHR =
+            same(crate::object::create_ray_tracing_pipelines);
+        let _: vk::PFN_vkGetRayTracingShaderGroupHandlesKHR =
+            same(crate::object::get_ray_tracing_shader_group_handles);
+        let _: vk::PFN_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR =
+            same(crate::object::get_ray_tracing_capture_replay_shader_group_handles);
+        let _: vk::PFN_vkBuildAccelerationStructuresKHR =
+            same(crate::object::build_acceleration_structures);
+        let _: vk::PFN_vkCopyAccelerationStructureKHR =
+            same(crate::object::copy_acceleration_structure);
+        let _: vk::PFN_vkCopyAccelerationStructureToMemoryKHR =
+            same(crate::object::copy_acceleration_structure_to_memory);
+        let _: vk::PFN_vkCopyMemoryToAccelerationStructureKHR =
+            same(crate::object::copy_memory_to_acceleration_structure);
         let _: vk::PFN_vkCmdResetQueryPool = same(crate::command::reset_query_pool);
         let _: vk::PFN_vkCmdBeginQuery = same(crate::command::begin_query);
         let _: vk::PFN_vkCmdBeginQueryIndexedEXT = same(crate::command::begin_query_indexed);

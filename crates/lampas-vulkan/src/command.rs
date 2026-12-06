@@ -3991,6 +3991,10 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
 
 pub unsafe extern "system" fn trace_rays_indirect(
     command_buffer: vk::CommandBuffer,
+    raygen: *const vk::StridedDeviceAddressRegionKHR,
+    miss: *const vk::StridedDeviceAddressRegionKHR,
+    hit: *const vk::StridedDeviceAddressRegionKHR,
+    callable: *const vk::StridedDeviceAddressRegionKHR,
     address: vk::DeviceAddress,
 ) {
     let Some(next) = state::command_buffer_next(command_buffer) else {
@@ -4000,7 +4004,7 @@ pub unsafe extern "system" fn trace_rays_indirect(
         state::missing_function("vkCmdTraceRaysIndirectKHR");
         return;
     };
-    unsafe { trace(command_buffer, address) };
+    unsafe { trace(command_buffer, raygen, miss, hit, callable, address) };
     let mut layer = state::layer();
     if !layer.capturing() {
         return;

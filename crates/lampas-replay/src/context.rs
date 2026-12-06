@@ -868,7 +868,7 @@ pub fn raw_stage_flags(bits: u32) -> vk::ShaderStageFlags {
 
 fn trace(message: &str) {
     if std::env::var_os("LAMPAS_REPLAY_TRACE").is_some() {
-        eprintln!("lampas replay: {message}");
+        eprintln!("w replay {message}");
     }
 }
 

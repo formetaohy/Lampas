@@ -3483,7 +3483,7 @@ fn latest_query_results(capture: &Capture) -> std::collections::BTreeMap<(Object
 
 fn trace(message: &str) {
     if std::env::var_os("LAMPAS_REPLAY_TRACE").is_some() {
-        eprintln!("lampas replay: {message}");
+        eprintln!("trace {message}");
     }
 }
 

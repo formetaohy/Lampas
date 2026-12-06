@@ -163,7 +163,7 @@ impl FeatureChain {
                 continue;
             }
             if std::env::var_os("LAMPAS_TRACE_FEATURES").is_some() {
-                eprintln!("lampas: device chain structure {structure_type}");
+                eprintln!("trace feature {structure_type}");
             }
             if let Some((name, size)) = feature_size(structure_type) {
                 let values = read_values(header, size);

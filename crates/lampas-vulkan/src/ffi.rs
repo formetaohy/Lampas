@@ -1161,7 +1161,14 @@ pub type FnCmdCopyMemoryToAccelerationStructure = for<'a> unsafe extern "system"
     vk::CommandBuffer,
     *const vk::CopyMemoryToAccelerationStructureInfoKHR<'a>,
 );
-pub type FnCmdTraceRaysIndirect = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);
+pub type FnCmdTraceRaysIndirect = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::StridedDeviceAddressRegionKHR,
+    *const vk::StridedDeviceAddressRegionKHR,
+    *const vk::StridedDeviceAddressRegionKHR,
+    *const vk::StridedDeviceAddressRegionKHR,
+    vk::DeviceAddress,
+);
 pub type FnCmdTraceRaysIndirect2 = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);
 pub type FnCreateAccelerationStructure = for<'a> unsafe extern "system" fn(
     vk::Device,
@@ -1208,14 +1215,17 @@ pub type FnBuildAccelerationStructures = for<'a> unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnCopyAccelerationStructure = for<'a> unsafe extern "system" fn(
     vk::Device,
+    vk::DeferredOperationKHR,
     *const vk::CopyAccelerationStructureInfoKHR<'a>,
 ) -> vk::Result;
 pub type FnCopyAccelerationStructureToMemory = for<'a> unsafe extern "system" fn(
     vk::Device,
+    vk::DeferredOperationKHR,
     *const vk::CopyAccelerationStructureToMemoryInfoKHR<'a>,
 ) -> vk::Result;
 pub type FnCopyMemoryToAccelerationStructure = for<'a> unsafe extern "system" fn(
     vk::Device,
+    vk::DeferredOperationKHR,
     *const vk::CopyMemoryToAccelerationStructureInfoKHR<'a>,
 ) -> vk::Result;
 pub type FnGetRayTracingCaptureReplayShaderGroupHandles = unsafe extern "system" fn(

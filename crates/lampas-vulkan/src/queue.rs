@@ -189,7 +189,10 @@ fn capture_semaphore_submits(
 pub fn drain_queues(waits: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)>) -> Vec<String> {
     let mut warnings = Vec::new();
     for (queue, wait) in waits {
-        let result = unsafe { wait(queue) };
+        let result = unsafe {
+            let _call = crate::gate::driver().enter();
+            wait(queue)
+        };
         if result != vk::Result::SUCCESS {
             warnings.push(format!(
                 "content snapshot could not drain vk queue 0x{:x}: {result:?}",

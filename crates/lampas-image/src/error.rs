@@ -29,9 +29,9 @@ pub enum Error {
     },
     #[error("image extent {0}x{1} is empty")]
     EmptyExtent(u32, u32),
-    #[error("png encoding failure: {0}")]
+    #[error("png: {0}")]
     Png(String),
-    #[error("exr encoding failure: {0}")]
+    #[error("exr: {0}")]
     Exr(String),
 }
 

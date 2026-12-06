@@ -14,8 +14,6 @@ ash = { version = "0.38.0", default-features = false, features = ["std", "loaded
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 exr = { version = "1.74", default-features = false }
 png = "0.18"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 rspirv = "0.13"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }

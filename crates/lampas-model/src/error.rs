@@ -3,7 +3,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("binary encoding failure: {0}")]
+    #[error("encode: {0}")]
     Binary(#[from] lampas_core::binary::Error),
     #[error("unknown record chunk {0}")]
     UnknownChunk(ChunkId),

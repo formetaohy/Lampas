@@ -6,7 +6,7 @@ use lampas_model::vulkan::names;
 use lampas_model::vulkan::{DynamicState, MemoryBinding, Object, StencilOpState};
 use lampas_shader::Reflection;
 
-use crate::table::{Table, format_bytes, format_duration};
+use crate::format::{access, bytes, decimal, duration, flag, layout, list, quote, short};
 
 fn identified(name: &str, fallback: &str) -> String {
     if name.is_empty() {
@@ -19,7 +19,7 @@ fn identified(name: &str, fallback: &str) -> String {
 fn timestamp(seconds: u64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(seconds as i64) {
         Ok(value) => format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
             value.year(),
             value.month() as u8,
             value.day(),
@@ -40,55 +40,239 @@ pub fn api_version(value: u32) -> String {
     )
 }
 
+fn label(capture: &Capture, id: lampas_core::ObjectId) -> String {
+    if id.is_none() {
+        return "-".to_owned();
+    }
+    match capture.objects.name_of(id) {
+        Some(name) => quote(name),
+        None => format!("#{}", id.raw()),
+    }
+}
+
+fn state_name(state: DynamicState) -> (&'static str, String) {
+    match state {
+        DynamicState::CullMode(value) => ("cull", names::cull_mode(value)),
+        DynamicState::FrontFace(value) => {
+            ("front", names::front_face(value).unwrap_or("?").to_owned())
+        }
+        DynamicState::PrimitiveTopology(value) => (
+            "topology",
+            names::primitive_topology(value).unwrap_or("?").to_owned(),
+        ),
+        DynamicState::PrimitiveRestartEnable(value) => ("restart", flag(value).to_string()),
+        DynamicState::DepthTestEnable(value) => ("depthTest", flag(value).to_string()),
+        DynamicState::DepthWriteEnable(value) => ("depthWrite", flag(value).to_string()),
+        DynamicState::DepthCompareOp(value) => (
+            "depthCmp",
+            names::compare_op(value).unwrap_or("?").to_owned(),
+        ),
+        DynamicState::DepthBoundsTestEnable(value) => ("depthBoundsTest", flag(value).to_string()),
+        DynamicState::DepthBias {
+            constant,
+            clamp,
+            slope,
+        } => (
+            "depthBias",
+            format!(
+                "{},{},{}",
+                short(f64::from(constant)),
+                short(f64::from(clamp)),
+                short(f64::from(slope))
+            ),
+        ),
+        DynamicState::DepthBiasEnable(value) => ("depthBiasOn", flag(value).to_string()),
+        DynamicState::StencilTestEnable(value) => ("stencilTest", flag(value).to_string()),
+        DynamicState::StencilOp {
+            faces,
+            fail_op,
+            pass_op,
+            depth_fail_op,
+            compare_op,
+        } => (
+            "stencilOp",
+            format!(
+                "{}:{}/{}/{}/{}",
+                faces,
+                names::stencil_op(fail_op).unwrap_or("?"),
+                names::stencil_op(pass_op).unwrap_or("?"),
+                names::stencil_op(depth_fail_op).unwrap_or("?"),
+                names::compare_op(compare_op).unwrap_or("?")
+            ),
+        ),
+        DynamicState::StencilCompareMask { faces, mask } => {
+            ("stencilReadMask", format!("{faces}:{mask:#x}"))
+        }
+        DynamicState::StencilWriteMask { faces, mask } => {
+            ("stencilWriteMask", format!("{faces}:{mask:#x}"))
+        }
+        DynamicState::StencilReference { faces, reference } => {
+            ("stencilRef", format!("{faces}:{reference}"))
+        }
+        DynamicState::RasterizerDiscardEnable(value) => ("discard", flag(value).to_string()),
+        DynamicState::BlendConstants(values) => (
+            "blendConst",
+            values
+                .iter()
+                .map(|value| short(f64::from(*value)))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        DynamicState::LogicOp(value) => ("logic", names::logic_op(value).unwrap_or("?").to_owned()),
+        DynamicState::LineWidth(value) => ("lineWidth", short(f64::from(value))),
+        DynamicState::ColorWriteEnable { enables } => (
+            "colorWrite",
+            enables
+                .iter()
+                .map(|value| if *value == 0 { '0' } else { '1' })
+                .collect(),
+        ),
+        DynamicState::DepthBounds { min, max } => (
+            "depthBounds",
+            format!("{},{}", short(f64::from(min)), short(f64::from(max))),
+        ),
+        DynamicState::DepthBias2 {
+            constant,
+            clamp,
+            slope,
+            representation,
+            exact,
+        } => (
+            "depthBias2",
+            format!(
+                "{},{},{},{},{}",
+                short(f64::from(constant)),
+                short(f64::from(clamp)),
+                short(f64::from(slope)),
+                names::depth_bias_representation(representation).unwrap_or("?"),
+                flag(exact)
+            ),
+        ),
+        DynamicState::AlphaToCoverageEnable(value) => ("a2c", flag(value).to_string()),
+        DynamicState::ColorBlendEnable { first, masks } => (
+            "blendEnable",
+            format!(
+                "{first}:{}",
+                masks
+                    .iter()
+                    .map(|value| if *value == 0 { '0' } else { '1' })
+                    .collect::<String>()
+            ),
+        ),
+        DynamicState::ColorBlendEquation { first, equations } => {
+            ("blendEq", format!("{first}:{}", equations.len()))
+        }
+        DynamicState::LogicOpEnable(value) => ("logicOn", flag(value).to_string()),
+        DynamicState::PatchControlPoints(value) => ("patch", value.to_string()),
+        DynamicState::TessellationDomainOrigin(value) => ("tessOrigin", value.to_string()),
+        DynamicState::DepthClipEnable(value) => ("depthClip", flag(value).to_string()),
+        DynamicState::DepthClipNegativeOneToOne(value) => ("depthClip01", flag(value).to_string()),
+        DynamicState::LineStipple { factor, pattern } => {
+            ("lineStipple", format!("{factor},{pattern:#06x}"))
+        }
+        DynamicState::SampleLocations {
+            samples,
+            grid,
+            locations,
+        } => (
+            "sampleLocations",
+            format!("{}/{samples}@{}x{}", locations.len(), grid[0], grid[1]),
+        ),
+        DynamicState::RenderingAttachmentLocations(value) => {
+            ("attachmentLocations", format!("{value:?}"))
+        }
+        DynamicState::PolygonMode(value) => ("polygon", value.to_string()),
+        DynamicState::RasterizationSamples(value) => ("rasterSamples", value.to_string()),
+        DynamicState::SampleMask { samples, masks } => {
+            ("sampleMask", format!("{masks:?}/{samples}"))
+        }
+        DynamicState::ColorWriteMask { first, masks } => {
+            ("colorWriteMask", format!("{first}:{masks:?}"))
+        }
+        DynamicState::AlphaToOneEnable(value) => ("a2o", flag(value).to_string()),
+        DynamicState::VertexInput {
+            bindings,
+            attributes,
+        } => (
+            "vertexInput",
+            format!("{}/{}", bindings.len(), attributes.len()),
+        ),
+        DynamicState::ProvokingVertexMode(value) => ("provokingVertex", value.to_string()),
+        DynamicState::LineRasterizationMode(value) => ("lineRaster", value.to_string()),
+        DynamicState::LineStippleEnable(value) => ("lineStippleOn", flag(value).to_string()),
+        DynamicState::RenderingInputAttachmentIndices {
+            color,
+            depth,
+            stencil,
+        } => (
+            "inputAttachmentIndices",
+            format!("{color:?}/{depth:?}/{stencil:?}"),
+        ),
+        DynamicState::DepthClampEnable(value) => ("depthClamp", flag(value).to_string()),
+        DynamicState::RasterizationStream(value) => ("rasterStream", value.to_string()),
+        DynamicState::ConservativeRasterizationMode(value) => {
+            ("conservativeRaster", value.to_string())
+        }
+        DynamicState::ExtraPrimitiveOverestimationSize(value) => {
+            ("overestimation", short(f64::from(value)))
+        }
+        DynamicState::SampleLocationsEnable(value) => {
+            ("sampleLocationsOn", flag(value).to_string())
+        }
+        DynamicState::ColorBlendAdvanced { first, states } => {
+            ("blendAdvanced", format!("{first}:{}", states.len()))
+        }
+    }
+}
+
+pub fn dynamic_label(state: DynamicState) -> String {
+    let (name, value) = state_name(state);
+    format!("{name}={value}")
+}
+
 pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
     let stats = frame.stats();
-    let mut rows: Vec<(String, String)> = Vec::new();
-    rows.push(("capture".to_owned(), path.display().to_string()));
-    rows.push((
-        "size".to_owned(),
-        format!(
-            "{} in {} chunks",
-            format_bytes(capture.file_bytes),
-            capture.chunks
-        ),
-    ));
-    rows.push(("api".to_owned(), capture.api.name().to_owned()));
+    let mut out = String::new();
+    let mut fact = |key: &str, value: String| {
+        out.push_str(key);
+        out.push(' ');
+        out.push_str(&value);
+        out.push('\n');
+    };
+    fact("file", path.display().to_string());
+    fact(
+        "size",
+        format!("{} chunks={}", bytes(capture.file_bytes), capture.chunks),
+    );
+    fact("api", capture.api.name().to_owned());
     if let Some(info) = &capture.info {
-        rows.push(("tool".to_owned(), format!("lampas {}", info.tool_version)));
-        rows.push(("created".to_owned(), timestamp(info.started_unix_seconds)));
-        rows.push((
-            "application".to_owned(),
+        fact("tool", format!("lampas {}", info.tool_version));
+        fact("created", timestamp(info.started_unix_seconds));
+        fact(
+            "app",
             format!(
                 "{} {}",
-                identified(&info.app_name, "<unnamed>"),
+                quote(&identified(&info.app_name, "-")),
                 info.app_version
             ),
-        ));
+        );
         if !info.engine_name.is_empty() {
-            rows.push((
-                "engine".to_owned(),
-                format!("{} {}", info.engine_name, info.engine_version),
-            ));
+            fact(
+                "engine",
+                format!("{} {}", quote(&info.engine_name), info.engine_version),
+            );
         }
-        rows.push((
-            "executable".to_owned(),
-            if info.executable.is_empty() {
-                "<unknown>".to_owned()
-            } else {
-                info.executable.clone()
-            },
-        ));
-        rows.push(("process".to_owned(), info.process_id.to_string()));
+        if !info.executable.is_empty() {
+            fact("exe", quote(&info.executable));
+        }
+        fact("pid", info.process_id.to_string());
     }
     if let Some(instance) = &capture.instance {
-        rows.push((
-            "requested api".to_owned(),
-            api_version(instance.api_version),
-        ));
-        rows.push((
-            "extensions".to_owned(),
+        fact("apiRequested", api_version(instance.api_version));
+        fact(
+            "extensions",
             format!(
-                "{} instance, {} device",
+                "instance={} device={}",
                 instance.enabled_extensions.len(),
                 capture
                     .devices
@@ -96,116 +280,106 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                     .map(|device| device.enabled_extensions.len())
                     .unwrap_or(0)
             ),
-        ));
+        );
     }
     for device in &capture.physical_devices {
-        rows.push((
-            "device".to_owned(),
+        fact(
+            "gpu",
             format!(
-                "{} ({}, {}, driver {})",
-                identified(&device.name, "<unnamed>"),
-                names::physical_device_type(device.device_type).unwrap_or("unknown"),
+                "{} {} {} driver={}",
+                quote(&identified(&device.name, "-")),
+                names::physical_device_type(device.device_type).unwrap_or("?"),
                 api_version(device.api_version),
                 device.driver_version
             ),
-        ));
+        );
         if !device.memory_heaps.is_empty() {
             let memory: u64 = device.memory_heaps.iter().map(|heap| heap.size).sum();
-            rows.push((
-                "memory".to_owned(),
+            fact(
+                "vram",
                 format!(
-                    "{} in {} heaps, {} types",
-                    format_bytes(memory),
+                    "{} heaps={} types={}",
+                    bytes(memory),
                     device.memory_heaps.len(),
                     device.memory_types.len()
                 ),
-            ));
+            );
         }
     }
     if let Some(device) = capture.devices.first() {
-        let families = device
-            .queue_families
-            .iter()
-            .map(|family| {
+        for family in &device.queue_families {
+            fact(
+                "family",
                 format!(
-                    "family {} ({} queues, {})",
+                    "{} queues={} {}",
                     family.index,
                     family.queue_count,
                     names::queue_flag(family.flags)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        rows.push(("queue families".to_owned(), families));
-        rows.push((
-            "device features".to_owned(),
+                ),
+            );
+        }
+        fact(
+            "features",
             format!(
-                "{} in {} structures, {} enabled",
+                "blocks={} values={} enabled={}",
+                device.enabled_features.len(),
                 device
                     .enabled_features
                     .iter()
                     .map(|block| block.values.len())
                     .sum::<usize>(),
-                device.enabled_features.len(),
                 device
                     .enabled_features
                     .iter()
                     .map(|block| block.enabled().count())
                     .sum::<usize>()
             ),
-        ));
+        );
     }
-    let queues = capture
-        .queues
-        .values()
-        .map(|queue| {
-            format!(
-                "queue {} (family {}, index {})",
-                queue.id, queue.family, queue.index
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    rows.push((
-        "queues".to_owned(),
-        if queues.is_empty() {
-            "<none>".to_owned()
-        } else {
-            queues
-        },
-    ));
-    rows.push((
-        "frame".to_owned(),
+    for queue in capture.queues.values() {
+        fact(
+            "queue",
+            format!("{} family={} index={}", queue.id, queue.family, queue.index),
+        );
+    }
+    fact(
+        "frame",
         capture
             .frame_index()
-            .map(|index| format!("#{index}"))
-            .unwrap_or_else(|| "<none>".to_owned()),
-    ));
-    rows.push((
-        "events".to_owned(),
+            .map(|index| index.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+    );
+    fact(
+        "events",
         format!(
-            "{} (markers {}, passes {}, draws {}, dispatches {}, copies {}, clears {}, barriers {}, queries {})",
+            "{} draw={} dispatch={} copy={} clear={} pass={} barrier={} query={} marker={}",
             stats.events,
-            stats.markers,
-            stats.passes,
             stats.draws,
             stats.dispatches,
             stats.copies,
             stats.clears,
+            stats.passes,
             stats.barriers,
-            stats.queries
+            stats.queries,
+            stats.markers
         ),
-    ));
-    let mut counts = std::collections::BTreeMap::new();
+    );
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for entry in capture.objects.iter() {
-        *counts.entry(entry.object.kind().name()).or_insert(0usize) += 1;
+        *counts.entry(entry.object.kind().name()).or_insert(0) += 1;
     }
-    let resources = counts
-        .iter()
-        .map(|(kind, count)| format!("{count} {kind}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    rows.push(("resources".to_owned(), resources));
+    fact(
+        "objects",
+        format!(
+            "{} {}",
+            capture.objects.len(),
+            counts
+                .iter()
+                .map(|(kind, count)| format!("{}={count}", kind.replace(' ', "_")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    );
     let shader_bytes: usize = capture
         .objects
         .iter()
@@ -214,244 +388,105 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             _ => None,
         })
         .sum();
-    rows.push((
-        "shaders".to_owned(),
+    fact(
+        "shaders",
         format!(
-            "{} modules, {} bytes",
+            "{} {}",
             capture.objects.count_of(lampas_core::ObjectKind::Shader),
-            shader_bytes
+            bytes(shader_bytes as u64)
         ),
-    ));
-    rows.push((
-        "content".to_owned(),
+    );
+    fact(
+        "content",
         format!(
-            "{} resources ({} start, {} end), {}",
+            "{} start={} end={} size={}",
             capture.content_count(),
             capture.content_stage_count(lampas_model::vulkan::ContentStage::Start),
             capture.content_stage_count(lampas_model::vulkan::ContentStage::End),
-            format_bytes(capture.content_bytes())
+            bytes(capture.content_bytes())
         ),
-    ));
+    );
     let lossy = capture.lossy_content();
     if !lossy.is_empty() {
-        rows.push(("fidelity".to_owned(), lossy_summary(&lossy)));
+        fact("fidelity", lossy_summary(&lossy));
     }
     if let Some(overhead) = capture.overhead {
-        rows.push((
-            "overhead".to_owned(),
+        fact(
+            "overhead",
             format!(
-                "session {}, content capture {} over {} snapshots ({} read back), command recording {} over {} commands",
-                format_duration(overhead.session_nanos),
-                format_duration(overhead.content_nanos),
+                "session={} content={} snapshots={} read={} commands={} record={}",
+                duration(overhead.session_nanos),
+                duration(overhead.content_nanos),
                 overhead.content_snapshots,
-                format_bytes(overhead.readback_bytes),
-                format_duration(overhead.record_nanos),
-                overhead.record_commands
+                bytes(overhead.readback_bytes),
+                overhead.record_commands,
+                duration(overhead.record_nanos)
             ),
-        ));
+        );
     }
-    rows.push((
-        "submissions".to_owned(),
+    fact(
+        "submits",
         format!(
-            "{} submits, {} presents",
+            "{} presents={}",
             capture.submissions().count(),
             capture.presents().count()
         ),
-    ));
-    rows.push(("warnings".to_owned(), capture.warnings.len().to_string()));
-    let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
-    let mut output = String::new();
-    for (label, value) in rows {
-        output.push_str(&format!("{label:<width$}  {value}\n"));
-    }
+    );
+    fact("warnings", capture.warnings.len().to_string());
     for warning in &capture.warnings {
-        output.push_str(&format!("warning: {warning}\n"));
+        fact("w", quote(warning));
     }
-    output
+    out
 }
 
 pub fn lossy_summary(lossy: &[lampas_frame::LossyContent]) -> String {
-    let entries: Vec<String> = lossy
+    lossy
         .iter()
         .map(|entry| {
             format!(
-                "#{} {} {}",
+                "{} {} {}",
                 entry.resource.raw(),
                 entry.stage,
                 entry.samples.describe(entry.source_samples)
             )
         })
-        .collect();
-    format!(
-        "{} snapshots hold fewer samples than the source image: {}",
-        lossy.len(),
-        entries.join(", ")
-    )
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
-pub fn dynamic_label(state: DynamicState) -> String {
-    match state {
-        DynamicState::CullMode(value) => format!("cull mode {}", names::cull_mode(value)),
-        DynamicState::FrontFace(value) => format!(
-            "front face {}",
-            names::front_face(value).unwrap_or("unknown")
+fn pixel_name(format: lampas_image::PixelFormat) -> String {
+    format.name().trim_start_matches("VK_FORMAT_").to_owned()
+}
+
+fn clear_text(clear: lampas_image::ClearValue) -> String {
+    use lampas_image::ClearValue;
+    match clear {
+        ClearValue::Float(value) => format!(
+            "{},{},{},{}",
+            short(f64::from(value[0])),
+            short(f64::from(value[1])),
+            short(f64::from(value[2])),
+            short(f64::from(value[3]))
         ),
-        DynamicState::PrimitiveTopology(value) => format!(
-            "topology {}",
-            names::primitive_topology(value).unwrap_or("unknown")
-        ),
-        DynamicState::PrimitiveRestartEnable(value) => format!("primitive restart {value}"),
-        DynamicState::DepthTestEnable(value) => format!("depth test {value}"),
-        DynamicState::DepthWriteEnable(value) => format!("depth write {value}"),
-        DynamicState::DepthCompareOp(value) => format!(
-            "depth compare {}",
-            names::compare_op(value).unwrap_or("unknown")
-        ),
-        DynamicState::DepthBoundsTestEnable(value) => format!("depth bounds test {value}"),
-        DynamicState::DepthBias {
-            constant,
-            clamp,
-            slope,
-        } => format!("depth bias constant {constant} clamp {clamp} slope {slope}"),
-        DynamicState::DepthBiasEnable(value) => format!("depth bias enable {value}"),
-        DynamicState::StencilTestEnable(value) => format!("stencil test {value}"),
-        DynamicState::StencilOp {
-            faces,
-            fail_op,
-            pass_op,
-            depth_fail_op,
-            compare_op,
-        } => format!(
-            "stencil op faces {faces}: fail {} pass {} depth fail {} compare {}",
-            names::stencil_op(fail_op).unwrap_or("unknown"),
-            names::stencil_op(pass_op).unwrap_or("unknown"),
-            names::stencil_op(depth_fail_op).unwrap_or("unknown"),
-            names::compare_op(compare_op).unwrap_or("unknown")
-        ),
-        DynamicState::StencilCompareMask { faces, mask } => {
-            format!("stencil compare mask faces {faces} {mask:#x}")
+        ClearValue::Uint(value) => {
+            format!("{},{},{},{}", value[0], value[1], value[2], value[3])
         }
-        DynamicState::StencilWriteMask { faces, mask } => {
-            format!("stencil write mask faces {faces} {mask:#x}")
+        ClearValue::Sint(value) => {
+            format!("{},{},{},{}", value[0], value[1], value[2], value[3])
         }
-        DynamicState::StencilReference { faces, reference } => {
-            format!("stencil reference faces {faces} {reference}")
+        ClearValue::DepthStencil { depth, stencil } => {
+            format!("d={},s={stencil}", short(f64::from(depth)))
         }
-        DynamicState::RasterizerDiscardEnable(value) => format!("rasterizer discard {value}"),
-        DynamicState::BlendConstants(values) => format!(
-            "blend constants {} {} {} {}",
-            values[0], values[1], values[2], values[3]
-        ),
-        DynamicState::LogicOp(value) => {
-            format!("logic op {}", names::logic_op(value).unwrap_or("unknown"))
-        }
-        DynamicState::LineWidth(value) => format!("line width {value}"),
-        DynamicState::ColorWriteEnable { enables } => {
-            let written = enables.iter().filter(|enable| **enable != 0).count();
-            format!(
-                "color write enable {written} of {} attachments",
-                enables.len()
-            )
-        }
-        DynamicState::DepthBounds { min, max } => format!("depth bounds {min}..{max}"),
-        DynamicState::DepthBias2 {
-            constant,
-            clamp,
-            slope,
-            representation,
-            exact,
-        } => format!(
-            "depth bias 2 constant {constant} clamp {clamp} slope {slope} representation {} exact {exact}",
-            names::depth_bias_representation(representation).unwrap_or("unknown")
-        ),
-        DynamicState::AlphaToCoverageEnable(value) => format!("alpha to coverage {value}"),
-        DynamicState::ColorBlendEnable { first, masks } => format!(
-            "color blend enable from {first}: {}",
-            masks
-                .iter()
-                .map(|mask| if *mask != 0 { "on" } else { "off" })
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-        DynamicState::ColorBlendEquation { first, equations } => format!(
-            "color blend equation from {first}: {} attachments",
-            equations.len()
-        ),
-        DynamicState::LogicOpEnable(value) => format!("logic op enable {value}"),
-        DynamicState::PatchControlPoints(value) => format!("patch control points {value}"),
-        DynamicState::TessellationDomainOrigin(value) => {
-            format!("tessellation domain origin {value}")
-        }
-        DynamicState::DepthClipEnable(value) => format!("depth clip {value}"),
-        DynamicState::DepthClipNegativeOneToOne(value) => {
-            format!("depth clip negative one to one {value}")
-        }
-        DynamicState::LineStipple { factor, pattern } => {
-            format!("line stipple factor {factor} pattern {pattern:#06x}")
-        }
-        DynamicState::SampleLocations {
-            samples,
-            grid,
-            locations,
-        } => format!(
-            "sample locations {} of {samples} on a {}x{} grid",
-            locations.len(),
-            grid[0],
-            grid[1]
-        ),
-        DynamicState::RenderingAttachmentLocations(value) => {
-            format!("rendering attachment locations {value:?}")
-        }
-        DynamicState::PolygonMode(value) => format!("polygon mode {value}"),
-        DynamicState::RasterizationSamples(value) => format!("rasterization samples {value}"),
-        DynamicState::SampleMask { samples, masks } => {
-            format!("sample mask for {samples} samples {masks:?}")
-        }
-        DynamicState::ColorWriteMask { first, masks } => {
-            format!("color write mask from {first}: {masks:?}")
-        }
-        DynamicState::AlphaToOneEnable(value) => format!("alpha to one {value}"),
-        DynamicState::VertexInput {
-            bindings,
-            attributes,
-        } => format!(
-            "vertex input {} bindings and {} attributes",
-            bindings.len(),
-            attributes.len()
-        ),
-        DynamicState::ProvokingVertexMode(value) => format!("provoking vertex mode {value}"),
-        DynamicState::LineRasterizationMode(value) => format!("line rasterization mode {value}"),
-        DynamicState::LineStippleEnable(value) => format!("line stipple enable {value}"),
-        DynamicState::RenderingInputAttachmentIndices {
-            color,
-            depth,
-            stencil,
-        } => format!(
-            "rendering input attachment indices color {color:?} depth {depth:?} stencil {stencil:?}"
-        ),
-        DynamicState::DepthClampEnable(value) => format!("depth clamp enable {value}"),
-        DynamicState::RasterizationStream(value) => format!("rasterization stream {value}"),
-        DynamicState::ConservativeRasterizationMode(value) => {
-            format!("conservative rasterization mode {value}")
-        }
-        DynamicState::ExtraPrimitiveOverestimationSize(value) => {
-            format!("extra primitive overestimation size {value}")
-        }
-        DynamicState::SampleLocationsEnable(value) => format!("sample locations enable {value}"),
-        DynamicState::ColorBlendAdvanced { first, states } => format!(
-            "color blend advanced from {first}: {} attachments",
-            states.len()
-        ),
     }
 }
 
-fn stencil_line(label: &str, state: &StencilOpState) -> String {
+fn stencil_line(face: &str, state: &StencilOpState) -> String {
     format!(
-        "  {label:<10} fail {} pass {} depth fail {} compare {} mask {:#x}/{:#x} reference {}",
-        names::stencil_op(state.fail_op).unwrap_or("unknown"),
-        names::stencil_op(state.pass_op).unwrap_or("unknown"),
-        names::stencil_op(state.depth_fail_op).unwrap_or("unknown"),
-        names::compare_op(state.compare_op).unwrap_or("unknown"),
+        "{face}=fail:{},pass:{},zfail:{},cmp:{},read:{:#x},write:{:#x},ref:{}",
+        names::stencil_op(state.fail_op).unwrap_or("?"),
+        names::stencil_op(state.pass_op).unwrap_or("?"),
+        names::stencil_op(state.depth_fail_op).unwrap_or("?"),
+        names::compare_op(state.compare_op).unwrap_or("?"),
         state.compare_mask,
         state.write_mask,
         state.reference
@@ -459,81 +494,114 @@ fn stencil_line(label: &str, state: &StencilOpState) -> String {
 }
 
 fn attachment_line(capture: &Capture, attachment: &lampas_frame::EventAttachment) -> String {
-    let clear = attachment.clear.summary();
-    let resolve = attachment
-        .resolve
-        .map(|resolve| {
-            let mode = attachment
-                .resolve_mode
-                .map(|mode| names::resolve_mode(mode).unwrap_or("unknown"))
-                .unwrap_or("implicit");
-            format!(" resolve {} with {mode}", capture.object_label(resolve))
-        })
-        .unwrap_or_default();
-    let format = attachment
-        .format
-        .map(|format| format!(" {format}"))
-        .unwrap_or_default();
-    format!(
-        "  [{}] {} -> {}{resolve}{format}  {}  layout {}  load {}  store {}  clear {}",
+    let usage = attachment.usage.name();
+    let mut text = format!(
+        "attach {} {} view={} image={} layout={} load={} store={} clear={}",
         attachment.index,
-        capture.object_label(attachment.view),
-        capture.object_label(attachment.image),
-        attachment.usage.name(),
-        names::image_layout(attachment.layout).unwrap_or("unknown"),
-        names::attachment_load_op(attachment.load_op).unwrap_or("unknown"),
-        names::attachment_store_op(attachment.store_op).unwrap_or("unknown"),
-        clear
-    )
+        if usage.is_empty() { "-" } else { &usage },
+        label(capture, attachment.view),
+        label(capture, attachment.image),
+        names::image_layout(attachment.layout).unwrap_or("?"),
+        names::attachment_load_op(attachment.load_op).unwrap_or("?"),
+        names::attachment_store_op(attachment.store_op).unwrap_or("?"),
+        clear_text(attachment.clear)
+    );
+    if let Some(resolve) = attachment.resolve {
+        text.push_str(&format!(
+            " resolve={} mode={}",
+            label(capture, resolve),
+            attachment
+                .resolve_mode
+                .map(|mode| names::resolve_mode(mode).unwrap_or("?"))
+                .unwrap_or("implicit")
+        ));
+    }
+    if let Some(format) = attachment.format {
+        text.push_str(&format!(" format={}", pixel_name(format)));
+    }
+    text
 }
 
-pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
-    let event = frame
+fn queue_text(capture: &Capture, queue: u32) -> String {
+    if queue == lampas_frame::HOST_QUEUE {
+        return "host".to_owned();
+    }
+    match capture.queues.get(&queue) {
+        Some(info) => format!("q{}", info.id),
+        None => format!("q{queue}"),
+    }
+}
+
+pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
+    let position = frame
         .events
         .iter()
-        .find(|event| event.id.raw() == event_id)?;
-    let state = event.state.as_ref()?;
-    let mut output = String::new();
-    let queue = capture
-        .queues
-        .get(&event.queue)
-        .map(|queue| format!("q{}", queue.id))
-        .unwrap_or_else(|| format!("q{}", event.queue));
-    output.push_str(&format!(
-        "event {}  {}  {queue}  submission {}\n",
+        .position(|event| event.id.raw() == event_id)?;
+    let event = &frame.events[position];
+    let mut out = String::new();
+    let kind = event.kind.name();
+    let queue = queue_text(capture, event.queue);
+    let mut line = format!(
+        "event {} {kind} {queue} submit={} cmdEnd={}",
         event.id.raw(),
-        event.kind.name(),
-        event.submission
-    ));
-    output.push_str(&format!("  label      {}\n", event.label));
-    output.push_str(&format!(
-        "  pipeline   {}\n",
-        event
-            .pipeline
-            .map(|pipeline| capture.object_label(pipeline))
-            .unwrap_or_else(|| "<none>".to_owned())
-    ));
-    output.push_str(&format!(
-        "  render     {}x{} at {}, {}\n",
-        event.render_area[2], event.render_area[3], event.render_area[0], event.render_area[1]
-    ));
-    if let Some(depth) = event.depth_target {
-        output.push_str(&format!("  depth      {}\n", capture.object_label(depth)));
+        event.submission,
+        event.command_end
+    );
+    if let Some(pipeline) = event.pipeline {
+        line.push_str(&format!(" p={}", label(capture, pipeline)));
     }
-    if !event.targets.is_empty() {
-        output.push_str(&format!(
-            "  targets    {}\n",
+    if event.in_secondary {
+        line.push_str(" secondary=1");
+    }
+    line.push(' ');
+    line.push_str(&quote(&event.label));
+    out.push_str(&line);
+    out.push('\n');
+    if event.kind == EventKind::Queue
+        && let Some(tree) = frame.queue_of(position)
+    {
+        for dependency in &tree.dependencies {
+            out.push_str(&format!(
+                "dep q{} sem={} value={} stage={:#x}\n",
+                dependency.producer,
+                label(capture, dependency.semaphore),
+                dependency.value,
+                dependency.wait_stage
+            ));
+        }
+    }
+    let render = event.render_area;
+    if render[2] != 0 || render[3] != 0 {
+        out.push_str(&format!(
+            "render x={} y={} w={} h={}\n",
+            render[0], render[1], render[2], render[3]
+        ));
+    }
+    if event.attachments.is_empty() && !event.targets.is_empty() {
+        out.push_str(&format!(
+            "targets {}\n",
             event
                 .targets
                 .iter()
-                .map(|target| capture.object_label(*target))
+                .map(|id| label(capture, *id))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(",")
         ));
     }
-    output.push('\n');
+    if event.attachments.is_empty()
+        && let Some(depth) = event.depth_target
+    {
+        out.push_str(&format!("depth {}\n", label(capture, depth)));
+    }
+    for attachment in &event.attachments {
+        out.push_str(&attachment_line(capture, attachment));
+        out.push('\n');
+    }
+    let Some(state) = event.state.as_ref() else {
+        return Some(out);
+    };
     let pipeline = match event.kind {
-        lampas_frame::EventKind::Dispatch => state.compute_pipeline,
+        EventKind::Dispatch => state.compute_pipeline,
         _ => state.pipeline,
     };
     match pipeline
@@ -541,125 +609,149 @@ pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
         .map(|entry| &entry.object)
     {
         Some(Object::GraphicsPipeline(pipeline)) => {
-            output.push_str("pipeline state\n");
-            output.push_str(&format!(
-                "  stages     {}\n",
-                pipeline
-                    .stages
-                    .iter()
-                    .map(|stage| format!(
-                        "{}:{} ({})",
+            let stages = pipeline
+                .stages
+                .iter()
+                .map(|stage| {
+                    format!(
+                        "{}:{}@{}",
                         names::shader_stage(stage.stage),
                         stage.entry_point,
-                        capture.object_label(stage.module)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("  ")
+                        stage.module.raw()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let stages = if stages.is_empty() {
+                "-".to_owned()
+            } else {
+                stages
+            };
+            out.push_str(&format!(
+                "pipeline {} graphics stages={stages} topology={} restart={} patch={} layout={}\n",
+                label(
+                    capture,
+                    state.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
+                ),
+                names::primitive_topology(pipeline.topology).unwrap_or("?"),
+                flag(pipeline.primitive_restart),
+                pipeline.patch_control_points,
+                label(capture, pipeline.layout)
             ));
-            output.push_str(&format!(
-                "  input      {}  restart {}  patch control points {}\n",
-                names::primitive_topology(pipeline.topology).unwrap_or("unknown"),
-                pipeline.primitive_restart,
-                pipeline.patch_control_points
-            ));
-            output.push_str(&format!(
-                "  raster     {}  cull {}  front {}  line width {}  depth bias {} {} {} ({})\n",
-                names::polygon_mode(pipeline.polygon_mode).unwrap_or("unknown"),
+            out.push_str(&format!(
+                "raster polygon={} cull={} front={} line={} bias={},{},{} biasOn={} discard={} clip={}\n",
+                names::polygon_mode(pipeline.polygon_mode).unwrap_or("?"),
                 names::cull_mode(pipeline.cull_mode),
-                names::front_face(pipeline.front_face).unwrap_or("unknown"),
-                pipeline.line_width,
-                pipeline.depth_bias[0],
-                pipeline.depth_bias[1],
-                pipeline.depth_bias[2],
-                pipeline.depth_bias_enable
+                names::front_face(pipeline.front_face).unwrap_or("?"),
+                short(f64::from(pipeline.line_width)),
+                short(f64::from(pipeline.depth_bias[0])),
+                short(f64::from(pipeline.depth_bias[1])),
+                short(f64::from(pipeline.depth_bias[2])),
+                flag(pipeline.depth_bias_enable),
+                flag(pipeline.rasterizer_discard),
+                flag(pipeline.depth_clamp)
             ));
-            output.push_str(&format!(
-                "  multisample {} samples  sample shading {}  alpha to coverage {}  alpha to one {}\n",
+            out.push_str(&format!(
+                "msaa samples={} shading={} a2c={} a2o={}\n",
                 pipeline.samples,
-                pipeline.sample_shading,
-                pipeline.alpha_to_coverage,
-                pipeline.alpha_to_one
+                flag(pipeline.sample_shading),
+                flag(pipeline.alpha_to_coverage),
+                flag(pipeline.alpha_to_one)
             ));
-            output.push_str(&format!(
-                "  depth      test {}  write {}  compare {}  bounds test {}\n",
-                pipeline.depth_test,
-                pipeline.depth_write,
-                names::compare_op(pipeline.depth_compare).unwrap_or("unknown"),
-                pipeline.depth_bounds_test
+            out.push_str(&format!(
+                "depth test={} write={} cmp={} bounds={}\n",
+                flag(pipeline.depth_test),
+                flag(pipeline.depth_write),
+                names::compare_op(pipeline.depth_compare).unwrap_or("?"),
+                flag(pipeline.depth_bounds_test)
             ));
-            output.push_str(&format!("  stencil    test {}\n", pipeline.stencil_test));
-            output.push_str(&stencil_line("front", &pipeline.stencil_front));
-            output.push('\n');
-            output.push_str(&stencil_line("back", &pipeline.stencil_back));
-            output.push('\n');
-            output.push_str(&format!(
-                "  color      {} attachments  blended {:#x}  logic op {} ({})\n",
+            out.push_str(&format!(
+                "stencil test={} {} {}\n",
+                flag(pipeline.stencil_test),
+                stencil_line("front", &pipeline.stencil_front),
+                stencil_line("back", &pipeline.stencil_back)
+            ));
+            out.push_str(&format!(
+                "blend attachments={} mask={:#x} logic={} logicOn={}\n",
                 pipeline.color_attachments.len(),
                 pipeline.blend_attachment_mask(),
-                names::logic_op(pipeline.logic_op).unwrap_or("unknown"),
-                pipeline.logic_op_enable
+                names::logic_op(pipeline.logic_op).unwrap_or("?"),
+                flag(pipeline.logic_op_enable)
             ));
-            output.push_str(&format!(
-                "  dynamic    {}\n",
+            out.push_str(&format!(
+                "dynamic {}\n",
                 if pipeline.dynamic_states.is_empty() {
-                    "<none>".to_owned()
+                    "-".to_owned()
                 } else {
                     pipeline
                         .dynamic_states
                         .iter()
-                        .map(|state| names::dynamic_state(*state).unwrap_or("unknown"))
+                        .map(|state| {
+                            names::dynamic_state(*state)
+                                .unwrap_or("?")
+                                .trim_end_matches("_EXT")
+                                .trim_end_matches("_KHR")
+                        })
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(",")
                 }
             ));
         }
         Some(Object::ComputePipeline(pipeline)) => {
-            output.push_str(&format!(
-                "compute pipeline  {}:{} ({})\n",
+            out.push_str(&format!(
+                "pipeline {} compute stage={}:{}@{} layout={}\n",
+                label(
+                    capture,
+                    state
+                        .compute_pipeline
+                        .unwrap_or(lampas_core::ObjectId::NONE)
+                ),
                 names::shader_stage(pipeline.stage.stage),
                 pipeline.stage.entry_point,
-                capture.object_label(pipeline.stage.module)
+                pipeline.stage.module.raw(),
+                label(capture, pipeline.layout)
             ));
         }
         Some(Object::RayTracingPipeline(pipeline)) => {
-            output.push_str("ray tracing pipeline\n");
-            for (index, group) in pipeline.groups.iter().enumerate() {
-                output.push_str(&format!(
-                    "  group {index}  {}  shaders {} {} {} {}\n",
-                    names::ray_tracing_shader_group_type(group.kind).unwrap_or("unknown"),
-                    group.general,
-                    group.closest_hit,
-                    group.any_hit,
-                    group.intersection
-                ));
-            }
-            output.push_str(&format!(
-                "  stages     {}\n",
-                pipeline
-                    .stages
-                    .iter()
-                    .map(|stage| format!(
-                        "{}:{} ({})",
+            let stages = pipeline
+                .stages
+                .iter()
+                .map(|stage| {
+                    format!(
+                        "{}:{}@{}",
                         names::shader_stage(stage.stage),
                         stage.entry_point,
-                        capture.object_label(stage.module)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("  ")
+                        stage.module.raw()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(
+                "pipeline {} rt stages={stages} groups={} layout={} recursion={} flags={:#x}\n",
+                label(
+                    capture,
+                    state.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
+                ),
+                pipeline.groups.len(),
+                label(capture, pipeline.layout),
+                pipeline.max_recursion_depth,
+                pipeline.flags
             ));
-            output.push_str(&format!("  recursion  {}\n", pipeline.max_recursion_depth));
         }
-        _ => output.push_str("pipeline   <none>\n"),
+        _ => out.push_str("pipeline -\n"),
     }
-    output.push('\n');
     if !state.dynamic.is_empty() {
-        output.push_str("dynamic overrides\n");
-        for dynamic in state.sorted_dynamic() {
-            output.push_str(&format!("  {}\n", dynamic_label(dynamic)));
-        }
-        output.push('\n');
+        out.push_str("override ");
+        out.push_str(
+            &state
+                .sorted_dynamic()
+                .into_iter()
+                .map(dynamic_label)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        out.push('\n');
     }
-    output.push_str("input assembly\n");
     let pipeline_bindings = match state
         .pipeline
         .and_then(|pipeline| capture.objects.get(pipeline))
@@ -675,48 +767,52 @@ pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
                 .find(|candidate| candidate.binding == binding.binding)
                 .map(|candidate| u64::from(candidate.stride))
         });
-        output.push_str(&format!(
-            "  vertex {}   {} +{}  stride {}  size {}\n",
+        out.push_str(&format!(
+            "vertex {} buffer={} offset={} stride={} size={}\n",
             binding.binding,
-            capture.object_label(binding.buffer),
+            label(capture, binding.buffer),
             binding.offset,
             stride
                 .map(|value| value.to_string())
-                .unwrap_or_else(|| "<unknown>".to_owned()),
+                .unwrap_or_else(|| "?".to_owned()),
             binding
                 .size
                 .map(|value| value.to_string())
-                .unwrap_or_else(|| "<rest>".to_owned())
+                .unwrap_or_else(|| "rest".to_owned())
         ));
     }
     if let Some(index) = &state.index_buffer {
-        output.push_str(&format!(
-            "  index      {} +{}  {}\n",
-            capture.object_label(index.buffer),
+        out.push_str(&format!(
+            "index buffer={} offset={} type={} size={}\n",
+            label(capture, index.buffer),
             index.offset,
-            names::index_type(index.index_type).unwrap_or("unknown")
+            names::index_type(index.index_type).unwrap_or("?"),
+            index
+                .size
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "rest".to_owned())
         ));
     }
     for (index, viewport) in state.viewports.iter().enumerate() {
-        output.push_str(&format!(
-            "  viewport {index}  {} {} {} {}  depth {}..{}\n",
-            viewport.x,
-            viewport.y,
-            viewport.width,
-            viewport.height,
-            viewport.min_depth,
-            viewport.max_depth
+        out.push_str(&format!(
+            "viewport {index} {},{},{},{} depth={},{}\n",
+            short(f64::from(viewport.x)),
+            short(f64::from(viewport.y)),
+            short(f64::from(viewport.width)),
+            short(f64::from(viewport.height)),
+            short(f64::from(viewport.min_depth)),
+            short(f64::from(viewport.max_depth))
         ));
     }
     for (index, scissor) in state.scissors.iter().enumerate() {
-        output.push_str(&format!(
-            "  scissor {index}   {} {} {} {}\n",
+        out.push_str(&format!(
+            "scissor {index} {},{},{},{}\n",
             scissor.offset[0], scissor.offset[1], scissor.extent[0], scissor.extent[1]
         ));
     }
     for range in &state.push_constants {
-        output.push_str(&format!(
-            "  push constants   stages {} offset {}  {}\n",
+        out.push_str(&format!(
+            "pc stages={} offset={} data={}\n",
             names::shader_stage(range.stages),
             range.offset,
             range
@@ -726,78 +822,44 @@ pub fn draw(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
                 .collect::<String>()
         ));
     }
-    output.push('\n');
-    output.push_str("descriptors\n");
     let bindings = event.descriptors(capture);
     if bindings.is_empty() {
-        output.push_str("  <none bound>\n");
+        out.push_str("ds -\n");
     }
     for binding in bindings {
-        output.push_str(&format!(
-            "  set {} binding {} [{}]  {}\n",
-            binding.slot, binding.binding, binding.array_index, binding.label
+        let target = match binding.resource {
+            Some(resource) => {
+                let mut text = label(capture, resource);
+                if binding.offset != 0 {
+                    text.push_str(&format!("+{}", binding.offset));
+                }
+                if let Some(size) = binding.size {
+                    text.push_str(&format!(" size={size}"));
+                }
+                text
+            }
+            None => binding.label.clone(),
+        };
+        out.push_str(&format!(
+            "ds {}:{}[{}] {target}\n",
+            binding.slot, binding.binding, binding.array_index
         ));
     }
-    if !event.attachments.is_empty() {
-        output.push('\n');
-        output.push_str("pass attachments\n");
-        for attachment in &event.attachments {
-            output.push_str(&attachment_line(capture, attachment));
-            output.push('\n');
-        }
-    }
-    Some(output)
-}
-
-pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
-    let event = frame
-        .events
-        .iter()
-        .find(|event| event.id.raw() == event_id)?;
-    if event.state.is_some() {
-        return draw(capture, frame, event_id);
-    }
-    let queue = capture
-        .queues
-        .get(&event.queue)
-        .map(|queue| format!("q{}", queue.id))
-        .unwrap_or_else(|| format!("q{}", event.queue));
-    let mut output = format!(
-        "event {}  {}  {queue}  submission {}\n",
-        event.id.raw(),
-        event.kind.name(),
-        event.submission
-    );
-    output.push_str(&format!("  label      {}\n", event.label));
-    if let Some(pipeline) = event.pipeline {
-        output.push_str(&format!(
-            "  pipeline   {}\n",
-            capture.object_label(pipeline)
+    if let Some(query) = &event.query {
+        out.push_str(&format!(
+            "query pool={} id={} phase={:?} label={}\n",
+            label(capture, query.pool),
+            query.query,
+            query.phase,
+            quote(&query.label())
         ));
     }
-    if !event.targets.is_empty() {
-        output.push_str(&format!(
-            "  targets    {}\n",
-            event
-                .targets
-                .iter()
-                .map(|target| capture.object_label(*target))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if !event.attachments.is_empty() {
-        output.push_str("  attachments\n");
-        for attachment in &event.attachments {
-            output.push_str(&attachment_line(capture, attachment));
-            output.push('\n');
-        }
-    }
-    Some(output)
+    Some(out)
 }
 
 pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<usize>) -> String {
-    let mut output = String::new();
+    let mut out = String::new();
+    out.push_str("event depth kind queue submit [p=] [dep=] label\n");
     let mut shown = 0usize;
     let total = frame
         .events
@@ -811,57 +873,59 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
         if let Some(limit) = limit
             && shown >= limit
         {
-            output.push_str(&format!(
-                "... {} more events\n",
-                total.saturating_sub(shown)
-            ));
+            out.push_str(&format!("more {}\n", total.saturating_sub(shown)));
             break;
         }
-        let indent = "  ".repeat(event.depth as usize);
-        let pipeline = match event.state.as_ref().and_then(|state| match event.kind {
-            EventKind::Dispatch => state.compute_pipeline,
-            _ => state.pipeline,
-        }) {
-            Some(pipeline) => format!("  [pipeline {}]", capture.object_label(pipeline)),
-            None => String::new(),
-        };
-        let queue = match capture.queues.get(&event.queue) {
-            Some(queue) => format!("q{}", queue.id),
-            None => format!("q{}", event.queue),
-        };
-        let dependency = match event.kind {
-            EventKind::Queue => frame
-                .queue_of(position)
-                .map(|tree| {
-                    tree.dependencies
-                        .iter()
-                        .map(|dependency| {
-                            format!(
-                                "  [waits q{} semaphore {} value {}]",
-                                dependency.producer,
-                                capture.object_label(dependency.semaphore),
-                                dependency.value
-                            )
-                        })
-                        .collect::<String>()
-                })
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
-        output.push_str(&format!(
-            "{:>5}  {:9}  {:>3}  {:12}  {indent}{}{pipeline}{dependency}\n",
+        let mut line = format!(
+            "{} {} {} {} {}",
             event.id.raw(),
-            queue,
-            event.submission,
+            event.depth,
             event.kind.name(),
-            event.label
-        ));
+            queue_text(capture, event.queue),
+            event.submission
+        );
+        let pipeline = event
+            .state
+            .as_ref()
+            .and_then(|state| match event.kind {
+                EventKind::Dispatch => state.compute_pipeline,
+                _ => state.pipeline,
+            })
+            .map(|pipeline| label(capture, pipeline));
+        if let Some(pipeline) = pipeline {
+            line.push_str(&format!(" p={pipeline}"));
+        }
+        if event.kind == EventKind::Queue
+            && let Some(tree) = frame.queue_of(position)
+            && !tree.dependencies.is_empty()
+        {
+            line.push_str(" dep=");
+            line.push_str(
+                &tree
+                    .dependencies
+                    .iter()
+                    .map(|dependency| {
+                        format!(
+                            "q{}:{}:{}",
+                            dependency.producer,
+                            dependency.semaphore.raw(),
+                            dependency.value
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        line.push(' ');
+        line.push_str(&quote(&event.label));
+        out.push_str(&line);
+        out.push('\n');
         shown += 1;
     }
     if frame.events.is_empty() {
-        output.push_str("no events recorded\n");
+        out.push_str("events 0\n");
     }
-    output
+    out
 }
 
 pub fn resources(
@@ -869,10 +933,11 @@ pub fn resources(
     kind: Option<&str>,
     filter: Option<&BTreeSet<lampas_core::ObjectId>>,
 ) -> String {
-    let mut table = Table::new(&["id", "kind", "name", "content", "layout", "details"]);
+    let mut out = String::from("id kind label detail\n");
+    let mut rows = 0usize;
     for entry in capture.objects.iter() {
-        if let Some(filter) = kind
-            && !kind_matches(entry, filter)
+        if let Some(kind) = kind
+            && !kind_matches(entry, kind)
         {
             continue;
         }
@@ -881,80 +946,70 @@ pub fn resources(
         {
             continue;
         }
-        let content = capture
-            .preferred_content_size(entry.id)
-            .map(|bytes| match capture.preferred_content_summary(entry.id) {
-                Some(summary) if summary.lossy() => format!(
-                    "{} ({} of {} samples)",
-                    format_bytes(bytes),
-                    summary.samples.stored_samples(),
-                    summary.source_samples
-                ),
-                _ => format_bytes(bytes),
-            })
-            .unwrap_or_default();
-        let layout = layout_summary(capture, entry.id);
-        let label = identified(&entry.name, "");
-        let label = match (entry.destroyed, label.is_empty()) {
-            (true, true) => "(destroyed)".to_owned(),
-            (true, false) => format!("{label} (destroyed)"),
-            (false, _) => label,
+        let name = if entry.name.is_empty() {
+            "-".to_owned()
+        } else {
+            quote(&entry.name)
         };
-        table.row([
-            entry.id.to_string(),
-            entry.object.kind().name().to_owned(),
-            label,
-            content,
-            layout,
-            detail(capture, entry),
-        ]);
+        let state = if entry.destroyed { " destroyed" } else { "" };
+        out.push_str(&format!(
+            "{} {} {}{} {}\n",
+            entry.id.raw(),
+            entry.object.kind().name().replace(' ', "_"),
+            name,
+            state,
+            detail(capture, entry)
+        ));
+        rows += 1;
     }
-    if table.is_empty() {
-        return "no resources matched\n".to_owned();
+    if rows == 0 {
+        out.push_str("resources 0\n");
     }
-    table.render()
+    out
 }
 
 pub fn usage(capture: &Capture, frame: &Frame, resource: lampas_core::ObjectId) -> String {
-    let mut table = Table::new(&["event", "kind", "access", "label"]);
+    let mut out = format!(
+        "resource {} {} {}\n",
+        resource.raw(),
+        match capture.objects.get(resource) {
+            Some(entry) => entry.object.kind().name().replace(' ', "_"),
+            None => "-".to_owned(),
+        },
+        capture
+            .objects
+            .name_of(resource)
+            .map(quote)
+            .unwrap_or_else(|| "-".to_owned())
+    );
+    out.push_str("event kind access layout label\n");
+    let mut rows = 0usize;
     for event in &frame.events {
         for edge in &event.edges {
             if edge.resource != resource {
                 continue;
             }
-            let transition = match (edge.previous_layout, edge.layout) {
-                (Some(previous), Some(layout)) => format!(
-                    " {} -> {}",
-                    names::image_layout(previous).unwrap_or("unknown"),
-                    names::image_layout(layout).unwrap_or("unknown")
-                ),
-                _ => String::new(),
-            };
-            table.row([
-                event.id.to_string(),
-                event.kind.name().to_owned(),
-                format!("{}{transition}", edge.access.name()),
-                event.label.clone(),
-            ]);
+            out.push_str(&format!(
+                "{} {} {} {} {}\n",
+                event.id.raw(),
+                event.kind.name(),
+                access(edge.access),
+                layout(edge.previous_layout, edge.layout),
+                quote(&event.label)
+            ));
+            rows += 1;
         }
     }
-    let mut output = format!(
-        "resource {}  {}\n",
-        resource,
-        capture.object_label(resource)
-    );
-    if table.is_empty() {
-        output.push_str("no event touches this resource\n");
-        return output;
+    if rows == 0 {
+        out.push_str("uses 0\n");
     }
-    output.push_str(&table.render());
-    output
+    out
 }
 
 pub fn layout_summary(capture: &Capture, id: lampas_core::ObjectId) -> String {
     let ranges = capture.image_layouts(id);
     let Some(first) = ranges.first() else {
-        return String::new();
+        return "-".to_owned();
     };
     let mut layouts: Vec<&str> = ranges
         .iter()
@@ -963,15 +1018,17 @@ pub fn layout_summary(capture: &Capture, id: lampas_core::ObjectId) -> String {
     layouts.sort_unstable();
     layouts.dedup();
     match layouts.as_slice() {
-        [] => String::new(),
-        [layout] if ranges.len() == 1 => (*layout).to_owned(),
-        [layout] => format!("{layout} ({} ranges)", ranges.len()),
-        _ => {
-            let base = names::image_layout(first.layout).unwrap_or("unknown");
-            format!("{base} ({} ranges)", ranges.len())
-        }
+        [] => "-".to_owned(),
+        [single] if ranges.len() == 1 => (*single).to_owned(),
+        [single] => format!("{single}[{}]", ranges.len()),
+        _ => format!(
+            "{}[{}]",
+            names::image_layout(first.layout).unwrap_or("?"),
+            ranges.len()
+        ),
     }
 }
+
 pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
     let filter = filter.to_lowercase();
     let kind = entry.object.kind().name().to_lowercase();
@@ -1008,110 +1065,115 @@ fn memory_label(capture: &Capture, binding: &MemoryBinding) -> String {
         Some(memory) => match capture.objects.get(memory) {
             Some(entry) => match &entry.object {
                 Object::Memory(value) => format!(
-                    "{} type {} +{}",
-                    format_bytes(value.allocation_size),
+                    "{}@type{}+{}",
+                    bytes(value.allocation_size),
                     value.memory_type_index,
                     binding.offset
                 ),
-                _ => format!("#{} +{}", entry.id, binding.offset),
+                _ => format!("{}+{}", memory.raw(), binding.offset),
             },
-            None => format!("#{} +{}", memory, binding.offset),
+            None => format!("{}+{}", memory.raw(), binding.offset),
         },
-        None => "<unbound>".to_owned(),
+        None => "-".to_owned(),
     }
 }
 
 pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
     match &entry.object {
         Object::Buffer(buffer) => format!(
-            "{}  usage {}  memory {}",
-            format_bytes(buffer.size),
+            "size={} usage={} mem={}",
+            bytes(buffer.size),
             names::buffer_usage(buffer.usage),
             memory_label(capture, &buffer.memory)
         ),
         Object::BufferView(view) => format!(
-            "{}  {}  offset {}  size {}",
-            capture.object_label(view.buffer),
-            names::format(view.format).unwrap_or("unknown"),
+            "buffer={} format={} offset={} size={}",
+            label(capture, view.buffer),
+            names::format(view.format).unwrap_or("?"),
             view.offset,
-            format_bytes(view.size)
+            bytes(view.size)
         ),
         Object::Image(image) => {
             let mut text = format!(
-                "{}x{}x{}  {}  {} mips  {} layers  {} samples  {}  {}  memory {}",
+                "size={}x{}x{} format={} mips={} layers={} samples={} usage={} tiling={} layout={} content={} mem={}",
                 image.extent[0],
                 image.extent[1],
                 image.extent[2],
-                names::format(image.format).unwrap_or("unknown"),
+                names::format(image.format).unwrap_or("?"),
                 image.mip_levels,
                 image.array_layers,
                 image.samples,
                 names::image_usage(image.usage),
-                names::image_tiling(image.tiling).unwrap_or("unknown"),
+                names::image_tiling(image.tiling).unwrap_or("?"),
+                layout_summary(capture, entry.id),
+                capture
+                    .preferred_content_size(entry.id)
+                    .map(bytes)
+                    .unwrap_or_else(|| "-".to_owned()),
                 memory_label(capture, &image.memory)
             );
             if let Some(memory) = capture.linear_image(entry.id)
                 && let Some(first) = memory.subresources.first()
             {
                 text.push_str(&format!(
-                    "  linear row pitch {} image pitch {} offset {} size {}",
+                    " linear=row:{},array:{},offset:{},size:{}",
                     first.row_pitch,
                     first.array_pitch,
                     first.offset,
-                    format_bytes(first.size)
+                    bytes(first.size)
                 ));
             }
             text
         }
         Object::ImageView(view) => format!(
-            "{}  {}  {} base mip {} levels {} layers {}",
-            capture.object_label(view.image),
-            names::format(view.format).unwrap_or("unknown"),
-            names::image_view_type(view.view_type).unwrap_or("unknown"),
+            "image={} format={} type={} mip={}+{} layers={}",
+            label(capture, view.image),
+            names::format(view.format).unwrap_or("?"),
+            names::image_view_type(view.view_type).unwrap_or("?"),
             view.base_mip_level,
             view.level_count,
             view.layer_count
         ),
         Object::Sampler(sampler) => format!(
-            "{} / {}  address {}/{}/{}  anisotropy {} ({})  compare {} ({})  lod bias {} range {}..{}  border {}  unnormalized {}",
-            names::filter(sampler.mag_filter).unwrap_or("unknown"),
-            names::filter(sampler.min_filter).unwrap_or("unknown"),
-            names::sampler_address_mode(sampler.address_u).unwrap_or("unknown"),
-            names::sampler_address_mode(sampler.address_v).unwrap_or("unknown"),
-            names::sampler_address_mode(sampler.address_w).unwrap_or("unknown"),
-            sampler.anisotropy,
-            sampler.anisotropy_enable,
-            names::compare_op(sampler.compare).unwrap_or("unknown"),
-            sampler.compare_enable,
-            sampler.mip_lod_bias,
-            sampler.min_lod,
-            sampler.max_lod,
-            sampler.border_color,
-            sampler.unnormalized
+            "filter={}/{} address={}/{}/{} aniso={}({}) cmp={}({}) bias={} lod={},{} border={} unnormalized={}",
+            names::filter(sampler.mag_filter).unwrap_or("?"),
+            names::filter(sampler.min_filter).unwrap_or("?"),
+            names::sampler_address_mode(sampler.address_u).unwrap_or("?"),
+            names::sampler_address_mode(sampler.address_v).unwrap_or("?"),
+            names::sampler_address_mode(sampler.address_w).unwrap_or("?"),
+            short(f64::from(sampler.anisotropy)),
+            flag(sampler.anisotropy_enable),
+            names::compare_op(sampler.compare).unwrap_or("?"),
+            flag(sampler.compare_enable),
+            short(f64::from(sampler.mip_lod_bias)),
+            short(f64::from(sampler.min_lod)),
+            short(f64::from(sampler.max_lod)),
+            names::border_color(sampler.border_color).unwrap_or("?"),
+            flag(sampler.unnormalized)
         ),
-        Object::Shader(shader) => {
-            format!(
-                "{} SPIR-V words ({} bytes)",
-                shader.code.len(),
-                shader.code.len() * 4
-            )
-        }
+        Object::Shader(shader) => format!(
+            "words={} bytes={}",
+            shader.code.len(),
+            shader.code.len() * 4
+        ),
         Object::GraphicsPipeline(pipeline) => format!(
-            "{}  topology {}  cull {}  depth {}/{}/{}",
+            "stages={} topology={} cull={} depth={}/{}/{} samples={}",
             stage_summary(pipeline),
-            names::primitive_topology(pipeline.topology).unwrap_or("unknown"),
+            names::primitive_topology(pipeline.topology).unwrap_or("?"),
             names::cull_mode(pipeline.cull_mode),
-            pipeline.depth_test,
-            pipeline.depth_write,
-            names::compare_op(pipeline.depth_compare).unwrap_or("unknown")
+            flag(pipeline.depth_test),
+            flag(pipeline.depth_write),
+            names::compare_op(pipeline.depth_compare).unwrap_or("?"),
+            pipeline.samples
         ),
         Object::ComputePipeline(pipeline) => format!(
-            "{} ({})",
+            "stage={}:{}@{}",
             names::shader_stage(pipeline.stage.stage),
-            pipeline.stage.entry_point
+            pipeline.stage.entry_point,
+            pipeline.stage.module.raw()
         ),
         Object::RayTracingPipeline(pipeline) => format!(
-            "{}  {} groups  recursion depth {}",
+            "stages={} groups={} recursion={}",
             names::shader_stage(
                 pipeline
                     .stages
@@ -1122,29 +1184,29 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             pipeline.max_recursion_depth
         ),
         Object::AccelerationStructure(structure) => format!(
-            "{}  flags 0x{:x}  {}  address 0x{:x}",
-            names::acceleration_structure_type(structure.kind).unwrap_or("unknown"),
+            "type={} flags={:#x} size={} address={:#x}",
+            names::acceleration_structure_type(structure.kind).unwrap_or("?"),
             structure.flags,
-            format_bytes(structure.size),
+            bytes(structure.size),
             structure.device_address
         ),
         Object::RenderPass(pass) => format!(
-            "{} attachments, {} subpasses",
+            "attachments={} subpasses={}",
             pass.attachments.len(),
             pass.subpasses.len()
         ),
         Object::Framebuffer(framebuffer) => format!(
-            "{}x{}  {}",
+            "size={}x{} attachments={}",
             framebuffer.extent[0],
             framebuffer.extent[1],
             framebuffer
                 .attachments
                 .iter()
-                .map(|attachment| capture.object_label(*attachment))
+                .map(|attachment| label(capture, *attachment))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(",")
         ),
-        Object::DescriptorSetLayout(layout) => format!("{} bindings", layout.bindings.len()),
+        Object::DescriptorSetLayout(layout) => format!("bindings={}", layout.bindings.len()),
         Object::PipelineLayout(layout) => {
             let push_constant_bytes: u64 = layout
                 .push_constants
@@ -1152,53 +1214,52 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
                 .map(|range| u64::from(range.size))
                 .sum();
             format!(
-                "{} set layouts, {push_constant_bytes} push constant bytes in {} ranges",
+                "sets={} pushConstants={}B/{}",
                 layout.set_layouts.len(),
+                push_constant_bytes,
                 layout.push_constants.len()
             )
         }
         Object::DescriptorSet(set) => format!(
-            "layout {}  {} written bindings",
-            capture.object_label(set.layout),
+            "layout={} bindings={}",
+            label(capture, set.layout),
             entry.bindings.len()
         ),
         Object::Memory(memory) => format!(
-            "{}  type {}",
-            format_bytes(memory.allocation_size),
+            "size={} type={}",
+            bytes(memory.allocation_size),
             memory.memory_type_index
         ),
         Object::Semaphore(semaphore) => {
             if semaphore.timeline {
-                format!("timeline, initial {}", semaphore.initial_value)
+                format!("timeline initial={}", semaphore.initial_value)
             } else {
                 "binary".to_owned()
             }
         }
         Object::Swapchain(swapchain) => format!(
-            "{}x{}  {}  {} images  {}",
+            "size={}x{} format={} images={} present={}",
             swapchain.extent[0],
             swapchain.extent[1],
-            names::format(swapchain.format).unwrap_or("unknown"),
+            names::format(swapchain.format).unwrap_or("?"),
             swapchain.image_count,
-            names::present_mode(swapchain.present_mode).unwrap_or("unknown")
+            names::present_mode(swapchain.present_mode).unwrap_or("?")
         ),
-        Object::CommandBuffer(command_buffer) => {
-            format!("level {}", command_buffer.level)
-        }
+        Object::CommandBuffer(command_buffer) => format!("level={}", command_buffer.level),
         Object::CommandPool(command_pool) => format!(
-            "queue family {}  flags {:#x}",
+            "family={} flags={:#x}",
             command_pool.queue_family, command_pool.flags
         ),
         Object::QueryPool(query_pool) => format!(
-            "{}  {} queries  statistics {:#x}",
+            "type={} count={} statistics={:#x}",
             query_pool.kind.name(),
             query_pool.count,
             query_pool.statistics
         ),
-        Object::Event(event) => format!("flags {:#x}", event.flags),
+        Object::Event(event) => format!("flags={:#x}", event.flags),
         Object::SamplerYcbcrConversion(conversion) => format!(
-            "{}  {}  {}  {} chroma offsets",
-            names::format(conversion.format).unwrap_or("unknown"),
+            "format={} model={} range={} chroma={}",
+            names::format(conversion.format).unwrap_or("?"),
             names::sampler_ycbcr_model(conversion.model),
             names::sampler_ycbcr_range(conversion.range),
             names::chroma_location(conversion.x_chroma_offset)
@@ -1210,14 +1271,21 @@ fn stage_summary(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> String {
     let stages = pipeline
         .stages
         .iter()
-        .map(|stage| format!("{}:{}", names::shader_stage(stage.stage), stage.entry_point))
+        .map(|stage| {
+            format!(
+                "{}:{}@{}",
+                names::shader_stage(stage.stage),
+                stage.entry_point,
+                stage.module.raw()
+            )
+        })
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(",");
     match (stages.is_empty(), pipeline.links_libraries()) {
         (false, false) => stages,
-        (true, false) => "none".to_owned(),
-        (false, true) => format!("{stages} + libraries"),
-        (true, true) => "libraries".to_owned(),
+        (true, false) => "-".to_owned(),
+        (false, true) => format!("{stages}+libs"),
+        (true, true) => "libs".to_owned(),
     }
 }
 
@@ -1229,30 +1297,30 @@ pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String>
                 for stage in &graphics.stages {
                     if stage.module == id {
                         used.push(format!(
-                            "{}:{} ({})",
+                            "{}:{}@{}",
                             names::shader_stage(stage.stage),
                             stage.entry_point,
-                            pipeline.id
+                            pipeline.id.raw()
                         ));
                     }
                 }
             }
             Object::ComputePipeline(compute) if compute.stage.module == id => {
                 used.push(format!(
-                    "{}:{} ({})",
+                    "{}:{}@{}",
                     names::shader_stage(compute.stage.stage),
                     compute.stage.entry_point,
-                    pipeline.id
+                    pipeline.id.raw()
                 ));
             }
             Object::RayTracingPipeline(ray) => {
                 for stage in &ray.stages {
                     if stage.module == id {
                         used.push(format!(
-                            "{}:{} ({})",
+                            "{}:{}@{}",
                             names::shader_stage(stage.stage),
                             stage.entry_point,
-                            pipeline.id
+                            pipeline.id.raw()
                         ));
                     }
                 }
@@ -1264,226 +1332,258 @@ pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String>
 }
 
 pub fn shaders(capture: &Capture) -> String {
-    let mut table = Table::new(&[
-        "id",
-        "name",
-        "words",
-        "entry points",
-        "bindings",
-        "push constants",
-        "used as",
-    ]);
+    let mut out = String::from("id words label entries bindings pushConstants usedBy\n");
+    let mut rows = 0usize;
     for entry in capture.objects.iter() {
         let Object::Shader(shader) = &entry.object else {
             continue;
         };
         let used = shader_usage(capture, entry.id);
-        let (entry_points, bindings, push_constants) = match Reflection::parse(&shader.code) {
+        let (entries, bindings, push_constants) = match Reflection::parse(&shader.code) {
             Ok(reflection) => (
                 reflection
                     .entry_points
                     .iter()
                     .map(|point| match point.workgroup_size {
-                        [x, y, z] if x != 0 || y != 0 || z != 0 => {
-                            format!("{}:{}[{}x{}x{}]", point.stage.name(), point.name, x, y, z)
-                        }
-                        _ => format!("{}:{}", point.stage.name(), point.name),
+                        [x, y, z] if x != 0 || y != 0 || z != 0 => format!(
+                            "{}:{}[{}x{}x{}]",
+                            point.stage.name().replace(' ', "_"),
+                            point.name,
+                            x,
+                            y,
+                            z
+                        ),
+                        _ => format!("{}:{}", point.stage.name().replace(' ', "_"), point.name),
                     })
                     .collect::<Vec<_>>()
-                    .join(" "),
+                    .join(","),
                 reflection
                     .bindings
                     .iter()
                     .map(|binding| {
                         format!(
-                            "{}:{} {}",
+                            "{}:{}={}",
                             binding.group,
                             binding.binding,
-                            binding.kind.name()
+                            binding.kind.name().replace(' ', "_")
                         )
                     })
                     .collect::<Vec<_>>()
-                    .join(" "),
+                    .join(","),
                 reflection.push_constant_bytes.to_string(),
             ),
-            Err(error) => (format!("unreadable: {error}"), String::new(), String::new()),
+            Err(error) => (format!("error:{error}"), "-".to_owned(), "-".to_owned()),
         };
-        table.row([
-            entry.id.to_string(),
-            identified(
-                &entry.name,
-                if entry.destroyed { "(destroyed)" } else { "" },
-            ),
-            shader.code.len().to_string(),
-            entry_points,
-            bindings,
+        out.push_str(&format!(
+            "{} {} {} {} {} {} {}\n",
+            entry.id.raw(),
+            shader.code.len(),
+            if entry.name.is_empty() {
+                "-".to_owned()
+            } else {
+                quote(&entry.name)
+            },
+            if entries.is_empty() { "-" } else { &entries },
+            if bindings.is_empty() { "-" } else { &bindings },
             push_constants,
             if used.is_empty() {
-                "unused".to_owned()
+                "-".to_owned()
             } else {
-                used.join(", ")
-            },
-        ]);
+                used.join(",")
+            }
+        ));
+        rows += 1;
     }
-    if table.is_empty() {
-        return "no shader modules were captured\n".to_owned();
+    if rows == 0 {
+        out.push_str("shaders 0\n");
     }
-    table.render()
+    out
 }
 
 pub fn pipelines(capture: &Capture) -> String {
-    let mut table = Table::new(&["id", "kind", "stages", "details"]);
+    let mut out = String::from("id kind stages detail\n");
+    let mut rows = 0usize;
     for entry in capture.objects.iter() {
         match &entry.object {
             Object::GraphicsPipeline(pipeline) => {
                 let mut details = format!(
-                    "topology {}  cull {}  depth {}/{}/{}  blend {}  samples {}",
-                    names::primitive_topology(pipeline.topology).unwrap_or("unknown"),
+                    "topology={} cull={} depth={}/{}/{} blend={} samples={} layout={}",
+                    names::primitive_topology(pipeline.topology).unwrap_or("?"),
                     names::cull_mode(pipeline.cull_mode),
-                    pipeline.depth_test,
-                    pipeline.depth_write,
-                    names::compare_op(pipeline.depth_compare).unwrap_or("unknown"),
+                    flag(pipeline.depth_test),
+                    flag(pipeline.depth_write),
+                    names::compare_op(pipeline.depth_compare).unwrap_or("?"),
                     pipeline.blend_attachment_mask().count_ones(),
-                    pipeline.samples
+                    pipeline.samples,
+                    label(capture, pipeline.layout)
                 );
                 if !pipeline.libraries.is_empty() {
-                    let libraries = pipeline
-                        .libraries
-                        .iter()
-                        .map(|library| format!("#{library}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    details.push_str(&format!("  libraries {libraries}"));
+                    details.push_str(&format!(
+                        " libraries={}",
+                        pipeline
+                            .libraries
+                            .iter()
+                            .map(|library| library.raw().to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
                 }
                 if pipeline.library_flags != 0 {
-                    details.push_str(&format!("  interfaces 0x{:x}", pipeline.library_flags));
+                    details.push_str(&format!(" interfaces={:#x}", pipeline.library_flags));
                 }
-                table.row([
-                    entry.id.to_string(),
-                    "graphics".to_owned(),
-                    stage_summary(pipeline),
-                    details,
-                ])
+                out.push_str(&format!(
+                    "{} graphics {} {details}\n",
+                    entry.id.raw(),
+                    stage_summary(pipeline)
+                ));
+                rows += 1;
             }
-            Object::ComputePipeline(pipeline) => table.row([
-                entry.id.to_string(),
-                "compute".to_owned(),
-                format!(
-                    "{}:{}",
+            Object::ComputePipeline(pipeline) => {
+                out.push_str(&format!(
+                    "{} compute {}:{}@{} layout={}\n",
+                    entry.id.raw(),
                     names::shader_stage(pipeline.stage.stage),
-                    pipeline.stage.entry_point
-                ),
-                format!("layout {}", pipeline.layout),
-            ]),
+                    pipeline.stage.entry_point,
+                    pipeline.stage.module.raw(),
+                    label(capture, pipeline.layout)
+                ));
+                rows += 1;
+            }
             Object::RayTracingPipeline(pipeline) => {
                 let stages = pipeline
                     .stages
                     .iter()
                     .map(|stage| {
-                        format!("{}:{}", names::shader_stage(stage.stage), stage.entry_point)
+                        format!(
+                            "{}:{}@{}",
+                            names::shader_stage(stage.stage),
+                            stage.entry_point,
+                            stage.module.raw()
+                        )
                     })
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join(",");
                 let mut details = format!(
-                    "layout {}  recursion depth {}  flags 0x{:x}",
-                    pipeline.layout, pipeline.max_recursion_depth, pipeline.flags
+                    "layout={} recursion={} flags={:#x} groups={}",
+                    label(capture, pipeline.layout),
+                    pipeline.max_recursion_depth,
+                    pipeline.flags,
+                    pipeline.groups.len()
                 );
                 if !pipeline.libraries.is_empty() {
-                    let libraries = pipeline
-                        .libraries
-                        .iter()
-                        .map(|library| format!("#{library}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    details.push_str(&format!("  libraries {libraries}"));
+                    details.push_str(&format!(
+                        " libraries={}",
+                        pipeline
+                            .libraries
+                            .iter()
+                            .map(|library| library.raw().to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
                 }
-                table.row([
-                    entry.id.to_string(),
-                    "ray tracing".to_owned(),
-                    if stages.is_empty() {
-                        "libraries".to_owned()
-                    } else {
-                        stages
-                    },
-                    details,
-                ])
+                out.push_str(&format!(
+                    "{} rt {} {details}\n",
+                    entry.id.raw(),
+                    if stages.is_empty() { "-" } else { &stages }
+                ));
+                rows += 1;
             }
             _ => {}
         }
     }
-    if table.is_empty() {
-        return "no pipelines were captured\n".to_owned();
+    if rows == 0 {
+        out.push_str("pipelines 0\n");
     }
-    table.render()
+    out
 }
 
 pub fn submissions(capture: &Capture) -> String {
-    let mut table = Table::new(&[
-        "sequence",
-        "kind",
-        "queue",
-        "family",
-        "command buffers",
-        "waits",
-        "signals",
-    ]);
+    let mut out = String::from("seq kind queue family detail\n");
+    let mut rows = 0usize;
     for operation in &capture.frame_ops {
         match operation {
-            FrameOp::Submit(submission) => table.row([
-                submission.sequence.to_string(),
-                "submit".to_owned(),
-                submission.queue.to_string(),
-                queue_family(capture, submission.queue),
-                submission
-                    .command_buffers
-                    .iter()
-                    .map(|recording| capture.recording_label(*recording))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                signals_summary(&submission.waits),
-                signals_summary(&submission.signals),
-            ]),
-            FrameOp::Present(present) => table.row([
-                present.sequence.to_string(),
-                "present".to_owned(),
-                present.queue.to_string(),
-                queue_family(capture, present.queue),
-                present
-                    .swapchains
-                    .iter()
-                    .map(|entry| {
-                        format!(
-                            "{} image {}",
-                            capture.object_label(entry.swapchain),
-                            entry.image_index
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                signals_summary(&present.waits),
-                format!("frame {}", present.frame_index),
-            ]),
-            FrameOp::HostEvent(event) => table.row([
-                event.sequence.to_string(),
-                if event.set {
-                    "set event"
-                } else {
-                    "reset event"
+            FrameOp::Submit(submission) => {
+                let mut detail = format!(
+                    "records={}",
+                    list(
+                        &submission
+                            .command_buffers
+                            .iter()
+                            .map(|recording| {
+                                capture
+                                    .recording_buffer(recording.recording)
+                                    .map(|buffer| format!("#{}", buffer.raw()))
+                                    .unwrap_or_else(|| "-".to_owned())
+                            })
+                            .collect::<Vec<_>>()
+                    )
+                );
+                if !submission.waits.is_empty() {
+                    detail.push_str(&format!(" wait={}", signals_summary(&submission.waits)));
                 }
-                .to_owned(),
-                "host".to_owned(),
-                String::new(),
-                capture.object_label(event.event),
-                String::new(),
-                String::new(),
-            ]),
-            FrameOp::Acquire(_) => {}
+                if !submission.signals.is_empty() {
+                    detail.push_str(&format!(" signal={}", signals_summary(&submission.signals)));
+                }
+                out.push_str(&format!(
+                    "{} submit {} {} {detail}\n",
+                    submission.sequence,
+                    queue_text(capture, submission.queue),
+                    queue_family(capture, submission.queue)
+                ));
+                rows += 1;
+            }
+            FrameOp::Present(present) => {
+                let mut detail = format!("frame={}", present.frame_index);
+                detail.push_str(&format!(
+                    " swapchain={}",
+                    present
+                        .swapchains
+                        .iter()
+                        .map(|entry| format!(
+                            "{}:{}",
+                            label(capture, entry.swapchain),
+                            entry.image_index
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+                if !present.waits.is_empty() {
+                    detail.push_str(&format!(" wait={}", signals_summary(&present.waits)));
+                }
+                out.push_str(&format!(
+                    "{} present {} {} {detail}\n",
+                    present.sequence,
+                    queue_text(capture, present.queue),
+                    queue_family(capture, present.queue)
+                ));
+                rows += 1;
+            }
+            FrameOp::HostEvent(event) => {
+                out.push_str(&format!(
+                    "{} host {} {}\n",
+                    event.sequence,
+                    if event.set { "set" } else { "reset" },
+                    label(capture, event.event)
+                ));
+                rows += 1;
+            }
+            FrameOp::Acquire(acquire) => {
+                out.push_str(&format!(
+                    "{} acquire {} {} {} image={}\n",
+                    acquire.sequence,
+                    queue_text(capture, acquire.queue),
+                    queue_family(capture, acquire.queue),
+                    label(capture, acquire.swapchain),
+                    acquire.image_index
+                ));
+                rows += 1;
+            }
         }
     }
-    if table.is_empty() {
-        return "no submissions were captured\n".to_owned();
+    if rows == 0 {
+        out.push_str("submissions 0\n");
     }
-    table.render()
+    out
 }
 
 fn queue_family(capture: &Capture, queue: u32) -> String {
@@ -1495,20 +1595,17 @@ fn queue_family(capture: &Capture, queue: u32) -> String {
 }
 
 fn signals_summary(signals: &[lampas_model::vulkan::SemaphoreSignal]) -> String {
-    if signals.is_empty() {
-        return String::new();
-    }
     signals
         .iter()
         .map(|signal| {
             if signal.value == 0 {
-                format!("semaphore {}", signal.semaphore)
+                signal.semaphore.raw().to_string()
             } else {
-                format!("semaphore {} = {}", signal.semaphore, signal.value)
+                format!("{}:{}", signal.semaphore.raw(), signal.value)
             }
         })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(",")
 }
 
 pub fn dump_shaders(
@@ -1526,7 +1623,7 @@ pub fn dump_shaders(
         for word in &shader.code {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
-        let path = directory.join(format!("shader-{}.spv", entry.id));
+        let path = directory.join(format!("shader-{}.spv", entry.id.raw()));
         crate::content::write_file(&path, &bytes, force)?;
         written += 1;
     }
@@ -1535,7 +1632,7 @@ pub fn dump_shaders(
 
 pub fn issues(frame: &Frame) {
     for warning in &frame.warnings {
-        eprintln!("lampas: frame: {warning}");
+        eprintln!("w {warning}");
     }
 }
 
@@ -1581,44 +1678,53 @@ impl Validation {
                 .collect(),
         }
     }
-
-    fn event_text(&self) -> String {
-        self.events
-            .map(|events| events.to_string())
-            .unwrap_or_else(|| "not built (the frame stopped at its command budget)".to_owned())
-    }
 }
 
 pub fn validate(validation: &Validation, path: &Path) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("capture {} is valid\n", path.display()));
-    output.push_str(&format!(
-        "  api             {}\n  chunks          {}\n  payload         {} (ratio {:.1}%)\n  compressed      {} chunks\n  resources       {}\n  content         {} in {} resources\n  events          {}\n  submissions     {} submits, {} presents\n  warnings        {}\n  frame warnings  {}\n",
-        validation.api,
-        validation.chunks,
-        format_bytes(validation.stored_bytes),
-        validation.ratio * 100.0,
-        validation.compressed_chunks,
-        validation.resources,
-        format_bytes(validation.content_bytes),
-        validation.content_resources,
-        validation.event_text(),
-        validation.submissions,
-        validation.presents,
-        validation.warnings,
-        validation.frame_warnings
+    let mut out = String::new();
+    out.push_str(&format!("valid {}\n", path.display()));
+    out.push_str(&format!("api {}\n", validation.api));
+    out.push_str(&format!("chunks {}\n", validation.chunks));
+    out.push_str(&format!(
+        "raw {} stored {} ratio {}%\n",
+        bytes(validation.raw_bytes),
+        bytes(validation.stored_bytes),
+        decimal(validation.ratio * 100.0, 1)
     ));
-    let mut table = Table::new(&["category", "chunks"]);
-    for (category, chunks) in &validation.categories {
-        table.row([(*category).to_owned(), chunks.to_string()]);
-    }
-    output.push_str(&table.render());
-    output
+    out.push_str(&format!("compressed {}\n", validation.compressed_chunks));
+    out.push_str(&format!("resources {}\n", validation.resources));
+    out.push_str(&format!(
+        "content {} {}\n",
+        validation.content_resources,
+        bytes(validation.content_bytes)
+    ));
+    out.push_str(&format!(
+        "events {}\n",
+        validation
+            .events
+            .map(|events| events.to_string())
+            .unwrap_or_else(|| "-".to_owned())
+    ));
+    out.push_str(&format!(
+        "submits {} presents {}\n",
+        validation.submissions, validation.presents
+    ));
+    out.push_str(&format!("warnings {}\n", validation.warnings));
+    out.push_str(&format!("frameWarnings {}\n", validation.frame_warnings));
+    out.push_str(&format!(
+        "categories {}\n",
+        validation
+            .categories
+            .iter()
+            .map(|(category, chunks)| format!("{category}={chunks}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    out
 }
 
 #[derive(Clone, Debug)]
 pub struct ResourceKey {
-    pub id: u32,
     pub kind: &'static str,
     pub name: String,
     pub ordinal: u32,
@@ -1627,9 +1733,9 @@ pub struct ResourceKey {
 impl ResourceKey {
     pub fn label(&self) -> String {
         if self.name.is_empty() {
-            format!("{} #{}", self.kind, self.ordinal)
+            format!("{}:{}", self.kind, self.ordinal)
         } else {
-            format!("{} {} (#{})", self.kind, self.name, self.id)
+            format!("{}:{}", self.kind, quote(&self.name))
         }
     }
 }
@@ -1655,14 +1761,13 @@ fn resource_keys(capture: &Capture) -> BTreeMap<(&'static str, String), Resource
         let ordinal = ordinals.entry(kind).or_insert(0);
         *ordinal = ordinal.saturating_add(1);
         let identity = if entry.name.is_empty() {
-            format!("{kind} #{ordinal}")
+            format!("{kind}#{ordinal}")
         } else {
-            format!("{kind} {}", entry.name)
+            format!("{kind}:{}", entry.name)
         };
         keys.insert(
             (kind, identity),
             ResourceKey {
-                id: entry.id.raw(),
                 kind,
                 name: entry.name.clone(),
                 ordinal: *ordinal,
@@ -1723,9 +1828,14 @@ pub fn diff(
     right_path: &Path,
     difference: &Difference,
 ) -> String {
-    let mut table = Table::new(&["field", "left", "right", "same"]);
+    let mut out = format!(
+        "left {}\nright {}\n",
+        left_path.display(),
+        right_path.display()
+    );
+    out.push_str("field left right same\n");
     let mut row = |field: &str, left: String, right: String, same: bool| {
-        table.row([field.to_owned(), left, right, same.to_string()]);
+        out.push_str(&format!("{field} {left} {right} {}\n", flag(same)));
     };
     row(
         "api",
@@ -1733,217 +1843,187 @@ pub fn diff(
         right.api.name().to_owned(),
         left.api == right.api,
     );
+    let pair = |pair: (usize, usize)| (pair.0.to_string(), pair.1.to_string(), pair.0 == pair.1);
+    let (left_value, right_value, same) = pair(difference.submissions);
+    row("submits", left_value, right_value, same);
+    let (left_value, right_value, same) = pair(difference.events);
+    row("events", left_value, right_value, same);
+    let (left_value, right_value, same) = pair(difference.draws);
+    row("draws", left_value, right_value, same);
+    let (left_value, right_value, same) = pair(difference.dispatches);
+    row("dispatches", left_value, right_value, same);
+    let (left_value, right_value, same) = pair(difference.resources);
+    row("resources", left_value, right_value, same);
     row(
-        "submissions",
-        difference.submissions.0.to_string(),
-        difference.submissions.1.to_string(),
-        difference.submissions.0 == difference.submissions.1,
-    );
-    row(
-        "events",
-        difference.events.0.to_string(),
-        difference.events.1.to_string(),
-        difference.events.0 == difference.events.1,
-    );
-    row(
-        "draws",
-        difference.draws.0.to_string(),
-        difference.draws.1.to_string(),
-        difference.draws.0 == difference.draws.1,
-    );
-    row(
-        "dispatches",
-        difference.dispatches.0.to_string(),
-        difference.dispatches.1.to_string(),
-        difference.dispatches.0 == difference.dispatches.1,
-    );
-    row(
-        "resources",
-        difference.resources.0.to_string(),
-        difference.resources.1.to_string(),
-        difference.resources.0 == difference.resources.1,
-    );
-    row(
-        "shader bytes",
-        format_bytes(difference.shader_bytes.0),
-        format_bytes(difference.shader_bytes.1),
+        "shaderBytes",
+        bytes(difference.shader_bytes.0),
+        bytes(difference.shader_bytes.1),
         difference.shader_bytes.0 == difference.shader_bytes.1,
     );
     row(
-        "content bytes",
-        format_bytes(difference.content_bytes.0),
-        format_bytes(difference.content_bytes.1),
+        "contentBytes",
+        bytes(difference.content_bytes.0),
+        bytes(difference.content_bytes.1),
         difference.content_bytes.0 == difference.content_bytes.1,
     );
-    row(
-        "warnings",
-        difference.warnings.0.to_string(),
-        difference.warnings.1.to_string(),
-        difference.warnings.0 == difference.warnings.1,
-    );
-    let mut output = format!(
-        "left  {}\nright {}\n",
-        left_path.display(),
-        right_path.display()
-    );
-    output.push_str(&table.render());
-    if !difference.resources_only_left.is_empty() {
-        output.push_str("only in left\n");
-        for key in &difference.resources_only_left {
-            output.push_str(&format!("  {}\n", key.label()));
-        }
+    let (left_value, right_value, same) = pair(difference.warnings);
+    row("warnings", left_value, right_value, same);
+    for key in &difference.resources_only_left {
+        out.push_str(&format!("onlyLeft {}\n", key.label()));
     }
-    if !difference.resources_only_right.is_empty() {
-        output.push_str("only in right\n");
-        for key in &difference.resources_only_right {
-            output.push_str(&format!("  {}\n", key.label()));
-        }
+    for key in &difference.resources_only_right {
+        out.push_str(&format!("onlyRight {}\n", key.label()));
     }
-    output
+    out
 }
 
 pub fn timing(capture: &Capture, frame: &Frame) -> String {
     let Some(timing) = lampas_frame::Timing::measure(capture, frame) else {
-        return "no query results were captured in this frame\n".to_owned();
+        return "timing 0\n".to_owned();
     };
-    let device = timing
-        .device
-        .map(|device| device.to_string())
-        .unwrap_or_else(|| "<unknown>".to_owned());
-    let period = timing
-        .period
-        .map(|period| format!("{period} ns"))
-        .unwrap_or_else(|| "<unknown>".to_owned());
-    let valid_bits = timing
-        .valid_bits
-        .map(|bits| bits.to_string())
-        .unwrap_or_else(|| "<unknown>".to_owned());
-    let mut output = format!("device {device}  period {period}  valid bits {valid_bits}\n");
+    let mut out = String::new();
+    out.push_str(&format!(
+        "device {} period={} valid={}\n",
+        timing
+            .device
+            .map(|device| device.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        timing
+            .period
+            .map(|period| format!("{}ns", short(f64::from(period))))
+            .unwrap_or_else(|| "-".to_owned()),
+        timing
+            .valid_bits
+            .map(|bits| bits.to_string())
+            .unwrap_or_else(|| "-".to_owned())
+    ));
     if let Some(offset) = timing.wall_clock_offset_nanoseconds {
-        let deviation = timing
-            .max_deviation
-            .map(|value| format!("{value} ns"))
-            .unwrap_or_else(|| "<unknown>".to_owned());
-        output.push_str(&format!(
-            "clock           device timeline minus cpu timeline {offset} ns, calibrated within {deviation}\n"
+        out.push_str(&format!(
+            "clock offset={}ns deviation={}\n",
+            short(offset as f64),
+            timing
+                .max_deviation
+                .map(|value| format!("{}ns", short(value as f64)))
+                .unwrap_or_else(|| "-".to_owned())
         ));
     }
     if timing.spans.is_empty() {
-        output.push_str("no timestamp pair formed a measurable span\n");
+        out.push_str("spans 0\n");
     } else {
         let total = timing.total_nanoseconds();
-        output.push_str("spans start at the earliest timestamp sample of the capture\n");
-        let mut table = Table::new(&["event", "pool", "queries", "nanoseconds", "share"]);
+        out.push_str("event pool queries ns share label\n");
         for span in &timing.spans {
             let share = if total > 0.0 {
                 span.nanoseconds / total * 100.0
             } else {
                 0.0
             };
-            table.row([
-                format!("{} {}", span.event, span.label),
-                span.pool.to_string(),
-                format!("{}..{}", span.begin, span.end),
-                format!("{:.3}", span.nanoseconds),
-                format!("{share:.1}%"),
-            ]);
+            out.push_str(&format!(
+                "{} {} {}..{} {} {}% {}\n",
+                span.event,
+                span.pool.raw(),
+                span.begin,
+                span.end,
+                decimal(span.nanoseconds, 3),
+                decimal(share, 1),
+                quote(&span.label)
+            ));
         }
-        output.push_str(&table.render());
-        output.push_str(&format!("total {total:.3} ns\n"));
+        out.push_str(&format!("total {}ns\n", decimal(total, 3)));
     }
     if !timing.points.is_empty() {
-        output.push_str("timestamp points\n");
+        out.push_str("event pool query ns\n");
         for point in &timing.points {
-            let elapsed = point
-                .nanoseconds
-                .map(|value| format!("{value:.3} ns after the capture's earliest timestamp sample"))
-                .unwrap_or_else(|| "<unavailable>".to_owned());
-            output.push_str(&format!(
-                "  event {} pool {} query {}: {elapsed}\n",
-                point.event, point.pool, point.query
+            out.push_str(&format!(
+                "{} {} {} {}\n",
+                point.event,
+                point.pool.raw(),
+                point.query,
+                point
+                    .nanoseconds
+                    .map(|value| decimal(value, 3))
+                    .unwrap_or_else(|| "-".to_owned())
             ));
         }
     }
     if !timing.counters.is_empty() {
-        output.push_str("counters\n");
+        out.push_str("event pool query stats label\n");
         for counter in &timing.counters {
-            let values = counter
-                .statistics
-                .iter()
-                .map(|(name, value)| format!("{name} {value}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            output.push_str(&format!(
-                "  {} {} pool {} query {}: {values}\n",
-                counter.event, counter.label, counter.pool, counter.query
+            out.push_str(&format!(
+                "{} {} {} {} {}\n",
+                counter.event,
+                counter.pool.raw(),
+                counter.query,
+                counter
+                    .statistics
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                quote(&counter.label)
             ));
         }
     }
-    if !timing.unpaired.is_empty() {
-        output.push_str("unpaired timestamps\n");
-        for entry in &timing.unpaired {
-            output.push_str(&format!(
-                "  event {} pool {} query {}\n",
-                entry.event, entry.pool, entry.query
-            ));
-        }
+    for entry in &timing.unpaired {
+        out.push_str(&format!(
+            "unpaired event={} pool={} query={}\n",
+            entry.event,
+            entry.pool.raw(),
+            entry.query
+        ));
     }
-    if !timing.unavailable.is_empty() {
-        output.push_str("queries without captured results\n");
-        for entry in &timing.unavailable {
-            output.push_str(&format!(
-                "  event {} pool {} query {}\n",
-                entry.event, entry.pool, entry.query
-            ));
-        }
+    for entry in &timing.unavailable {
+        out.push_str(&format!(
+            "unavailable event={} pool={} query={}\n",
+            entry.event,
+            entry.pool.raw(),
+            entry.query
+        ));
     }
-    output
+    out
 }
 
 pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
-    let mut text = String::new();
-    text.push_str(&format!("device          {}\n", report.device));
-    text.push_str(&format!(
-        "image           #{} {}x{} {}\n",
-        report.image,
+    let mut out = String::new();
+    out.push_str(&format!("device {}\n", quote(&report.device)));
+    out.push_str(&format!(
+        "image {} {}x{} {} {}\n",
+        report.image.raw(),
         report.width,
         report.height,
-        report.format.name()
+        pixel_name(report.format),
+        report.aspect.name()
     ));
-    text.push_str(&format!(
-        "replayed        {} submissions, {} command buffers\n",
+    out.push_str(&format!(
+        "replayed submits={} cbs={}\n",
         report.submissions, report.command_buffers
     ));
     if let Some(comparison) = &report.comparison {
         if comparison.identical {
-            text.push_str("comparison      identical\n");
+            out.push_str("compare identical\n");
         } else {
-            text.push_str(&format!(
-                "comparison      {} of {} bytes differ, max delta {}\n",
+            out.push_str(&format!(
+                "compare differ={}/{} max={}\n",
                 comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
             ));
         }
     }
     if let Some(boundary) = report.boundary {
-        text.push_str(&format!(
-            "boundary        replayed up to event {boundary}\n"
-        ));
+        out.push_str(&format!("boundary {boundary}\n"));
     }
     let queries = report.queries;
     if queries.verified + queries.mismatched + queries.unavailable > 0 {
-        text.push_str(&format!(
-            "queries         {} verified, {} unavailable, {} mismatched\n",
+        out.push_str(&format!(
+            "queries verified={} unavailable={} mismatched={}\n",
             queries.verified, queries.unavailable, queries.mismatched
         ));
     }
     if let Some(path) = output {
-        text.push_str(&format!("output          {}\n", path.display()));
+        out.push_str(&format!("output {}\n", path.display()));
     }
-    if !report.warnings.is_empty() {
-        text.push_str(&format!("warnings        {}\n", report.warnings.len()));
-        for warning in &report.warnings {
-            text.push_str(&format!("  {warning}\n"));
-        }
+    out.push_str(&format!("warnings {}\n", report.warnings.len()));
+    for warning in &report.warnings {
+        out.push_str(&format!("w {}\n", quote(warning)));
     }
-    text
+    out
 }

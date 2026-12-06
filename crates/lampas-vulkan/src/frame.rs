@@ -1446,6 +1446,7 @@ impl Layer {
         self.frame_index = self.present_count + 1;
         self.frame_used.clear();
         self.clock_devices.clear();
+        self.descriptor_snapshot_sequences.clear();
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
     }
@@ -1487,7 +1488,7 @@ impl Layer {
         match crate::state::detach_capture(self) {
             Ok(Some(payload)) => crate::io::submit(payload),
             Ok(None) => {}
-            Err(error) => eprintln!("lampas: capture failed: {error}"),
+            Err(error) => eprintln!("w capture failed: {error}"),
         }
     }
 
@@ -1510,6 +1511,7 @@ impl Layer {
         self.object_ids.clear();
         self.handles.clear();
         self.buffer_addresses.clear();
+        self.buffer_address_of_handle.clear();
         self.descriptor_sets.clear();
         self.descriptor_snapshot_sequences.clear();
         self.referenced_descriptor_sets.clear();

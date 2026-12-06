@@ -341,7 +341,8 @@ pub struct Layer {
     pub referenced_descriptor_sets: BTreeMap<u32, BTreeSet<ObjectId>>,
     pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
     pub handles: HashMap<ObjectId, usize>,
-    pub buffer_addresses: HashMap<usize, u64>,
+    pub buffer_addresses: BTreeMap<u64, usize>,
+    pub buffer_address_of_handle: HashMap<usize, u64>,
     pub referenced: HashSet<ObjectId>,
     pub last_referenced: HashSet<ObjectId>,
     pub frame_used: BTreeSet<ObjectId>,
@@ -366,7 +367,7 @@ impl Layer {
         let request = match CaptureRequest::from_environment() {
             Ok(request) => request,
             Err(error) => {
-                eprintln!("lampas: layer configuration rejected: {error}");
+                eprintln!("w layer configuration: {error}");
                 None
             }
         };
@@ -417,7 +418,8 @@ impl Layer {
             referenced_descriptor_sets: BTreeMap::new(),
             object_ids: HashMap::new(),
             handles: HashMap::new(),
-            buffer_addresses: HashMap::new(),
+            buffer_addresses: BTreeMap::new(),
+            buffer_address_of_handle: HashMap::new(),
             referenced: HashSet::new(),
             last_referenced: HashSet::new(),
             frame_used: BTreeSet::new(),
@@ -977,7 +979,7 @@ impl Layer {
 
     pub fn warning(&mut self, message: String) {
         if self.warnings.insert(message.clone()) {
-            eprintln!("lampas: {message}");
+            eprintln!("w {message}");
             self.record(Record::Warning(message));
         }
     }
@@ -1031,35 +1033,42 @@ impl Layer {
         if address == 0 {
             return;
         }
-        self.buffer_addresses.insert(handle, address);
+        if let Some(previous) = self.buffer_address_of_handle.insert(handle, address) {
+            if previous == address {
+                return;
+            }
+            self.buffer_addresses.remove(&previous);
+        }
+        self.buffer_addresses.insert(address, handle);
     }
 
     pub fn buffer_address(&self, buffer: ObjectId) -> Option<u64> {
         let handle = self.handles.get(&buffer)?;
-        self.buffer_addresses.get(handle).copied()
+        self.buffer_address_of_handle.get(handle).copied()
     }
 
     pub fn buffer_at_address(&mut self, address: u64) -> Option<(ObjectId, u64)> {
-        let mut best: Option<(usize, u64)> = None;
-        for (handle, base) in &self.buffer_addresses {
-            if *base > address {
-                continue;
-            }
-            if best.is_none_or(|(_, current)| *base > current) {
-                best = Some((*handle, *base));
-            }
-        }
-        let (handle, base) = best?;
+        let (&base, &handle) = self.buffer_addresses.range(..=address).next_back()?;
         let offset = address.saturating_sub(base);
-        let buffer = self.object_id(ObjectKind::Buffer, handle);
-        let size = match self.resources.get(&buffer) {
+        let id = self
+            .object_ids
+            .get(&(ObjectKind::Buffer, handle))
+            .copied()?;
+        let size = match self.resources.get(&id) {
             Some(ResourceEntry::Buffer { size, .. }) => *size,
             _ => 0,
         };
         if offset >= size && size != 0 {
             return None;
         }
-        Some((buffer, offset))
+        self.referenced.insert(id);
+        Some((id, offset))
+    }
+
+    fn forget_buffer_address(&mut self, handle: usize) {
+        if let Some(address) = self.buffer_address_of_handle.remove(&handle) {
+            self.buffer_addresses.remove(&address);
+        }
     }
 
     pub fn set_acceleration_structure_address(&mut self, id: ObjectId, address: u64) {
@@ -1081,7 +1090,7 @@ impl Layer {
             return;
         }
         if self.blockers.insert(message.clone()) {
-            eprintln!("lampas: {message}");
+            eprintln!("w {message}");
             self.record(Record::ReplayBlocker(message));
         }
     }
@@ -1146,13 +1155,24 @@ impl Layer {
         let Some(id) = self.object_ids.remove(&(kind, handle)) else {
             return;
         };
+        if kind == ObjectKind::Buffer {
+            self.forget_buffer_address(handle);
+        }
         self.write_object(id);
         self.handles.remove(&id);
         self.resources.remove(&id);
         self.descriptor_sets.remove(&id);
         self.pending.remove(&id);
         self.referenced.remove(&id);
+        if kind == ObjectKind::DescriptorSet {
+            self.forget_descriptor_sequences(id);
+        }
         self.record(Record::ObjectDestroyed(id));
+    }
+
+    fn forget_descriptor_sequences(&mut self, set: ObjectId) {
+        self.descriptor_snapshot_sequences
+            .retain(|(candidate, _), _| *candidate != set);
     }
 
     pub fn destroy_resource(&mut self, kind: ObjectKind, id: ObjectId) {
@@ -1937,6 +1957,7 @@ impl Layer {
 
     pub fn forget_descriptor_set(&mut self, set: ObjectId) {
         self.descriptor_sets.remove(&set);
+        self.forget_descriptor_sequences(set);
         if let Some(handle) = self.handles.get(&set).copied() {
             self.destroy_object(ObjectKind::DescriptorSet, handle);
         }

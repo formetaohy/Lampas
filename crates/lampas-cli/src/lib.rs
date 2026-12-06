@@ -11,90 +11,83 @@ use thiserror::Error;
 pub mod calls;
 pub mod capture;
 pub mod content;
-pub mod json;
+pub mod format;
 pub mod report;
 pub mod shader;
 pub mod slice;
-pub mod table;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("capture analysis failure: {0}")]
+    #[error("{0}")]
     Frame(#[from] lampas_frame::Error),
-    #[error("capture layer failure: {0}")]
+    #[error("{0}")]
     Vulkan(#[from] lampas_vulkan::Error),
-    #[error("replay failure: {0}")]
+    #[error("{0}")]
     Replay(#[from] lampas_replay::Error),
-    #[error("io failure: {0}")]
+    #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("image encoding failure: {0}")]
+    #[error("{0}")]
     Image(#[from] lampas_image::Error),
-    #[error("json encoding failure: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("capture validation failure: {0}")]
+    #[error("{0}")]
     Capture(#[from] lampas_capture::Error),
-    #[error("no program was given; usage: lampas capture -- <program> [args...]")]
+    #[error("no program; usage: lampas capture -- <program> [args...]")]
     MissingProgram,
-    #[error("the lampas executable has no parent directory")]
+    #[error("executable has no parent directory")]
     MissingExecutableDirectory,
-    #[error("could not start {program}: {source}")]
+    #[error("cannot start {program}: {source}")]
     Spawn {
         program: String,
         source: std::io::Error,
     },
-    #[error("capture destination already exists: {path}")]
+    #[error("exists: {path}")]
     DestinationExists { path: PathBuf },
     #[error(
-        "no capture was written to {path} (frame {frame}); the program exited with code {exit_code:?}. The capture layer may not have loaded, or the program presented fewer frames than requested"
+        "no capture {path} (frame {frame}, exit {exit_code:?}); the layer may not have loaded or the program presented fewer frames"
     )]
     NoCapture {
         path: PathBuf,
         exit_code: Option<i32>,
         frame: u32,
     },
-    #[error("resource {0} carries no {1} captured content")]
+    #[error("resource {0} has no {1} content")]
     MissingContent(u32, lampas_model::vulkan::ContentStage),
-    #[error("resource {0} was captured with incomplete content")]
+    #[error("resource {0} content is incomplete")]
     IncompleteContent(u32),
-    #[error("{path} has no file extension; use .raw, .png or .exr")]
+    #[error("{path}: no extension; use .raw .png .exr")]
     MissingExtension { path: PathBuf },
-    #[error("content needs either --out or --dir")]
+    #[error("content needs --out or --dir")]
     MissingDestination,
-    #[error("{path} uses an unsupported extension {extension}; use .raw, .png or .exr")]
+    #[error("{path}: unsupported .{extension}; use .raw .png .exr")]
     UnsupportedExtension { path: PathBuf, extension: String },
-    #[error("capture {0} contains no presented image")]
+    #[error("{0} has no presented image")]
     NoPresentedImage(PathBuf),
-    #[error("mip level {mip} layer {layer} is not captured for resource {id}")]
+    #[error("resource {id} has no mip {mip} layer {layer}")]
     MissingSubresource { id: u32, mip: u32, layer: u32 },
-    #[error(
-        "mip level {mip} layer {layer} of resource {id} was captured without the {aspect} aspect"
-    )]
+    #[error("resource {id} mip {mip} layer {layer} has no {aspect} aspect")]
     MissingSubresourceAspect {
         id: u32,
         mip: u32,
         layer: u32,
         aspect: &'static str,
     },
-    #[error("resource {id} was captured without the {aspect} aspect")]
+    #[error("resource {id} has no {aspect} aspect")]
     MissingAspect { id: u32, aspect: &'static str },
-    #[error(
-        "resource {id} is a {slices} slice volume and cannot be written to {path} as a single image; use --dir, --slice or .raw"
-    )]
+    #[error("{path}: resource {id} has {slices} depth slices; use --dir, --slice or .raw")]
     MultiSlice { id: u32, slices: u32, path: PathBuf },
-    #[error("depth slice failure: {0}")]
+    #[error("slice: {0}")]
     Slice(#[from] slice::Error),
-    #[error("shader {id} could not be decoded: {source}")]
+    #[error("shader {id}: {source}")]
     Shader {
         id: u32,
         source: lampas_shader::Error,
     },
-    #[error("capture {path} has no event {event}")]
+    #[error("{path} has no event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
-    #[error("event {event} has no render target to read back; pass --image")]
+    #[error("event {event} has no target; pass --image")]
     MissingEventTarget { event: u32 },
-    #[error("capture {path} has no resource {resource}")]
+    #[error("{path} has no resource {resource}")]
     MissingResource { path: PathBuf, resource: u32 },
-    #[error("replayed image differs from the capture in {differing} of {total} bytes")]
+    #[error("replay differs in {differing}/{total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
 }
 
@@ -172,11 +165,7 @@ enum Command {
         program: Vec<OsString>,
     },
     #[command(about = "Show a capture overview")]
-    Summary {
-        capture: PathBuf,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
-    },
+    Summary { capture: PathBuf },
     #[command(about = "List frame events")]
     Events {
         capture: PathBuf,
@@ -184,22 +173,14 @@ enum Command {
         draws: bool,
         #[arg(long, help = "Stop after this many events")]
         limit: Option<usize>,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
     },
     #[command(about = "List the API calls a frame submitted")]
-    Calls {
-        capture: PathBuf,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
-    },
+    Calls { capture: PathBuf },
     #[command(about = "Show the full state of one frame event")]
     Draw {
         capture: PathBuf,
         #[arg(help = "Event id from the events listing")]
         event: u32,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
     },
     #[command(about = "List captured resources")]
     Resources {
@@ -208,16 +189,12 @@ enum Command {
         kind: Option<String>,
         #[arg(long, help = "Only list resources read or written by this event")]
         used_by: Option<u32>,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
     },
     #[command(about = "Show which events read or write a resource")]
     Usage {
         capture: PathBuf,
         #[arg(help = "Resource id from the resources listing")]
         resource: u32,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
     },
     #[command(about = "Export captured buffer or image content")]
     Content {
@@ -299,8 +276,6 @@ enum Command {
             help = "Image to read back; defaults to the presented image, or the event target"
         )]
         image: Option<u32>,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
     },
     #[command(about = "List shader modules")]
     Shaders {
@@ -311,40 +286,17 @@ enum Command {
         disassemble: Option<PathBuf>,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
     },
     #[command(about = "List pipelines")]
-    Pipelines {
-        capture: PathBuf,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
-    },
+    Pipelines { capture: PathBuf },
     #[command(about = "List queue submissions and presents")]
-    Submissions {
-        capture: PathBuf,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
-    },
+    Submissions { capture: PathBuf },
     #[command(about = "Verify a capture file")]
-    Validate {
-        capture: PathBuf,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
-    },
+    Validate { capture: PathBuf },
     #[command(about = "Decode GPU queries captured in the frame")]
-    Timing {
-        capture: PathBuf,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
-    },
+    Timing { capture: PathBuf },
     #[command(about = "Compare two captures")]
-    Diff {
-        left: PathBuf,
-        right: PathBuf,
-        #[arg(long, help = "Emit machine readable json")]
-        json: bool,
-    },
+    Diff { left: PathBuf, right: PathBuf },
     #[command(about = "Inspect the capture layer installation")]
     Layer {
         #[command(subcommand)]
@@ -380,67 +332,41 @@ pub fn run() -> Result<(), Error> {
                 exit_after_capture,
                 program,
             })?;
-            format!("capture written to {}\n", outcome.path.display())
+            format!("capture {}\n", outcome.path.display())
         }
-        Command::Summary { capture, json } => {
+        Command::Summary { capture } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data)?;
             report::issues(&frame);
-            if json {
-                json::encode(&json::summary(&data, &capture, &frame))?
-            } else {
-                report::summary(&data, &capture, &frame)
-            }
+            report::summary(&data, &capture, &frame)
         }
         Command::Events {
             capture,
             draws,
             limit,
-            json,
         } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data)?;
             report::issues(&frame);
-            if json {
-                json::encode(&json::events(&data, &frame, draws, limit))?
-            } else {
-                report::events(&data, &frame, draws, limit)
-            }
+            report::events(&data, &frame, draws, limit)
         }
-        Command::Calls { capture, json } => {
+        Command::Calls { capture } => {
             let data = Capture::load_metadata(&capture)?;
-            if json {
-                json::encode(&calls::json(&data))?
-            } else {
-                calls::text(&data)
-            }
+            calls::text(&data)
         }
-        Command::Draw {
-            capture,
-            event,
-            json,
-        } => {
+        Command::Draw { capture, event } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data)?;
             report::issues(&frame);
-            if json {
-                let encoded = json::event(&data, &frame, event).ok_or(Error::MissingEvent {
-                    path: capture,
-                    event,
-                })?;
-                json::encode(&encoded)?
-            } else {
-                report::event(&data, &frame, event).ok_or(Error::MissingEvent {
-                    path: capture,
-                    event,
-                })?
-            }
+            report::event(&data, &frame, event).ok_or(Error::MissingEvent {
+                path: capture,
+                event,
+            })?
         }
         Command::Resources {
             capture,
             kind,
             used_by,
-            json,
         } => {
             let data = if used_by.is_some() {
                 Capture::load_metadata(&capture)?
@@ -469,17 +395,9 @@ pub fn run() -> Result<(), Error> {
                 }
                 None => None,
             };
-            if json {
-                json::encode(&json::resources(&data, kind.as_deref(), filter.as_ref()))?
-            } else {
-                report::resources(&data, kind.as_deref(), filter.as_ref())
-            }
+            report::resources(&data, kind.as_deref(), filter.as_ref())
         }
-        Command::Usage {
-            capture,
-            resource,
-            json,
-        } => {
+        Command::Usage { capture, resource } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data)?;
             report::issues(&frame);
@@ -490,11 +408,7 @@ pub fn run() -> Result<(), Error> {
                     resource,
                 });
             }
-            if json {
-                json::encode(&json::usage(&data, &frame, target))?
-            } else {
-                report::usage(&data, &frame, target)
-            }
+            report::usage(&data, &frame, target)
         }
         Command::Content {
             capture,
@@ -529,10 +443,10 @@ pub fn run() -> Result<(), Error> {
                     force,
                 )?;
                 format!(
-                    "wrote {} files ({} bytes) to {}\n",
+                    "wrote {} files={} size={}\n",
+                    directory.display(),
                     exported.files.len(),
-                    exported.bytes,
-                    directory.display()
+                    format::bytes(exported.bytes)
                 )
             } else {
                 let out = out.ok_or(Error::MissingDestination)?;
@@ -551,9 +465,9 @@ pub fn run() -> Result<(), Error> {
                     force,
                 )?;
                 format!(
-                    "wrote {} bytes to {} ({})\n",
-                    exported.bytes,
+                    "wrote {} {} {}\n",
                     out.display(),
+                    format::bytes(exported.bytes),
                     exported.format
                 )
             }
@@ -568,9 +482,9 @@ pub fn run() -> Result<(), Error> {
             })?;
             let exported = content::export_presented(&data, &capture, &out, force)?;
             format!(
-                "wrote {} bytes to {} ({})\n",
-                exported.bytes,
+                "wrote {} {} {}\n",
                 out.display(),
+                format::bytes(exported.bytes),
                 exported.format
             )
         }
@@ -582,7 +496,6 @@ pub fn run() -> Result<(), Error> {
             validate,
             event,
             image,
-            json,
         } => {
             let mut data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data)?;
@@ -641,14 +554,7 @@ pub fn run() -> Result<(), Error> {
                     force,
                 )?;
             }
-            if json {
-                print!(
-                    "{}",
-                    json::encode(&json::replay(&report, &capture, out.as_deref()))?
-                );
-            } else {
-                print!("{}", report::replay(&report, out.as_deref()));
-            }
+            print!("{}", report::replay(&report, out.as_deref()));
             if let Some(comparison) = &report.comparison
                 && !comparison.identical
             {
@@ -664,68 +570,43 @@ pub fn run() -> Result<(), Error> {
             dump,
             disassemble,
             force,
-            json,
         } => {
             let data = Capture::load_catalog(&capture)?;
-            let mut text = String::new();
-            if json {
-                text.push_str(&json::encode(&json::shaders(&data))?);
-            } else {
-                text.push_str(&report::shaders(&data));
-            }
+            let text = report::shaders(&data);
             if let Some(directory) = dump {
                 let written = report::dump_shaders(&data, &directory, force)?;
-                eprintln!("wrote {written} SPIR-V modules to {}", directory.display());
+                eprintln!("spirv {} files={written}", directory.display());
             }
             if let Some(directory) = disassemble {
                 let written = shader::disassemble_all(&data, &directory, force)?;
-                eprintln!(
-                    "wrote {written} SPIR-V assembly listings to {}",
-                    directory.display()
-                );
+                eprintln!("spvasm {} files={written}", directory.display());
             }
             text
         }
-        Command::Pipelines { capture, json } => {
+        Command::Pipelines { capture } => {
             let data = Capture::load_catalog(&capture)?;
-            if json {
-                json::encode(&json::pipelines(&data))?
-            } else {
-                report::pipelines(&data)
-            }
+            report::pipelines(&data)
         }
-        Command::Submissions { capture, json } => {
+        Command::Submissions { capture } => {
             let data = Capture::load_metadata(&capture)?;
-            if json {
-                json::encode(&json::submissions(&data))?
-            } else {
-                report::submissions(&data)
-            }
+            report::submissions(&data)
         }
-        Command::Validate { capture, json } => {
+        Command::Validate { capture } => {
             let data = Capture::load_verified(&capture)?;
             let frame = Frame::build(&data);
             if let Ok(frame) = &frame {
                 report::issues(frame);
             }
             let validation = report::Validation::of(&data, frame.as_ref().ok());
-            if json {
-                json::encode(&json::validate(&validation, &capture)?)?
-            } else {
-                report::validate(&validation, &capture)
-            }
+            report::validate(&validation, &capture)
         }
-        Command::Timing { capture, json } => {
+        Command::Timing { capture } => {
             let data = Capture::load_metadata(&capture)?;
             let frame = Frame::build(&data)?;
             report::issues(&frame);
-            if json {
-                json::encode(&json::timing(&data, &frame))?
-            } else {
-                report::timing(&data, &frame)
-            }
+            report::timing(&data, &frame)
         }
-        Command::Diff { left, right, json } => {
+        Command::Diff { left, right } => {
             let left_data = Capture::load_metadata(&left)?;
             let right_data = Capture::load_metadata(&right)?;
             let left_frame = Frame::build(&left_data)?;
@@ -733,17 +614,7 @@ pub fn run() -> Result<(), Error> {
             report::issues(&left_frame);
             report::issues(&right_frame);
             let difference = report::difference(&left_data, &left_frame, &right_data, &right_frame);
-            if json {
-                json::encode(&json::diff(
-                    &left_data,
-                    &left,
-                    &right_data,
-                    &right,
-                    &difference,
-                ))?
-            } else {
-                report::diff(&left_data, &left, &right_data, &right, &difference)
-            }
+            report::diff(&left_data, &left, &right_data, &right, &difference)
         }
         Command::Layer { command } => match command {
             LayerCommand::Path => {
