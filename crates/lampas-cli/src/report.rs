@@ -413,8 +413,11 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
     if !capture.acceleration_builds.is_empty() {
         let builds: usize = capture.acceleration_builds.values().map(Vec::len).sum();
         fact(
-            "asPrestate",
-            format!("{} builds={builds}", capture.acceleration_builds.len()),
+            "acceleration",
+            format!(
+                "structures={} builds={builds}",
+                capture.acceleration_builds.len()
+            ),
         );
     }
     if let Some(overhead) = capture.overhead {
@@ -1190,13 +1193,25 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
             pipeline.groups.len(),
             pipeline.max_recursion_depth
         ),
-        Object::AccelerationStructure(structure) => format!(
-            "type={} flags={:#x} size={} address={:#x}",
-            names::acceleration_structure_type(structure.kind).unwrap_or("?"),
-            structure.flags,
-            bytes(structure.size),
-            structure.device_address
-        ),
+        Object::AccelerationStructure(structure) => {
+            let builds = capture
+                .acceleration_builds
+                .get(&entry.id)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let builds = if builds == 0 {
+                String::new()
+            } else {
+                format!(" builds={builds}")
+            };
+            format!(
+                "type={} flags={:#x} size={} address={:#x}{builds}",
+                names::acceleration_structure_type(structure.kind).unwrap_or("?"),
+                structure.flags,
+                bytes(structure.size),
+                structure.device_address
+            )
+        }
         Object::RenderPass(pass) => format!(
             "attachments={} subpasses={}",
             pass.attachments.len(),
