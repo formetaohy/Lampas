@@ -1082,8 +1082,8 @@ impl Scene {
         let Some(layouts) = self.layouts.get(&image) else {
             return Err(Error::MissingObject(image.raw()));
         };
-        let combined = self.combines_depth_stencil(image);
-        let aspect = if combined {
+        let combines = self.combines_depth_stencil(image);
+        let aspect = if combines {
             lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Depth)
         } else {
             range.aspect
@@ -1102,13 +1102,11 @@ impl Scene {
                 barriers.push((run.range, current));
             }
         }
+        let mut combined_barrier = false;
         for (mut barrier_range, current) in barriers {
-            if combined {
-                barrier_range.aspect =
-                    lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Depth)
-                        | lampas_model::vulkan::layout::aspect_flag(
-                            lampas_image::ImageAspect::Stencil,
-                        );
+            if self.combines_depth_stencil_between(image, current, layout) {
+                barrier_range.aspect = depth_stencil_aspect();
+                combined_barrier = true;
             }
             barrier(
                 device,
@@ -1120,7 +1118,10 @@ impl Scene {
             );
         }
         if let Some(layouts) = self.layouts.get_mut(&image) {
-            layouts.set(range, layout.as_raw() as u32);
+            layouts.set(
+                &tracked_range(range, combined_barrier),
+                layout.as_raw() as u32,
+            );
         }
         Ok(())
     }
@@ -1143,6 +1144,15 @@ impl Scene {
                         .aspect_bytes(lampas_image::ImageAspect::Stencil)
                         .is_some()
             })
+    }
+
+    pub fn combines_depth_stencil_between(
+        &self,
+        image: ObjectId,
+        old: vk::ImageLayout,
+        new: vk::ImageLayout,
+    ) -> bool {
+        self.combines_depth_stencil(image) && !aspect_only_layout(old) && !aspect_only_layout(new)
     }
 
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
@@ -1449,4 +1459,29 @@ fn barrier(
             &[barrier],
         );
     }
+}
+
+pub fn depth_stencil_aspect() -> u32 {
+    lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Depth)
+        | lampas_model::vulkan::layout::aspect_flag(lampas_image::ImageAspect::Stencil)
+}
+
+pub fn tracked_range(range: &SubresourceRange, combined: bool) -> SubresourceRange {
+    match combined {
+        true => SubresourceRange {
+            aspect: depth_stencil_aspect(),
+            ..*range
+        },
+        false => *range,
+    }
+}
+
+fn aspect_only_layout(layout: vk::ImageLayout) -> bool {
+    matches!(
+        layout,
+        vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL
+            | vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+            | vk::ImageLayout::STENCIL_READ_ONLY_OPTIMAL
+            | vk::ImageLayout::STENCIL_ATTACHMENT_OPTIMAL
+    )
 }

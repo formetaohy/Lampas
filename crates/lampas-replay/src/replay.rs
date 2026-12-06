@@ -2425,6 +2425,8 @@ impl Replayer {
                 })
                 .unwrap_or_default();
             let recorded_old = image_layout(barrier.old_layout);
+            let new_layout = image_layout(barrier.new_layout);
+            let mut combined_barrier = false;
             if runs.is_empty() {
                 images.push(self.image_barrier(
                     barrier,
@@ -2433,17 +2435,16 @@ impl Replayer {
                     concurrent,
                 )?);
             } else {
-                let combined = self.scene.combines_depth_stencil(image);
                 let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
                 for run in runs {
                     let old = image_layout(run.layout);
                     let mut range = run.range;
-                    if combined {
-                        range.aspect = lampas_model::vulkan::layout::aspect_flag(
-                            lampas_image::ImageAspect::Depth,
-                        ) | lampas_model::vulkan::layout::aspect_flag(
-                            lampas_image::ImageAspect::Stencil,
-                        );
+                    if self
+                        .scene
+                        .combines_depth_stencil_between(image, old, new_layout)
+                    {
+                        range.aspect = crate::object::depth_stencil_aspect();
+                        combined_barrier = true;
                         if merged.iter().any(|(candidate, _)| *candidate == range) {
                             continue;
                         }
@@ -2456,8 +2457,8 @@ impl Replayer {
             }
             updates.push((
                 image,
-                barrier.range,
-                image_layout(barrier.new_layout).as_raw() as u32,
+                crate::object::tracked_range(&barrier.range, combined_barrier),
+                new_layout.as_raw() as u32,
             ));
         }
         Ok(DependencyBarriers {
