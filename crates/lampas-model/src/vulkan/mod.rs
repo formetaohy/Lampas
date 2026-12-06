@@ -15,7 +15,7 @@ pub use command::{
     MultiDrawIndexed, Rect, SubresourceLayers, SubresourceRange, Viewport,
 };
 pub use content::{
-    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,
+    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, LayerData, ResolveMode,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LinearImageMemory, SubresourceLayouts, SubresourceMemory,

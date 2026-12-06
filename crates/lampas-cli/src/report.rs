@@ -346,10 +346,13 @@ pub fn dynamic_label(state: DynamicState) -> String {
             format!("logic op {}", names::logic_op(value).unwrap_or("unknown"))
         }
         DynamicState::LineWidth(value) => format!("line width {value}"),
-        DynamicState::ColorWriteEnable {
-            attachment_count,
-            mask,
-        } => format!("color write mask {attachment_count} attachments {mask:#010x}"),
+        DynamicState::ColorWriteEnable { enables } => {
+            let written = enables.iter().filter(|enable| **enable != 0).count();
+            format!(
+                "color write enable {written} of {} attachments",
+                enables.len()
+            )
+        }
         DynamicState::DepthBounds { min, max } => format!("depth bounds {min}..{max}"),
         DynamicState::DepthBias2 {
             constant,

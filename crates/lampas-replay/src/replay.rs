@@ -775,7 +775,12 @@ impl Replayer {
                             vk::IndexType::from_raw(*index_type as i32),
                         )
                     },
-                    _ => unsafe {
+                    (Some(_), None) => {
+                        return Err(Error::MissingExtension(
+                            "vkCmdBindIndexBuffer2, which the capture binds an explicit index range with",
+                        ));
+                    }
+                    (None, _) => unsafe {
                         self.context.device.cmd_bind_index_buffer(
                             buffer,
                             handle,
@@ -1868,17 +1873,15 @@ impl Replayer {
                     set(buffer, vk::LogicOp::from_raw(value as i32))
                 }
                 DynamicState::LineWidth(value) => device.cmd_set_line_width(buffer, value),
-                DynamicState::ColorWriteEnable {
-                    attachment_count,
-                    mask,
-                } => {
+                DynamicState::ColorWriteEnable { enables } => {
                     let Some(set) = self.context.optional.set_color_write_enable else {
                         return Err(Error::UnsupportedCommand("dynamic color write enable"));
                     };
-                    let enables: Vec<vk::Bool32> = (0..attachment_count)
-                        .map(|index| vk::Bool32::from(mask & (1 << index) != 0))
+                    let values: Vec<vk::Bool32> = enables
+                        .iter()
+                        .map(|enable| vk::Bool32::from(*enable != 0))
                         .collect();
-                    set(buffer, attachment_count, enables.as_ptr())
+                    set(buffer, values.len() as u32, values.as_ptr())
                 }
                 DynamicState::DepthBounds { min, max } => {
                     device.cmd_set_depth_bounds(buffer, min, max)
@@ -2076,7 +2079,7 @@ impl Replayer {
                                 .input_rate(vk::VertexInputRate::from_raw(
                                     binding.input_rate as i32,
                                 ))
-                                .divisor(binding.divisor.max(1))
+                                .divisor(binding.divisor)
                         })
                         .collect();
                     let attribute_values: Vec<vk::VertexInputAttributeDescription2EXT> = attributes

@@ -834,11 +834,28 @@ impl Scene {
         id: ObjectId,
         render_pass: &lampas_model::vulkan::RenderPass,
     ) -> Result<(), Error> {
+        let mut stencil_layouts: Vec<Option<vk::AttachmentDescriptionStencilLayout<'_>>> =
+            render_pass
+                .attachments
+                .iter()
+                .map(|attachment| {
+                    attachment.stencil_initial_layout.map(|initial| {
+                        vk::AttachmentDescriptionStencilLayout::default()
+                            .stencil_initial_layout(image_layout(initial))
+                            .stencil_final_layout(image_layout(
+                                attachment
+                                    .stencil_final_layout
+                                    .unwrap_or(attachment.final_layout),
+                            ))
+                    })
+                })
+                .collect();
         let attachments: Vec<vk::AttachmentDescription2<'_>> = render_pass
             .attachments
             .iter()
-            .map(|attachment| {
-                vk::AttachmentDescription2::default()
+            .zip(stencil_layouts.iter_mut())
+            .map(|(attachment, stencil)| {
+                let description = vk::AttachmentDescription2::default()
                     .flags(vk::AttachmentDescriptionFlags::from_raw(attachment.flags))
                     .format(vk::Format::from_raw(attachment.format as i32))
                     .samples(vk::SampleCountFlags::from_raw(attachment.samples))
@@ -851,7 +868,11 @@ impl Scene {
                         attachment.stencil_store_op as i32,
                     ))
                     .initial_layout(image_layout(attachment.initial_layout))
-                    .final_layout(image_layout(attachment.final_layout))
+                    .final_layout(image_layout(attachment.final_layout));
+                match stencil {
+                    Some(stencil) => description.push_next(stencil),
+                    None => description,
+                }
             })
             .collect();
         struct Build {

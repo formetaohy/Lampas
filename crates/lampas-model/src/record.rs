@@ -111,10 +111,7 @@ impl Record {
     pub fn category(&self) -> Category {
         match self {
             Self::Command { .. } | Self::CommandBuffer { .. } => Category::Command,
-            Self::Content(snapshot) => match snapshot.content {
-                crate::vulkan::content::Content::Image { .. } => Category::Texture,
-                crate::vulkan::content::Content::Buffer { .. } => Category::Geometry,
-            },
+            Self::Content(snapshot) => snapshot.content.category(),
             _ => Category::Metadata,
         }
     }
@@ -154,7 +151,7 @@ impl Record {
             }
             Self::ImageLayout(layout) => layout.encode(&mut writer)?,
             Self::LinearImageMemory(memory) => memory.encode(&mut writer)?,
-            Self::Content(content) => content.encode(&mut writer)?,
+            Self::Content(content) => content.encode_into(&mut writer)?,
             Self::ContentHeader { resource, stage } => {
                 writer.u32(resource.raw());
                 stage.encode(&mut writer);

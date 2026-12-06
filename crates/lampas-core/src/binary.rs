@@ -22,6 +22,34 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub trait PayloadSink {
+    fn bytes(&mut self, value: &[u8]);
+
+    fn u8(&mut self, value: u8) {
+        self.bytes(&[value]);
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+}
+
+impl PayloadSink for Vec<u8> {
+    fn bytes(&mut self, value: &[u8]) {
+        self.extend_from_slice(value);
+    }
+}
+
+impl PayloadSink for Writer {
+    fn bytes(&mut self, value: &[u8]) {
+        Writer::bytes(self, value);
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Writer {
     buffer: Vec<u8>,

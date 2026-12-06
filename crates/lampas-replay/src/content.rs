@@ -140,23 +140,35 @@ fn create_staging(context: &Context, size: u64) -> Result<Staging, Error> {
         context.device.create_buffer(&info, None)
     })?;
     let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
-    let memory_type = context
-        .find_memory_type(
-            requirements.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .ok_or(Error::MemoryType)?;
-    let allocate = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size.max(1))
-        .memory_type_index(memory_type);
-    let memory = check("vkAllocateMemory", unsafe {
-        context.device.allocate_memory(&allocate, None)
-    })?;
-    check("vkBindBufferMemory", unsafe {
-        context.device.bind_buffer_memory(buffer, memory, 0)
-    })?;
-    Ok(Staging { buffer, memory })
+    let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let preferred = context.find_memory_type(
+        requirements.memory_type_bits,
+        visible,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    );
+    let fallback = context.find_memory_type(
+        requirements.memory_type_bits,
+        visible,
+        vk::MemoryPropertyFlags::empty(),
+    );
+    let mut candidates: Vec<u32> = [preferred, fallback].into_iter().flatten().collect();
+    candidates.dedup();
+    for memory_type in candidates {
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size.max(1))
+            .memory_type_index(memory_type);
+        match unsafe { context.device.allocate_memory(&allocate, None) } {
+            Ok(memory) => {
+                check("vkBindBufferMemory", unsafe {
+                    context.device.bind_buffer_memory(buffer, memory, 0)
+                })?;
+                return Ok(Staging { buffer, memory });
+            }
+            Err(_) => continue,
+        }
+    }
+    unsafe { context.device.destroy_buffer(buffer, None) };
+    Err(Error::MemoryType)
 }
 
 fn write_contents(

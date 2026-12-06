@@ -309,8 +309,7 @@ pub enum DynamicState {
     LogicOp(u32),
     LineWidth(f32),
     ColorWriteEnable {
-        attachment_count: u32,
-        mask: u32,
+        enables: Vec<u32>,
     },
     DepthBounds {
         min: f32,
@@ -449,13 +448,12 @@ impl DynamicState {
                 writer.u8(state_tag(self.kind()));
                 writer.u32(*value);
             }
-            Self::ColorWriteEnable {
-                attachment_count,
-                mask,
-            } => {
+            Self::ColorWriteEnable { enables } => {
                 writer.u8(state_tag(self.kind()));
-                writer.u32(*attachment_count);
-                writer.u32(*mask);
+                writer.count(enables.len())?;
+                for enable in enables {
+                    writer.u32(*enable);
+                }
             }
             Self::DepthBounds { min, max } => {
                 writer.u8(state_tag(self.kind()));
@@ -690,10 +688,22 @@ impl DynamicState {
             }
             17 => Self::LogicOp(reader.u32()?),
             18 => Self::LineWidth(reader.f32()?),
-            19 => Self::ColorWriteEnable {
-                attachment_count: color_attachment_count(reader.u32()?)?,
-                mask: reader.u32()?,
-            },
+            19 => {
+                let count = color_attachment_count(reader.u32()?)?;
+                let mut enables = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let enable = reader.u32()?;
+                    if enable > 1 {
+                        return Err(Error::OutOfRange {
+                            kind: "color write enable",
+                            value: u64::from(enable),
+                            limit: 1,
+                        });
+                    }
+                    enables.push(enable);
+                }
+                Self::ColorWriteEnable { enables }
+            }
             20 => Self::DepthBounds {
                 min: reader.f32()?,
                 max: reader.f32()?,

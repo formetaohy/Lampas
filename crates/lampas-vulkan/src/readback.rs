@@ -3,15 +3,16 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use ash::vk::{self, Handle};
-use lampas_capture::{ChunkSpool, SpoolTarget};
+use lampas_capture::{ChunkSpool, SpoolTarget, ids};
 use lampas_core::ObjectId;
+use lampas_core::binary::PayloadSink;
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{
     LayoutRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT,
 };
 use lampas_model::vulkan::{
-    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ResolveMode,
+    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, LayerData, ResolveMode,
     SubresourceRange,
 };
 
@@ -22,7 +23,14 @@ use crate::state::DeviceFeatures;
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const STAGING_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
-const CONTENT_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const STAGING_BUDGET_BYTES: u64 = 1 << 30;
+
+pub const STAGING_BUDGET_MEGABYTES: u64 = STAGING_BUDGET_BYTES >> 20;
+
+pub enum Staged {
+    Ready(Pending),
+    Deferred,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BufferRequest {
@@ -201,6 +209,57 @@ impl Pool {
         }
     }
 
+    pub fn busy_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|slot| slot.busy && !slot.poisoned)
+            .flat_map(|slot| &slot.stagings)
+            .map(|staging| staging.size)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .flat_map(|slot| &slot.stagings)
+            .map(|staging| staging.size)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn take_evictable(&mut self, excess: u64) -> Vec<Slot> {
+        let mut evicted = Vec::new();
+        let mut remaining = excess;
+        for index in 0..self.slots.len() {
+            if remaining == 0 {
+                break;
+            }
+            let slot = &self.slots[index];
+            if slot.busy || slot.poisoned || slot.stagings.is_empty() {
+                continue;
+            }
+            let released = slot
+                .stagings
+                .iter()
+                .map(|staging| staging.size)
+                .fold(0u64, u64::saturating_add);
+            evicted.push(std::mem::replace(
+                &mut self.slots[index],
+                Slot {
+                    stagings: Vec::new(),
+                    commands: None,
+                    busy: false,
+                    poisoned: false,
+                },
+            ));
+            remaining = remaining.saturating_sub(released);
+        }
+        evicted
+    }
+
+    fn has_suitable(&self, sizes: &[u64]) -> bool {
+        self.slots.iter().any(|slot| slot.suits(sizes))
+    }
+
     fn claim(&mut self, sizes: &[u64]) -> Option<usize> {
         let index = self.slots.iter().position(|slot| slot.suits(sizes))?;
         self.slots[index].busy = true;
@@ -236,38 +295,55 @@ struct ResolveTarget {
 }
 
 struct Item {
+    read: usize,
     captured: Captured,
-    expected: Vec<(Option<usize>, u64)>,
+    layers: Vec<Option<LayerFeed>>,
+    buffer: Option<Feed>,
 }
 
 impl Item {
-    fn filled(&self) -> bool {
-        self.expected.iter().all(|(layer, size)| {
-            let data = match (&self.captured.content, layer) {
-                (Content::Buffer { data, .. }, None) => data,
-                (Content::Image { layers, .. }, Some(index)) => match layers.get(*index) {
-                    Some(layer) => &layer.data,
-                    None => return false,
-                },
-                _ => return false,
-            };
-            data.len() as u64 == *size
-        })
+    fn complete(&self) -> bool {
+        match &self.captured.content {
+            Content::Buffer { .. } => self.buffer.is_some(),
+            Content::Image { layers, .. } => {
+                self.layers
+                    .iter()
+                    .zip(layers)
+                    .all(|(feed, layer)| match feed {
+                        Some(LayerFeed::Device(_)) => true,
+                        Some(LayerFeed::Host { size }) => layer.data.len() as u64 == *size,
+                        None => false,
+                    })
+            }
+        }
+    }
+
+    fn byte_len(&self) -> u64 {
+        match &self.captured.content {
+            Content::Buffer { .. } => self.buffer.map(|feed| feed.size).unwrap_or(0),
+            Content::Image { layers, .. } => layers
+                .iter()
+                .zip(&self.layers)
+                .map(|(layer, feed)| match feed {
+                    Some(LayerFeed::Device(feed)) => feed.size,
+                    Some(LayerFeed::Host { .. }) | None => layer.data.len() as u64,
+                })
+                .sum(),
+        }
     }
 }
 
-pub struct Fill {
-    item: usize,
-    layer: Option<usize>,
+#[derive(Clone, Copy, Debug)]
+struct Feed {
     block: usize,
     offset: u64,
     size: u64,
 }
 
-struct Filled {
-    item: usize,
-    layer: Option<usize>,
-    data: Vec<u8>,
+#[derive(Clone, Copy, Debug)]
+enum LayerFeed {
+    Device(Feed),
+    Host { size: u64 },
 }
 
 pub struct BlockView {
@@ -280,10 +356,45 @@ pub struct DeviceRead {
     ash: Arc<ash::Device>,
     fence: vk::Fence,
     blocks: Vec<BlockView>,
-    fills: Vec<Fill>,
     items: Vec<usize>,
     slot: SlotId,
     retained: Vec<Retained>,
+}
+
+struct MappedBlock {
+    memory: vk::DeviceMemory,
+    pointer: *mut u8,
+    size: u64,
+}
+
+struct PreparedRead {
+    ash: Arc<ash::Device>,
+    blocks: Vec<MappedBlock>,
+    retained: Vec<Retained>,
+}
+
+impl PreparedRead {
+    fn bytes(&self, block: usize, offset: u64, size: u64) -> &[u8] {
+        let mapped = self
+            .blocks
+            .get(block)
+            .expect("lampas content feed names a staging block that exists");
+        assert!(
+            offset
+                .checked_add(size)
+                .is_some_and(|end| end <= mapped.size),
+            "lampas content feed reads past the staging block it was planned in"
+        );
+        unsafe { std::slice::from_raw_parts(mapped.pointer.add(offset as usize), size as usize) }
+    }
+}
+
+impl Drop for PreparedRead {
+    fn drop(&mut self) {
+        for block in &self.blocks {
+            unsafe { self.ash.unmap_memory(block.memory) };
+        }
+    }
 }
 
 pub struct Pending {
@@ -294,6 +405,64 @@ pub struct Pending {
     pub resources: BTreeSet<ObjectId>,
     items: Vec<Option<Item>>,
     reads: Vec<DeviceRead>,
+}
+
+struct Failure {
+    message: String,
+    abandoned: bool,
+    slot: SlotId,
+    retained: Vec<Retained>,
+    items: Vec<usize>,
+}
+
+struct ItemData<'a> {
+    item: &'a Item,
+    reads: &'a [Option<PreparedRead>],
+}
+
+impl ItemData<'_> {
+    fn feed(&self, layer: usize) -> Option<LayerFeed> {
+        match &self.item.captured.content {
+            Content::Buffer { .. } => self.item.buffer.map(LayerFeed::Device),
+            Content::Image { .. } => self.item.layers.get(layer).copied().flatten(),
+        }
+    }
+
+    fn host_layer(&self, layer: usize) -> Option<&[u8]> {
+        match &self.item.captured.content {
+            Content::Image { layers, .. } => layers.get(layer).map(|layer| layer.data.as_slice()),
+            Content::Buffer { data, .. } => Some(data.as_slice()),
+        }
+    }
+}
+
+impl LayerData for ItemData<'_> {
+    fn layer_len(&self, layer: usize) -> usize {
+        match self.feed(layer) {
+            Some(LayerFeed::Device(feed)) => feed.size as usize,
+            Some(LayerFeed::Host { .. }) | None => {
+                self.host_layer(layer).map(<[u8]>::len).unwrap_or(0)
+            }
+        }
+    }
+
+    fn layer_bytes(&self, layer: usize, sink: &mut dyn PayloadSink) {
+        match self.feed(layer) {
+            Some(LayerFeed::Device(feed)) => {
+                let read = self.item.read;
+                let prepared = self.reads[read]
+                    .as_ref()
+                    .expect("lampas content feed reads a prepared staging block");
+                sink.bytes(prepared.bytes(feed.block, feed.offset, feed.size));
+            }
+            Some(LayerFeed::Host { .. }) => {
+                if let Some(bytes) = self.host_layer(layer) {
+                    sink.bytes(bytes);
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 pub struct Retained {
@@ -329,67 +498,73 @@ pub struct Resolved {
 
 impl Pending {
     pub fn resolve(mut self) -> Resolved {
+        let stage = self.stage;
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut slots = Vec::with_capacity(self.reads.len());
         let mut poisoned = Vec::new();
         let mut retained = Vec::new();
+        let mut reads: Vec<Option<PreparedRead>> = Vec::with_capacity(self.reads.len());
         for read in std::mem::take(&mut self.reads) {
             slots.push(read.slot);
-            match read.execute(&mut warnings) {
-                Ok(fills) => {
-                    for fill in fills {
-                        fill.apply(&mut self.items);
-                    }
-                    retained.extend(read.retained);
-                }
+            match read.prepare(&mut warnings) {
+                Ok(prepared) => reads.push(Some(prepared)),
                 Err(failure) => {
+                    warnings.push(failure.message);
                     if failure.abandoned {
-                        poisoned.push(read.slot);
+                        poisoned.push(failure.slot);
                         warnings.push(format!(
                             "content snapshot on vk device 0x{:x} was abandoned, so {} resolve target(s) stay allocated instead of racing the driver",
-                            read.slot.device,
-                            read.retained.len()
+                            failure.slot.device,
+                            failure.retained.len()
                         ));
                     } else {
-                        retained.extend(read.retained);
+                        retained.extend(failure.retained);
                     }
-                    warnings.push(failure.message);
-                    for item in read.items {
+                    for item in failure.items {
                         self.items[item] = None;
                     }
+                    reads.push(None);
                 }
             }
         }
         let mut stream = ChunkSpool::new(&self.spool);
         let mut bytes = 0u64;
-        let mut batch: Vec<Vec<lampas_capture::Record>> = Vec::new();
-        let mut batch_bytes = 0usize;
         for item in self.items.into_iter().flatten() {
             let mut item = item;
-            item.captured.complete = item.filled();
-            bytes = bytes.saturating_add(item.captured.content.byte_len());
-            let unit = content_unit(self.stage, item.captured);
-            batch_bytes = batch_bytes.saturating_add(
-                unit.iter()
-                    .map(|record| record.payload.len())
-                    .fold(0usize, usize::saturating_add),
+            item.captured.complete = item.complete();
+            let resource = item.captured.content.resource();
+            bytes = bytes.saturating_add(item.byte_len());
+            push_record(&mut stream, Record::ContentHeader { resource, stage });
+            push_record(
+                &mut stream,
+                Record::ContentSummary {
+                    resource,
+                    stage,
+                    bytes: item.byte_len(),
+                    source_samples: item.captured.content.source_samples(),
+                    samples: item.captured.content.samples(),
+                },
             );
-            batch.push(unit);
-            if batch_bytes >= CONTENT_BATCH_BYTES {
-                stream
-                    .push_batch(&batch)
-                    .expect("lampas content stream append must succeed");
-                batch.clear();
-                batch_bytes = 0;
-            }
+            let mut record = stream.stream(ids::CONTENT, item.captured.content.category());
+            ContentSnapshot::encode_parts(
+                &mut record,
+                stage,
+                &item.captured.layouts,
+                item.captured.complete,
+                &item.captured.content,
+                &ItemData {
+                    item: &item,
+                    reads: &reads,
+                },
+            )
+            .expect("lampas content encoding must succeed");
+            record.finish();
         }
-        if !batch.is_empty() {
-            stream
-                .push_batch(&batch)
-                .expect("lampas content stream append must succeed");
+        for read in reads.into_iter().flatten() {
+            retained.extend(read.into_retained());
         }
         Resolved {
-            stage: self.stage,
+            stage,
             sequence: self.sequence,
             stream,
             warnings,
@@ -402,55 +577,23 @@ impl Pending {
     }
 }
 
-struct Failure {
-    message: String,
-    abandoned: bool,
+fn push_record(stream: &mut ChunkSpool, record: Record) {
+    let payload = record
+        .encode()
+        .expect("lampas content record encoding must succeed");
+    stream
+        .push(record.chunk_id(), record.category(), &payload)
+        .expect("lampas content stream append must succeed");
 }
 
-fn content_unit(stage: ContentStage, captured: Captured) -> Vec<lampas_capture::Record> {
-    let resource = captured.content.resource();
-    let snapshot = ContentSnapshot {
-        stage,
-        layouts: captured.layouts,
-        content: captured.content,
-        complete: captured.complete,
-    };
-    let mut unit = Vec::with_capacity(3);
-    for record in [
-        Record::ContentHeader { resource, stage },
-        Record::ContentSummary {
-            resource,
-            stage,
-            bytes: snapshot.byte_len(),
-            source_samples: snapshot.content.source_samples(),
-            samples: snapshot.content.samples(),
-        },
-    ] {
-        unit.push(encoded(record));
-    }
-    unit.push(encoded(Record::Content(snapshot)));
-    unit
-}
-
-impl Filled {
-    fn apply(self, items: &mut [Option<Item>]) {
-        let Some(Some(item)) = items.get_mut(self.item) else {
-            return;
-        };
-        let data: &mut Vec<u8> = match (&mut item.captured.content, self.layer) {
-            (Content::Buffer { data, .. }, None) => data,
-            (Content::Image { layers, .. }, Some(index)) => match layers.get_mut(index) {
-                Some(layer) => &mut layer.data,
-                None => return,
-            },
-            _ => return,
-        };
-        *data = self.data;
+impl PreparedRead {
+    fn into_retained(mut self) -> Vec<Retained> {
+        std::mem::take(&mut self.retained)
     }
 }
 
 impl DeviceRead {
-    fn execute(&self, warnings: &mut Vec<String>) -> Result<Vec<Filled>, Failure> {
+    fn prepare(self, warnings: &mut Vec<String>) -> Result<PreparedRead, Failure> {
         let device = &*self.ash;
         let mut reported = false;
         loop {
@@ -474,20 +617,29 @@ impl DeviceRead {
                             self.slot.device
                         ),
                         abandoned: true,
+                        slot: self.slot,
+                        retained: self.retained,
+                        items: self.items,
                     });
                 }
             }
         }
-        let mut filled = Vec::with_capacity(self.fills.len());
-        for (index, block) in self.blocks.iter().enumerate() {
+        let mut blocks: Vec<MappedBlock> = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
             let pointer = match unsafe {
                 device.map_memory(block.memory, 0, block.size, vk::MemoryMapFlags::empty())
             } {
                 Ok(pointer) => pointer,
                 Err(error) => {
+                    for mapped in &blocks {
+                        unsafe { device.unmap_memory(mapped.memory) };
+                    }
                     return Err(Failure {
                         message: format!("content snapshot staging map failed: {error}"),
                         abandoned: false,
+                        slot: self.slot,
+                        retained: self.retained,
+                        items: self.items,
                     });
                 }
             };
@@ -502,17 +654,17 @@ impl DeviceRead {
                     ));
                 }
             }
-            let base = pointer.cast::<u8>();
-            for fill in self.fills.iter().filter(|fill| fill.block == index) {
-                filled.push(Filled {
-                    item: fill.item,
-                    layer: fill.layer,
-                    data: read_bytes(base, fill.offset, fill.size),
-                });
-            }
-            unsafe { device.unmap_memory(block.memory) };
+            blocks.push(MappedBlock {
+                memory: block.memory,
+                pointer: pointer.cast::<u8>(),
+                size: block.size,
+            });
         }
-        Ok(filled)
+        Ok(PreparedRead {
+            ash: Arc::clone(&self.ash),
+            blocks,
+            retained: self.retained,
+        })
     }
 }
 
@@ -523,16 +675,18 @@ impl Snapshot {
         mappings: &HashMap<usize, crate::memory::Mapping>,
         stage: ContentStage,
         warnings: &mut Vec<String>,
-    ) -> Pending {
+        busy: u64,
+    ) -> Staged {
         let (mut buffers, mut images, total) = self.plan();
         if total == 0 {
-            return Pending::new(stage, &self.spool);
+            return Staged::Ready(Pending::new(stage, &self.spool));
         }
         let mut items: Vec<Option<Item>> = Vec::with_capacity(buffers.len() + images.len());
         let mut buffer_items = Vec::with_capacity(buffers.len());
         for placement in &buffers {
             buffer_items.push(items.len());
             items.push(Some(Item {
+                read: 0,
                 captured: Captured {
                     complete: false,
                     content: Content::Buffer {
@@ -541,7 +695,8 @@ impl Snapshot {
                     },
                     layouts: Vec::new(),
                 },
-                expected: vec![(None, placement.size)],
+                layers: Vec::new(),
+                buffer: None,
             }));
         }
         let device = &*self.ash;
@@ -554,11 +709,20 @@ impl Snapshot {
         );
         let blocks = packer.blocks.clone();
         let sizes: Vec<u64> = blocks.iter().map(|block| block.size.max(1)).collect();
+        let required = sizes
+            .iter()
+            .fold(0u64, |total, size| total.saturating_add(*size));
+        if !pool.has_suitable(&sizes) {
+            if busy > 0 && busy.saturating_add(required) > STAGING_BUDGET_BYTES {
+                return Staged::Deferred;
+            }
+            self.trim_pool(pool, required);
+        }
         let index = match pool.claim(&sizes) {
             Some(index) => index,
             None => match self.create_slot(pool, &sizes, warnings) {
                 Some(index) => index,
-                None => return Pending::new(stage, &self.spool),
+                None => return Staged::Ready(Pending::new(stage, &self.spool)),
             },
         };
         let groups = group_images(&images);
@@ -594,8 +758,7 @@ impl Snapshot {
         for (id, group) in &groups {
             let first = items.len();
             let mut layers = Vec::with_capacity(group.placements.len());
-            let mut expected = Vec::with_capacity(group.placements.len());
-            for (position, placement) in group.placements.iter().enumerate() {
+            for placement in &group.placements {
                 let extent = mip_extent(group.request.extent, placement.mip_level);
                 let row_pitch = group
                     .request
@@ -609,7 +772,6 @@ impl Snapshot {
                     row_pitch,
                     data: Vec::new(),
                 });
-                expected.push((Some(position), placement.size));
             }
             let samples = if targets.contains_key(id) {
                 ContentSamples::Resolved(resolve_mode_for(
@@ -626,6 +788,7 @@ impl Snapshot {
                 }
             };
             items.push(Some(Item {
+                read: 0,
                 captured: Captured {
                     complete: false,
                     content: Content::Image {
@@ -638,7 +801,8 @@ impl Snapshot {
                     },
                     layouts: group.contents(),
                 },
-                expected,
+                layers: vec![None; group.placements.len()],
+                buffer: None,
             }));
             group_items.insert(*id, (first, group));
         }
@@ -657,41 +821,6 @@ impl Snapshot {
             &targets,
             warnings,
         );
-        let mut fills = Vec::new();
-        if let Some(recorded) = &recorded {
-            for (position, placement) in buffers.iter().enumerate() {
-                fills.push(Fill {
-                    item: buffer_items[position],
-                    layer: None,
-                    block: placement.block,
-                    offset: placement.block_offset,
-                    size: placement.size,
-                });
-            }
-            for (id, (first, group)) in &group_items {
-                let positions = recorded.get(id);
-                for (position, placement) in group.placements.iter().enumerate() {
-                    if placement.route != Route::Device {
-                        continue;
-                    }
-                    if !positions.is_some_and(|recorded| recorded.contains(&position)) {
-                        continue;
-                    }
-                    fills.push(Fill {
-                        item: *first,
-                        layer: Some(position),
-                        block: placement.block,
-                        offset: placement.block_offset,
-                        size: placement.size,
-                    });
-                }
-            }
-        }
-        let slot = SlotId {
-            device: self.device.as_raw() as usize,
-            family: self.family,
-            index,
-        };
         let mut reads = Vec::new();
         let mut retained = Vec::new();
         for target in std::mem::take(&mut targets).into_values() {
@@ -710,6 +839,47 @@ impl Snapshot {
                 self.destroy_resolve_target(device, target);
             }
         }
+        if let Some(recorded) = &recorded {
+            for (position, placement) in buffers.iter().enumerate() {
+                if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
+                    item.buffer = Some(Feed {
+                        block: placement.block,
+                        offset: placement.block_offset,
+                        size: placement.size,
+                    });
+                }
+            }
+            for (id, (first, group)) in &group_items {
+                let positions = recorded.get(id);
+                for (position, placement) in group.placements.iter().enumerate() {
+                    let Some(Some(item)) = items.get_mut(*first) else {
+                        continue;
+                    };
+                    let Some(feed) = item.layers.get_mut(position) else {
+                        continue;
+                    };
+                    if placement.route == Route::Host {
+                        *feed = Some(LayerFeed::Host {
+                            size: placement.size,
+                        });
+                        continue;
+                    }
+                    if !positions.is_some_and(|recorded| recorded.contains(&position)) {
+                        continue;
+                    }
+                    *feed = Some(LayerFeed::Device(Feed {
+                        block: placement.block,
+                        offset: placement.block_offset,
+                        size: placement.size,
+                    }));
+                }
+            }
+        }
+        let slot = SlotId {
+            device: self.device.as_raw() as usize,
+            family: self.family,
+            index,
+        };
         if recorded.is_some() {
             let commands = pool.slots[index]
                 .commands
@@ -732,7 +902,6 @@ impl Snapshot {
                         host_coherent: staging.host_coherent,
                     })
                     .collect(),
-                fills,
                 items: items_by_read,
                 slot,
                 retained: std::mem::take(&mut retained),
@@ -750,7 +919,7 @@ impl Snapshot {
         let mut resources: BTreeSet<ObjectId> =
             buffers.iter().map(|buffer| buffer.request.id).collect();
         resources.extend(group_items.keys().copied());
-        Pending {
+        Staged::Ready(Pending {
             sequence: 0,
             stage,
             spool: self.spool.clone(),
@@ -758,6 +927,34 @@ impl Snapshot {
             resources,
             items,
             reads,
+        })
+    }
+
+    fn trim_pool(&self, pool: &mut Pool, required: u64) {
+        let total = pool.total_bytes();
+        let excess = total
+            .saturating_add(required)
+            .saturating_sub(STAGING_BUDGET_BYTES);
+        if excess == 0 {
+            return;
+        }
+        for slot in pool.take_evictable(excess) {
+            self.destroy_slot(slot);
+        }
+    }
+
+    fn destroy_slot(&self, slot: Slot) {
+        for staging in slot.stagings {
+            unsafe {
+                self.ash.destroy_buffer(staging.buffer, None);
+                self.ash.free_memory(staging.memory, None);
+            }
+        }
+        if let Some(commands) = slot.commands {
+            unsafe {
+                self.ash.destroy_fence(commands.fence, None);
+                self.ash.destroy_command_pool(commands.pool, None);
+            }
         }
     }
 
@@ -1757,13 +1954,14 @@ impl Pending {
     }
 
     pub fn merge(&mut self, mut other: Self) {
-        let base = self.items.len();
-        for read in &mut other.reads {
-            for fill in &mut read.fills {
-                fill.item += base;
-            }
-            for item in &mut read.items {
-                *item += base;
+        let item_base = self.items.len();
+        let read_base = self.reads.len();
+        for item in other.items.iter_mut().flatten() {
+            item.read += read_base;
+        }
+        for item in &mut other.reads {
+            for index in &mut item.items {
+                *index += item_base;
             }
         }
         self.items.append(&mut other.items);
@@ -1771,17 +1969,6 @@ impl Pending {
         self.resources.append(&mut other.resources);
         self.warnings.append(&mut other.warnings);
     }
-}
-
-fn encoded(record: Record) -> lampas_capture::Record {
-    let payload = record
-        .encode()
-        .expect("lampas capture record encoding must succeed");
-    lampas_capture::Record::new(record.chunk_id(), record.category(), payload)
-}
-
-fn read_bytes(base: *const u8, offset: u64, size: u64) -> Vec<u8> {
-    unsafe { std::slice::from_raw_parts(base.add(offset as usize), size as usize) }.to_vec()
 }
 
 struct HostView {

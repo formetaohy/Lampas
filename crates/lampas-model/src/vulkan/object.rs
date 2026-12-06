@@ -596,7 +596,7 @@ impl VertexAttribute {
     }
 }
 
-pub const LIBRARY_FLAG: u32 = 0x8000_0000;
+pub const LIBRARY_FLAG: u32 = 0x0000_0800;
 
 #[derive(Clone, Debug)]
 pub struct GraphicsPipeline {
@@ -959,6 +959,8 @@ pub struct RenderPassAttachment {
     pub stencil_store_op: u32,
     pub initial_layout: u32,
     pub final_layout: u32,
+    pub stencil_initial_layout: Option<u32>,
+    pub stencil_final_layout: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1020,6 +1022,8 @@ impl RenderPass {
             writer.u32(attachment.stencil_store_op);
             writer.u32(attachment.initial_layout);
             writer.u32(attachment.final_layout);
+            put_option_u32(writer, attachment.stencil_initial_layout);
+            put_option_u32(writer, attachment.stencil_final_layout);
             Ok(())
         })?;
         put_vec(writer, &self.subpasses, |writer, subpass| {
@@ -1065,6 +1069,8 @@ impl RenderPass {
                     stencil_store_op: reader.u32()?,
                     initial_layout: reader.u32()?,
                     final_layout: reader.u32()?,
+                    stencil_initial_layout: get_option_u32(reader)?,
+                    stencil_final_layout: get_option_u32(reader)?,
                 })
             })?,
             subpasses: get_vec(reader, |reader| {

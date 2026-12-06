@@ -394,17 +394,7 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
     } else {
         unsafe { std::slice::from_raw_parts(info.p_attachments, info.attachment_count as usize) }
             .iter()
-            .map(|attachment| RenderPassAttachment {
-                flags: attachment.flags.as_raw(),
-                format: attachment.format.as_raw() as u32,
-                samples: attachment.samples.as_raw(),
-                load_op: attachment.load_op.as_raw() as u32,
-                store_op: attachment.store_op.as_raw() as u32,
-                stencil_load_op: attachment.stencil_load_op.as_raw() as u32,
-                stencil_store_op: attachment.stencil_store_op.as_raw() as u32,
-                initial_layout: attachment.initial_layout.as_raw() as u32,
-                final_layout: attachment.final_layout.as_raw() as u32,
-            })
+            .map(render_pass_attachment2)
             .collect()
     };
     let subpasses = if info.p_subpasses.is_null() {
@@ -475,6 +465,32 @@ fn render_pass_attachment(attachment: &vk::AttachmentDescription) -> RenderPassA
         stencil_store_op: attachment.stencil_store_op.as_raw() as u32,
         initial_layout: attachment.initial_layout.as_raw() as u32,
         final_layout: attachment.final_layout.as_raw() as u32,
+        stencil_initial_layout: None,
+        stencil_final_layout: None,
+    }
+}
+
+fn render_pass_attachment2(attachment: &vk::AttachmentDescription2<'_>) -> RenderPassAttachment {
+    let stencil = unsafe {
+        crate::ffi::chain_find::<vk::AttachmentDescriptionStencilLayout<'_>>(
+            attachment.p_next,
+            vk::StructureType::ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT.as_raw(),
+        )
+    };
+    let stencil = stencil.map(|pointer| unsafe { &*pointer });
+    RenderPassAttachment {
+        flags: attachment.flags.as_raw(),
+        format: attachment.format.as_raw() as u32,
+        samples: attachment.samples.as_raw(),
+        load_op: attachment.load_op.as_raw() as u32,
+        store_op: attachment.store_op.as_raw() as u32,
+        stencil_load_op: attachment.stencil_load_op.as_raw() as u32,
+        stencil_store_op: attachment.stencil_store_op.as_raw() as u32,
+        initial_layout: attachment.initial_layout.as_raw() as u32,
+        final_layout: attachment.final_layout.as_raw() as u32,
+        stencil_initial_layout: stencil
+            .map(|stencil| stencil.stencil_initial_layout.as_raw() as u32),
+        stencil_final_layout: stencil.map(|stencil| stencil.stencil_final_layout.as_raw() as u32),
     }
 }
 

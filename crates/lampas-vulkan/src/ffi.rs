@@ -215,6 +215,15 @@ pub unsafe fn chain_find<T>(p_next: *const c_void, s_type: i32) -> Option<*const
     None
 }
 
+pub unsafe fn chain_each(p_next: *const c_void, mut visit: impl FnMut(i32)) {
+    let mut node = p_next.cast::<ChainHeader>();
+    while !node.is_null() {
+        let header = unsafe { &*node };
+        visit(header.s_type);
+        node = header.p_next.cast::<ChainHeader>();
+    }
+}
+
 pub type FnDestroyInstance =
     for<'a> unsafe extern "system" fn(vk::Instance, *const vk::AllocationCallbacks<'a>);
 pub type FnEnumeratePhysicalDevices = for<'a> unsafe extern "system" fn(

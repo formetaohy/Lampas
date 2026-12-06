@@ -13,7 +13,7 @@ pub use error::Error;
 pub use policy::{Category, Policy};
 pub use reader::{CaptureReader, Chunk, ContentLocation, Verification};
 pub use section::{SectionDirectory, SectionEntry, SectionKind};
-pub use spool::{ChunkSpool, SpoolTarget};
+pub use spool::{ChunkSpool, RecordStream, SpoolTarget};
 pub use stream::{
     CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_RECORD_BYTES, Record, StreamStats,
 };

@@ -2057,16 +2057,11 @@ impl<'a> Walker<'a> {
             {
                 color_writes = *value != 0;
             }
-            if let (
-                Some(index),
-                Some(DynamicState::ColorWriteEnable {
-                    attachment_count,
-                    mask,
-                }),
-            ) = (index, self.dynamic_value(DynamicKind::ColorWriteEnable))
-                && index < *attachment_count
+            if let (Some(index), Some(DynamicState::ColorWriteEnable { enables })) =
+                (index, self.dynamic_value(DynamicKind::ColorWriteEnable))
+                && let Some(enable) = enables.get(index as usize)
             {
-                color_writes &= mask & (1 << index) != 0;
+                color_writes &= *enable != 0;
             }
             if let (Some(index), Some(DynamicState::ColorBlendEnable { first, masks })) =
                 (index, self.dynamic_value(DynamicKind::ColorBlendEnable))

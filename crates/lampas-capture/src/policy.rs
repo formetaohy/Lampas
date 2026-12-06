@@ -88,6 +88,7 @@ impl Category {
 struct Compressor {
     category: Category,
     long_distance: bool,
+    window_log: u32,
     inner: zstd::bulk::Compressor<'static>,
 }
 
@@ -95,9 +96,20 @@ thread_local! {
     static COMPRESSORS: RefCell<Vec<Compressor>> = const { RefCell::new(Vec::new()) };
 }
 
+pub fn window_log_for(payload_len: usize) -> u32 {
+    let mut log = 10u32;
+    let mut capacity = 1usize << log;
+    while capacity < payload_len && log < WINDOW_LOG {
+        capacity <<= 1;
+        log += 1;
+    }
+    log
+}
+
 fn with_compressor<T>(
     category: Category,
     long_distance: bool,
+    window_log: u32,
     apply: impl FnOnce(&mut zstd::bulk::Compressor<'static>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     COMPRESSORS.with(|slot| {
@@ -106,17 +118,25 @@ fn with_compressor<T>(
             .iter()
             .position(|entry| entry.category == category && entry.long_distance == long_distance);
         let index = match position {
-            Some(index) => index,
+            Some(index) => {
+                let entry = &mut compressors[index];
+                if long_distance && entry.window_log != window_log {
+                    entry.inner.window_log(window_log)?;
+                    entry.window_log = window_log;
+                }
+                index
+            }
             None => {
                 let mut inner = zstd::bulk::Compressor::new(category.policy().level)?;
                 inner.include_checksum(false)?;
                 if long_distance {
                     inner.long_distance_matching(true)?;
-                    inner.window_log(WINDOW_LOG)?;
+                    inner.window_log(window_log)?;
                 }
                 compressors.push(Compressor {
                     category,
                     long_distance,
+                    window_log,
                     inner,
                 });
                 compressors.len() - 1
@@ -132,6 +152,9 @@ pub fn compress(category: Category, payload: &[u8]) -> std::io::Result<Option<Ve
         return Ok(None);
     }
     let long_distance = policy.long_distance && payload.len() >= LONG_DISTANCE_MIN_BYTES;
-    let compressed = with_compressor(category, long_distance, |inner| inner.compress(payload))?;
+    let window_log = window_log_for(payload.len());
+    let compressed = with_compressor(category, long_distance, window_log, |inner| {
+        inner.compress(payload)
+    })?;
     Ok((compressed.len() < payload.len()).then_some(compressed))
 }

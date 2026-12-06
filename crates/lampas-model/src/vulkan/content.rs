@@ -1,8 +1,8 @@
 use lampas_core::ObjectId;
-use lampas_core::binary::{Reader, Writer};
+use lampas_core::binary::{PayloadSink, Reader, Writer};
 use lampas_image::{ImageAspect, PixelFormat};
 
-use crate::codec::{get_bytes, get_uints, get_vec, put_bytes, put_uints, put_vec};
+use crate::codec::{get_bytes, get_uints, get_vec, put_uints, put_vec};
 use crate::error::{Error, Result};
 use crate::vulkan::layout::LayoutRange;
 
@@ -16,12 +16,12 @@ pub struct ContentLayer {
 }
 
 impl ContentLayer {
-    fn encode(&self, writer: &mut Writer) -> Result<()> {
+    fn encode_header(&self, writer: &mut Writer, data_len: u32) {
         writer.u32(self.mip_level);
         writer.u32(self.array_layer);
         writer.u8(self.aspect.code());
         writer.u32(self.row_pitch);
-        put_bytes(writer, &self.data)
+        writer.u32(data_len);
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -222,6 +222,33 @@ pub struct ContentSnapshot {
     pub complete: bool,
 }
 
+pub trait LayerData {
+    fn layer_len(&self, layer: usize) -> usize;
+    fn layer_bytes(&self, layer: usize, sink: &mut dyn PayloadSink);
+}
+
+impl LayerData for Content {
+    fn layer_len(&self, layer: usize) -> usize {
+        match self {
+            Self::Buffer { data, .. } => data.len(),
+            Self::Image { layers, .. } => {
+                layers.get(layer).map(|layer| layer.data.len()).unwrap_or(0)
+            }
+        }
+    }
+
+    fn layer_bytes(&self, layer: usize, sink: &mut dyn PayloadSink) {
+        match self {
+            Self::Buffer { data, .. } => sink.bytes(data),
+            Self::Image { layers, .. } => {
+                if let Some(layer) = layers.get(layer) {
+                    sink.bytes(&layer.data);
+                }
+            }
+        }
+    }
+}
+
 impl ContentSnapshot {
     pub fn resource(&self) -> ObjectId {
         self.content.resource()
@@ -231,14 +258,78 @@ impl ContentSnapshot {
         self.content.byte_len()
     }
 
-    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
-        self.stage.encode(writer);
-        put_vec(writer, &self.layouts, |writer, layout| {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut payload = Vec::new();
+        self.encode_to(&mut payload, &self.content)?;
+        Ok(payload)
+    }
+
+    pub fn encode_into(&self, sink: &mut dyn PayloadSink) -> Result<()> {
+        self.encode_to(sink, &self.content)
+    }
+
+    pub fn encode_to(&self, sink: &mut dyn PayloadSink, data: &dyn LayerData) -> Result<()> {
+        Self::encode_parts(
+            sink,
+            self.stage,
+            &self.layouts,
+            self.complete,
+            &self.content,
+            data,
+        )
+    }
+
+    pub fn encode_parts(
+        sink: &mut dyn PayloadSink,
+        stage: ContentStage,
+        layouts: &[LayoutRange],
+        complete: bool,
+        content: &Content,
+        data: &dyn LayerData,
+    ) -> Result<()> {
+        let mut header = Writer::new();
+        stage.encode(&mut header);
+        put_vec(&mut header, layouts, |writer, layout| {
             layout.encode(writer);
             Ok(())
         })?;
-        writer.u8(u8::from(self.complete));
-        self.content.encode(writer)
+        header.u8(u8::from(complete));
+        sink.bytes(&header.finish());
+        match content {
+            Content::Buffer { buffer, .. } => {
+                let mut header = Writer::new();
+                header.u8(0);
+                header.u32(buffer.raw());
+                header.u32(layer_len(data, 0)?);
+                sink.bytes(&header.finish());
+                data.layer_bytes(0, sink);
+            }
+            Content::Image {
+                image,
+                format,
+                extent,
+                source_samples,
+                samples,
+                layers,
+            } => {
+                let mut header = Writer::new();
+                header.u8(1);
+                header.u32(image.raw());
+                header.u32(format.vulkan_code());
+                put_uints(&mut header, extent);
+                header.u32(*source_samples);
+                samples.encode(&mut header);
+                header.count(layers.len())?;
+                sink.bytes(&header.finish());
+                for (index, layer) in layers.iter().enumerate() {
+                    let mut header = Writer::new();
+                    layer.encode_header(&mut header, layer_len(data, index)?);
+                    sink.bytes(&header.finish());
+                    data.layer_bytes(index, sink);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -268,6 +359,15 @@ pub enum Content {
         samples: ContentSamples,
         layers: Vec<ContentLayer>,
     },
+}
+
+fn layer_len(data: &dyn LayerData, layer: usize) -> Result<u32> {
+    let len = data.layer_len(layer);
+    u32::try_from(len).map_err(|_| Error::OutOfRange {
+        kind: "content layer bytes",
+        value: len as u64,
+        limit: u64::from(u32::MAX),
+    })
 }
 
 impl Content {
@@ -339,33 +439,6 @@ impl Content {
         }
     }
 
-    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
-        match self {
-            Self::Buffer { buffer, data } => {
-                writer.u8(0);
-                writer.u32(buffer.raw());
-                put_bytes(writer, data)?;
-            }
-            Self::Image {
-                image,
-                format,
-                extent,
-                source_samples,
-                samples,
-                layers,
-            } => {
-                writer.u8(1);
-                writer.u32(image.raw());
-                writer.u32(format.vulkan_code());
-                put_uints(writer, extent);
-                writer.u32(*source_samples);
-                samples.encode(writer);
-                put_vec(writer, layers, |writer, layer| layer.encode(writer))?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(match reader.u8()? {
             0 => Self::Buffer {
@@ -401,6 +474,13 @@ impl Content {
 }
 
 impl Content {
+    pub const fn category(&self) -> lampas_capture::Category {
+        match self {
+            Self::Buffer { .. } => lampas_capture::Category::Geometry,
+            Self::Image { .. } => lampas_capture::Category::Texture,
+        }
+    }
+
     pub fn multi(&self) -> Option<(u32, ContentSamples)> {
         match self {
             Self::Image {

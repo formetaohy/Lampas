@@ -140,7 +140,7 @@ impl Scene {
         id: ObjectId,
         pipeline: &GraphicsPipeline,
     ) -> Result<(), Error> {
-        if pipeline.stages.is_empty() && !pipeline.links_libraries() {
+        if pipeline.stages.is_empty() && !pipeline.links_libraries() && !pipeline.is_library() {
             return Err(Error::MissingShaderStages(id));
         }
         let entry_points: Vec<CString> = pipeline
@@ -205,7 +205,7 @@ impl Scene {
             .filter(|binding| binding.divisor != 1)
             .map(|binding| vk::VertexInputBindingDivisorDescriptionKHR {
                 binding: binding.binding,
-                divisor: binding.divisor.max(1),
+                divisor: binding.divisor,
             })
             .collect();
         let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()

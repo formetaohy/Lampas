@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lampas_core::binary::PayloadSink;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{ChunkId, MAX_CHUNK_BYTES};
@@ -17,7 +18,9 @@ use crate::stream::{
 const SPOOL_THRESHOLD_BYTES: usize = 4 << 20;
 const COPY_BLOCK_BYTES: usize = 1 << 20;
 const PARALLEL_THRESHOLD_BYTES: usize = 4 << 20;
-const MIN_UNITS_PER_WORKER: usize = 2;
+const STREAM_BUFFER_BYTES: usize = 4 << 20;
+const STREAM_BATCH_BYTES: usize = 64 << 20;
+const STREAM_FRAGMENT_BYTES: usize = MAX_FRAGMENT_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct SpoolTarget {
@@ -84,6 +87,23 @@ impl Part {
     }
 }
 
+struct Piece<'a> {
+    id: ChunkId,
+    category: Category,
+    part: u16,
+    last: bool,
+    fragmented: bool,
+    payload: &'a [u8],
+}
+
+struct Encoded {
+    bytes: Vec<u8>,
+    category: Category,
+    raw: u64,
+    stored: u64,
+    compressed: bool,
+}
+
 pub struct ChunkSpool {
     target: SpoolTarget,
     parts: Vec<Part>,
@@ -136,67 +156,113 @@ impl ChunkSpool {
                 limit: MAX_RECORD_BYTES,
             });
         }
-        if payload.len() <= MAX_FRAGMENT_BYTES {
-            return self.push_part(id, category, payload, None);
+        if payload.len() <= STREAM_FRAGMENT_BYTES {
+            let pieces = [Piece {
+                id,
+                category,
+                part: 0,
+                last: false,
+                fragmented: false,
+                payload,
+            }];
+            return self.push_pieces(&pieces);
         }
-        let parts = u16::try_from(payload.len().div_ceil(MAX_FRAGMENT_BYTES)).map_err(|_| {
-            Error::RecordTooLarge {
+        let mut start = 0usize;
+        let mut part = 0u16;
+        while start < payload.len() {
+            let end = (start + STREAM_FRAGMENT_BYTES).min(payload.len());
+            let last = end == payload.len();
+            let pieces = [Piece {
+                id,
+                category,
+                part,
+                last,
+                fragmented: true,
+                payload: &payload[start..end],
+            }];
+            self.push_pieces(&pieces)?;
+            start = end;
+            part = part.checked_add(1).ok_or(Error::RecordTooLarge {
                 id,
                 size: payload.len() as u64,
                 limit: MAX_RECORD_BYTES,
-            }
-        })?;
-        for (index, slice) in payload.chunks(MAX_FRAGMENT_BYTES).enumerate() {
-            self.push_part(
-                id,
-                category,
-                slice,
-                Some(Fragment {
-                    part: index as u16,
-                    last: index + 1 == usize::from(parts),
-                }),
-            )?;
+            })?;
         }
         Ok(())
     }
 
+    pub fn stream(&mut self, id: ChunkId, category: Category) -> RecordStream<'_> {
+        RecordStream {
+            spool: self,
+            id,
+            category,
+            buffer: Vec::new(),
+            output: Vec::new(),
+            fragment: None,
+            part: 0,
+            written: 0,
+        }
+    }
+
     pub fn push_batch(&mut self, batch: &[Vec<Record>]) -> Result<(), Error> {
-        let workers = worker_count(batch);
-        if workers <= 1 {
-            for unit in batch {
-                for record in unit {
-                    self.push(record.id, record.category, &record.payload)?;
+        let mut pieces = Vec::new();
+        let mut bytes = 0usize;
+        for unit in batch {
+            for record in unit {
+                let payload = record.payload.as_slice();
+                if payload.len() as u64 > MAX_RECORD_BYTES {
+                    return Err(Error::RecordTooLarge {
+                        id: record.id,
+                        size: payload.len() as u64,
+                        limit: MAX_RECORD_BYTES,
+                    });
+                }
+                if payload.len() <= STREAM_FRAGMENT_BYTES {
+                    pieces.push(Piece {
+                        id: record.id,
+                        category: record.category,
+                        part: 0,
+                        last: false,
+                        fragmented: false,
+                        payload,
+                    });
+                    bytes = bytes.saturating_add(payload.len());
+                    if bytes >= STREAM_BATCH_BYTES {
+                        self.push_pieces(&pieces)?;
+                        pieces.clear();
+                        bytes = 0;
+                    }
+                    continue;
+                }
+                let mut start = 0usize;
+                let mut part = 0u16;
+                while start < payload.len() {
+                    let end = (start + STREAM_FRAGMENT_BYTES).min(payload.len());
+                    pieces.push(Piece {
+                        id: record.id,
+                        category: record.category,
+                        part,
+                        last: end == payload.len(),
+                        fragmented: true,
+                        payload: &payload[start..end],
+                    });
+                    bytes = bytes.saturating_add(end - start);
+                    part = part.checked_add(1).ok_or(Error::RecordTooLarge {
+                        id: record.id,
+                        size: payload.len() as u64,
+                        limit: MAX_RECORD_BYTES,
+                    })?;
+                    start = end;
+                }
+                if bytes >= STREAM_BATCH_BYTES {
+                    self.push_pieces(&pieces)?;
+                    pieces.clear();
+                    bytes = 0;
                 }
             }
-            return Ok(());
         }
-        let ranges = plan_ranges(batch, workers);
-        let mut partials = Vec::with_capacity(ranges.len());
-        std::thread::scope(|scope| -> Result<(), Error> {
-            let mut handles = Vec::with_capacity(ranges.len());
-            for (start, end) in &ranges {
-                let units = &batch[*start..*end];
-                let target = self.target.clone();
-                handles.push(scope.spawn(move || -> Result<Self, Error> {
-                    let mut local = Self::new(&target);
-                    for unit in units {
-                        for record in unit {
-                            local.push(record.id, record.category, &record.payload)?;
-                        }
-                    }
-                    Ok(local)
-                }));
-            }
-            for handle in handles {
-                let part = handle.join().map_err(|_| {
-                    Error::Io(std::io::Error::other("chunk compression worker panicked"))
-                })??;
-                partials.push(part);
-            }
-            Ok(())
-        })?;
-        for part in partials {
-            self.merge(part)?;
+        if !pieces.is_empty() {
+            self.push_pieces(&pieces)?;
         }
         Ok(())
     }
@@ -233,6 +299,67 @@ impl ChunkSpool {
             sink.write_all(&self.open)?;
             hasher.update(&self.open);
         }
+        Ok(())
+    }
+
+    fn push_pieces(&mut self, pieces: &[Piece<'_>]) -> Result<(), Error> {
+        for encoded in encode_pieces(pieces)? {
+            self.append_encoded(encoded)?;
+        }
+        Ok(())
+    }
+
+    fn push_chunk(
+        &mut self,
+        id: ChunkId,
+        category: Category,
+        part: u16,
+        last: bool,
+        fragmented: bool,
+        raw_len: u32,
+        checksum: u64,
+        stored: &[u8],
+        compressed: bool,
+    ) -> Result<(), Error> {
+        if stored.len() as u64 > MAX_CHUNK_BYTES {
+            return Err(Error::ChunkTooLarge {
+                id,
+                size: stored.len() as u64,
+            });
+        }
+        let stored_len = u32::try_from(stored.len()).map_err(|_| Error::ChunkTooLarge {
+            id,
+            size: stored.len() as u64,
+        })?;
+        let bytes = chunk_record(
+            id, category, part, last, fragmented, raw_len, checksum, stored_len, stored, compressed,
+        );
+        self.append(&bytes)?;
+        self.chunks = self
+            .chunks
+            .checked_add(1)
+            .ok_or(Error::TooManyChunks(self.chunks))?;
+        self.stats.account(
+            category,
+            u64::from(raw_len),
+            u64::from(stored_len),
+            compressed,
+        );
+        Ok(())
+    }
+
+    fn append_encoded(&mut self, encoded: Encoded) -> Result<(), Error> {
+        self.append(&encoded.bytes)?;
+        self.chunks = self
+            .chunks
+            .checked_add(1)
+            .ok_or(Error::TooManyChunks(self.chunks))?;
+        self.stats.account(
+            encoded.category,
+            encoded.raw,
+            encoded.stored,
+            encoded.compressed,
+        );
         Ok(())
     }
 
@@ -277,63 +404,180 @@ impl ChunkSpool {
         self.open.extend_from_slice(bytes);
         self.spill_open()
     }
+}
 
-    fn push_part(
-        &mut self,
-        id: ChunkId,
-        category: Category,
-        payload: &[u8],
-        fragment: Option<Fragment>,
-    ) -> Result<(), Error> {
-        let (part, last) = match fragment {
-            Some(fragment) => (fragment.part, fragment.last),
-            None => (0, false),
-        };
-        let raw_len = u32::try_from(payload.len()).map_err(|_| Error::ChunkTooLarge {
-            id,
-            size: payload.len() as u64,
-        })?;
-        let compressed = policy::compress(category, payload)?;
-        let (compressed_flag, stored) = match &compressed {
-            Some(data) => (FLAG_COMPRESSED, data.as_slice()),
-            None => (0, payload),
-        };
-        if stored.len() as u64 > MAX_CHUNK_BYTES {
-            return Err(Error::ChunkTooLarge {
-                id,
-                size: stored.len() as u64,
-            });
+pub struct RecordStream<'a> {
+    spool: &'a mut ChunkSpool,
+    id: ChunkId,
+    category: Category,
+    buffer: Vec<u8>,
+    output: Vec<u8>,
+    fragment: Option<Fragment>,
+    part: u16,
+    written: u64,
+}
+
+struct Fragment {
+    encoder: zstd::stream::write::Encoder<'static, Vec<u8>>,
+    hasher: Xxh3,
+    raw: u64,
+}
+
+struct StoredFragment {
+    stored: Vec<u8>,
+    raw: u64,
+    checksum: u64,
+}
+
+impl Fragment {
+    fn new(category: Category, output: Vec<u8>) -> std::io::Result<Self> {
+        let policy = category.policy();
+        let mut encoder = zstd::stream::write::Encoder::new(output, policy.level)?;
+        encoder.include_checksum(false)?;
+        if policy.long_distance {
+            encoder.long_distance_matching(true)?;
+            encoder.window_log(policy::window_log_for(STREAM_FRAGMENT_BYTES))?;
         }
-        let stored_len = u32::try_from(stored.len()).map_err(|_| Error::ChunkTooLarge {
-            id,
-            size: stored.len() as u64,
-        })?;
-        let flags = compressed_flag
-            | if fragment.is_some() { FLAG_FRAGMENT } else { 0 }
-            | (category.code() << CATEGORY_SHIFT);
-        let part = part.to_le_bytes();
-        let mut header = [0u8; CHUNK_HEADER_LEN];
-        header[..4].copy_from_slice(&id.raw().to_le_bytes());
-        header[4] = flags;
-        header[5] = part[0];
-        header[6] = part[1];
-        header[7] = u8::from(last);
-        header[8..12].copy_from_slice(&stored_len.to_le_bytes());
-        header[12..16].copy_from_slice(&raw_len.to_le_bytes());
-        header[16..24].copy_from_slice(&xxhash_rust::xxh3::xxh3_64(payload).to_le_bytes());
-        self.append(&header)?;
-        self.append(stored)?;
-        self.chunks = self
-            .chunks
-            .checked_add(1)
-            .ok_or(Error::TooManyChunks(self.chunks))?;
-        self.stats.account(
-            category,
-            u64::from(raw_len),
-            u64::from(stored_len),
-            compressed.is_some(),
-        );
+        Ok(Self {
+            encoder,
+            hasher: Xxh3::new(),
+            raw: 0,
+        })
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.encoder.write_all(bytes)?;
+        self.hasher.update(bytes);
+        self.raw = self.raw.saturating_add(bytes.len() as u64);
         Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<StoredFragment> {
+        Ok(StoredFragment {
+            stored: self.encoder.finish()?,
+            raw: self.raw,
+            checksum: self.hasher.digest(),
+        })
+    }
+}
+
+impl PayloadSink for RecordStream<'_> {
+    fn bytes(&mut self, value: &[u8]) {
+        self.write(value);
+    }
+}
+
+impl RecordStream<'_> {
+    pub fn write(&mut self, mut value: &[u8]) {
+        self.written = self.written.saturating_add(value.len() as u64);
+        assert!(
+            self.written <= MAX_RECORD_BYTES,
+            "lampas capture record {} exceeds the {} byte record limit",
+            self.id,
+            MAX_RECORD_BYTES
+        );
+        while !value.is_empty() {
+            if self.fragment.is_none() {
+                let room = STREAM_BUFFER_BYTES.saturating_sub(self.buffer.len());
+                if value.len() < room {
+                    self.buffer.extend_from_slice(value);
+                    return;
+                }
+                let (head, tail) = value.split_at(room);
+                self.buffer.extend_from_slice(head);
+                value = tail;
+                self.open_fragment();
+            }
+            let fragment = self
+                .fragment
+                .as_mut()
+                .expect("lampas capture stream holds its fragment");
+            let room = STREAM_FRAGMENT_BYTES.saturating_sub(fragment.raw as usize);
+            let take = value.len().min(room);
+            fragment
+                .feed(&value[..take])
+                .expect("lampas capture stream compression must succeed");
+            value = &value[take..];
+            if fragment.raw as usize >= STREAM_FRAGMENT_BYTES {
+                self.seal_fragment(false);
+            }
+        }
+    }
+
+    pub fn finish(mut self) {
+        if self.fragment.is_none() && self.part > 0 && !self.buffer.is_empty() {
+            self.open_fragment();
+        }
+        if self.fragment.is_some() {
+            self.seal_fragment(true);
+            return;
+        }
+        if self.part > 0 {
+            self.spool
+                .push_chunk(
+                    self.id,
+                    self.category,
+                    self.part,
+                    true,
+                    true,
+                    0,
+                    xxhash_rust::xxh3::xxh3_64(&[]),
+                    &[],
+                    false,
+                )
+                .expect("lampas capture stream append must succeed");
+            return;
+        }
+        let pieces = [Piece {
+            id: self.id,
+            category: self.category,
+            part: 0,
+            last: false,
+            fragmented: false,
+            payload: &self.buffer,
+        }];
+        self.spool
+            .push_pieces(&pieces)
+            .expect("lampas capture stream append must succeed");
+    }
+
+    fn open_fragment(&mut self) {
+        let output = std::mem::take(&mut self.output);
+        let mut fragment = Fragment::new(self.category, output)
+            .expect("lampas capture stream compression must start");
+        fragment
+            .feed(&self.buffer)
+            .expect("lampas capture stream compression must succeed");
+        self.buffer = Vec::new();
+        self.fragment = Some(fragment);
+    }
+
+    fn seal_fragment(&mut self, last: bool) {
+        let Some(fragment) = self.fragment.take() else {
+            return;
+        };
+        let stored = fragment
+            .finish()
+            .expect("lampas capture stream compression must finish");
+        let raw_len = u32::try_from(stored.raw)
+            .expect("lampas capture stream fragment fits the capture format");
+        self.spool
+            .push_chunk(
+                self.id,
+                self.category,
+                self.part,
+                last,
+                true,
+                raw_len,
+                stored.checksum,
+                &stored.stored,
+                true,
+            )
+            .expect("lampas capture stream append must succeed");
+        let mut output = stored.stored;
+        output.clear();
+        self.output = output;
+        self.part = self.part.saturating_add(1);
     }
 }
 
@@ -347,17 +591,114 @@ impl Drop for ChunkSpool {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Fragment {
-    part: u16,
-    last: bool,
+fn encode_pieces(pieces: &[Piece<'_>]) -> Result<Vec<Encoded>, Error> {
+    let sizes: Vec<usize> = pieces.iter().map(|piece| piece.payload.len()).collect();
+    let total: usize = sizes.iter().sum();
+    let workers = if total < PARALLEL_THRESHOLD_BYTES {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+            .min(pieces.len())
+            .max(1)
+    };
+    if workers <= 1 {
+        return pieces.iter().map(encode_piece).collect();
+    }
+    let ranges = plan_ranges(&sizes, workers);
+    let mut encoded = Vec::with_capacity(pieces.len());
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let mut handles = Vec::with_capacity(ranges.len());
+        for (start, end) in &ranges {
+            let slice = &pieces[*start..*end];
+            handles.push(scope.spawn(move || {
+                slice
+                    .iter()
+                    .map(encode_piece)
+                    .collect::<Result<Vec<_>, Error>>()
+            }));
+        }
+        for handle in handles {
+            let part = handle.join().map_err(|_| {
+                Error::Io(std::io::Error::other("chunk compression worker panicked"))
+            })??;
+            encoded.extend(part);
+        }
+        Ok(())
+    })?;
+    Ok(encoded)
 }
 
-fn plan_ranges(batch: &[Vec<Record>], workers: usize) -> Vec<(usize, usize)> {
-    let sizes: Vec<usize> = batch
-        .iter()
-        .map(|unit| unit.iter().map(|record| record.payload.len()).sum())
-        .collect();
+fn encode_piece(piece: &Piece<'_>) -> Result<Encoded, Error> {
+    let raw_len = u32::try_from(piece.payload.len()).map_err(|_| Error::ChunkTooLarge {
+        id: piece.id,
+        size: piece.payload.len() as u64,
+    })?;
+    let compressed = policy::compress(piece.category, piece.payload)?;
+    let (compressed_flag, stored) = match &compressed {
+        Some(data) => (FLAG_COMPRESSED, data.as_slice()),
+        None => (0, piece.payload),
+    };
+    if stored.len() as u64 > MAX_CHUNK_BYTES {
+        return Err(Error::ChunkTooLarge {
+            id: piece.id,
+            size: stored.len() as u64,
+        });
+    }
+    let stored_len = u32::try_from(stored.len()).map_err(|_| Error::ChunkTooLarge {
+        id: piece.id,
+        size: stored.len() as u64,
+    })?;
+    let bytes = chunk_record(
+        piece.id,
+        piece.category,
+        piece.part,
+        piece.last,
+        piece.fragmented,
+        raw_len,
+        xxhash_rust::xxh3::xxh3_64(piece.payload),
+        stored_len,
+        stored,
+        compressed_flag != 0,
+    );
+    Ok(Encoded {
+        bytes,
+        category: piece.category,
+        raw: u64::from(raw_len),
+        stored: u64::from(stored_len),
+        compressed: compressed.is_some(),
+    })
+}
+
+fn chunk_record(
+    id: ChunkId,
+    category: Category,
+    part: u16,
+    last: bool,
+    fragmented: bool,
+    raw_len: u32,
+    checksum: u64,
+    stored_len: u32,
+    stored: &[u8],
+    compressed: bool,
+) -> Vec<u8> {
+    let flags = if compressed { FLAG_COMPRESSED } else { 0 }
+        | if fragmented { FLAG_FRAGMENT } else { 0 }
+        | (category.code() << CATEGORY_SHIFT);
+    let mut bytes = Vec::with_capacity(CHUNK_HEADER_LEN + stored.len());
+    bytes.extend_from_slice(&id.raw().to_le_bytes());
+    bytes.push(flags);
+    bytes.extend_from_slice(&part.to_le_bytes());
+    bytes.push(u8::from(last));
+    bytes.extend_from_slice(&stored_len.to_le_bytes());
+    bytes.extend_from_slice(&raw_len.to_le_bytes());
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes.extend_from_slice(stored);
+    bytes
+}
+
+fn plan_ranges(sizes: &[usize], workers: usize) -> Vec<(usize, usize)> {
     let total: usize = sizes.iter().sum();
     let target = total.div_ceil(workers).max(1);
     let mut ranges = Vec::with_capacity(workers);
@@ -371,26 +712,6 @@ fn plan_ranges(batch: &[Vec<Record>], workers: usize) -> Vec<(usize, usize)> {
         }
         weight = weight.saturating_add(*size);
     }
-    ranges.push((start, batch.len()));
+    ranges.push((start, sizes.len()));
     ranges
-}
-
-fn worker_count(batch: &[Vec<Record>]) -> usize {
-    let units = batch.len();
-    let total: usize = batch
-        .iter()
-        .map(|unit| {
-            unit.iter()
-                .map(|record| record.payload.len())
-                .sum::<usize>()
-        })
-        .sum();
-    if total < PARALLEL_THRESHOLD_BYTES {
-        return 1;
-    }
-    std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1)
-        .min(units / MIN_UNITS_PER_WORKER)
-        .max(1)
 }

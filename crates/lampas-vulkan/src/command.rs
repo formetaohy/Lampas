@@ -304,6 +304,7 @@ fn attachment(
     info: &vk::RenderingAttachmentInfo<'_>,
     depth_stencil: bool,
 ) -> Attachment {
+    warn_unmodeled_chain(layer, "a rendering attachment", info.p_next);
     let resolve_view = if info.resolve_image_view.is_null() {
         None
     } else {
@@ -715,30 +716,52 @@ fn unsupported_rendering_attachment(
     layer: &mut crate::state::Layer,
     next: *const std::ffi::c_void,
 ) {
-    let shading_rate = unsafe {
-        crate::ffi::chain_find::<vk::RenderingFragmentShadingRateAttachmentInfoKHR<'_>>(
-            next,
-            vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw(),
-        )
-    };
-    if shading_rate.is_some() {
+    let mut shading_rate = false;
+    let mut density_map = false;
+    unsafe {
+        crate::ffi::chain_each(next, |structure_type| {
+            if structure_type
+                == vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw()
+            {
+                shading_rate = true;
+            } else if structure_type
+                == vk::StructureType::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT.as_raw()
+            {
+                density_map = true;
+            } else {
+                layer.warning(format!(
+                    "a dynamic render pass carries a pNext structure of type {structure_type}, which lampas does not model, so the captured frame does not include it"
+                ));
+            }
+        });
+    }
+    if shading_rate {
         layer.warning(
             "a dynamic render pass carries a fragment shading rate attachment, which lampas does not model, so the captured frame does not include it"
                 .to_owned(),
         );
     }
-    let density_map = unsafe {
-        crate::ffi::chain_find::<vk::RenderingFragmentDensityMapAttachmentInfoEXT<'_>>(
-            next,
-            vk::StructureType::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT.as_raw(),
-        )
-    };
-    if density_map.is_some() {
+    if density_map {
         layer.warning(
             "a dynamic render pass carries a fragment density map attachment, which lampas does not model, so the captured frame does not include it"
                 .to_owned(),
         );
     }
+}
+
+fn warn_unmodeled_chain(
+    layer: &mut crate::state::Layer,
+    subject: &str,
+    next: *const std::ffi::c_void,
+) {
+    if next.is_null() {
+        return;
+    }
+    let mut types = Vec::new();
+    unsafe { crate::ffi::chain_each(next, |structure_type| types.push(structure_type)) };
+    layer.warning(format!(
+        "{subject} carries pNext structures {types:?}, which lampas does not model, so the replay ignores them"
+    ));
 }
 
 pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
@@ -2205,6 +2228,15 @@ pub unsafe extern "system" fn copy_buffer2(
         return;
     }
     let info = unsafe { &*info };
+    warn_unmodeled_chain(
+        &mut layer,
+        "vkCmdCopyBuffer2",
+        if info.p_regions.is_null() || info.region_count == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { (*info.p_regions).p_next }
+        },
+    );
     record_copy_buffer(
         &mut layer,
         command_buffer,
@@ -2271,6 +2303,15 @@ pub unsafe extern "system" fn copy_image2(
         return;
     }
     let info = unsafe { &*info };
+    warn_unmodeled_chain(
+        &mut layer,
+        "vkCmdCopyImage2",
+        if info.p_regions.is_null() || info.region_count == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { (*info.p_regions).p_next }
+        },
+    );
     record_copy_image(
         &mut layer,
         command_buffer,
@@ -2342,6 +2383,15 @@ pub unsafe extern "system" fn blit_image2(
         return;
     }
     let info = unsafe { &*info };
+    warn_unmodeled_chain(
+        &mut layer,
+        "vkCmdBlitImage2",
+        if info.p_regions.is_null() || info.region_count == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { (*info.p_regions).p_next }
+        },
+    );
     record_blit_image(
         &mut layer,
         command_buffer,
@@ -2411,6 +2461,15 @@ pub unsafe extern "system" fn resolve_image2(
         return;
     }
     let info = unsafe { &*info };
+    warn_unmodeled_chain(
+        &mut layer,
+        "vkCmdResolveImage2",
+        if info.p_regions.is_null() || info.region_count == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { (*info.p_regions).p_next }
+        },
+    );
     record_resolve_image(
         &mut layer,
         command_buffer,
@@ -2631,6 +2690,15 @@ pub unsafe extern "system" fn copy_buffer_to_image2(
         return;
     }
     let info = unsafe { &*info };
+    warn_unmodeled_chain(
+        &mut layer,
+        "vkCmdCopyBufferToImage2",
+        if info.p_regions.is_null() || info.region_count == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { (*info.p_regions).p_next }
+        },
+    );
     record_copy_buffer_image(
         &mut layer,
         command_buffer,
@@ -2697,6 +2765,15 @@ pub unsafe extern "system" fn copy_image_to_buffer2(
         return;
     }
     let info = unsafe { &*info };
+    warn_unmodeled_chain(
+        &mut layer,
+        "vkCmdCopyImageToBuffer2",
+        if info.p_regions.is_null() || info.region_count == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { (*info.p_regions).p_next }
+        },
+    );
     record_copy_buffer_image(
         &mut layer,
         command_buffer,
@@ -3341,19 +3418,14 @@ pub unsafe extern "system" fn set_color_write_enable(
     if enables.is_null() || attachment_count == 0 {
         return;
     }
-    let mut mask = 0u32;
     let enables = unsafe { std::slice::from_raw_parts(enables, attachment_count as usize) };
-    for (index, enable) in enables.iter().enumerate() {
-        if *enable != 0 && index < 32 {
-            mask |= 1 << index;
-        }
-    }
+    let enables: Vec<u32> = enables
+        .iter()
+        .map(|enable| u32::from(*enable != 0))
+        .collect();
     record_dynamic(
         command_buffer,
-        lampas_model::vulkan::DynamicState::ColorWriteEnable {
-            attachment_count,
-            mask,
-        },
+        lampas_model::vulkan::DynamicState::ColorWriteEnable { enables },
     );
 }
 

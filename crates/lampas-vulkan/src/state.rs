@@ -165,6 +165,8 @@ pub struct SwapchainTemplate {
     pub extent: [u32; 2],
     pub usage: u32,
     pub readable: bool,
+    pub array_layers: u32,
+    pub flags: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -484,13 +486,48 @@ impl Layer {
         messages.extend(warnings);
         for snapshot in &job.snapshots {
             let key = (snapshot.device.as_raw() as usize, snapshot.family);
-            let Self {
-                readback,
-                memory_maps,
-                ..
-            } = self;
-            let pool = readback.entry(key).or_default();
-            pending.merge(snapshot.stage(pool, memory_maps, stage, &mut messages));
+            loop {
+                let busy = self
+                    .readback
+                    .values()
+                    .map(crate::readback::Pool::busy_bytes)
+                    .fold(0u64, u64::saturating_add);
+                let Self {
+                    readback,
+                    memory_maps,
+                    ..
+                } = self;
+                let pool = readback.entry(key).or_default();
+                match snapshot.stage(pool, memory_maps, stage, &mut messages, busy) {
+                    crate::readback::Staged::Ready(staged) => {
+                        pending.merge(staged);
+                        break;
+                    }
+                    crate::readback::Staged::Deferred => {
+                        if !self.content_in_flight() {
+                            messages.push(format!(
+                                "content snapshot on vk device 0x{:x} needed more than the {} MiB staging budget in one frame, so the capture exceeded it instead of waiting for readbacks that were not in flight",
+                                snapshot.device.as_raw(),
+                                crate::readback::STAGING_BUDGET_MEGABYTES
+                            ));
+                            let Self {
+                                readback,
+                                memory_maps,
+                                ..
+                            } = self;
+                            let pool = readback.entry(key).or_default();
+                            let crate::readback::Staged::Ready(staged) =
+                                snapshot.stage(pool, memory_maps, stage, &mut messages, 0)
+                            else {
+                                unreachable!("lampas staging without a budget always proceeds");
+                            };
+                            pending.merge(staged);
+                            break;
+                        }
+                        self.join_content();
+                    }
+                }
+            }
         }
         pending.warnings = messages;
         let executor = self
@@ -618,6 +655,12 @@ impl Layer {
             self.append_resolved(resolved);
         }
         self.drain_content();
+    }
+
+    fn content_in_flight(&self) -> bool {
+        self.executor
+            .as_ref()
+            .is_some_and(|executor| executor.next_sequence() > self.content_sequence)
     }
 
     fn append_resolved(&mut self, resolved: crate::executor::Resolved) {
