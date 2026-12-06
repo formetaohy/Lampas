@@ -179,7 +179,7 @@ pub struct Context {
     pub physical: vk::PhysicalDevice,
     pub acceleration: ash::khr::acceleration_structure::Device,
     pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
-    pub buffer_device_address: ash::khr::buffer_device_address::Device,
+    pub device_address: Option<vk::PFN_vkGetBufferDeviceAddress>,
     pub queues: BTreeMap<u32, vk::Queue>,
     pub pools: BTreeMap<u32, vk::CommandPool>,
     pub upload_family: Option<u32>,
@@ -581,8 +581,9 @@ impl Context {
         let buffer_image_granularity = properties.limits.buffer_image_granularity.max(1);
         let acceleration = ash::khr::acceleration_structure::Device::new(&instance, &device);
         let ray_tracing = ash::khr::ray_tracing_pipeline::Device::new(&instance, &device);
-        let buffer_device_address =
-            ash::khr::buffer_device_address::Device::new(&instance, &device);
+        let device_address = command_pointer(&instance, handle, c"vkGetBufferDeviceAddressKHR")
+            .or_else(|| command_pointer(&instance, handle, c"vkGetBufferDeviceAddress"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
         Ok(Self {
             entry,
             instance,
@@ -590,7 +591,7 @@ impl Context {
             physical,
             acceleration,
             ray_tracing,
-            buffer_device_address,
+            device_address,
             queues,
             pools,
             upload_family,
@@ -718,6 +719,14 @@ impl Context {
             .find(|(_, flags)| flags.contains(preferred))
             .or_else(|| candidates.into_iter().next())
             .map(|(index, _)| index)
+    }
+
+    pub fn memory_type_flags(&self, index: u32) -> vk::MemoryPropertyFlags {
+        self.memory_properties.memory_types[index as usize].property_flags
+    }
+
+    pub fn has_memory_type(&self, index: u32) -> bool {
+        index < self.memory_properties.memory_type_count
     }
 }
 
@@ -885,6 +894,14 @@ fn capture_needs_ray_tracing(capture: &Capture) -> bool {
 impl Context {
     pub fn acceleration_device(&self) -> ash::khr::acceleration_structure::Device {
         ash::khr::acceleration_structure::Device::new(&self.instance, &self.device)
+    }
+
+    pub fn buffer_address(
+        &self,
+        info: &vk::BufferDeviceAddressInfo<'_>,
+    ) -> Result<vk::DeviceAddress, Error> {
+        let address_of = self.device_address.ok_or(Error::MissingDeviceAddress)?;
+        Ok(unsafe { address_of(self.device.handle(), info) })
     }
 }
 

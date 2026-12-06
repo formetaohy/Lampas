@@ -83,6 +83,8 @@ pub enum Error {
     UnsupportedCapture(String),
     #[error("buffer {0} has no device address because the capture did not record one")]
     MissingBufferAddress(ObjectId),
+    #[error("this device cannot report buffer device addresses, which the capture needs")]
+    MissingDeviceAddress,
     #[error("ray tracing pipeline {0} has no captured shader group handles")]
     MissingShaderGroupHandles(ObjectId),
     #[error("acceleration structure {0} carries no size and no captured build to size it from")]
@@ -98,19 +100,13 @@ pub enum Error {
     #[error("no compatible memory type for a replay resource")]
     MemoryType,
     #[error(
-        "resource {resource} needs {needed} bytes at offset {offset} of memory {memory}, but the capture allocated only {size} bytes"
+        "the captured memory type {index} of memory {memory} does not exist on this device, which has {available} types"
     )]
-    MemoryTooSmall {
-        resource: u32,
+    MemoryTypeIndex {
         memory: u32,
-        size: u64,
-        offset: u64,
-        needed: u64,
+        index: u32,
+        available: u32,
     },
-    #[error(
-        "the captured memory type {index} does not exist on this device, which has {available} types"
-    )]
-    MemoryTypeIndex { index: u32, available: u32 },
     #[error("image {0} is multisampled and replay cannot read it back")]
     MultisampledReadback(ObjectId),
     #[error("replay cannot emulate push descriptors because descriptor set {0} is missing")]

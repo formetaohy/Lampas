@@ -14,6 +14,43 @@ use crate::error::{Error, check};
 
 const ARENA_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 const ARENA_ALIGNMENT: u64 = 256;
+const PORTABLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
+        | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw()
+        | vk::MemoryPropertyFlags::HOST_CACHED.as_raw()
+        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED.as_raw()
+        | vk::MemoryPropertyFlags::PROTECTED.as_raw(),
+);
+
+fn portable_requirements(
+    context: &Context,
+    bits: u32,
+    captured: vk::MemoryPropertyFlags,
+) -> vk::MemoryPropertyFlags {
+    let types = &context.memory_properties.memory_types
+        [..context.memory_properties.memory_type_count as usize];
+    let mut required = vk::MemoryPropertyFlags::empty();
+    for candidate in [
+        vk::MemoryPropertyFlags::PROTECTED,
+        vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+        vk::MemoryPropertyFlags::HOST_VISIBLE,
+        vk::MemoryPropertyFlags::HOST_COHERENT,
+        vk::MemoryPropertyFlags::HOST_CACHED,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    ] {
+        if !captured.contains(candidate) {
+            continue;
+        }
+        let widened = required | candidate;
+        if types.iter().enumerate().any(|(index, memory)| {
+            bits & (1 << index) != 0 && memory.property_flags.contains(widened)
+        }) {
+            required = widened;
+        }
+    }
+    required
+}
 
 struct ArenaBlock {
     memory: vk::DeviceMemory,
@@ -99,6 +136,18 @@ struct CapturedMemory {
     handle: vk::DeviceMemory,
     size: u64,
     memory_type: u32,
+}
+
+struct ResourceRequirement {
+    requirements: vk::MemoryRequirements,
+    offset: u64,
+}
+
+struct CapturedMemoryType {
+    bits: u32,
+    required: vk::MemoryPropertyFlags,
+    captured_flags: vk::MemoryPropertyFlags,
+    preferred: vk::MemoryPropertyFlags,
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +284,9 @@ pub struct Scene {
     pub families: Vec<u32>,
     pub concurrent_resources: HashSet<ObjectId>,
     memories: HashMap<ObjectId, CapturedMemory>,
+    requirements: HashMap<ObjectId, ResourceRequirement>,
+    memory_resources: HashMap<ObjectId, Vec<ObjectId>>,
+    capture_device: Option<lampas_model::vulkan::PhysicalDeviceInfo>,
     dedicated_resources: HashMap<ObjectId, ObjectId>,
     owned: HashMap<ObjectId, vk::DeviceMemory>,
     reallocated_captured_memory: bool,
@@ -308,6 +360,9 @@ impl Scene {
             families,
             concurrent_resources: HashSet::new(),
             memories: HashMap::new(),
+            requirements: HashMap::new(),
+            memory_resources: HashMap::new(),
+            capture_device: capture.physical_devices.first().cloned(),
             dedicated_resources: HashMap::new(),
             owned: HashMap::new(),
             reallocated_captured_memory: false,
@@ -341,6 +396,7 @@ impl Scene {
                 device_address_memories.insert(memory);
             }
         }
+        scene.collect_requirements(context, capture)?;
         for entry in capture.objects.iter() {
             let Object::Memory(memory) = &entry.object else {
                 continue;
@@ -448,6 +504,35 @@ impl Scene {
         Ok(scene)
     }
 
+    fn collect_requirements(&mut self, context: &Context, capture: &Capture) -> Result<(), Error> {
+        for entry in capture.objects.iter() {
+            let (id, binding, requirement) = match &entry.object {
+                Object::Buffer(buffer) => {
+                    let handle = self.buffer(entry.id)?;
+                    let (requirement, _) = buffer_requirements(context, handle);
+                    (entry.id, buffer.memory, requirement)
+                }
+                Object::Image(image) => {
+                    let handle = self.image(entry.id)?;
+                    let (requirement, _) = image_requirements(context, handle);
+                    (entry.id, image.memory, requirement)
+                }
+                _ => continue,
+            };
+            self.requirements.insert(
+                id,
+                ResourceRequirement {
+                    requirements: requirement,
+                    offset: binding.offset,
+                },
+            );
+            if let Some(memory) = binding.memory {
+                self.memory_resources.entry(memory).or_default().push(id);
+            }
+        }
+        Ok(())
+    }
+
     fn register_buffer_address(
         &mut self,
         context: &Context,
@@ -460,11 +545,7 @@ impl Scene {
         }
         let handle = self.buffer(id)?;
         let info = vk::BufferDeviceAddressInfo::default().buffer(handle);
-        let address = unsafe {
-            context
-                .buffer_device_address
-                .get_buffer_device_address(&info)
-        };
+        let address = context.buffer_address(&info)?;
         self.buffer_addresses.insert(id, address);
         Ok(())
     }
@@ -733,11 +814,7 @@ impl Scene {
             context.device.bind_buffer_memory(buffer, memory, 0)
         })?;
         let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
-        let address = unsafe {
-            context
-                .buffer_device_address
-                .get_buffer_device_address(&address_info)
-        };
+        let address = context.buffer_address(&address_info)?;
         self.scratch = Some(ScratchBuffer {
             buffer,
             memory,
@@ -866,40 +943,19 @@ impl Scene {
         device_address: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
-        let count = context.memory_properties.memory_type_count;
-        if memory.memory_type_index >= count {
-            return Err(Error::MemoryTypeIndex {
-                index: memory.memory_type_index,
-                available: count,
-            });
-        }
+        let (size, memory_type) = self.memory_allocation(context, id, memory, warnings)?;
         let handle = match memory.dedicated {
             Some(lampas_model::vulkan::DedicatedMemory::Buffer(resource)) => {
                 let buffer = self.buffer(resource)?;
                 let dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-                context.allocate_memory(
-                    memory.allocation_size.max(1),
-                    memory.memory_type_index,
-                    Some(dedicated),
-                    device_address,
-                )?
+                context.allocate_memory(size, memory_type, Some(dedicated), device_address)?
             }
             Some(lampas_model::vulkan::DedicatedMemory::Image(resource)) => {
                 let image = self.image(resource)?;
                 let dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                context.allocate_memory(
-                    memory.allocation_size.max(1),
-                    memory.memory_type_index,
-                    Some(dedicated),
-                    device_address,
-                )?
+                context.allocate_memory(size, memory_type, Some(dedicated), device_address)?
             }
-            None => context.allocate_memory(
-                memory.allocation_size.max(1),
-                memory.memory_type_index,
-                None,
-                device_address,
-            )?,
+            None => context.allocate_memory(size, memory_type, None, device_address)?,
         };
         if memory.dedicated.is_some() && memory.allocation_size == 0 {
             warnings.push(format!(
@@ -910,14 +966,99 @@ impl Scene {
             id,
             CapturedMemory {
                 handle,
-                size: memory.allocation_size,
-                memory_type: memory.memory_type_index,
+                size,
+                memory_type,
             },
         );
         if let Some(dedicated) = memory.dedicated {
             self.dedicated_resources.insert(dedicated.resource(), id);
         }
         Ok(())
+    }
+
+    fn memory_allocation(
+        &self,
+        context: &Context,
+        id: ObjectId,
+        memory: &lampas_model::vulkan::Memory,
+        warnings: &mut Vec<String>,
+    ) -> Result<(u64, u32), Error> {
+        let captured =
+            self.captured_memory_type(context, id, memory.memory_type_index, warnings)?;
+        let mut size = memory.allocation_size.max(1);
+        let mut bits = captured.bits;
+        for resource in self.memory_resources.get(&id).into_iter().flatten() {
+            let Some(requirement) = self.requirements.get(resource) else {
+                continue;
+            };
+            size = size.max(
+                requirement
+                    .offset
+                    .saturating_add(requirement.requirements.size),
+            );
+            bits &= requirement.requirements.memory_type_bits;
+        }
+        if bits == 0 {
+            bits = captured.bits;
+        }
+        let memory_type = context
+            .find_memory_type(bits, captured.required, captured.preferred)
+            .or_else(|| {
+                context.find_memory_type(
+                    bits,
+                    portable_requirements(context, bits, captured.captured_flags),
+                    captured.preferred,
+                )
+            })
+            .or_else(|| {
+                context.find_memory_type(bits, vk::MemoryPropertyFlags::empty(), captured.preferred)
+            })
+            .ok_or(Error::MemoryType)?;
+        if memory_type != memory.memory_type_index {
+            warnings.push(format!(
+                "captured memory #{id} used type {}; replay used type {memory_type}, so anything that read the captured allocation directly is rebuilt",
+                memory.memory_type_index
+            ));
+        }
+        Ok((size, memory_type))
+    }
+
+    fn captured_memory_type(
+        &self,
+        context: &Context,
+        id: ObjectId,
+        index: u32,
+        warnings: &mut Vec<String>,
+    ) -> Result<CapturedMemoryType, Error> {
+        let device = self.capture_device.as_ref().ok_or(Error::NoDevice)?;
+        let Some(recorded) = device.memory_types.get(index as usize) else {
+            return Err(Error::MemoryTypeIndex {
+                memory: id.raw(),
+                index,
+                available: device.memory_types.len() as u32,
+            });
+        };
+        let flags = vk::MemoryPropertyFlags::from_raw(recorded.flags);
+        let local = device
+            .memory_heaps
+            .get(recorded.heap as usize)
+            .is_some_and(|heap| heap.device_local);
+        let required = flags & PORTABLE;
+        if !context.has_memory_type(index) || !context.memory_type_flags(index).contains(required) {
+            warnings.push(format!(
+                "captured memory #{id} used type {index}, which this device cannot reproduce, so replay reallocates it"
+            ));
+        }
+        Ok(CapturedMemoryType {
+            bits: u32::MAX,
+            required,
+            captured_flags: flags,
+            preferred: if local {
+                vk::MemoryPropertyFlags::DEVICE_LOCAL
+            } else {
+                vk::MemoryPropertyFlags::empty()
+            },
+        })
     }
 
     fn sharing(&self, raw_mode: u32, captured: &[u32]) -> (vk::SharingMode, Vec<u32>) {
@@ -962,24 +1103,17 @@ impl Scene {
         warnings: &mut Vec<String>,
     ) -> Result<(vk::DeviceMemory, u64), Error> {
         if let Some(memory_id) = binding.memory {
+            let dedicated_to_self = self.dedicated_resources.get(&id) == Some(&memory_id);
             match self.memories.get(&memory_id).copied() {
                 Some(captured) => {
                     let end = binding.offset.saturating_add(requirements.size);
-                    let dedicated_to_self = self.dedicated_resources.get(&id) == Some(&memory_id);
-                    if end > captured.size {
-                        return Err(Error::MemoryTooSmall {
-                            resource: id.raw(),
-                            memory: memory_id.raw(),
-                            size: captured.size,
-                            offset: binding.offset,
-                            needed: requirements.size,
-                        });
-                    }
                     if requires_dedicated && !dedicated_to_self {
                         warnings.push(format!(
                             "resource #{id} needs a dedicated allocation on this device, so its captured memory #{memory_id} was not reused"
                         ));
-                    } else if requirements.memory_type_bits & (1 << captured.memory_type) != 0 {
+                    } else if end <= captured.size
+                        && requirements.memory_type_bits & (1 << captured.memory_type) != 0
+                    {
                         return Ok((captured.handle, binding.offset));
                     } else {
                         self.note_captured_memory_reallocation(warnings);
