@@ -1619,12 +1619,16 @@ pub fn submissions(capture: &Capture) -> String {
             }
             FrameOp::Acquire(acquire) => {
                 out.push_str(&format!(
-                    "{} acquire {} {} {} image={}\n",
+                    "{} acquire {} {} {} image={} sem={}\n",
                     acquire.sequence,
                     queue_text(capture, acquire.queue),
                     queue_family(capture, acquire.queue),
                     label(capture, acquire.swapchain),
-                    acquire.image_index
+                    acquire.image_index,
+                    match acquire.semaphore {
+                        Some(semaphore) => label(capture, semaphore),
+                        None => "-".to_owned(),
+                    }
                 ));
                 rows += 1;
             }

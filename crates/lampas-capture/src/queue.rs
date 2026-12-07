@@ -210,7 +210,7 @@ fn stage_job(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
         .iter()
         .map(|snapshot| snapshot.queue.as_raw() as usize)
         .collect();
-    let waits = state::layer().dirty_queues(&triggers);
+    let waits = state::layer().drain_queues(&triggers);
     let warnings = drain_queues(waits);
     state::layer().stage_job(job, warnings)
 }

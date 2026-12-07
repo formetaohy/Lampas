@@ -539,22 +539,20 @@ pub fn run() -> Result<(), Error> {
                 }
                 None => None,
             };
-            match event {
-                Some(event) => {
-                    image
-                        .map(lampas_core::ObjectId::from_raw)
-                        .or_else(|| boundary.and_then(|boundary| boundary.resource))
-                        .ok_or(Error::MissingEventTarget { event })?;
-                }
-                None => {
-                    image
-                        .map(lampas_core::ObjectId::from_raw)
-                        .or_else(|| data.presented_image())
-                        .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?;
-                }
-            }
-            data.attach_content(&capture, |_, stage| {
-                stage == ContentStage::Start || !skip_compare
+            let readback = match image
+                .map(lampas_core::ObjectId::from_raw)
+                .or_else(|| boundary.and_then(|boundary| boundary.resource))
+                .or_else(|| data.presented_image())
+            {
+                Some(target) => target,
+                None => match event {
+                    Some(event) => return Err(Error::MissingEventTarget { event }),
+                    None => return Err(Error::NoPresentedImage(capture.clone())),
+                },
+            };
+            data.attach_content(&capture, |id, stage| match stage {
+                ContentStage::Start => true,
+                ContentStage::End => !skip_compare || id == readback,
             })?;
             let report = lampas_replay::replay(
                 &data,
@@ -562,7 +560,7 @@ pub fn run() -> Result<(), Error> {
                     compare: !skip_compare,
                     validate,
                     boundary,
-                    target: image.map(lampas_core::ObjectId::from_raw),
+                    target: Some(readback),
                 },
             )?;
             if let Some(path) = out.as_ref() {

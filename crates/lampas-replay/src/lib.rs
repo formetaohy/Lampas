@@ -10,6 +10,7 @@ pub mod patch;
 pub mod pipeline;
 pub mod replay;
 pub mod schedule;
+pub mod verify;
 
 pub use error::Error;
 pub use replay::{Boundary, Comparison, Options, QueryComparison, Report, replay};

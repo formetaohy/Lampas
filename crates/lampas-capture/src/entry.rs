@@ -686,7 +686,7 @@ pub unsafe extern "system" fn destroy_device(
             .iter()
             .map(|snapshot| snapshot.queue.as_raw() as usize)
             .collect();
-        let waits = state::layer().dirty_queues(&triggers);
+        let waits = state::layer().drain_queues(&triggers);
         let warnings = crate::queue::drain_queues(waits);
         state::layer().stage_job(job, warnings);
         state::complete_capture();

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::{EventId, ObjectId};
 use lampas_image::ImageAspect;
@@ -765,6 +765,7 @@ pub struct Frame {
     pub draws: Vec<usize>,
     pub queues: Vec<QueueTree>,
     pub warnings: Vec<String>,
+    pub unordered: Vec<ObjectId>,
 }
 
 impl Frame {
@@ -848,12 +849,15 @@ impl Frame {
                 limit: MAX_EXECUTED_COMMANDS,
             });
         }
+        let mut warnings = walker.warnings;
+        let unordered = unordered_cross_queue_access(&walker.events, capture, &mut warnings);
         Ok(Self {
             events: walker.events,
             roots: walker.roots,
             draws: walker.draws,
             queues,
-            warnings: walker.warnings,
+            warnings,
+            unordered,
         })
     }
 
@@ -2911,4 +2915,93 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<ObjectId> {
             .into_iter()
             .collect(),
     }
+}
+
+fn unordered_cross_queue_access(
+    events: &[Event],
+    capture: &Capture,
+    warnings: &mut Vec<String>,
+) -> Vec<ObjectId> {
+    let signals: BTreeMap<u64, BTreeSet<ObjectId>> = capture
+        .submissions()
+        .map(|submission| {
+            (
+                submission.sequence,
+                submission
+                    .signals
+                    .iter()
+                    .map(|signal| signal.semaphore)
+                    .collect(),
+            )
+        })
+        .collect();
+    let waits: BTreeMap<u64, BTreeSet<ObjectId>> = capture
+        .submissions()
+        .map(|submission| {
+            (
+                submission.sequence,
+                submission.waits.iter().map(|wait| wait.semaphore).collect(),
+            )
+        })
+        .collect();
+    let ordered = |producer: u64, consumer: u64| {
+        let Some(signaled) = signals.get(&producer) else {
+            return false;
+        };
+        let Some(waited) = waits.get(&consumer) else {
+            return false;
+        };
+        !signaled.is_disjoint(waited)
+    };
+    let mut last_writer: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    let mut reported: BTreeSet<(ObjectId, usize, usize)> = BTreeSet::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.kind == EventKind::Queue {
+            continue;
+        }
+        for edge in &event.edges {
+            let writes = matches!(
+                edge.access,
+                ResourceAccess::Write | ResourceAccess::ReadWrite
+            );
+            let Some(previous) = last_writer.get(&edge.resource).copied() else {
+                if writes {
+                    last_writer.insert(edge.resource, index);
+                }
+                continue;
+            };
+            let previous_event = &events[previous];
+            if writes {
+                last_writer.insert(edge.resource, index);
+            }
+            if previous_event.queue == event.queue {
+                continue;
+            }
+            if ordered(previous_event.submission, event.submission) {
+                continue;
+            }
+            if !reported.insert((edge.resource, previous, index)) {
+                continue;
+            }
+            let consequence = if writes {
+                "both write"
+            } else {
+                "one writes and the other reads"
+            };
+            warnings.push(format!(
+                "event {} on q{} and event {} on q{} {consequence} resource #{} with no semaphore ordering the two submissions, so the capture only reflects one possible interleaving and replay cannot reproduce the other",
+                previous_event.id.raw(),
+                previous_event.queue,
+                event.id.raw(),
+                event.queue,
+                edge.resource.raw()
+            ));
+        }
+    }
+    reported
+        .into_iter()
+        .map(|(resource, _, _)| resource)
+        .collect::<BTreeSet<ObjectId>>()
+        .into_iter()
+        .collect()
 }

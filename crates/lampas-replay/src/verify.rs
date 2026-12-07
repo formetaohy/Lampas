@@ -1,0 +1,339 @@
+use ash::vk;
+use lampas_core::ObjectId;
+use lampas_frame::Capture;
+use lampas_model::vulkan::{Content, ContentLayer, SubresourceRange};
+
+use crate::context::{Context, image_layout};
+use crate::error::{Error, check};
+use crate::object::Scene;
+use crate::replay::{ReadbackBuffer, barrier, create_readback_buffer, subresource_range};
+
+#[derive(Clone, Debug, Default)]
+pub struct Totals {
+    pub compared: u64,
+    pub differing: u64,
+    pub max_difference: u8,
+    pub first_difference: Option<u64>,
+    pub resources: usize,
+}
+
+impl Totals {
+    pub fn add(&mut self, other: &Totals) {
+        self.resources += other.resources;
+        self.compared = self.compared.saturating_add(other.compared);
+        self.differing = self.differing.saturating_add(other.differing);
+        self.max_difference = self.max_difference.max(other.max_difference);
+        if self.first_difference.is_none() {
+            self.first_difference = other.first_difference;
+        }
+    }
+
+    fn bytes(&mut self, expected: &[u8], actual: &[u8]) {
+        for (left, right) in expected.iter().zip(actual.iter()) {
+            self.compared += 1;
+            if left != right {
+                self.differing += 1;
+                self.max_difference = self.max_difference.max(left.abs_diff(*right));
+                if self.first_difference.is_none() {
+                    self.first_difference = Some(self.compared - 1);
+                }
+            }
+        }
+        if actual.len() < expected.len() {
+            let missing = (expected.len() - actual.len()) as u64;
+            self.compared += missing;
+            self.differing += missing;
+        }
+    }
+
+    fn unreadable(&mut self, bytes: u64) {
+        self.compared = self.compared.saturating_add(bytes);
+        self.differing = self.differing.saturating_add(bytes);
+    }
+}
+
+struct Reader<'a> {
+    scene: &'a Scene,
+    context: &'a Context,
+    queue: vk::Queue,
+    family: u32,
+}
+
+impl Reader<'_> {
+    fn buffer(&self, id: ObjectId, size: u64) -> Result<Vec<u8>, Error> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let source = self.scene.buffer(id)?;
+        let staging = create_readback_buffer(self.context, size)?;
+        let device = &self.context.device;
+        unsafe {
+            self.context.one_shot(self.queue, self.family, |buffer| {
+                let region = vk::BufferCopy::default().src_offset(0).size(size);
+                device.cmd_copy_buffer(buffer, source, staging.buffer, &[region]);
+                Ok::<(), Error>(())
+            })??;
+        }
+        self.copy_out(&staging, size)
+    }
+
+    fn image(
+        &self,
+        id: ObjectId,
+        layer: &ContentLayer,
+        format: lampas_image::PixelFormat,
+        extent: [u32; 3],
+    ) -> Result<Vec<u8>, Error> {
+        let size = layer.data.len() as u64;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let layout = format
+            .aspect_layout(layer.aspect)
+            .ok_or(Error::MissingContent(id))?;
+        let aspect_extent = layout.extent(extent);
+        let mip = |value: u32| (value >> layer.mip_level).max(1);
+        let source = self.scene.image(id)?;
+        let staging = create_readback_buffer(self.context, size)?;
+        let range = SubresourceRange {
+            aspect: lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+            base_mip_level: layer.mip_level,
+            level_count: 1,
+            base_array_layer: layer.array_layer,
+            layer_count: 1,
+        };
+        let transitions =
+            self.scene
+                .transitions(id, &range, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
+        for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
+            let entry = (transition.range, image_layout(transition.from));
+            if !merged.contains(&entry) {
+                merged.push(entry);
+            }
+        }
+        let device = &self.context.device;
+        unsafe {
+            self.context.one_shot(self.queue, self.family, |buffer| {
+                for (range, current) in &merged {
+                    barrier(
+                        device,
+                        buffer,
+                        source,
+                        *current,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        subresource_range(range),
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                }
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::from_raw(
+                                lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+                            ))
+                            .mip_level(layer.mip_level)
+                            .base_array_layer(layer.array_layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width: mip(aspect_extent[0]),
+                        height: mip(aspect_extent[1]),
+                        depth: mip(aspect_extent[2]),
+                    });
+                device.cmd_copy_image_to_buffer(
+                    buffer,
+                    source,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    staging.buffer,
+                    &[copy],
+                );
+                for (range, current) in merged.iter().rev() {
+                    if *current == vk::ImageLayout::UNDEFINED {
+                        continue;
+                    }
+                    barrier(
+                        device,
+                        buffer,
+                        source,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        *current,
+                        subresource_range(range),
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                    );
+                }
+                Ok::<(), Error>(())
+            })??;
+        }
+        self.copy_out(&staging, size)
+    }
+
+    fn memory(&self, id: ObjectId, offset: u64, size: u64) -> Result<Vec<u8>, Error> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let handle = self.scene.memory(id)?;
+        let info = vk::BufferCreateInfo::default()
+            .size(size + 4096)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let alias = check("vkCreateBuffer", unsafe {
+            self.context.device.create_buffer(&info, None)
+        })?;
+        let result = self.memory_through(alias, handle, offset, size);
+        unsafe { self.context.device.destroy_buffer(alias, None) };
+        result
+    }
+
+    fn memory_through(
+        &self,
+        alias: vk::Buffer,
+        memory: vk::DeviceMemory,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, Error> {
+        let requirements = unsafe { self.context.device.get_buffer_memory_requirements(alias) };
+        let alignment = requirements.alignment.max(1);
+        let bind_offset = offset - offset % alignment;
+        check("vkBindBufferMemory", unsafe {
+            self.context
+                .device
+                .bind_buffer_memory(alias, memory, bind_offset)
+        })?;
+        let staging = create_readback_buffer(self.context, size)?;
+        let device = &self.context.device;
+        unsafe {
+            self.context.one_shot(self.queue, self.family, |buffer| {
+                let region = vk::BufferCopy::default()
+                    .src_offset(offset - bind_offset)
+                    .size(size);
+                device.cmd_copy_buffer(buffer, alias, staging.buffer, &[region]);
+                Ok::<(), Error>(())
+            })??;
+        }
+        self.copy_out(&staging, size)
+    }
+
+    fn copy_out(&self, staging: &ReadbackBuffer, size: u64) -> Result<Vec<u8>, Error> {
+        let device = &self.context.device;
+        let pointer = check("vkMapMemory", unsafe {
+            device.map_memory(staging.memory, 0, size, vk::MemoryMapFlags::empty())
+        })?;
+        let data =
+            unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }.to_vec();
+        unsafe {
+            device.unmap_memory(staging.memory);
+            device.destroy_buffer(staging.buffer, None);
+            device.free_memory(staging.memory, None);
+        }
+        Ok(data)
+    }
+}
+
+pub fn run(scene: &Scene, context: &Context, capture: &Capture) -> Result<Totals, Error> {
+    let (queue, family) = context.upload_queue(capture)?;
+    let reader = Reader {
+        scene,
+        context,
+        queue,
+        family,
+    };
+    let mut totals = Totals::default();
+    let ids: Vec<ObjectId> = capture.contents.keys().copied().collect();
+    for id in ids {
+        let Some(content) = capture.resource_content(id) else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (content.start.as_ref(), content.end.as_ref()) else {
+            continue;
+        };
+        if !start.complete || !end.complete {
+            continue;
+        }
+        let mut resource = Totals::default();
+        compare(&reader, id, &start.content, &end.content, &mut resource)?;
+        if resource.differing != 0 {
+            crate::replay::trace(&format!(
+                "resource #{id} differs in {} of {} compared bytes, max {}",
+                resource.differing, resource.compared, resource.max_difference
+            ));
+        }
+        resource.resources = 1;
+        totals.add(&resource);
+    }
+    check("vkDeviceWaitIdle", unsafe {
+        context.device.device_wait_idle()
+    })?;
+    Ok(totals)
+}
+
+fn compare(
+    reader: &Reader<'_>,
+    id: ObjectId,
+    start: &Content,
+    end: &Content,
+    totals: &mut Totals,
+) -> Result<(), Error> {
+    match (start, end) {
+        (Content::Buffer { data: before, .. }, Content::Buffer { data: after, .. }) => {
+            if after.len() != before.len() {
+                totals.unreadable(after.len() as u64);
+                return Ok(());
+            }
+            let actual = reader.buffer(id, after.len() as u64)?;
+            totals.bytes(after, &actual);
+        }
+        (Content::Memory { ranges: before, .. }, Content::Memory { ranges: after, .. }) => {
+            for (index, range) in after.iter().enumerate() {
+                let matching = before.get(index).filter(|expected| {
+                    expected.offset == range.offset && expected.data.len() == range.data.len()
+                });
+                let Some(expected) = matching else {
+                    totals.unreadable(range.data.len() as u64);
+                    continue;
+                };
+                let actual = reader.memory(id, range.offset, range.data.len() as u64)?;
+                debug_assert_eq!(expected.offset, range.offset);
+                totals.bytes(&range.data, &actual);
+            }
+        }
+        (
+            Content::Image {
+                format,
+                extent,
+                layers: before,
+                samples,
+                source_samples,
+                ..
+            },
+            Content::Image { layers: after, .. },
+        ) => {
+            if samples.stored_samples() != 1 || *source_samples != 1 {
+                return Ok(());
+            }
+            for layer in after {
+                let matching = before.iter().find(|candidate| {
+                    candidate.mip_level == layer.mip_level
+                        && candidate.array_layer == layer.array_layer
+                        && candidate.sample == layer.sample
+                        && candidate.aspect == layer.aspect
+                        && candidate.data.len() == layer.data.len()
+                });
+                if matching.is_none() {
+                    totals.unreadable(layer.data.len() as u64);
+                    continue;
+                }
+                let actual = reader.image(id, layer, *format, *extent)?;
+                totals.bytes(&layer.data, &actual);
+            }
+        }
+        _ => totals.unreadable(end.byte_len()),
+    }
+    Ok(())
+}

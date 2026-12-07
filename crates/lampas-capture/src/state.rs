@@ -1999,7 +1999,7 @@ impl Layer {
         Some(sequence)
     }
 
-    pub fn dirty_queues(
+    pub fn drain_queues(
         &mut self,
         triggers: &BTreeSet<usize>,
     ) -> Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> {
@@ -2015,6 +2015,22 @@ impl Layer {
             };
             if let Some(wait) = data.next.queue_wait_idle {
                 pending.push((vk::Queue::from_raw(handle as u64), wait));
+            }
+        }
+        if let Some(device) = triggers
+            .iter()
+            .filter_map(|handle| registry.queues.get(handle))
+            .map(|data| data.device)
+            .next()
+        {
+            for (handle, data) in registry.queues.iter() {
+                if data.device != device || triggers.contains(handle) {
+                    continue;
+                }
+                let Some(wait) = data.next.queue_wait_idle else {
+                    continue;
+                };
+                pending.push((vk::Queue::from_raw(*handle as u64), wait));
             }
         }
         pending
