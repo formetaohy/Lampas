@@ -539,18 +539,22 @@ pub fn run() -> Result<(), Error> {
                 }
                 None => None,
             };
-            let target = match event {
-                Some(event) => image
-                    .map(lampas_core::ObjectId::from_raw)
-                    .or_else(|| boundary.and_then(|boundary| boundary.resource))
-                    .ok_or(Error::MissingEventTarget { event })?,
-                None => image
-                    .map(lampas_core::ObjectId::from_raw)
-                    .or_else(|| data.presented_image())
-                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?,
-            };
-            data.attach_content(&capture, |resource, stage| {
-                stage == ContentStage::Start || resource == target
+            match event {
+                Some(event) => {
+                    image
+                        .map(lampas_core::ObjectId::from_raw)
+                        .or_else(|| boundary.and_then(|boundary| boundary.resource))
+                        .ok_or(Error::MissingEventTarget { event })?;
+                }
+                None => {
+                    image
+                        .map(lampas_core::ObjectId::from_raw)
+                        .or_else(|| data.presented_image())
+                        .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?;
+                }
+            }
+            data.attach_content(&capture, |_, stage| {
+                stage == ContentStage::Start || !skip_compare
             })?;
             let report = lampas_replay::replay(
                 &data,

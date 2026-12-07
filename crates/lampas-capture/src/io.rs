@@ -52,6 +52,7 @@ fn encode_recordings(
     let mut runs = Vec::with_capacity(recordings.len());
     for recording in recordings.iter_mut() {
         recording.seal()?;
+        recording.flush_blocks();
         let offset = spool.len();
         spool.merge(std::mem::replace(
             &mut recording.stream,

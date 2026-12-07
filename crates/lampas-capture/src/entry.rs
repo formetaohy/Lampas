@@ -13,6 +13,7 @@ use crate::state::{self, DeviceData};
 
 pub fn initialize() {
     crate::abi::verify();
+    crate::clock::calibrate();
     drop(state::layer());
 }
 
@@ -647,7 +648,7 @@ pub unsafe extern "system" fn create_device(
     state::register_device_shared(
         created,
         DeviceData {
-            next,
+            next: std::sync::Arc::clone(&next),
             instance,
             physical_device,
             set_device_loader_data,
@@ -655,6 +656,7 @@ pub unsafe extern "system" fn create_device(
             ash,
         },
     );
+    state::attach_device(created, next);
     state::tables().push_meta_record(Record::Device(DeviceInfo {
         physical_device: physical_device_index,
         enabled_extensions: extensions,
@@ -690,6 +692,7 @@ pub unsafe extern "system" fn destroy_device(
         state::complete_capture();
     }
     unsafe { (next.destroy_device)(device, allocator) };
+    state::detach_device(device);
     state::unregister_device_shared(device);
 }
 

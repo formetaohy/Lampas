@@ -452,7 +452,9 @@ pub unsafe extern "system" fn end_command_buffer(command_buffer: vk::CommandBuff
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    unsafe { (next.end_command_buffer)(command_buffer) }
+    let result = unsafe { (next.end_command_buffer)(command_buffer) };
+    crate::clock::flush_thread_clock();
+    result
 }
 
 fn record_begin_render_pass(

@@ -104,6 +104,11 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         &mut warnings,
         &patcher,
     )?;
+    trace("upload host image copies");
+    let mut pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> =
+        capture.host_images.clone();
+    pending_host_images.sort_by_key(|event| event.sequence);
+    let (upload_queue, upload_family) = context.upload_queue(capture)?;
     let remaining = options
         .boundary
         .map(|boundary| locate(capture, boundary))
@@ -126,9 +131,12 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         remaining,
         patcher,
         active_attachments: BTreeSet::new(),
+        in_rendering: false,
         open_queries: Vec::new(),
         builds: collect_builds(capture)?,
         scratch_mark: 0,
+        pending_host_images,
+        host_image_queue: (upload_queue, upload_family),
     };
     trace("acceleration prestate");
     replayer.execute_prestate(capture, &prestate)?;
@@ -201,9 +209,12 @@ struct Replayer {
     remaining: Option<Remaining>,
     patcher: crate::patch::Patcher,
     active_attachments: BTreeSet<ObjectId>,
+    in_rendering: bool,
     open_queries: Vec<(vk::QueryPool, u32)>,
     builds: HashMap<ObjectId, AccelerationStructureBuild>,
     scratch_mark: u64,
+    pending_host_images: Vec<lampas_model::vulkan::HostImageEvent>,
+    host_image_queue: (vk::Queue, u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -801,10 +812,12 @@ impl Replayer {
                     info = info.push_next(density);
                 }
                 unsafe { self.context.device.cmd_begin_rendering(buffer, &info) };
+                self.in_rendering = true;
                 passes.push(self.dynamic_pass_state(*flags, *view_mask, command));
             }
             Command::EndRendering => {
                 unsafe { self.context.device.cmd_end_rendering(buffer) };
+                self.in_rendering = false;
                 self.active_attachments.clear();
                 if let Some(PassState::DynamicRendering { .. }) = passes.pop() {}
             }
@@ -2850,6 +2863,32 @@ impl Replayer {
                 layout: layout.as_raw() as u32,
             });
         }
+        if self.in_rendering {
+            let held = self
+                .scene
+                .layouts
+                .get(&image)
+                .map(|layouts| {
+                    layouts
+                        .runs(
+                            range.aspect,
+                            range.base_mip_level,
+                            range.level_count,
+                            range.base_array_layer,
+                            range.layer_count,
+                        )
+                        .iter()
+                        .all(|entry| entry.layout == layout.as_raw() as u32)
+                })
+                .unwrap_or(false);
+            if held {
+                return Ok(());
+            }
+            return Err(Error::RenderingLayout {
+                image: image.raw(),
+                layout: layout.as_raw() as u32,
+            });
+        }
         self.scene
             .ensure_layout(&self.context.device, buffer, image, range, layout)
     }
@@ -3160,11 +3199,13 @@ impl Replayer {
         );
         operations.sort_by_key(crate::schedule::Operation::sequence);
         let plan = crate::schedule::plan(capture, &operations)?;
-        for (index, waits) in plan.external.iter().enumerate() {
-            for wait in waits {
+        for waits in &plan.external {
+            for (wait, source, sequence) in waits {
+                if *source == crate::schedule::ExternalSource::Acquired {
+                    continue;
+                }
                 self.warnings.push(format!(
-                    "submission {} waits on semaphore #{}, which no submission in this capture signals in a way that satisfies the wait; replay treats it as already satisfied and does not recreate the wait",
-                    operations[index].sequence(),
+                    "submission {sequence} waits on semaphore #{}, which no submission in this capture signals in a way that satisfies the wait; replay treats it as already satisfied and does not recreate the wait",
                     wait.semaphore.raw()
                 ));
             }
@@ -3214,6 +3255,13 @@ impl Replayer {
                 self.apply_host_event(event)?;
                 pending_host_events = rest;
             }
+            while let Some((event, rest)) = self.pending_host_images.split_first()
+                && event.sequence < sequence
+            {
+                let event = event.clone();
+                self.pending_host_images = rest.to_vec();
+                self.apply_host_image(&event)?;
+            }
             match operations[*index] {
                 crate::schedule::Operation::Submit(_) => {
                     let item = recorded[*index]
@@ -3228,6 +3276,9 @@ impl Replayer {
         }
         for event in pending_host_events {
             self.apply_host_event(event)?;
+        }
+        for event in std::mem::take(&mut self.pending_host_images) {
+            self.apply_host_image(&event)?;
         }
         check("vkDeviceWaitIdle", unsafe {
             self.context.device.device_wait_idle()
@@ -3249,6 +3300,22 @@ impl Replayer {
         }
         trace("submissions complete");
         Ok(())
+    }
+
+    fn apply_host_image(
+        &mut self,
+        event: &lampas_model::vulkan::HostImageEvent,
+    ) -> Result<(), Error> {
+        self.drain_device()?;
+        let (queue, family) = self.host_image_queue;
+        crate::hostimage::apply_one(&mut self.scene, &self.context, queue, family, event)?;
+        self.drain_device()
+    }
+
+    fn drain_device(&self) -> Result<(), Error> {
+        check("vkDeviceWaitIdle", unsafe {
+            self.context.device.device_wait_idle()
+        })
     }
 
     fn bind_sparse(
@@ -3829,6 +3896,16 @@ impl Replayer {
                 }
             }
         }
+        let buffers = self.verify_buffers(capture)?;
+        if let Some(buffers) = buffers {
+            verified = true;
+            differing += buffers.differing_bytes;
+            total_bytes += buffers.total_bytes;
+            max_difference = max_difference.max(buffers.max_difference);
+            if first_difference.is_none() {
+                first_difference = buffers.first_difference;
+            }
+        }
         if !verified {
             return Ok(None);
         }
@@ -3839,6 +3916,117 @@ impl Replayer {
             max_difference,
             first_difference,
         }))
+    }
+
+    fn verify_buffers(&mut self, capture: &Capture) -> Result<Option<Comparison>, Error> {
+        let mut differing = 0u64;
+        let mut total_bytes = 0u64;
+        let mut max_difference = 0u8;
+        let mut first_difference = None;
+        let mut verified = false;
+        let ids: Vec<ObjectId> = capture.contents.keys().copied().collect();
+        for id in ids {
+            let Some(content) = capture.resource_content(id) else {
+                continue;
+            };
+            let Some(snapshot) = &content.end else {
+                continue;
+            };
+            if !snapshot.complete {
+                continue;
+            }
+            let Content::Buffer { data, .. } = &snapshot.content else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            if !capture
+                .resource_content(id)
+                .is_some_and(|content| content.start.is_some())
+            {
+                trace(&format!(
+                    "buffer #{id} has no start content, so its replayed bytes cannot be compared"
+                ));
+                continue;
+            }
+            let Ok(buffer) = self.scene.buffer(id) else {
+                continue;
+            };
+            verified = true;
+            let actual = self.read_buffer_bytes(capture, buffer, data.len() as u64)?;
+            let mut buffer_differing = 0u64;
+            for (index, (left, right)) in data.iter().zip(actual.iter()).enumerate() {
+                total_bytes += 1;
+                if left != right {
+                    buffer_differing += 1;
+                    max_difference = max_difference.max(left.abs_diff(*right));
+                    if first_difference.is_none() {
+                        first_difference = Some(index as u64);
+                    }
+                }
+            }
+            if actual.len() < data.len() {
+                let missing = (data.len() - actual.len()) as u64;
+                total_bytes += missing;
+                buffer_differing += missing;
+            }
+            differing += buffer_differing;
+            if buffer_differing != 0 {
+                trace(&format!(
+                    "buffer #{id} differs in {buffer_differing} bytes over {} captured bytes",
+                    data.len()
+                ));
+            }
+        }
+        if !verified {
+            return Ok(None);
+        }
+        Ok(Some(Comparison {
+            identical: differing == 0,
+            total_bytes,
+            differing_bytes: differing,
+            max_difference,
+            first_difference,
+        }))
+    }
+
+    fn read_buffer_bytes(
+        &mut self,
+        capture: &Capture,
+        buffer: vk::Buffer,
+        size: u64,
+    ) -> Result<Vec<u8>, Error> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let staging = create_readback_buffer(&self.context, size)?;
+        let (queue, family) = self.context.upload_queue(capture)?;
+        unsafe {
+            self.context.one_shot(queue, family, |command_buffer| {
+                let region = vk::BufferCopy::default().src_offset(0).size(size);
+                self.context.device.cmd_copy_buffer(
+                    command_buffer,
+                    buffer,
+                    staging.buffer,
+                    &[region],
+                );
+                Ok::<(), Error>(())
+            })??;
+        }
+        let pointer = check("vkMapMemory", unsafe {
+            self.context
+                .device
+                .map_memory(staging.memory, 0, size, vk::MemoryMapFlags::empty())
+        })?;
+        let data =
+            unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }.to_vec();
+        unsafe {
+            self.context.device.unmap_memory(staging.memory);
+            self.context.device.destroy_buffer(staging.buffer, None);
+            self.context.device.free_memory(staging.memory, None);
+        }
+        Ok(data)
     }
 
     fn read_memory_range(

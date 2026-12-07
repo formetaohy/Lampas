@@ -1,5 +1,6 @@
 pub mod command;
 pub mod content;
+pub mod host;
 pub mod layout;
 pub mod metadata;
 pub mod names;
@@ -20,6 +21,10 @@ pub use command::{
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,
     LayerData, MemoryContentRange,
+};
+pub use host::{
+    HostImageEvent, HostImageOp, ImageCopyRegion, ImageWrite,
+    LayoutTransition as HostLayoutTransition,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,

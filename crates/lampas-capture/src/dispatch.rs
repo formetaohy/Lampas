@@ -444,6 +444,18 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::object::get_descriptor_set_layout_binding_offset as *const ())
         }
         b"vkGetDescriptorEXT" => entry(crate::object::get_descriptor as *const ()),
+        b"vkTransitionImageLayout" | b"vkTransitionImageLayoutEXT" => {
+            entry(crate::hostimage::transition_image_layout as *const ())
+        }
+        b"vkCopyMemoryToImage" | b"vkCopyMemoryToImageEXT" => {
+            entry(crate::hostimage::copy_memory_to_image as *const ())
+        }
+        b"vkCopyImageToMemory" | b"vkCopyImageToMemoryEXT" => {
+            entry(crate::hostimage::copy_image_to_memory as *const ())
+        }
+        b"vkCopyImageToImage" | b"vkCopyImageToImageEXT" => {
+            entry(crate::hostimage::copy_image_to_image as *const ())
+        }
         b"vkCmdBindDescriptorBuffersEXT" => {
             entry(crate::command::bind_descriptor_buffers as *const ())
         }

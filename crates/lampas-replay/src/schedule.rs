@@ -37,7 +37,13 @@ impl Operation<'_> {
 pub struct Plan {
     pub order: Vec<usize>,
     pub waits: Vec<Vec<SemaphoreSignal>>,
-    pub external: Vec<Vec<SemaphoreSignal>>,
+    pub external: Vec<Vec<(SemaphoreSignal, ExternalSource, u64)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalSource {
+    Acquired,
+    Unknown,
 }
 
 struct Producer {
@@ -54,6 +60,10 @@ pub fn plan(capture: &Capture, operations: &[Operation<'_>]) -> Result<Plan, Err
             timeline.insert(entry.id);
         }
     }
+    let acquired: BTreeSet<ObjectId> = capture
+        .acquires()
+        .filter_map(|acquire| acquire.semaphore)
+        .collect();
 
     let mut producers: BTreeMap<ObjectId, Vec<Producer>> = BTreeMap::new();
     for (index, operation) in operations.iter().enumerate() {
@@ -115,7 +125,23 @@ pub fn plan(capture: &Capture, operations: &[Operation<'_>]) -> Result<Plan, Err
     Ok(Plan {
         order: topological(&dependencies)?,
         waits,
-        external,
+        external: external
+            .into_iter()
+            .zip(operations.iter())
+            .map(|(entries, operation)| {
+                entries
+                    .into_iter()
+                    .map(|wait| {
+                        let source = if acquired.contains(&wait.semaphore) {
+                            ExternalSource::Acquired
+                        } else {
+                            ExternalSource::Unknown
+                        };
+                        (wait, source, operation.sequence())
+                    })
+                    .collect()
+            })
+            .collect(),
     })
 }
 

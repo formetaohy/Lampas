@@ -3,6 +3,7 @@ pub mod context;
 pub mod descriptor;
 pub mod device;
 pub mod error;
+pub mod hostimage;
 pub mod multisample;
 pub mod object;
 pub mod patch;

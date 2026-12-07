@@ -1,4 +1,6 @@
 mod abi;
+mod blockpipe;
+mod clock;
 mod command;
 mod coverage;
 mod dispatch;
@@ -10,6 +12,7 @@ mod ffi;
 pub mod frame;
 mod gate;
 pub mod host;
+mod hostimage;
 mod io;
 mod memory;
 mod object;

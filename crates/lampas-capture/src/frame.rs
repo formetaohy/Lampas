@@ -87,10 +87,6 @@ fn collect_transfer(
     });
 }
 
-fn elapsed_nanos(started: std::time::Instant) -> u64 {
-    started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
 fn rendering_inheritance(p_next: *const std::ffi::c_void) -> Option<RenderingInheritance> {
     let pointer = unsafe {
         crate::ffi::chain_find::<vk::CommandBufferInheritanceRenderingInfo<'_>>(
@@ -163,7 +159,6 @@ pub fn register_command_buffer_shared(
     pool: usize,
     next: Arc<crate::ffi::DeviceNext>,
 ) {
-    crate::state::attach_command_buffer(command_buffer, next);
     tables()
         .command_buffers
         .write()
@@ -176,6 +171,8 @@ pub fn register_command_buffer_shared(
                 level,
                 pool,
                 descriptor_buffers: Vec::new(),
+                entry: None,
+                next,
             },
         );
 }
@@ -189,7 +186,6 @@ impl Layer {
         pool: usize,
         next: Arc<crate::ffi::DeviceNext>,
     ) {
-        crate::state::attach_command_buffer(command_buffer, next);
         tables()
             .command_buffers
             .write()
@@ -202,6 +198,8 @@ impl Layer {
                     level,
                     pool,
                     descriptor_buffers: Vec::new(),
+                    entry: None,
+                    next,
                 },
             );
     }
@@ -390,7 +388,7 @@ impl Layer {
         self.seed_sparse_binds(queue);
         let captures_frame = self.frame_index == self.target_frame();
         for recording in &recordings {
-            for reachable in self.reachable_recordings(recording.recording) {
+            for reachable in crate::state::reachable_recordings(recording.recording) {
                 self.frame_recordings.insert(reachable);
                 self.submitted_recordings.insert(reachable);
             }
@@ -600,7 +598,7 @@ impl Layer {
         for recording in recordings {
             self.collect_recording_resources(recording.recording, &mut used, &mut visited);
         }
-        for set in self.referenced_sets(recordings) {
+        for set in crate::state::referenced_sets(recordings) {
             self.collect_descriptor_resources(set, &mut used);
         }
         for (buffer, offset, layout) in self.referenced_descriptor_buffers(recordings) {
@@ -648,7 +646,7 @@ impl Layer {
         if set.is_none() {
             return;
         }
-        if let Some(bindings) = self.descriptor_bindings(set) {
+        if let Some(bindings) = crate::state::descriptor_bindings(set) {
             collect_binding_resources(&bindings, used);
         }
     }
@@ -711,7 +709,7 @@ impl Layer {
             if let Some(image) = image_of_view_shared(*id) {
                 targets.insert(image);
             }
-            if let Some(bindings) = self.descriptor_bindings(*id) {
+            if let Some(bindings) = crate::state::descriptor_bindings(*id) {
                 let bindings: Vec<lampas_model::vulkan::DescriptorBindingContent> =
                     bindings.to_vec();
                 for binding in &bindings {
@@ -1227,7 +1225,7 @@ impl Layer {
         }
     }
 
-    fn ensure_frame_open(&mut self) {
+    pub(crate) fn ensure_frame_open(&mut self) {
         if self.frame_open {
             return;
         }
@@ -1337,7 +1335,7 @@ impl Layer {
             self.record(Record::ReplayBlocker(message));
         }
     }
-    fn extend_frame_stream(&mut self, record: Record) {
+    pub(crate) fn extend_frame_stream(&mut self, record: Record) {
         Self::push_into(
             &mut self.frames,
             record,
@@ -1537,39 +1535,17 @@ pub fn record_command(command_buffer: vk::CommandBuffer, command: Command) {
     if !tables().capturing() {
         return;
     }
-    let started = std::time::Instant::now();
+    crate::clock::prime_flush_guard();
+    let clock = crate::clock::RecordClock::begin();
     record_command_inner(command_buffer, command);
-    tables()
-        .overhead_record_commands
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tables()
-        .overhead_record_nanos
-        .fetch_add(elapsed_nanos(started), std::sync::atomic::Ordering::Relaxed);
+    clock.charge();
 }
 
 fn record_command_inner(command_buffer: vk::CommandBuffer, command: Command) {
-    let handle = command_buffer.as_raw() as usize;
-    let recording = {
-        let buffers = tables().command_buffers_read();
-        buffers
-            .get(&handle)
-            .map(|data| data.recording)
-            .filter(|recording| *recording != 0)
-    };
-    let Some(recording) = recording else {
+    let Some(Some(entry)) = crate::state::command_buffer_entry(command_buffer) else {
         crate::state::warning_now(
             "capture recorded a command on an unrecorded command buffer".to_owned(),
         );
-        return;
-    };
-    let entry = {
-        let recordings = tables().recordings_read();
-        recordings.get(&recording).cloned()
-    };
-    let Some(entry) = entry else {
-        crate::state::warning_now(format!(
-            "capture recorded a command on recording {recording}, which the capture no longer holds"
-        ));
         return;
     };
     let mut buffer = crate::state::lock_recording(&entry);
@@ -1891,6 +1867,7 @@ pub fn begin_recording_shared(
         begin,
         stream,
         block: lampas_model::CommandBlockEncoder::new(recording),
+        sink: tables().blockpipe.sink(recording),
         commands: 0,
         updates: Vec::new(),
         resources: BTreeSet::new(),
@@ -1901,10 +1878,11 @@ pub fn begin_recording_shared(
         descriptor_buffers: BTreeSet::new(),
         submitted: false,
     }));
-    tables().recordings_write().insert(recording, entry);
+    tables().recordings_write().insert(recording, entry.clone());
     if let Some(data) = tables().command_buffers_write().get_mut(&handle) {
         data.recording = recording;
         data.descriptor_buffers.clear();
+        data.entry = Some(entry);
     }
 }
 
@@ -1915,12 +1893,12 @@ pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
     {
         data.recording = 0;
         data.descriptor_buffers.clear();
+        data.entry = None;
     }
     crate::state::layer().retain_recordings();
 }
 
 pub fn free_command_buffer_shared(command_buffer: vk::CommandBuffer) {
-    crate::state::detach_command_buffer(command_buffer);
     tables()
         .command_buffers_write()
         .remove(&(command_buffer.as_raw() as usize));
@@ -2073,23 +2051,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
                 }
             }
         }
-        Command::BindDescriptorSets { sets, .. } => {
-            for set in sets {
-                if set.is_none() {
-                    continue;
-                }
-                let bindings: Option<Vec<lampas_model::vulkan::DescriptorBindingContent>> =
-                    tables()
-                        .descriptor_sets
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get(set)
-                        .map(|state| state.bindings.clone());
-                if let Some(bindings) = bindings {
-                    collect_binding_resources(&bindings, used);
-                }
-            }
-        }
+        Command::BindDescriptorSets { .. } => {}
         Command::SetDescriptorBufferOffsets { sets, .. } => {
             for set in sets {
                 if !set.buffer.is_none() {

@@ -250,6 +250,7 @@ pub struct Capture {
     pub query_index: BTreeMap<(ObjectId, u32), Vec<usize>>,
     pub query_origin: BTreeMap<u32, f64>,
     pub frame_ops: Vec<FrameOp>,
+    pub host_images: Vec<lampas_model::vulkan::HostImageEvent>,
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
     pub frame_end: Option<u32>,
@@ -409,6 +410,7 @@ impl Capture {
             query_index: BTreeMap::new(),
             query_origin: BTreeMap::new(),
             frame_ops: Vec::new(),
+            host_images: Vec::new(),
             warnings: Vec::new(),
             frame_begin: None,
             frame_end: None,
@@ -528,6 +530,7 @@ impl Capture {
                 Record::SparseBind(bind) => {
                     capture.frame_ops.push(FrameOp::SparseBind(bind));
                 }
+                Record::HostImage(event) => capture.host_images.push(event),
                 Record::QueryResult(result) => capture.query_results.push(result),
                 Record::QueryClock(clock) => capture.query_clocks.push(clock),
                 Record::ShaderGroupHandles {

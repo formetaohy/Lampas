@@ -1308,6 +1308,17 @@ pub type FnCmdSetDescriptorBufferOffsets = unsafe extern "system" fn(
     *const u32,
     *const vk::DeviceSize,
 );
+pub type FnTransitionImageLayout = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::HostImageLayoutTransitionInfoEXT<'_>,
+) -> vk::Result;
+pub type FnCopyImageToMemory =
+    unsafe extern "system" fn(vk::Device, *const vk::CopyImageToMemoryInfoEXT<'_>) -> vk::Result;
+pub type FnCopyMemoryToImage =
+    unsafe extern "system" fn(vk::Device, *const vk::CopyMemoryToImageInfoEXT<'_>) -> vk::Result;
+pub type FnCopyImageToImage =
+    unsafe extern "system" fn(vk::Device, *const vk::CopyImageToImageInfoEXT<'_>) -> vk::Result;
 
 pub struct DeviceNext {
     pub destroy_device: FnDestroyDevice,
@@ -1551,6 +1562,10 @@ pub struct DeviceNext {
     pub get_descriptor: Option<FnGetDescriptor>,
     pub cmd_bind_descriptor_buffers: Option<FnCmdBindDescriptorBuffers>,
     pub cmd_set_descriptor_buffer_offsets: Option<FnCmdSetDescriptorBufferOffsets>,
+    pub transition_image_layout: Option<FnTransitionImageLayout>,
+    pub copy_image_to_memory: Option<FnCopyImageToMemory>,
+    pub copy_memory_to_image: Option<FnCopyMemoryToImage>,
+    pub copy_image_to_image: Option<FnCopyImageToImage>,
 }
 
 impl DeviceNext {
@@ -1980,6 +1995,19 @@ impl DeviceNext {
                 cmd_set_descriptor_buffer_offsets: load_optional!(
                     c"vkCmdSetDescriptorBufferOffsetsEXT"
                 ),
+                transition_image_layout: load_alias!(
+                    c"vkTransitionImageLayout",
+                    c"vkTransitionImageLayoutEXT"
+                ),
+                copy_image_to_memory: load_alias!(
+                    c"vkCopyImageToMemory",
+                    c"vkCopyImageToMemoryEXT"
+                ),
+                copy_memory_to_image: load_alias!(
+                    c"vkCopyMemoryToImage",
+                    c"vkCopyMemoryToImageEXT"
+                ),
+                copy_image_to_image: load_alias!(c"vkCopyImageToImage", c"vkCopyImageToImageEXT"),
                 get_device_proc_addr,
             }
         }

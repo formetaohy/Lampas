@@ -100,6 +100,14 @@ pub struct ImageResolve {
     pub extent: [u32; 3],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HostLayoutTransitionInfo {
+    pub image: ObjectId,
+    pub old_layout: u32,
+    pub new_layout: u32,
+    pub range: SubresourceRange,
+}
+
 pub const UNSPECIFIED_BIND_POINT: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]

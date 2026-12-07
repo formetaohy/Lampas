@@ -101,6 +101,8 @@ pub struct CommandBufferData {
     pub level: u32,
     pub pool: usize,
     pub descriptor_buffers: Vec<lampas_model::vulkan::DescriptorBufferBinding>,
+    pub entry: Option<Arc<Mutex<RecordingBuffer>>>,
+    pub next: Arc<DeviceNext>,
 }
 
 #[derive(Default)]
@@ -490,6 +492,7 @@ pub struct RecordingBuffer {
     pub begin: RecordingBegin,
     pub stream: ChunkSpool,
     pub block: lampas_model::CommandBlockEncoder,
+    pub sink: crate::blockpipe::BlockSink,
     pub commands: u32,
     pub updates: Vec<RecordingUpdate>,
     pub resources: BTreeSet<ObjectId>,
@@ -517,6 +520,7 @@ impl RecordingBuffer {
     }
 
     pub fn seal(&mut self) -> Result<(), lampas_format::Error> {
+        self.sink.drain(&mut self.stream);
         if self.block.commands() == 0 {
             return Ok(());
         }
@@ -525,11 +529,16 @@ impl RecordingBuffer {
             lampas_model::CommandBlockEncoder::new(self.recording),
         );
         let payload = block.finish();
-        self.stream.push(
+        self.sink.submit(
             lampas_format::ids::COMMAND,
             lampas_format::Category::Command,
-            &payload,
-        )
+            payload,
+        );
+        Ok(())
+    }
+
+    pub fn flush_blocks(&mut self) {
+        self.sink.flush(&mut self.stream);
     }
 }
 
@@ -707,6 +716,7 @@ pub struct Tables {
     pub format_caches: RwLock<FormatCaches>,
     pub descriptor_sequences: RwLock<HashMap<(ObjectId, u32), u64>>,
     pub registry: RwLock<Registry>,
+    pub blockpipe: crate::blockpipe::BlockPipe,
 }
 
 pub const OBJECT_SPOOL_SHARDS: usize = 16;
@@ -770,6 +780,7 @@ impl Tables {
             format_caches: RwLock::new(FormatCaches::default()),
             descriptor_sequences: RwLock::new(HashMap::new()),
             registry: RwLock::new(Registry::default()),
+            blockpipe: crate::blockpipe::BlockPipe::new(),
         }
     }
 
@@ -943,6 +954,7 @@ impl Tables {
     pub fn command_buffers_write(
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, HashMap<usize, CommandBufferData>> {
+        command_buffer_epoch().fetch_add(1, std::sync::atomic::Ordering::Release);
         self.command_buffers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1209,7 +1221,6 @@ pub fn destroy_command_pool_shared(pool: usize) {
         .collect();
     for handle in command_buffers {
         tables().command_buffers_write().remove(&handle);
-        detach_command_buffer(vk::CommandBuffer::from_raw(handle as u64));
         destroy_object_shared(ObjectKind::CommandBuffer, handle);
     }
     destroy_object_shared(ObjectKind::CommandPool, pool);
@@ -2054,7 +2065,8 @@ impl Layer {
     }
 
     pub fn settle_handle(&mut self, kind: ObjectKind, handle: usize) {
-        if let Some(id) = tables().ids_read().object_ids.get(&(kind, handle)).copied() {
+        let id = object_of(kind, handle);
+        if let Some(id) = id {
             self.settle_resources([id]);
         }
     }
@@ -2334,6 +2346,7 @@ impl Layer {
         for data in tables().command_buffers_write().values_mut() {
             if data.pool == pool {
                 data.recording = 0;
+                data.entry = None;
             }
         }
         self.retain_recordings();
@@ -2387,7 +2400,6 @@ impl Layer {
             .collect();
         for handle in command_buffers {
             tables().command_buffers_write().remove(&handle);
-            detach_command_buffer(vk::CommandBuffer::from_raw(handle as u64));
             self.destroy_object(ObjectKind::CommandBuffer, handle);
         }
         self.destroy_object(ObjectKind::CommandPool, pool);
@@ -2642,19 +2654,24 @@ impl Layer {
     }
 
     pub fn set_image_layouts(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
-        let touched = {
-            let mut resources = tables().resources_write();
-            match resources.get_mut(&image) {
-                Some(ResourceEntry::Image { layouts, .. }) => {
-                    layouts.set(range, layout);
-                    true
-                }
-                _ => false,
-            }
-        };
-        if touched {
+        set_image_layouts_shared(image, range, layout);
+    }
+
+    pub fn record_host_image(&mut self, mut event: lampas_model::vulkan::HostImageEvent) {
+        if !self.capturing() {
+            return;
+        }
+        self.ensure_frame_open();
+        for image in event.images() {
             tables().referenced.insert(image);
         }
+        event.sequence = self.next_frame_sequence();
+        self.extend_frame_stream(Record::HostImage(event));
+    }
+
+    fn next_frame_sequence(&mut self) -> u64 {
+        self.sequence = self.sequence.saturating_add(1);
+        self.sequence
     }
 
     pub fn reserve_sequence(&mut self) -> u64 {
@@ -2840,7 +2857,7 @@ impl Layer {
         let mut sets = BTreeSet::new();
         let table = tables().recordings_read();
         for recording in recordings {
-            for reachable in self.reachable_recordings(recording.recording) {
+            for reachable in reachable_recordings(recording.recording) {
                 if let Some(entry) = table.get(&reachable) {
                     let referenced: Vec<ObjectId> = crate::state::lock_recording(entry)
                         .descriptor_sets
@@ -2858,7 +2875,7 @@ impl Layer {
         if !self.capturing() {
             return self.descriptor_sequence;
         }
-        let sets: BTreeSet<ObjectId> = self.referenced_sets(recordings);
+        let sets: BTreeSet<ObjectId> = referenced_sets(recordings);
         self.snapshot_descriptor_sets(&sets)
     }
 
@@ -2921,7 +2938,7 @@ impl Layer {
         let mut entries = BTreeSet::new();
         let table = tables().recordings_read();
         for recording in recordings {
-            for reachable in self.reachable_recordings(recording.recording) {
+            for reachable in reachable_recordings(recording.recording) {
                 if let Some(entry) = table.get(&reachable) {
                     let referenced: Vec<(ObjectId, u64, ObjectId)> =
                         crate::state::lock_recording(entry)
@@ -2944,7 +2961,7 @@ impl Layer {
             if let Some((generation, _)) = self
                 .descriptor_buffer_sequences
                 .get(&(buffer, offset, layout))
-                && *generation == self.descriptor_write_generation()
+                && *generation == descriptor_write_generation()
             {
                 continue;
             }
@@ -2974,7 +2991,7 @@ impl Layer {
             let sequence = self.descriptor_sequence;
             self.descriptor_buffer_sequences.insert(
                 (buffer, offset, layout),
-                (self.descriptor_write_generation(), sequence),
+                (descriptor_write_generation(), sequence),
             );
             self.record(Record::DescriptorBufferSet {
                 buffer,
@@ -3013,6 +3030,117 @@ pub fn layer() -> MutexGuard<'static, Layer> {
         .get_or_init(|| Mutex::new(Layer::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn object_of(kind: ObjectKind, handle: usize) -> Option<ObjectId> {
+    tables().ids_read().object_ids.get(&(kind, handle)).copied()
+}
+
+pub fn reachable_recordings(root: u32) -> BTreeSet<u32> {
+    let mut reachable = BTreeSet::new();
+    let mut pending = vec![root];
+    let table = tables().recordings_read();
+    while let Some(recording) = pending.pop() {
+        if !reachable.insert(recording) {
+            continue;
+        }
+        if let Some(entry) = table.get(&recording) {
+            let children: Vec<u32> = lock_recording(entry).children.iter().copied().collect();
+            pending.extend(children);
+        }
+    }
+    reachable
+}
+
+pub fn referenced_sets(recordings: &[Recording]) -> BTreeSet<ObjectId> {
+    let mut sets = BTreeSet::new();
+    let table = tables().recordings_read();
+    for recording in recordings {
+        for reachable in reachable_recordings(recording.recording) {
+            if let Some(entry) = table.get(&reachable) {
+                let referenced: Vec<ObjectId> = lock_recording(entry)
+                    .descriptor_sets
+                    .iter()
+                    .copied()
+                    .collect();
+                sets.extend(referenced);
+            }
+        }
+    }
+    sets
+}
+
+pub fn descriptor_bindings(set: ObjectId) -> Option<Vec<DescriptorBindingContent>> {
+    tables()
+        .descriptor_sets
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&set)
+        .map(|state| state.bindings.clone())
+}
+
+pub fn descriptor_write_generation() -> u64 {
+    tables()
+        .descriptor_writes
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .generation
+}
+
+pub fn render_pass_attachments(handle: vk::RenderPass) -> Vec<(u32, u32)> {
+    let id = object_of(ObjectKind::RenderPass, handle.as_raw() as usize);
+    let Some(id) = id else {
+        return Vec::new();
+    };
+    render_pass_of(id)
+        .map(|pass| {
+            pass.attachments
+                .iter()
+                .map(|attachment| (attachment.format, attachment.samples))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn set_image_layouts_shared(image: ObjectId, range: &SubresourceRange, layout: u32) {
+    let touched = {
+        let mut resources = tables().resources_write();
+        match resources.get_mut(&image) {
+            Some(ResourceEntry::Image { layouts, .. }) => {
+                layouts.set(range, layout);
+                true
+            }
+            _ => false,
+        }
+    };
+    if touched {
+        tables().referenced.insert(image);
+    }
+}
+
+pub fn record_host_image(event: lampas_model::vulkan::HostImageEvent) {
+    layer().record_host_image(event);
+}
+
+type DeviceDispatch = RwLock<HashMap<usize, Arc<DeviceNext>>>;
+
+fn device_dispatch() -> &'static DeviceDispatch {
+    static TABLE: OnceLock<DeviceDispatch> = OnceLock::new();
+    TABLE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn attach_device(device: vk::Device, next: Arc<DeviceNext>) {
+    device_dispatch()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(device.as_raw() as usize, next);
+}
+
+pub fn detach_device(device: vk::Device) {
+    device_dispatch()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(device.as_raw() as usize));
 }
 
 pub fn missing_function(name: &str) {
@@ -3553,32 +3681,67 @@ pub fn queue_data_of(queue: vk::Queue) -> Option<QueueData> {
 }
 
 pub fn command_buffer_next(command_buffer: vk::CommandBuffer) -> Option<Arc<DeviceNext>> {
-    command_buffer_dispatch()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&(command_buffer.as_raw() as usize))
-        .cloned()
+    let handle = command_buffer.as_raw() as usize;
+    let epoch = command_buffer_epoch().load(std::sync::atomic::Ordering::Acquire);
+    let hit = COMMAND_BUFFER_CACHE.with(|cache| {
+        let slot = cache.borrow();
+        if slot.0 == epoch && slot.1 == handle {
+            slot.2.as_ref().map(|(next, _)| Arc::clone(next))
+        } else {
+            None
+        }
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    command_buffer_fill(command_buffer).map(|(next, _)| next)
 }
 
-type CommandBufferDispatch = RwLock<HashMap<usize, Arc<DeviceNext>>>;
+type CommandBufferCacheValue = (Arc<DeviceNext>, Option<Arc<Mutex<RecordingBuffer>>>);
 
-fn command_buffer_dispatch() -> &'static CommandBufferDispatch {
-    static TABLE: OnceLock<CommandBufferDispatch> = OnceLock::new();
-    TABLE.get_or_init(|| RwLock::new(HashMap::new()))
+thread_local! {
+    static COMMAND_BUFFER_CACHE: std::cell::RefCell<(u64, usize, Option<CommandBufferCacheValue>)> =
+        const { std::cell::RefCell::new((u64::MAX, 0, None)) };
 }
 
-pub fn attach_command_buffer(command_buffer: vk::CommandBuffer, next: Arc<DeviceNext>) {
-    command_buffer_dispatch()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(command_buffer.as_raw() as usize, next);
+pub fn command_buffer_epoch() -> &'static std::sync::atomic::AtomicU64 {
+    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &EPOCH
 }
 
-pub fn detach_command_buffer(command_buffer: vk::CommandBuffer) {
-    command_buffer_dispatch()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(command_buffer.as_raw() as usize));
+pub fn command_buffer_entry(
+    command_buffer: vk::CommandBuffer,
+) -> Option<Option<Arc<Mutex<RecordingBuffer>>>> {
+    let handle = command_buffer.as_raw() as usize;
+    let epoch = command_buffer_epoch().load(std::sync::atomic::Ordering::Acquire);
+    let hit = COMMAND_BUFFER_CACHE.with(|cache| {
+        let slot = cache.borrow();
+        if slot.0 == epoch && slot.1 == handle {
+            slot.2.as_ref().map(|(_, entry)| entry.clone())
+        } else {
+            None
+        }
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    command_buffer_fill(command_buffer).map(|(_, entry)| entry)
+}
+
+fn command_buffer_fill(command_buffer: vk::CommandBuffer) -> Option<CommandBufferCacheValue> {
+    let handle = command_buffer.as_raw() as usize;
+    let epoch = command_buffer_epoch().load(std::sync::atomic::Ordering::Acquire);
+    let value = tables()
+        .command_buffers_read()
+        .get(&handle)
+        .map(|data| (Arc::clone(&data.next), data.entry.clone()));
+    COMMAND_BUFFER_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        slot.0 = epoch;
+        slot.1 = handle;
+        slot.2 = value.clone();
+    });
+    value
 }
 
 pub fn queue_next(queue: vk::Queue) -> Option<Arc<DeviceNext>> {
@@ -3627,6 +3790,7 @@ pub fn detach_capture(
                     begin: buffer.begin.clone(),
                     stream,
                     block,
+                    sink: buffer.sink.clone(),
                     commands: buffer.commands,
                     updates: Vec::new(),
                     resources: BTreeSet::new(),

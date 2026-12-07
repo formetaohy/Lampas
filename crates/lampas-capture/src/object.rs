@@ -30,6 +30,28 @@ fn transient_attachment(usage: vk::ImageUsageFlags) -> bool {
     usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
 }
 
+fn attachment_image_info<'a>(
+    image: &vk::FramebufferAttachmentImageInfo<'_>,
+    format: u32,
+    samples: u32,
+    usage: vk::ImageUsageFlags,
+) -> vk::ImageCreateInfo<'a> {
+    vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::from_raw(format as i32))
+        .extent(vk::Extent3D {
+            width: image.width,
+            height: image.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(image.layer_count.max(1))
+        .samples(vk::SampleCountFlags::from_raw(samples))
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+}
+
 fn safe_image_usage<'a>(
     device: vk::Device,
     info: &vk::ImageCreateInfo<'a>,
@@ -533,98 +555,82 @@ pub unsafe extern "system" fn create_framebuffer(
         return unsafe { (next.create_framebuffer)(device, create_info, allocator, framebuffer) };
     }
     let original = unsafe { &*create_info };
-    let mut patched_infos: Vec<vk::FramebufferAttachmentImageInfo<'_>> = Vec::new();
-    let mut patched_create = vk::FramebufferAttachmentsCreateInfo::default();
-    let mut changed = false;
-    {
-        if state::tables().capturing()
-            && let Some(contract) = unsafe {
-                crate::ffi::chain_find::<vk::FramebufferAttachmentsCreateInfo<'_>>(
-                    original.p_next,
-                    vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO.as_raw(),
-                )
-            }
-        {
-            let contract = unsafe { &*contract };
-            let render_pass = state::object_id_of(
-                ObjectKind::RenderPass,
-                original.render_pass.as_raw() as usize,
-            );
-            let attachments: Vec<(u32, u32)> = state::render_pass_of(render_pass)
-                .map(|pass| {
-                    pass.attachments
-                        .iter()
-                        .map(|attachment| (attachment.format, attachment.samples))
-                        .collect()
+    if !state::tables().capturing() {
+        return unsafe { (next.create_framebuffer)(device, create_info, allocator, framebuffer) };
+    }
+    let attachments = state::render_pass_attachments(original.render_pass);
+    let contract = unsafe {
+        crate::ffi::chain_find::<vk::FramebufferAttachmentsCreateInfo<'_>>(
+            original.p_next,
+            vk::StructureType::FRAMEBUFFER_ATTACHMENTS_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|contract| unsafe { &*contract });
+    let images: &[vk::FramebufferAttachmentImageInfo<'_>] = match contract {
+        Some(contract) if !contract.p_attachment_image_infos.is_null() => unsafe {
+            std::slice::from_raw_parts(
+                contract.p_attachment_image_infos,
+                contract.attachment_image_info_count as usize,
+            )
+        },
+        _ => &[],
+    };
+    let usages: Vec<(u32, u32)> = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let usage = image.usage;
+            let patched = attachments
+                .get(index)
+                .filter(|_| !transient_attachment(usage))
+                .map(|(format, samples)| {
+                    let wanted = usage | IMAGE_TRANSFER_USAGE;
+                    if state::image_format_supports_shared(
+                        device,
+                        &attachment_image_info(image, *format, *samples, wanted),
+                        wanted,
+                    ) {
+                        wanted
+                    } else {
+                        usage
+                    }
                 })
-                .unwrap_or_default();
-            let images = if contract.p_attachment_image_infos.is_null() {
+                .unwrap_or(usage);
+            (usage.as_raw(), patched.as_raw())
+        })
+        .collect();
+    let changed = usages.iter().any(|(before, after)| before != after);
+    let patched_infos: Vec<vk::FramebufferAttachmentImageInfo<'_>> = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let patched = vk::ImageUsageFlags::from_raw(usages[index].1);
+            let view_formats = if image.p_view_formats.is_null() {
                 &[][..]
             } else {
                 unsafe {
                     std::slice::from_raw_parts(
-                        contract.p_attachment_image_infos,
-                        contract.attachment_image_info_count as usize,
+                        image.p_view_formats,
+                        image.view_format_count as usize,
                     )
                 }
             };
-            for (index, image) in images.iter().enumerate() {
-                let usage = image.usage;
-                let patched = attachments
-                    .get(index)
-                    .filter(|_| !transient_attachment(usage))
-                    .map(|(format, samples)| {
-                        let wanted = usage | IMAGE_TRANSFER_USAGE;
-                        let info = vk::ImageCreateInfo::default()
-                            .image_type(vk::ImageType::TYPE_2D)
-                            .format(vk::Format::from_raw(*format as i32))
-                            .extent(vk::Extent3D {
-                                width: image.width,
-                                height: image.height,
-                                depth: 1,
-                            })
-                            .mip_levels(1)
-                            .array_layers(image.layer_count.max(1))
-                            .samples(vk::SampleCountFlags::from_raw(*samples))
-                            .tiling(vk::ImageTiling::OPTIMAL)
-                            .usage(wanted)
-                            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-                        if state::image_format_supports_shared(device, &info, wanted) {
-                            wanted
-                        } else {
-                            usage
-                        }
-                    })
-                    .unwrap_or(usage);
-                if patched != usage {
-                    changed = true;
-                }
-                let view_formats = if image.p_view_formats.is_null() {
-                    &[][..]
-                } else {
-                    unsafe {
-                        std::slice::from_raw_parts(
-                            image.p_view_formats,
-                            image.view_format_count as usize,
-                        )
-                    }
-                };
-                patched_infos.push(
-                    vk::FramebufferAttachmentImageInfo::default()
-                        .flags(image.flags)
-                        .usage(patched)
-                        .width(image.width)
-                        .height(image.height)
-                        .layer_count(image.layer_count)
-                        .view_formats(view_formats),
-                );
-            }
-            if changed {
-                patched_create = vk::FramebufferAttachmentsCreateInfo::default()
-                    .attachment_image_infos(&patched_infos);
-                patched_create.p_next = contract.p_next;
-            }
-        }
+            vk::FramebufferAttachmentImageInfo::default()
+                .flags(image.flags)
+                .usage(patched)
+                .width(image.width)
+                .height(image.height)
+                .layer_count(image.layer_count)
+                .view_formats(view_formats)
+        })
+        .collect();
+    let mut patched_create = vk::FramebufferAttachmentsCreateInfo::default();
+    if changed {
+        patched_create =
+            vk::FramebufferAttachmentsCreateInfo::default().attachment_image_infos(&patched_infos);
+        patched_create.p_next = contract
+            .map(|contract| contract.p_next)
+            .unwrap_or(std::ptr::null());
     }
     let result = if changed {
         let mut info = *original;
