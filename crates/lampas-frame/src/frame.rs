@@ -784,7 +784,7 @@ impl Frame {
                 FrameOp::Submit(submission) => {
                     for recording in &submission.command_buffers {
                         walker.begin_command_buffer();
-                        walker.walk_recording(recording.recording);
+                        walker.walk_recording(recording.recording)?;
                     }
                 }
                 FrameOp::Acquire(acquire) => {
@@ -1163,20 +1163,21 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn walk_recording(&mut self, recording: u32) {
+    fn walk_recording(&mut self, recording: u32) -> Result<(), crate::Error> {
         if self.budget.is_some() || self.visiting.contains(&recording) {
-            return;
+            return Ok(());
         }
-        let Some(commands) = self.capture.commands(recording) else {
+        if !self.capture.recordings.contains_key(&recording) {
             self.command_ordinal = None;
             self.push_leaf(
                 EventKind::Label,
                 format!("missing command stream for recording {recording}"),
             );
-            return;
-        };
+            return Ok(());
+        }
+        let mut stream = self.capture.command_stream(recording)?;
         self.visiting.push(recording);
-        for command in commands {
+        for command in stream.by_ref() {
             if self.ordinal_count >= MAX_EXECUTED_COMMANDS {
                 self.budget = Some(CommandBudget {
                     recording,
@@ -1184,13 +1185,15 @@ impl<'a> Walker<'a> {
                 });
                 break;
             }
-            self.walk_command(command);
+            let command = command?;
+            self.walk_command(&command)?;
         }
         self.visiting.pop();
         self.command_ordinal = None;
+        Ok(())
     }
 
-    fn walk_command(&mut self, command: &Command) {
+    fn walk_command(&mut self, command: &Command) -> Result<(), crate::Error> {
         self.command_ordinal = Some(self.ordinal_count);
         self.ordinal_count = self.ordinal_count.saturating_add(1);
         if mutates_state(command) {
@@ -1537,7 +1540,7 @@ impl<'a> Walker<'a> {
                         "SetViewport targets {} viewports from index {first}, beyond the supported viewport range",
                         viewports.len()
                     ));
-                    return;
+                    return Ok(());
                 };
                 if self.state.viewports.len() < range.1 {
                     self.state.viewports.resize(range.1, Viewport::default());
@@ -1554,7 +1557,7 @@ impl<'a> Walker<'a> {
                         "SetScissor targets {} scissors from index {first}, beyond the supported viewport range",
                         scissors.len()
                     ));
-                    return;
+                    return Ok(());
                 };
                 if self.state.scissors.len() < range.1 {
                     self.state.scissors.resize(range.1, Rect::default());
@@ -1981,7 +1984,7 @@ impl<'a> Walker<'a> {
                     });
                     self.state_serial = self.state_serial.wrapping_add(1);
                     self.secondary_depth = self.secondary_depth.saturating_add(1);
-                    self.walk_recording(recording.recording);
+                    self.walk_recording(recording.recording)?;
                     self.secondary_depth = self.secondary_depth.saturating_sub(1);
                     let saved = self.saved.pop().expect("lampas saved state is balanced");
                     self.state = saved.state;
@@ -2112,6 +2115,7 @@ impl<'a> Walker<'a> {
             Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
             Command::BindDescriptorBuffers { .. } => {}
         }
+        Ok(())
     }
 
     fn annotate_query(&mut self, index: usize, pool: ObjectId, query: u32, phase: QueryPhase) {

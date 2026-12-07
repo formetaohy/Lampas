@@ -63,11 +63,12 @@ impl Patcher {
         }
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::new();
         for recording in recordings {
-            let Some(commands) = capture.commands(*recording) else {
+            if !capture.recordings.contains_key(recording) {
                 continue;
-            };
-            for command in commands.iter() {
-                match command {
+            }
+            for command in capture.command_stream(*recording)? {
+                let command = command?;
+                match &command {
                     Command::TraceRays {
                         raygen,
                         miss,
@@ -101,7 +102,7 @@ impl Patcher {
                 instance_positions(build, &mut positions);
             }
         }
-        propagate_copies(capture, recordings, &mut positions);
+        propagate_copies(capture, recordings, &mut positions)?;
         verify_contents(capture, &positions, handle_size)?;
         Ok(Self {
             handles,
@@ -243,20 +244,21 @@ fn propagate_copies(
     capture: &Capture,
     recordings: &BTreeSet<u32>,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
-) {
+) -> Result<(), Error> {
     let mut changed = true;
     while changed {
         changed = false;
         for recording in recordings {
-            let Some(commands) = capture.commands(*recording) else {
+            if !capture.recordings.contains_key(recording) {
                 continue;
-            };
-            for command in commands.iter() {
+            }
+            for command in capture.command_stream(*recording)? {
+                let command = command?;
                 let Command::CopyBuffer {
                     source,
                     destination,
                     regions,
-                } = command
+                } = &command
                 else {
                     continue;
                 };
@@ -308,4 +310,5 @@ fn propagate_copies(
             }
         }
     }
+    Ok(())
 }

@@ -6,13 +6,140 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
+use crate::vulkan::Command;
 use crate::vulkan::content::{ContentSamples, ContentSnapshot, ContentStage};
 use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
-    Acquire, CaptureInfo, Command, DescriptorBindingContent, DescriptorSetContent, DeviceInfo,
-    HostEvent, InstanceInfo, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo,
-    RecordingBegin, Submission,
+    Acquire, CaptureInfo, DescriptorBindingContent, DescriptorSetContent, DeviceInfo, HostEvent,
+    InstanceInfo, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin,
+    Submission,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct CommandRun {
+    pub recording: u32,
+    pub offset: u64,
+    pub commands: u32,
+}
+
+impl CommandRun {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.recording);
+        writer.u64(self.offset);
+        writer.u32(self.commands);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            recording: reader.u32()?,
+            offset: reader.u64()?,
+            commands: reader.u32()?,
+        })
+    }
+}
+
+pub struct CommandBlockEncoder {
+    recording: u32,
+    writer: Writer,
+    commands: usize,
+    bytes: usize,
+}
+
+impl CommandBlockEncoder {
+    pub fn new(recording: u32) -> Self {
+        Self {
+            recording,
+            writer: Writer::new(),
+            commands: 0,
+            bytes: 0,
+        }
+    }
+
+    pub fn commands(&self) -> usize {
+        self.commands
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn push(&mut self, command: &Command) -> Result<()> {
+        let marker = self.writer.len();
+        self.writer.u32(0);
+        command.encode(&mut self.writer)?;
+        let length = self.writer.len() - marker - 4;
+        let length = u32::try_from(length).expect("lampas command fits the capture format");
+        self.writer.patch_u32(marker, length)?;
+        self.bytes += length as usize;
+        self.commands += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        let mut head = Writer::with_capacity(8);
+        head.u32(self.recording);
+        head.count(self.commands)
+            .expect("lampas command count fits the capture format");
+        let mut payload = head.finish();
+        payload.extend_from_slice(&self.writer.finish());
+        payload
+    }
+}
+
+pub struct CommandBlockDecoder {
+    data: Vec<u8>,
+    position: usize,
+    remaining: usize,
+    recording: u32,
+}
+
+impl CommandBlockDecoder {
+    pub fn new(data: Vec<u8>) -> Result<Self> {
+        let mut reader = Reader::new(&data);
+        let recording = reader.u32()?;
+        let remaining = reader.count()?;
+        let position = reader.position();
+        Ok(Self {
+            data,
+            position,
+            remaining,
+            recording,
+        })
+    }
+
+    pub fn recording(&self) -> u32 {
+        self.recording
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl Iterator for CommandBlockDecoder {
+    type Item = Result<Command>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let mut reader = Reader::new(&self.data[self.position..]);
+        let result = (|| {
+            let length = reader.count()?;
+            let body = reader.slice(length)?;
+            Command::decode(&mut Reader::new(body))
+        })();
+        self.position += reader.position();
+        Some(result)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for CommandBlockDecoder {}
 
 #[derive(Clone, Debug)]
 pub enum Record {
@@ -67,9 +194,8 @@ pub enum Record {
         level: u32,
         begin: RecordingBegin,
     },
-    Command {
-        recording: u32,
-        command: Command,
+    CommandIndex {
+        runs: Vec<CommandRun>,
     },
     Submit(Submission),
     Acquire(Acquire),
@@ -114,7 +240,7 @@ impl Record {
             Self::ContentHeader { .. } => ids::CONTENT_HEADER,
             Self::ContentSummary { .. } => ids::CONTENT_SUMMARY,
             Self::CommandBuffer { .. } => ids::COMMAND_BUFFER,
-            Self::Command { .. } => ids::COMMAND,
+            Self::CommandIndex { .. } => ids::COMMAND_INDEX,
             Self::Submit(_) => ids::SUBMIT,
             Self::Acquire(_) => ids::ACQUIRE,
             Self::Present(_) => ids::PRESENT,
@@ -133,7 +259,7 @@ impl Record {
 
     pub fn category(&self) -> Category {
         match self {
-            Self::Command { .. } | Self::CommandBuffer { .. } => Category::Command,
+            Self::CommandBuffer { .. } | Self::CommandIndex { .. } => Category::Command,
             Self::Content(snapshot) => snapshot.content.category(),
             _ => Category::Metadata,
         }
@@ -216,9 +342,11 @@ impl Record {
                 writer.u32(*level);
                 begin.encode(&mut writer)?;
             }
-            Self::Command { recording, command } => {
-                writer.u32(*recording);
-                command.encode(&mut writer)?;
+            Self::CommandIndex { runs } => {
+                put_vec(&mut writer, runs, |writer, run| {
+                    run.encode(writer);
+                    Ok(())
+                })?;
             }
             Self::Submit(submission) => submission.encode(&mut writer)?,
             Self::Acquire(acquire) => acquire.encode(&mut writer)?,
@@ -326,10 +454,9 @@ impl Record {
                 level: reader.u32()?,
                 begin: RecordingBegin::decode(&mut reader)?,
             }
-        } else if id == ids::COMMAND {
-            Self::Command {
-                recording: reader.u32()?,
-                command: Command::decode(&mut reader)?,
+        } else if id == ids::COMMAND_INDEX {
+            Self::CommandIndex {
+                runs: get_vec(&mut reader, CommandRun::decode)?,
             }
         } else if id == ids::SUBMIT {
             Self::Submit(Submission::decode(&mut reader)?)

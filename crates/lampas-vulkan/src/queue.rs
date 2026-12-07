@@ -110,7 +110,7 @@ fn capture_submits(layer: &mut state::Layer, submits: &[vk::SubmitInfo<'_>]) -> 
         };
         let mut recordings = Vec::with_capacity(command_buffers.len());
         for command_buffer in command_buffers {
-            match layer.recording_of(command_buffer) {
+            match crate::frame::recording_of_shared(command_buffer) {
                 Some(recording) => recordings.push(recording),
                 None => layer.warning(
                     "capture submitted a command buffer that was never recorded".to_owned(),
@@ -159,7 +159,7 @@ fn capture_semaphore_submits(
                 if info.command_buffer.is_null() {
                     continue;
                 }
-                match layer.recording_of(info.command_buffer) {
+                match crate::frame::recording_of_shared(info.command_buffer) {
                     Some(recording) => recordings.push(recording),
                     None => layer.warning(
                         "capture submitted a command buffer that was never recorded".to_owned(),

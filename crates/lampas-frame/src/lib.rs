@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod frame;
+pub mod stream;
 pub mod timing;
 
 pub use capture::{Capture, Error, FrameOp, LossyContent, ObjectEntry, ObjectTable, RecordingInfo};
@@ -9,4 +10,5 @@ pub use frame::{
     QueueDependency, QueueTree, ResolvedBinding, ResourceAccess, ResourceEdge, VertexBindingState,
 };
 pub use lampas_model::vulkan::{QueryClock, QueryKind, QueryOrigin, QueryResult};
+pub use stream::{CommandRunEntry, CommandStream};
 pub use timing::{Counter, Marker, Point, QueryAnnotation, QueryPhase, Span, Timing};

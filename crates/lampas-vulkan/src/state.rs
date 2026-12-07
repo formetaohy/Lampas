@@ -180,10 +180,7 @@ pub struct UpdateTemplateEntry {
 
 #[derive(Clone, Debug)]
 pub struct UpdateTemplateData {
-    pub set_layout: ObjectId,
-    pub pipeline_layout: ObjectId,
     pub bind_point: u32,
-    pub set: u32,
     pub entries: Vec<UpdateTemplateEntry>,
 }
 
@@ -377,13 +374,991 @@ pub struct PendingObject {
     pub written: bool,
 }
 
+pub enum RecordingUpdate {
+    Layout {
+        image: ObjectId,
+        range: lampas_model::vulkan::SubresourceRange,
+        layout: u32,
+    },
+    Transfer {
+        resource: ObjectId,
+        source: Option<u32>,
+        destination: Option<u32>,
+    },
+    Execute {
+        recording: u32,
+    },
+}
+
+#[derive(Clone)]
+pub enum ColorState {
+    Absent,
+    Views(Vec<ObjectId>),
+    RenderPass { render_pass: ObjectId, subpass: u32 },
+    InheritedFormats(Vec<u32>),
+}
+
 pub struct RecordingBuffer {
     pub recording: u32,
     pub id: ObjectId,
     pub level: u32,
     pub begin: RecordingBegin,
-    pub commands: Vec<lampas_model::vulkan::Command>,
+    pub stream: ChunkSpool,
+    pub block: lampas_model::CommandBlockEncoder,
+    pub commands: u32,
+    pub updates: Vec<RecordingUpdate>,
+    pub resources: BTreeSet<ObjectId>,
+    pub passes: Vec<(ObjectId, ObjectId, Vec<ObjectId>)>,
+    pub colors: ColorState,
+    pub children: BTreeSet<u32>,
+    pub descriptor_sets: BTreeSet<ObjectId>,
+    pub descriptor_buffers: BTreeSet<(ObjectId, u64, ObjectId)>,
     pub submitted: bool,
+}
+
+impl RecordingBuffer {
+    pub fn push_command(
+        &mut self,
+        command: &lampas_model::vulkan::Command,
+    ) -> Result<(), lampas_capture::Error> {
+        if self.block.commands() > 0 && self.block.bytes() >= crate::io::BLOCK_TARGET_BYTES {
+            self.seal()?;
+        }
+        self.block
+            .push(command)
+            .expect("lampas command encoding must succeed");
+        self.commands = self.commands.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn seal(&mut self) -> Result<(), lampas_capture::Error> {
+        if self.block.commands() == 0 {
+            return Ok(());
+        }
+        let block = std::mem::replace(
+            &mut self.block,
+            lampas_model::CommandBlockEncoder::new(self.recording),
+        );
+        let payload = block.finish();
+        self.stream.push(
+            lampas_capture::ids::COMMAND,
+            lampas_capture::Category::Command,
+            &payload,
+        )
+    }
+}
+
+pub struct IdTable {
+    pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
+    pub handles: HashMap<ObjectId, usize>,
+    pub allocator: ObjectAllocator,
+}
+
+pub struct ReferencedSet {
+    segments: RwLock<Vec<Box<[std::sync::atomic::AtomicU64; 1024]>>>,
+}
+
+impl Default for ReferencedSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReferencedSet {
+    const BITS: usize = 1024 * 64;
+
+    pub fn new() -> Self {
+        Self {
+            segments: RwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn insert(&self, id: ObjectId) {
+        let index = id.index().saturating_sub(1);
+        let segment = index / Self::BITS;
+        {
+            let segments = self
+                .segments
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(bits) = segments.get(segment) {
+                bits[index % Self::BITS / 64]
+                    .fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut segments = self
+            .segments
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while segments.len() <= segment {
+            segments.push(Box::new(
+                [const { std::sync::atomic::AtomicU64::new(0) }; 1024],
+            ));
+        }
+        segments[segment][index % Self::BITS / 64]
+            .fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn remove(&self, id: ObjectId) {
+        let index = id.index().saturating_sub(1);
+        let segment = index / Self::BITS;
+        let segments = self
+            .segments
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bits) = segments.get(segment) {
+            bits[index % Self::BITS / 64].fetch_and(
+                !(1u64 << (index % 64)),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub fn clear(&self) {
+        self.segments
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    pub fn take(&self) -> HashSet<ObjectId> {
+        let mut segments = self
+            .segments
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let collected = std::mem::take(&mut *segments);
+        let mut referenced = HashSet::new();
+        for (segment, bits) in collected.iter().enumerate() {
+            for (word, value) in bits.iter().enumerate() {
+                let value = value.load(std::sync::atomic::Ordering::Relaxed);
+                if value == 0 {
+                    continue;
+                }
+                for bit in 0..64 {
+                    if value & (1u64 << bit) != 0 {
+                        let index = segment * Self::BITS + word * 64 + bit;
+                        referenced.insert(ObjectId::from_raw(index as u32 + 1));
+                    }
+                }
+            }
+        }
+        referenced
+    }
+
+    pub fn snapshot(&self) -> Vec<ObjectId> {
+        let segments = self
+            .segments
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut referenced = Vec::new();
+        for (segment, bits) in segments.iter().enumerate() {
+            for (word, value) in bits.iter().enumerate() {
+                let value = value.load(std::sync::atomic::Ordering::Relaxed);
+                if value == 0 {
+                    continue;
+                }
+                for bit in 0..64 {
+                    if value & (1u64 << bit) != 0 {
+                        let index = segment * Self::BITS + word * 64 + bit;
+                        referenced.push(ObjectId::from_raw(index as u32 + 1));
+                    }
+                }
+            }
+        }
+        referenced
+    }
+}
+
+pub struct DescriptorWriteTable {
+    pub writes: BTreeMap<(ObjectId, u64), DescriptorWrite>,
+    pub generation: u64,
+}
+
+#[derive(Default)]
+pub struct AddressTable {
+    pub buffer_addresses: BTreeMap<u64, usize>,
+    pub buffer_address_of_handle: HashMap<usize, u64>,
+    pub acceleration_structures: BTreeMap<u64, ObjectId>,
+}
+
+#[derive(Default)]
+pub struct MemoryMapTable {
+    pub memory_maps: HashMap<usize, crate::memory::Mapping>,
+    pub memory_map_counts: HashMap<usize, u32>,
+    pub mapping_starts: BTreeMap<usize, usize>,
+}
+
+pub struct Tables {
+    pub spool: SpoolTarget,
+    pub active: std::sync::atomic::AtomicBool,
+    pub finished: std::sync::atomic::AtomicBool,
+    pub recording_sequence: std::sync::atomic::AtomicU32,
+    pub overhead_record_commands: std::sync::atomic::AtomicU64,
+    pub overhead_record_nanos: std::sync::atomic::AtomicU64,
+    pub ids: RwLock<IdTable>,
+    pub referenced: ReferencedSet,
+    pub pending: RwLock<BTreeMap<ObjectId, PendingObject>>,
+    pub resources: RwLock<HashMap<ObjectId, ResourceEntry>>,
+    pub descriptor_sets: RwLock<BTreeMap<ObjectId, DescriptorSetState>>,
+    pub descriptor_writes: RwLock<DescriptorWriteTable>,
+    pub framebuffer_images: RwLock<HashMap<ObjectId, Vec<ObjectId>>>,
+    pub render_pass_final_layouts: RwLock<HashMap<ObjectId, Vec<u32>>>,
+    pub command_buffers: RwLock<HashMap<usize, CommandBufferData>>,
+    pub recordings: RwLock<BTreeMap<u32, Arc<Mutex<RecordingBuffer>>>>,
+    pub addresses: RwLock<AddressTable>,
+    pub memory_maps: RwLock<MemoryMapTable>,
+    pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
+    pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
+    pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
+    pub blockers: Mutex<(HashSet<String>, Vec<String>)>,
+}
+
+impl Tables {
+    fn new(spool: SpoolTarget, active: bool) -> Self {
+        Self {
+            spool,
+            active: std::sync::atomic::AtomicBool::new(active),
+            finished: std::sync::atomic::AtomicBool::new(false),
+            recording_sequence: std::sync::atomic::AtomicU32::new(0),
+            overhead_record_commands: std::sync::atomic::AtomicU64::new(0),
+            overhead_record_nanos: std::sync::atomic::AtomicU64::new(0),
+            ids: RwLock::new(IdTable {
+                object_ids: HashMap::new(),
+                handles: HashMap::new(),
+                allocator: ObjectAllocator::default(),
+            }),
+            referenced: ReferencedSet::new(),
+            pending: RwLock::new(BTreeMap::new()),
+            resources: RwLock::new(HashMap::new()),
+            descriptor_sets: RwLock::new(BTreeMap::new()),
+            descriptor_writes: RwLock::new(DescriptorWriteTable {
+                writes: BTreeMap::new(),
+                generation: 0,
+            }),
+            framebuffer_images: RwLock::new(HashMap::new()),
+            render_pass_final_layouts: RwLock::new(HashMap::new()),
+            command_buffers: RwLock::new(HashMap::new()),
+            recordings: RwLock::new(BTreeMap::new()),
+            addresses: RwLock::new(AddressTable::default()),
+            memory_maps: RwLock::new(MemoryMapTable::default()),
+            acceleration_builds: RwLock::new(BTreeMap::new()),
+            update_templates: RwLock::new(HashMap::new()),
+            warnings: Mutex::new((HashSet::new(), Vec::new())),
+            blockers: Mutex::new((HashSet::new(), Vec::new())),
+        }
+    }
+
+    pub fn push_warning(&self, message: String) {
+        let mut guard = self
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0.insert(message.clone()) {
+            eprintln!("w {message}");
+            guard.1.push(message);
+        }
+    }
+
+    pub fn push_blocker(&self, message: String) {
+        if !self.capturing() {
+            return;
+        }
+        {
+            let mut guard = self
+                .blockers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.0.insert(message.clone()) {
+                eprintln!("w {message}");
+                guard.1.push(message.clone());
+            }
+        }
+        self.push_warning(message);
+    }
+
+    pub fn warnings_since(&self, mark: usize) -> Vec<String> {
+        let guard = self
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.1.get(mark..).unwrap_or(&[]).to_vec()
+    }
+
+    pub fn blockers_since(&self, mark: usize) -> Vec<String> {
+        let guard = self
+            .blockers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.1.get(mark..).unwrap_or(&[]).to_vec()
+    }
+
+    pub fn capturing(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+            && !self.finished.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn pending_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<ObjectId, PendingObject>> {
+        self.pending
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn pending_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<ObjectId, PendingObject>> {
+        self.pending
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn resources_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, HashMap<ObjectId, ResourceEntry>> {
+        self.resources
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn resources_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<ObjectId, ResourceEntry>> {
+        self.resources
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn ids_read(&self) -> std::sync::RwLockReadGuard<'_, IdTable> {
+        self.ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn ids_write(&self) -> std::sync::RwLockWriteGuard<'_, IdTable> {
+        self.ids
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn command_buffers_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, HashMap<usize, CommandBufferData>> {
+        self.command_buffers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn command_buffers_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<usize, CommandBufferData>> {
+        self.command_buffers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn recordings_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<u32, Arc<Mutex<RecordingBuffer>>>> {
+        self.recordings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn recordings_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<u32, Arc<Mutex<RecordingBuffer>>>> {
+        self.recordings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn addresses_read(&self) -> std::sync::RwLockReadGuard<'_, AddressTable> {
+        self.addresses
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn addresses_write(&self) -> std::sync::RwLockWriteGuard<'_, AddressTable> {
+        self.addresses
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn memory_maps_read(&self) -> std::sync::RwLockReadGuard<'_, MemoryMapTable> {
+        self.memory_maps
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn memory_maps_write(&self) -> std::sync::RwLockWriteGuard<'_, MemoryMapTable> {
+        self.memory_maps
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn acceleration_builds_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>> {
+        self.acceleration_builds
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn acceleration_builds_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>> {
+        self.acceleration_builds
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn update_templates_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, HashMap<usize, UpdateTemplateData>> {
+        self.update_templates
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn update_templates_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<usize, UpdateTemplateData>> {
+        self.update_templates
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub fn lock_recording(entry: &Arc<Mutex<RecordingBuffer>>) -> MutexGuard<'_, RecordingBuffer> {
+    entry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static TABLES: OnceLock<Tables> = OnceLock::new();
+
+pub fn tables() -> &'static Tables {
+    TABLES.get_or_init(|| {
+        let request = CaptureRequest::from_environment().ok().flatten();
+        let active = request.is_some();
+        let spool = match request.as_ref() {
+            Some(request) => SpoolTarget::beside(&request.path),
+            None => SpoolTarget::temporary(),
+        };
+        Tables::new(spool, active)
+    })
+}
+
+pub fn object_id_of(kind: ObjectKind, handle: usize) -> ObjectId {
+    if handle == 0 {
+        return ObjectId::NONE;
+    }
+    let found = tables().ids_read().object_ids.get(&(kind, handle)).copied();
+    match found {
+        Some(id) => {
+            tables().referenced.insert(id);
+            id
+        }
+        None => {
+            warning_now(format!(
+                "capture referenced an unknown {} handle (vk:0x{handle:x})",
+                kind.name()
+            ));
+            ObjectId::NONE
+        }
+    }
+}
+
+pub fn allocate_object_id(kind: ObjectKind, handle: usize) -> ObjectId {
+    let mut ids = tables().ids_write();
+    let id = ids.allocator.allocate();
+    ids.object_ids.insert((kind, handle), id);
+    ids.handles.insert(id, handle);
+    id
+}
+
+pub fn object_clone_of(id: ObjectId) -> Option<Object> {
+    tables()
+        .pending_read()
+        .get(&id)
+        .map(|entry| entry.object.clone())
+}
+
+pub fn pixel_format_of_view(view: ObjectId) -> Option<PixelFormat> {
+    match tables()
+        .resources_read()
+        .get(&crate::frame::image_of_view_shared(view)?)
+    {
+        Some(ResourceEntry::Image { pixel_format, .. }) => *pixel_format,
+        _ => None,
+    }
+}
+
+pub fn pipeline_layout_sets(layout: ObjectId) -> Vec<ObjectId> {
+    match tables()
+        .pending_read()
+        .get(&layout)
+        .map(|entry| entry.object.clone())
+    {
+        Some(Object::PipelineLayout(layout)) => layout.set_layouts.clone(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn render_pass_of(id: ObjectId) -> Option<lampas_model::vulkan::RenderPass> {
+    match tables()
+        .pending_read()
+        .get(&id)
+        .map(|entry| entry.object.clone())
+    {
+        Some(Object::RenderPass(render_pass)) => Some(render_pass),
+        _ => None,
+    }
+}
+
+pub fn framebuffer_of(id: ObjectId) -> Option<lampas_model::vulkan::Framebuffer> {
+    match tables()
+        .pending_read()
+        .get(&id)
+        .map(|entry| entry.object.clone())
+    {
+        Some(Object::Framebuffer(framebuffer)) => Some(framebuffer),
+        _ => None,
+    }
+}
+
+pub fn render_pass_clear(render_pass: ObjectId, index: u32, value: &vk::ClearValue) -> ClearValue {
+    let pass = render_pass_of(render_pass);
+    let depth_stencil = match pass.as_ref() {
+        Some(pass) => match pass.attachments.get(index as usize) {
+            Some(attachment) => depth_stencil_format(attachment.format),
+            None => false,
+        },
+        None => false,
+    };
+    if depth_stencil {
+        unsafe {
+            ClearValue::DepthStencil {
+                depth: value.depth_stencil.depth,
+                stencil: value.depth_stencil.stencil,
+            }
+        }
+    } else {
+        let format = pass.and_then(|pass| {
+            pass.attachments
+                .get(index as usize)
+                .and_then(|attachment| PixelFormat::from_vulkan_raw(attachment.format))
+        });
+        match format.and_then(PixelFormat::numeric_class) {
+            Some(lampas_image::NumericClass::Uint) => {
+                ClearValue::Uint(unsafe { value.color.uint32 })
+            }
+            Some(lampas_image::NumericClass::Sint) => {
+                ClearValue::Sint(unsafe { value.color.int32 })
+            }
+            Some(lampas_image::NumericClass::Float) | None => {
+                ClearValue::Float(unsafe { value.color.float32 })
+            }
+        }
+    }
+}
+
+pub fn buffer_at_address(address: u64) -> Option<(ObjectId, u64)> {
+    let (&base, &handle) = tables()
+        .addresses_read()
+        .buffer_addresses
+        .range(..=address)
+        .next_back()?;
+    let offset = address.saturating_sub(base);
+    let id = tables()
+        .ids_read()
+        .object_ids
+        .get(&(ObjectKind::Buffer, handle))
+        .copied()?;
+    let size = match tables().resources_read().get(&id) {
+        Some(ResourceEntry::Buffer { size, .. }) => *size,
+        _ => 0,
+    };
+    if offset >= size && size != 0 {
+        return None;
+    }
+    tables().referenced.insert(id);
+    Some((id, offset))
+}
+
+pub fn acceleration_structure_at_address(address: u64) -> Option<ObjectId> {
+    let id = tables()
+        .addresses_read()
+        .acceleration_structures
+        .get(&address)
+        .copied()?;
+    tables().referenced.insert(id);
+    Some(id)
+}
+
+pub fn note_acceleration_build(build: &AccelerationStructureBuild) {
+    let update = build.mode == vk::BuildAccelerationStructureModeKHR::UPDATE.as_raw() as u32;
+    let mut builds = tables().acceleration_builds_write();
+    let chain = builds.entry(build.destination).or_default();
+    if !update {
+        chain.clear();
+    }
+    chain.push(build.clone());
+}
+
+pub fn note_acceleration_clone(source: ObjectId, destination: ObjectId) {
+    let mut builds = tables().acceleration_builds_write();
+    let Some(chain) = builds.get(&source).cloned() else {
+        builds.remove(&destination);
+        return;
+    };
+    let chain = chain
+        .into_iter()
+        .map(|mut build| {
+            build.destination = destination;
+            build
+        })
+        .collect();
+    builds.insert(destination, chain);
+}
+
+pub fn acceleration_inputs(targets: &mut BTreeSet<ObjectId>) {
+    let chains: Vec<(ObjectId, Vec<AccelerationStructureBuild>)> = tables()
+        .acceleration_builds_read()
+        .iter()
+        .map(|(structure, chain)| (*structure, chain.clone()))
+        .collect();
+    for (structure, chain) in chains {
+        if !tables().pending_read().contains_key(&structure) {
+            continue;
+        }
+        for build in &chain {
+            for geometry in &build.geometries {
+                crate::frame::collect_geometry_resources(geometry, targets);
+            }
+        }
+    }
+}
+
+pub fn memory_at_pointer(pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
+    let resolved = {
+        let table = tables().memory_maps_read();
+        let (start, memory) = table.mapping_starts.range(..=pointer).next_back()?;
+        let mapping = table.memory_maps.get(memory)?;
+        let offset = pointer - start;
+        if u64::try_from(offset).ok()? + len > mapping.size {
+            return None;
+        }
+        (*memory, mapping.offset + offset as u64)
+    };
+    let id = tables()
+        .ids_read()
+        .object_ids
+        .get(&(ObjectKind::Memory, resolved.0))
+        .copied()?;
+    Some((id, resolved.1))
+}
+
+fn allocation_size(memory: vk::DeviceMemory) -> Option<u64> {
+    let id = tables()
+        .ids_read()
+        .object_ids
+        .get(&(ObjectKind::Memory, memory.as_raw() as usize))
+        .copied()?;
+    match tables()
+        .pending_read()
+        .get(&id)
+        .map(|entry| &entry.object)?
+    {
+        Object::Memory(allocation) => Some(allocation.allocation_size),
+        _ => None,
+    }
+}
+
+pub fn record_memory_map(
+    memory: vk::DeviceMemory,
+    offset: u64,
+    size: u64,
+    pointer: *mut std::ffi::c_void,
+) {
+    if pointer.is_null() {
+        return;
+    }
+    let clamped = allocation_size(vk::DeviceMemory::from_raw(memory.as_raw()))
+        .map(|total| size.min(total.saturating_sub(offset)))
+        .unwrap_or(size);
+    let mut table = tables().memory_maps_write();
+    if let Some(count) = table.memory_map_counts.get_mut(&(memory.as_raw() as usize)) {
+        *count = count.saturating_add(1);
+        return;
+    }
+    table.memory_maps.insert(
+        memory.as_raw() as usize,
+        crate::memory::Mapping {
+            memory,
+            offset,
+            size: clamped,
+            pointer: pointer as usize,
+        },
+    );
+    table
+        .mapping_starts
+        .insert(pointer as usize, memory.as_raw() as usize);
+    table.memory_map_counts.insert(memory.as_raw() as usize, 1);
+}
+
+pub fn forget_memory_map(memory: vk::DeviceMemory) {
+    let key = memory.as_raw() as usize;
+    let mut table = tables().memory_maps_write();
+    let Some(count) = table.memory_map_counts.get_mut(&key) else {
+        if let Some(mapping) = table.memory_maps.remove(&key) {
+            table.mapping_starts.remove(&mapping.pointer);
+        }
+        return;
+    };
+    if *count > 1 {
+        *count -= 1;
+        return;
+    }
+    table.memory_map_counts.remove(&key);
+    if let Some(mapping) = table.memory_maps.remove(&key) {
+        table.mapping_starts.remove(&mapping.pointer);
+    }
+}
+
+pub fn update_template_of(template: usize) -> Option<UpdateTemplateData> {
+    tables().update_templates_read().get(&template).cloned()
+}
+
+pub fn layout_binding_counts(layout: ObjectId, variable: Option<u32>) -> Option<DescriptorCounts> {
+    let object = tables().pending_read().get(&layout)?.object.clone();
+    let Object::DescriptorSetLayout(layout) = object else {
+        return None;
+    };
+    let mut entries = Vec::with_capacity(layout.bindings.len());
+    for binding in &layout.bindings {
+        let is_variable =
+            binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
+        let count = if is_variable {
+            variable.unwrap_or(0)
+        } else {
+            binding.count
+        };
+        entries.push(lampas_model::vulkan::DescriptorCount {
+            binding: binding.binding,
+            count,
+        });
+    }
+    Some(DescriptorCounts::new(entries))
+}
+
+pub fn layout_binding_capacities(
+    layout: ObjectId,
+    counts: Option<&DescriptorCounts>,
+) -> Option<Vec<BindingCapacity>> {
+    let object = tables().pending_read().get(&layout)?.object.clone();
+    let Object::DescriptorSetLayout(layout) = object else {
+        return None;
+    };
+    const INLINE_UNIFORM: u32 = 1_000_138_000;
+    let mut capacity: Vec<BindingCapacity> = layout
+        .bindings
+        .iter()
+        .filter(|binding| binding.count > 0)
+        .map(|binding| BindingCapacity {
+            binding: binding.binding,
+            count: counts
+                .and_then(|counts| counts.get(binding.binding))
+                .unwrap_or(binding.count),
+            inline: binding.descriptor_type == INLINE_UNIFORM,
+        })
+        .collect();
+    capacity.sort_by_key(|entry| entry.binding);
+    Some(capacity)
+}
+
+pub fn descriptor_write_targets(
+    set: ObjectId,
+    binding: u32,
+    array_element: u32,
+    count: usize,
+) -> Option<Vec<(u32, u32)>> {
+    let object = tables().pending_read().get(&set)?.object.clone();
+    let Object::DescriptorSet(descriptor_set) = object else {
+        return None;
+    };
+    let capacity = layout_binding_capacities(descriptor_set.layout, Some(&descriptor_set.counts))?;
+    Some(consecutive_targets(
+        &capacity,
+        binding,
+        array_element,
+        count,
+    ))
+}
+
+pub fn push_descriptor_targets(
+    layout: ObjectId,
+    set: u32,
+    binding: u32,
+    array_element: u32,
+    count: usize,
+) -> Option<Vec<(u32, u32)>> {
+    let object = tables().pending_read().get(&layout)?.object.clone();
+    let Object::PipelineLayout(pipeline_layout) = object else {
+        return None;
+    };
+    let set_layout = pipeline_layout.set_layouts.get(set as usize).copied()?;
+    let capacity = layout_binding_capacities(set_layout, None)?;
+    Some(consecutive_targets(
+        &capacity,
+        binding,
+        array_element,
+        count,
+    ))
+}
+
+pub fn resolve_descriptor_buffer_set_shared(
+    buffer: ObjectId,
+    offset: u64,
+    layout: ObjectId,
+) -> Result<DescriptorBufferSetResolve, String> {
+    let buffer_object = tables()
+        .pending_read()
+        .get(&buffer)
+        .map(|entry| entry.object.clone());
+    let Some(Object::Buffer(buffer_object)) = buffer_object else {
+        return Err(format!("buffer #{buffer} is not part of the capture"));
+    };
+    let Some(memory) = buffer_object.memory.memory else {
+        return Err(format!("buffer #{buffer} has no memory binding"));
+    };
+    let layout_object = tables()
+        .pending_read()
+        .get(&layout)
+        .map(|entry| entry.object.clone());
+    let Some(Object::DescriptorSetLayout(layout_object)) = layout_object else {
+        return Err(format!("set layout #{layout} is not part of the capture"));
+    };
+    let Some(descriptor_buffer) = layout_object.descriptor_buffer.as_ref() else {
+        return Err(format!(
+            "set layout #{layout} carries no descriptor buffer layout, so its content cannot be read back"
+        ));
+    };
+    if descriptor_buffer.binding_offsets.len() != layout_object.bindings.len() {
+        return Err(format!(
+            "set layout #{layout} records {} binding offsets for {} bindings",
+            descriptor_buffer.binding_offsets.len(),
+            layout_object.bindings.len()
+        ));
+    }
+    let base = buffer_object.memory.offset.saturating_add(offset);
+    let writes: Vec<((ObjectId, u64), DescriptorWrite)> = {
+        let table = tables()
+            .descriptor_writes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table
+            .writes
+            .range((memory, 0)..=(memory, u64::MAX))
+            .map(|(key, write)| (*key, write.clone()))
+            .collect()
+    };
+    let span_stride = |lower: u64, upper: u64| {
+        writes
+            .iter()
+            .filter(|(key, _)| key.1 >= lower && key.1 < upper)
+            .map(|(_, write)| write.size)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut slots: Vec<(u64, usize)> = descriptor_buffer
+        .binding_offsets
+        .iter()
+        .enumerate()
+        .map(|(index, binding_offset)| (*binding_offset, index))
+        .collect();
+    slots.sort_unstable();
+    let mut bindings = Vec::new();
+    let mut counts = Vec::with_capacity(layout_object.bindings.len());
+    let mut missing = 0usize;
+    let mut unsupported = None;
+    for (position, (start, index)) in slots.iter().enumerate() {
+        let binding = &layout_object.bindings[*index];
+        let end = slots
+            .get(position + 1)
+            .map(|(next, _)| *next)
+            .unwrap_or(descriptor_buffer.size);
+        let Some(declared) = DescriptorKind::from_vulkan(binding.descriptor_type) else {
+            unsupported = Some(binding.descriptor_type);
+            continue;
+        };
+        if declared == DescriptorKind::Mutable {
+            unsupported = Some(binding.descriptor_type);
+            continue;
+        }
+        let lower = base.saturating_add(*start);
+        let upper = base.saturating_add(end).max(lower);
+        let stride = span_stride(lower, upper);
+        let variable =
+            binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
+        let count = if variable {
+            if stride == 0 {
+                return Err(format!(
+                    "set layout #{layout} declares variable binding {} in a descriptor buffer, but no descriptor of it was written, so its allocated count is unknown",
+                    binding.binding
+                ));
+            }
+            let span = end.saturating_sub(*start);
+            let count = u32::try_from(span / stride).unwrap_or(u32::MAX);
+            if count == 0 {
+                return Err(format!(
+                    "set layout #{layout} variable binding {} spans {span} bytes, less than one {stride} byte descriptor",
+                    binding.binding
+                ));
+            }
+            count
+        } else {
+            binding.count
+        };
+        counts.push(lampas_model::vulkan::DescriptorCount {
+            binding: binding.binding,
+            count,
+        });
+        let mut written = 0u32;
+        for (key, write) in writes
+            .iter()
+            .filter(|(key, _)| key.1 >= lower && key.1 < upper)
+        {
+            let descriptor_size = write.size.max(1);
+            let relative = key.1.saturating_sub(lower);
+            let array_index = u32::try_from(relative / descriptor_size).unwrap_or(u32::MAX);
+            if array_index >= count || write.kind != declared {
+                continue;
+            }
+            bindings.push(DescriptorBindingContent {
+                binding: binding.binding,
+                array_index,
+                descriptor_type: declared,
+                content: write.content.clone(),
+            });
+            written += 1;
+        }
+        missing += count.saturating_sub(written) as usize;
+    }
+    if let Some(code) = unsupported {
+        return Err(format!(
+            "set layout #{layout} declares descriptor type {code}, which a descriptor buffer capture cannot express"
+        ));
+    }
+    bindings.sort_by_key(|binding| (binding.binding, binding.array_index));
+    bindings.dedup_by_key(|binding| (binding.binding, binding.array_index));
+    Ok(DescriptorBufferSetResolve {
+        bindings,
+        counts: DescriptorCounts::new(counts),
+        missing,
+    })
 }
 
 pub struct Layer {
@@ -398,16 +1373,13 @@ pub struct Layer {
     pub present_count: u32,
     pub presented_image: Option<ObjectId>,
     pub sequence: u64,
-    pub recording_sequence: u32,
     pub queue_sequence: u32,
-    pub finished: bool,
     pub boundary_taken: bool,
+    pub warning_mark: usize,
+    pub blocker_mark: usize,
     pub instances: HashMap<usize, InstanceData>,
     pub devices: HashMap<usize, DeviceData>,
     pub queues: HashMap<usize, QueueData>,
-    pub command_buffers: HashMap<usize, CommandBufferData>,
-    pub recordings: BTreeMap<u32, RecordingBuffer>,
-    pub recording_children: BTreeMap<u32, BTreeSet<u32>>,
     pub frame_recordings: BTreeSet<u32>,
     pub last_frame_recordings: BTreeSet<u32>,
     pub submitted_recordings: BTreeSet<u32>,
@@ -415,39 +1387,15 @@ pub struct Layer {
     pub physical_devices: HashMap<usize, PhysicalDeviceData>,
     pub physical_device_instances: HashMap<usize, vk::Instance>,
     pub swapchains: HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>,
-    pub framebuffer_images: HashMap<ObjectId, Vec<ObjectId>>,
-    pub render_pass_final_layouts: HashMap<ObjectId, Vec<u32>>,
-    pub resources: HashMap<ObjectId, ResourceEntry>,
     pub linear_memory: HashMap<ObjectId, Arc<lampas_model::vulkan::LinearImageMemory>>,
-    pub memory_maps: HashMap<usize, crate::memory::Mapping>,
-    pub memory_map_counts: HashMap<usize, u32>,
-    pub pending: BTreeMap<ObjectId, PendingObject>,
-    pub descriptor_sets: BTreeMap<ObjectId, DescriptorSetState>,
-    pub update_templates: HashMap<usize, UpdateTemplateData>,
     pub descriptor_snapshot_sequences: HashMap<(ObjectId, u32), u64>,
     pub descriptor_sequence: u64,
-    pub referenced_descriptor_sets: BTreeMap<u32, BTreeSet<ObjectId>>,
-    pub descriptor_writes: BTreeMap<(ObjectId, u64), DescriptorWrite>,
-    pub descriptor_write_generation: u64,
     pub descriptor_buffer_sequences: HashMap<(ObjectId, u64, ObjectId), (u64, u64)>,
-    pub referenced_descriptor_buffers: BTreeMap<u32, BTreeSet<(ObjectId, u64, ObjectId)>>,
-    pub mapping_starts: BTreeMap<usize, usize>,
-    pub acceleration_structures: BTreeMap<u64, ObjectId>,
-    pub acceleration_builds:
-        BTreeMap<ObjectId, Vec<lampas_model::vulkan::AccelerationStructureBuild>>,
-    pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
-    pub handles: HashMap<ObjectId, usize>,
-    pub buffer_addresses: BTreeMap<u64, usize>,
-    pub buffer_address_of_handle: HashMap<usize, u64>,
-    pub referenced: HashSet<ObjectId>,
     pub last_referenced: HashSet<ObjectId>,
     pub frame_used: BTreeSet<ObjectId>,
     pub clock_devices: HashSet<usize>,
     pub image_format_cache: HashMap<FormatQuery, bool>,
     pub format_properties_cache: HashMap<(usize, i32), vk::FormatProperties>,
-    pub allocator: ObjectAllocator,
-    pub warnings: HashSet<String>,
-    pub blockers: HashSet<String>,
     pub session_start: std::time::Instant,
     pub overhead: lampas_model::vulkan::CaptureOverhead,
     pub readback: HashMap<(usize, u32), crate::readback::Pool>,
@@ -483,16 +1431,13 @@ impl Layer {
             present_count: 0,
             presented_image: None,
             sequence: 0,
-            recording_sequence: 0,
             queue_sequence: 0,
-            finished: false,
             boundary_taken: false,
+            warning_mark: 0,
+            blocker_mark: 0,
             instances: HashMap::new(),
             devices: HashMap::new(),
             queues: HashMap::new(),
-            command_buffers: HashMap::new(),
-            recordings: BTreeMap::new(),
-            recording_children: BTreeMap::new(),
             frame_recordings: BTreeSet::new(),
             last_frame_recordings: BTreeSet::new(),
             submitted_recordings: BTreeSet::new(),
@@ -500,38 +1445,15 @@ impl Layer {
             physical_devices: HashMap::new(),
             physical_device_instances: HashMap::new(),
             swapchains: HashMap::new(),
-            framebuffer_images: HashMap::new(),
-            render_pass_final_layouts: HashMap::new(),
-            resources: HashMap::new(),
             linear_memory: HashMap::new(),
-            memory_maps: HashMap::new(),
-            memory_map_counts: HashMap::new(),
-            pending: BTreeMap::new(),
-            descriptor_sets: BTreeMap::new(),
-            update_templates: HashMap::new(),
             descriptor_snapshot_sequences: HashMap::new(),
             descriptor_sequence: 0,
-            referenced_descriptor_sets: BTreeMap::new(),
-            descriptor_writes: BTreeMap::new(),
-            descriptor_write_generation: 0,
             descriptor_buffer_sequences: HashMap::new(),
-            referenced_descriptor_buffers: BTreeMap::new(),
-            mapping_starts: BTreeMap::new(),
-            acceleration_structures: BTreeMap::new(),
-            acceleration_builds: BTreeMap::new(),
-            object_ids: HashMap::new(),
-            handles: HashMap::new(),
-            buffer_addresses: BTreeMap::new(),
-            buffer_address_of_handle: HashMap::new(),
-            referenced: HashSet::new(),
             last_referenced: HashSet::new(),
             frame_used: BTreeSet::new(),
             clock_devices: HashSet::new(),
             image_format_cache: HashMap::new(),
             format_properties_cache: HashMap::new(),
-            allocator: ObjectAllocator::default(),
-            warnings: HashSet::new(),
-            blockers: HashSet::new(),
             session_start: std::time::Instant::now(),
             overhead: lampas_model::vulkan::CaptureOverhead::default(),
             readback: HashMap::new(),
@@ -544,7 +1466,7 @@ impl Layer {
     }
 
     pub fn capturing(&self) -> bool {
-        self.request.is_some() && !self.finished
+        tables().capturing()
     }
 
     pub fn begin_submission(&mut self) -> Option<crate::gate::Ticket> {
@@ -593,6 +1515,7 @@ impl Layer {
         let mut pending = crate::readback::Pending::new(stage, &self.spool);
         let mut messages = job.warnings;
         messages.extend(warnings);
+        let memory_maps = tables().memory_maps_read().memory_maps.clone();
         for snapshot in &job.snapshots {
             let key = (snapshot.device.as_raw() as usize, snapshot.family);
             loop {
@@ -601,13 +1524,9 @@ impl Layer {
                     .values()
                     .map(crate::readback::Pool::busy_bytes)
                     .fold(0u64, u64::saturating_add);
-                let Self {
-                    readback,
-                    memory_maps,
-                    ..
-                } = self;
+                let Self { readback, .. } = self;
                 let pool = readback.entry(key).or_default();
-                match snapshot.stage(pool, memory_maps, stage, &mut messages, busy) {
+                match snapshot.stage(pool, &memory_maps, stage, &mut messages, busy) {
                     crate::readback::Staged::Ready(staged) => {
                         pending.merge(staged);
                         break;
@@ -619,14 +1538,10 @@ impl Layer {
                                 snapshot.device.as_raw(),
                                 crate::readback::STAGING_BUDGET_MEGABYTES
                             ));
-                            let Self {
-                                readback,
-                                memory_maps,
-                                ..
-                            } = self;
+                            let Self { readback, .. } = self;
                             let pool = readback.entry(key).or_default();
                             let crate::readback::Staged::Ready(staged) =
-                                snapshot.stage(pool, memory_maps, stage, &mut messages, 0)
+                                snapshot.stage(pool, &memory_maps, stage, &mut messages, 0)
                             else {
                                 unreachable!("lampas staging without a budget always proceeds");
                             };
@@ -712,7 +1627,7 @@ impl Layer {
     }
 
     pub fn settle_handle(&mut self, kind: ObjectKind, handle: usize) {
-        if let Some(id) = self.object_ids.get(&(kind, handle)).copied() {
+        if let Some(id) = tables().ids_read().object_ids.get(&(kind, handle)).copied() {
             self.settle_resources([id]);
         }
     }
@@ -725,7 +1640,12 @@ impl Layer {
         if pending.is_empty() {
             return;
         }
-        let Some(memory) = self.object_ids.get(&(ObjectKind::Memory, handle)).copied() else {
+        let Some(memory) = tables()
+            .ids_read()
+            .object_ids
+            .get(&(ObjectKind::Memory, handle))
+            .copied()
+        else {
             return;
         };
         if pending
@@ -740,7 +1660,11 @@ impl Layer {
     }
 
     fn bound_memory(&self, id: ObjectId) -> Option<ObjectId> {
-        match self.pending.get(&id).map(|entry| &entry.object)? {
+        match tables()
+            .pending_read()
+            .get(&id)
+            .map(|entry| &entry.object)?
+        {
             Object::Buffer(buffer) => buffer.memory.memory,
             Object::Image(image) => image.memory.memory,
             _ => None,
@@ -962,7 +1886,7 @@ impl Layer {
     }
 
     pub fn register_swapchain_image(&mut self, swapchain: vk::SwapchainKHR, image: ObjectId) {
-        if image.raw() == 0 && !self.resources.contains_key(&image) {
+        if image.raw() == 0 && !tables().resources_read().contains_key(&image) {
             return;
         }
         if let Some(entry) = self.swapchains.get_mut(&(swapchain.as_raw() as usize))
@@ -1009,7 +1933,7 @@ impl Layer {
                 lampas_model::vulkan::layout::UNDEFINED_LAYOUT,
             );
             if self.frame_used.insert(image) {
-                self.referenced.insert(image);
+                tables().referenced.insert(image);
             }
         }
         self.record(Record::Acquire(Acquire {
@@ -1081,53 +2005,36 @@ impl Layer {
     }
 
     pub fn warning(&mut self, message: String) {
-        if self.warnings.insert(message.clone()) {
-            eprintln!("w {message}");
-            self.record(Record::Warning(message));
-        }
+        warning_now(message);
     }
 
     pub fn allocate_object(&mut self, kind: ObjectKind, handle: usize) -> ObjectId {
-        let id = self.allocator.allocate();
-        self.object_ids.insert((kind, handle), id);
-        self.handles.insert(id, handle);
-        id
+        allocate_object_id(kind, handle)
     }
 
     pub fn object_id(&mut self, kind: ObjectKind, handle: usize) -> ObjectId {
-        if let Some(id) = self.object_ids.get(&(kind, handle)) {
-            let id = *id;
-            self.referenced.insert(id);
-            return id;
-        }
-        if handle == 0 {
-            return ObjectId::NONE;
-        }
-        self.warning(format!(
-            "capture referenced an unknown {} handle (vk:0x{handle:x})",
-            kind.name()
-        ));
-        ObjectId::NONE
+        object_id_of(kind, handle)
     }
 
     pub fn object_known(&self, kind: ObjectKind, handle: usize) -> bool {
-        self.object_ids.contains_key(&(kind, handle))
+        tables().ids_read().object_ids.contains_key(&(kind, handle))
     }
 
     pub fn pipeline_kind(&self, handle: usize) -> Option<ObjectKind> {
-        if self
+        let ids = tables().ids_read();
+        if ids
             .object_ids
             .contains_key(&(ObjectKind::GraphicsPipeline, handle))
         {
             return Some(ObjectKind::GraphicsPipeline);
         }
-        if self
+        if ids
             .object_ids
             .contains_key(&(ObjectKind::ComputePipeline, handle))
         {
             return Some(ObjectKind::ComputePipeline);
         }
-        self.object_ids
+        ids.object_ids
             .contains_key(&(ObjectKind::RayTracingPipeline, handle))
             .then_some(ObjectKind::RayTracingPipeline)
     }
@@ -1136,119 +2043,60 @@ impl Layer {
         if address == 0 {
             return;
         }
-        if let Some(previous) = self.buffer_address_of_handle.insert(handle, address) {
+        let mut addresses = tables().addresses_write();
+        if let Some(previous) = addresses.buffer_address_of_handle.insert(handle, address) {
             if previous == address {
                 return;
             }
-            self.buffer_addresses.remove(&previous);
+            addresses.buffer_addresses.remove(&previous);
         }
-        self.buffer_addresses.insert(address, handle);
+        addresses.buffer_addresses.insert(address, handle);
     }
 
     pub fn buffer_address(&self, buffer: ObjectId) -> Option<u64> {
-        let handle = self.handles.get(&buffer)?;
-        self.buffer_address_of_handle.get(handle).copied()
-    }
-
-    pub fn buffer_at_address(&mut self, address: u64) -> Option<(ObjectId, u64)> {
-        let (&base, &handle) = self.buffer_addresses.range(..=address).next_back()?;
-        let offset = address.saturating_sub(base);
-        let id = self
-            .object_ids
-            .get(&(ObjectKind::Buffer, handle))
-            .copied()?;
-        let size = match self.resources.get(&id) {
-            Some(ResourceEntry::Buffer { size, .. }) => *size,
-            _ => 0,
-        };
-        if offset >= size && size != 0 {
-            return None;
-        }
-        self.referenced.insert(id);
-        Some((id, offset))
+        let handle = tables().ids_read().handles.get(&buffer).copied()?;
+        tables()
+            .addresses_read()
+            .buffer_address_of_handle
+            .get(&handle)
+            .copied()
     }
 
     fn forget_buffer_address(&mut self, handle: usize) {
-        if let Some(address) = self.buffer_address_of_handle.remove(&handle) {
-            self.buffer_addresses.remove(&address);
+        let mut addresses = tables().addresses_write();
+        if let Some(address) = addresses.buffer_address_of_handle.remove(&handle) {
+            addresses.buffer_addresses.remove(&address);
         }
     }
 
     pub fn set_acceleration_structure_address(&mut self, id: ObjectId, address: u64) {
-        let previous = match self.object(id) {
-            Some(Object::AccelerationStructure(structure)) => {
-                let previous = structure.device_address;
+        let mut previous = 0;
+        self.update_object(id, |object| {
+            if let Object::AccelerationStructure(structure) = object {
+                previous = structure.device_address;
                 structure.device_address = address;
-                previous
             }
-            _ => 0,
-        };
+        });
         if previous == address {
             return;
         }
-        if previous != 0 {
-            self.acceleration_structures.remove(&previous);
-        }
-        if address != 0 {
-            self.acceleration_structures.insert(address, id);
+        {
+            let mut addresses = tables().addresses_write();
+            if previous != 0 {
+                addresses.acceleration_structures.remove(&previous);
+            }
+            if address != 0 {
+                addresses.acceleration_structures.insert(address, id);
+            }
         }
         self.refresh_object(id);
-    }
-
-    pub fn acceleration_structure_at_address(&mut self, address: u64) -> Option<ObjectId> {
-        let id = self.acceleration_structures.get(&address).copied()?;
-        self.referenced.insert(id);
-        Some(id)
-    }
-
-    pub fn note_acceleration_build(&mut self, build: &AccelerationStructureBuild) {
-        let update = build.mode == vk::BuildAccelerationStructureModeKHR::UPDATE.as_raw() as u32;
-        let chain = self
-            .acceleration_builds
-            .entry(build.destination)
-            .or_default();
-        if !update {
-            chain.clear();
-        }
-        chain.push(build.clone());
-    }
-
-    pub fn note_acceleration_clone(&mut self, source: ObjectId, destination: ObjectId) {
-        let Some(chain) = self.acceleration_builds.get(&source).cloned() else {
-            self.acceleration_builds.remove(&destination);
-            return;
-        };
-        let chain = chain
-            .into_iter()
-            .map(|mut build| {
-                build.destination = destination;
-                build
-            })
-            .collect();
-        self.acceleration_builds.insert(destination, chain);
-    }
-
-    pub fn acceleration_inputs(&self, targets: &mut BTreeSet<ObjectId>) {
-        for (structure, chain) in &self.acceleration_builds {
-            if !self.pending.contains_key(structure) {
-                continue;
-            }
-            for build in chain {
-                for geometry in &build.geometries {
-                    crate::frame::collect_geometry_resources(geometry, targets);
-                }
-            }
-        }
     }
 
     pub fn blocker(&mut self, message: String) {
         if !self.capturing() {
             return;
         }
-        if self.blockers.insert(message.clone()) {
-            eprintln!("w {message}");
-            self.record(Record::ReplayBlocker(message));
-        }
+        blocker_now(message);
     }
 
     pub fn register_object(
@@ -1259,7 +2107,7 @@ impl Layer {
         entry: ResourceEntry,
     ) -> ObjectId {
         let id = self.allocate_object(kind, handle);
-        self.pending.insert(
+        tables().pending_write().insert(
             id,
             PendingObject {
                 name: String::new(),
@@ -1267,37 +2115,45 @@ impl Layer {
                 written: false,
             },
         );
-        self.resources.insert(id, entry);
+        tables().resources_write().insert(id, entry);
         id
     }
 
-    pub fn resource(&self, id: ObjectId) -> Option<&ResourceEntry> {
-        self.resources.get(&id)
+    pub fn object_clone(&self, id: ObjectId) -> Option<Object> {
+        object_clone_of(id)
     }
 
-    pub fn object(&mut self, id: ObjectId) -> Option<&mut Object> {
-        self.pending.get_mut(&id).map(|entry| &mut entry.object)
+    pub fn update_object(&mut self, id: ObjectId, update: impl FnOnce(&mut Object)) {
+        if let Some(entry) = tables().pending_write().get_mut(&id) {
+            update(&mut entry.object);
+            entry.written = false;
+        }
+        self.write_object(id);
     }
 
     pub fn refresh_object(&mut self, id: ObjectId) {
-        if let Some(entry) = self.pending.get_mut(&id) {
+        if let Some(entry) = tables().pending_write().get_mut(&id) {
             entry.written = false;
         }
         self.write_object(id);
     }
 
     fn write_object(&mut self, id: ObjectId) {
-        let Some(entry) = self.pending.get_mut(&id) else {
-            return;
+        let snapshot = {
+            let mut pending = tables().pending_write();
+            let Some(entry) = pending.get_mut(&id) else {
+                return;
+            };
+            if entry.written {
+                return;
+            }
+            entry.written = true;
+            (entry.name.clone(), entry.object.clone())
         };
-        if entry.written {
-            return;
-        }
-        entry.written = true;
         let record = Record::ObjectCreated {
             id,
-            name: entry.name.clone(),
-            object: Box::new(entry.object.clone()),
+            name: snapshot.0,
+            object: Box::new(snapshot.1),
         };
         let payload = record
             .encode()
@@ -1308,21 +2164,25 @@ impl Layer {
     }
 
     pub fn destroy_object(&mut self, kind: ObjectKind, handle: usize) {
-        let Some(id) = self.object_ids.remove(&(kind, handle)) else {
+        let Some(id) = tables().ids_write().object_ids.remove(&(kind, handle)) else {
             return;
         };
         if kind == ObjectKind::Buffer {
             self.forget_buffer_address(handle);
         }
         if kind == ObjectKind::AccelerationStructure {
-            self.acceleration_builds.remove(&id);
+            tables().acceleration_builds_write().remove(&id);
         }
         self.write_object(id);
-        self.handles.remove(&id);
-        self.resources.remove(&id);
-        self.descriptor_sets.remove(&id);
-        self.pending.remove(&id);
-        self.referenced.remove(&id);
+        tables().ids_write().handles.remove(&id);
+        tables().resources_write().remove(&id);
+        tables()
+            .descriptor_sets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        tables().pending_write().remove(&id);
+        tables().referenced.remove(id);
         if kind == ObjectKind::DescriptorSet {
             self.forget_descriptor_sequences(id);
         }
@@ -1335,13 +2195,13 @@ impl Layer {
     }
 
     pub fn destroy_resource(&mut self, kind: ObjectKind, id: ObjectId) {
-        if let Some(handle) = self.handles.get(&id).copied() {
+        if let Some(handle) = tables().ids_read().handles.get(&id).copied() {
             self.destroy_object(kind, handle);
         }
     }
 
     pub fn reset_command_pool(&mut self, pool: usize) {
-        for data in self.command_buffers.values_mut() {
+        for data in tables().command_buffers_write().values_mut() {
             if data.pool == pool {
                 data.recording = 0;
             }
@@ -1351,7 +2211,7 @@ impl Layer {
 
     pub fn retain_recordings(&mut self) {
         let mut keep: BTreeSet<u32> = BTreeSet::new();
-        for data in self.command_buffers.values() {
+        for data in tables().command_buffers_read().values() {
             if data.recording != 0 {
                 keep.insert(data.recording);
             }
@@ -1361,34 +2221,42 @@ impl Layer {
         keep.extend(self.submitted_recordings.iter().copied());
         keep.extend(self.last_submitted_recordings.iter().copied());
         let mut pending: Vec<u32> = keep.iter().copied().collect();
-        while let Some(recording) = pending.pop() {
-            if let Some(children) = self.recording_children.get(&recording) {
+        {
+            let recordings = tables().recordings_read();
+            while let Some(recording) = pending.pop() {
+                let children: Vec<u32> = recordings
+                    .get(&recording)
+                    .map(|entry| {
+                        crate::state::lock_recording(entry)
+                            .children
+                            .iter()
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 for child in children {
-                    if keep.insert(*child) {
-                        pending.push(*child);
+                    if keep.insert(child) {
+                        pending.push(child);
                     }
                 }
             }
         }
-        self.recordings
-            .retain(|recording, _| keep.contains(recording));
-        self.recording_children
-            .retain(|recording, _| keep.contains(recording));
-        self.referenced_descriptor_sets
+        tables()
+            .recordings_write()
             .retain(|recording, _| keep.contains(recording));
         self.submitted_recordings
             .retain(|recording| keep.contains(recording));
     }
 
     pub fn destroy_command_pool(&mut self, pool: usize) {
-        let command_buffers: Vec<usize> = self
-            .command_buffers
+        let command_buffers: Vec<usize> = tables()
+            .command_buffers_read()
             .iter()
             .filter(|(_, data)| data.pool == pool)
             .map(|(handle, _)| *handle)
             .collect();
         for handle in command_buffers {
-            self.command_buffers.remove(&handle);
+            tables().command_buffers_write().remove(&handle);
             detach_command_buffer(vk::CommandBuffer::from_raw(handle as u64));
             self.destroy_object(ObjectKind::CommandBuffer, handle);
         }
@@ -1396,9 +2264,9 @@ impl Layer {
     }
 
     pub fn name_object(&mut self, kind: ObjectKind, handle: usize, name: String) {
-        if let Some(id) = self.object_ids.get(&(kind, handle)).copied() {
+        if let Some(id) = tables().ids_read().object_ids.get(&(kind, handle)).copied() {
             self.write_object(id);
-            if let Some(entry) = self.pending.get_mut(&id) {
+            if let Some(entry) = tables().pending_write().get_mut(&id) {
                 entry.name = name.clone();
             }
             self.record(Record::ObjectNamed { id, name });
@@ -1427,9 +2295,11 @@ impl Layer {
         if !self.capturing() || count == 0 {
             return;
         }
-        let Some(Object::QueryPool(query_pool)) =
-            self.pending.get(&pool).map(|entry| &entry.object)
-        else {
+        let snapshot = tables()
+            .pending_read()
+            .get(&pool)
+            .map(|entry| entry.object.clone());
+        let Some(Object::QueryPool(query_pool)) = snapshot else {
             self.warning(format!(
                 "query results of pool #{} were not recorded because capture holds no query pool object for it",
                 pool.raw()
@@ -1649,20 +2519,22 @@ impl Layer {
     }
 
     pub fn probe_linear_image(&mut self, device: vk::Device, id: ObjectId) {
-        let Some(ResourceEntry::Image {
-            linear,
-            mip_levels,
-            array_layers,
-            ..
-        }) = self.resources.get(&id)
-        else {
-            return;
+        let (linear, mip_levels, array_layers) = {
+            let resources = tables().resources_read();
+            match resources.get(&id) {
+                Some(ResourceEntry::Image {
+                    linear,
+                    mip_levels,
+                    array_layers,
+                    ..
+                }) => (*linear, *mip_levels, *array_layers),
+                _ => return,
+            }
         };
-        if !*linear {
+        if !linear {
             return;
         }
-        let (mip_levels, array_layers) = (*mip_levels, *array_layers);
-        let Some(handle) = self.handles.get(&id).copied() else {
+        let Some(handle) = tables().ids_read().handles.get(&id).copied() else {
             return;
         };
         self.probe_image_subresource_layout(
@@ -1680,7 +2552,8 @@ impl Layer {
         mip_levels: u32,
         array_layers: u32,
     ) {
-        let Some(id) = self
+        let Some(id) = tables()
+            .ids_read()
             .object_ids
             .get(&(ObjectKind::Image, image.as_raw() as usize))
             .copied()
@@ -1770,7 +2643,7 @@ impl Layer {
     }
 
     fn asset_aspects(&self, id: ObjectId) -> Option<ImageAspectSet> {
-        let format = match self.resources.get(&id) {
+        let format = match tables().resources_read().get(&id) {
             Some(ResourceEntry::Image { pixel_format, .. }) => (*pixel_format)?,
             _ => return None,
         };
@@ -1778,24 +2651,26 @@ impl Layer {
     }
 
     pub fn set_image_layouts(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
-        let referenced = &mut self.referenced;
-        if let Some(ResourceEntry::Image { layouts, .. }) = self.resources.get_mut(&image) {
-            layouts.set(range, layout);
-            referenced.insert(image);
-        }
-    }
-
-    pub fn image_layouts(&self, image: ObjectId) -> Option<&SubresourceLayouts> {
-        match self.resources.get(&image) {
-            Some(ResourceEntry::Image { layouts, .. }) => Some(layouts),
-            _ => None,
+        let touched = {
+            let mut resources = tables().resources_write();
+            match resources.get_mut(&image) {
+                Some(ResourceEntry::Image { layouts, .. }) => {
+                    layouts.set(range, layout);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if touched {
+            tables().referenced.insert(image);
         }
     }
 
     pub fn image_layout_ranges(&self, image: ObjectId) -> Vec<LayoutRange> {
-        self.image_layouts(image)
-            .map(SubresourceLayouts::ranges)
-            .unwrap_or_default()
+        match tables().resources_read().get(&image) {
+            Some(ResourceEntry::Image { layouts, .. }) => layouts.ranges(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn reserve_sequence(&mut self) -> u64 {
@@ -1804,24 +2679,15 @@ impl Layer {
     }
 
     pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {
-        match self.resources.get(&view) {
-            Some(ResourceEntry::View { image }) => Some(*image),
-            _ => None,
-        }
+        crate::frame::image_of_view_shared(view)
     }
 
     pub fn buffer_of_view(&self, view: ObjectId) -> Option<ObjectId> {
-        match self.resources.get(&view) {
-            Some(ResourceEntry::BufferView { buffer }) => Some(*buffer),
-            _ => None,
-        }
+        crate::frame::buffer_of_view_shared(view)
     }
 
     pub fn pixel_format_of_view(&self, view: ObjectId) -> Option<PixelFormat> {
-        match self.resources.get(&self.image_of_view(view)?) {
-            Some(ResourceEntry::Image { pixel_format, .. }) => *pixel_format,
-            _ => None,
-        }
+        pixel_format_of_view(view)
     }
 
     pub fn physical_device_of(&self, device: vk::Device) -> Option<vk::PhysicalDevice> {
@@ -1931,33 +2797,15 @@ impl Layer {
     }
 
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
-        match self.pending.get(&view).map(|entry| &entry.object) {
-            Some(Object::ImageView(image_view)) => Some((
-                image_view.image,
-                SubresourceRange {
-                    aspect: image_view.aspects,
-                    base_mip_level: image_view.base_mip_level,
-                    level_count: image_view.level_count,
-                    base_array_layer: image_view.base_array_layer,
-                    layer_count: image_view.layer_count,
-                },
-            )),
-            _ => None,
-        }
+        crate::frame::view_range_shared(view)
     }
 
-    pub fn framebuffer(&self, id: ObjectId) -> Option<&lampas_model::vulkan::Framebuffer> {
-        match self.pending.get(&id).map(|entry| &entry.object) {
-            Some(Object::Framebuffer(framebuffer)) => Some(framebuffer),
-            _ => None,
-        }
+    pub fn framebuffer(&self, id: ObjectId) -> Option<lampas_model::vulkan::Framebuffer> {
+        framebuffer_of(id)
     }
 
-    pub fn render_pass(&self, id: ObjectId) -> Option<&lampas_model::vulkan::RenderPass> {
-        match self.pending.get(&id).map(|entry| &entry.object) {
-            Some(Object::RenderPass(render_pass)) => Some(render_pass),
-            _ => None,
-        }
+    pub fn render_pass(&self, id: ObjectId) -> Option<lampas_model::vulkan::RenderPass> {
+        render_pass_of(id)
     }
 
     pub fn render_pass_clear(
@@ -1966,37 +2814,7 @@ impl Layer {
         index: u32,
         value: &vk::ClearValue,
     ) -> ClearValue {
-        let depth_stencil = match self.render_pass(render_pass) {
-            Some(pass) => match pass.attachments.get(index as usize) {
-                Some(attachment) => depth_stencil_format(attachment.format),
-                None => false,
-            },
-            None => false,
-        };
-        if depth_stencil {
-            unsafe {
-                ClearValue::DepthStencil {
-                    depth: value.depth_stencil.depth,
-                    stencil: value.depth_stencil.stencil,
-                }
-            }
-        } else {
-            let format = self
-                .render_pass(render_pass)
-                .and_then(|pass| pass.attachments.get(index as usize))
-                .and_then(|attachment| PixelFormat::from_vulkan_raw(attachment.format));
-            match format.and_then(PixelFormat::numeric_class) {
-                Some(lampas_image::NumericClass::Uint) => {
-                    ClearValue::Uint(unsafe { value.color.uint32 })
-                }
-                Some(lampas_image::NumericClass::Sint) => {
-                    ClearValue::Sint(unsafe { value.color.int32 })
-                }
-                Some(lampas_image::NumericClass::Float) | None => {
-                    ClearValue::Float(unsafe { value.color.float32 })
-                }
-            }
-        }
+        render_pass_clear(render_pass, index, value)
     }
 
     pub fn bind_memory(&mut self, id: ObjectId, memory: ObjectId, offset: u64) {
@@ -2004,106 +2822,33 @@ impl Layer {
             memory: Some(memory),
             offset,
         };
-        let Some(object) = self.object(id) else {
-            return;
-        };
-        object.set_memory(binding);
+        self.update_object(id, |object| object.set_memory(binding));
         self.write_object_memory(id, binding);
     }
 
-    pub fn record_map(
-        &mut self,
-        memory: vk::DeviceMemory,
-        offset: u64,
-        size: u64,
-        pointer: *mut std::ffi::c_void,
-    ) {
-        if pointer.is_null() {
-            return;
-        }
-        if let Some(count) = self.memory_map_counts.get_mut(&(memory.as_raw() as usize)) {
-            *count = count.saturating_add(1);
-            return;
-        }
-        let size = self
-            .allocation_size(vk::DeviceMemory::from_raw(memory.as_raw()))
-            .map(|total| size.min(total.saturating_sub(offset)))
-            .unwrap_or(size);
-        self.memory_maps.insert(
-            memory.as_raw() as usize,
-            crate::memory::Mapping {
-                memory,
-                offset,
-                size,
-                pointer: pointer as usize,
-            },
-        );
-        self.mapping_starts
-            .insert(pointer as usize, memory.as_raw() as usize);
-        self.memory_map_counts.insert(memory.as_raw() as usize, 1);
-    }
-
-    pub fn memory_at_pointer(&self, pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
-        let (start, memory) = self.mapping_starts.range(..=pointer).next_back()?;
-        let mapping = self.memory_maps.get(memory)?;
-        let offset = pointer - start;
-        if u64::try_from(offset).ok()? + len > mapping.size {
-            return None;
-        }
-        let id = self
-            .object_ids
-            .get(&(ObjectKind::Memory, *memory))
-            .copied()?;
-        Some((id, mapping.offset + offset as u64))
-    }
-
-    pub fn allocation_size(&self, memory: vk::DeviceMemory) -> Option<u64> {
-        let id = self
-            .object_ids
-            .get(&(ObjectKind::Memory, memory.as_raw() as usize))
-            .copied()?;
-        match self.pending.get(&id).map(|entry| &entry.object)? {
-            Object::Memory(allocation) => Some(allocation.allocation_size),
-            _ => None,
-        }
-    }
-
-    pub fn forget_map(&mut self, memory: vk::DeviceMemory) {
-        let key = memory.as_raw() as usize;
-        let Some(count) = self.memory_map_counts.get_mut(&key) else {
-            if let Some(mapping) = self.memory_maps.remove(&key) {
-                self.mapping_starts.remove(&mapping.pointer);
-            }
-            return;
-        };
-        if *count > 1 {
-            *count -= 1;
-            return;
-        }
-        self.memory_map_counts.remove(&key);
-        if let Some(mapping) = self.memory_maps.remove(&key) {
-            self.mapping_starts.remove(&mapping.pointer);
-        }
-    }
-
     pub fn host_memory_of_image(&self, id: ObjectId) -> Option<crate::memory::HostMemory> {
-        let ResourceEntry::Image {
-            device,
-            linear: true,
-            ..
-        } = self.resources.get(&id)?
-        else {
-            return None;
+        let pending = tables().pending_read();
+        let device = match tables().resources_read().get(&id) {
+            Some(ResourceEntry::Image {
+                device,
+                linear: true,
+                ..
+            }) => *device,
+            _ => return None,
         };
-        let Object::Image(image) = &self.pending.get(&id)?.object else {
+        let Object::Image(image) = &pending.get(&id)?.object else {
             return None;
         };
         let memory_id = image.memory.memory?;
-        let Object::Memory(allocation) = &self.pending.get(&memory_id)?.object else {
+        let memory_offset = image.memory.offset;
+        let Object::Memory(allocation) = &pending.get(&memory_id)?.object else {
             return None;
         };
-        let physical = self.devices.get(device)?.physical_device;
-        let type_index = usize::try_from(allocation.memory_type_index).ok()?;
+        let allocation_size = allocation.allocation_size;
+        let memory_type_index = allocation.memory_type_index;
+        drop(pending);
+        let physical = self.devices.get(&device)?.physical_device;
+        let type_index = usize::try_from(memory_type_index).ok()?;
         let type_flags = self
             .physical_device_data(physical)?
             .memory_types
@@ -2113,11 +2858,11 @@ impl Layer {
         if !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
             return None;
         }
-        let handle = *self.handles.get(&memory_id)?;
+        let handle = tables().ids_read().handles.get(&memory_id).copied()?;
         Some(crate::memory::HostMemory {
             memory: vk::DeviceMemory::from_raw(handle as u64),
-            offset: image.memory.offset,
-            size: allocation.allocation_size,
+            offset: memory_offset,
+            size: allocation_size,
         })
     }
 
@@ -2127,20 +2872,28 @@ impl Layer {
     }
 
     pub fn register_descriptor_set(&mut self, set: ObjectId, pool: usize) {
-        self.descriptor_sets.insert(
-            set,
-            DescriptorSetState {
-                bindings: Vec::new(),
-                generation: 0,
-                pool,
-            },
-        );
+        tables()
+            .descriptor_sets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                set,
+                DescriptorSetState {
+                    bindings: Vec::new(),
+                    generation: 0,
+                    pool,
+                },
+            );
     }
 
     pub fn forget_descriptor_set(&mut self, set: ObjectId) {
-        self.descriptor_sets.remove(&set);
+        tables()
+            .descriptor_sets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&set);
         self.forget_descriptor_sequences(set);
-        if let Some(handle) = self.handles.get(&set).copied() {
+        if let Some(handle) = tables().ids_read().handles.get(&set).copied() {
             self.destroy_object(ObjectKind::DescriptorSet, handle);
         }
     }
@@ -2152,8 +2905,10 @@ impl Layer {
     }
 
     pub fn forget_descriptor_pool(&mut self, pool: usize) {
-        let sets: Vec<ObjectId> = self
+        let sets: Vec<ObjectId> = tables()
             .descriptor_sets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .filter(|(_, state)| state.pool == pool)
             .map(|(set, _)| *set)
@@ -2162,7 +2917,11 @@ impl Layer {
     }
 
     pub fn apply_descriptor_write(&mut self, set: ObjectId, bindings: &[DescriptorBindingContent]) {
-        let state = self.descriptor_sets.entry(set).or_default();
+        let mut sets = tables()
+            .descriptor_sets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = sets.entry(set).or_default();
         for binding in bindings {
             match state.bindings.iter_mut().find(|existing| {
                 existing.binding == binding.binding && existing.array_index == binding.array_index
@@ -2175,16 +2934,22 @@ impl Layer {
     }
 
     pub fn descriptor_generation(&self, set: ObjectId) -> u32 {
-        self.descriptor_sets
+        tables()
+            .descriptor_sets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&set)
             .map(|state| state.generation)
             .unwrap_or(0)
     }
 
-    pub fn descriptor_bindings(&self, set: ObjectId) -> Option<&[DescriptorBindingContent]> {
-        self.descriptor_sets
+    pub fn descriptor_bindings(&self, set: ObjectId) -> Option<Vec<DescriptorBindingContent>> {
+        tables()
+            .descriptor_sets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&set)
-            .map(|state| state.bindings.as_slice())
+            .map(|state| state.bindings.clone())
     }
 
     pub fn layout_binding_counts(
@@ -2192,97 +2957,7 @@ impl Layer {
         layout: ObjectId,
         variable: Option<u32>,
     ) -> Option<DescriptorCounts> {
-        let Object::DescriptorSetLayout(layout) =
-            self.pending.get(&layout).map(|entry| &entry.object)?
-        else {
-            return None;
-        };
-        let mut entries = Vec::with_capacity(layout.bindings.len());
-        for binding in &layout.bindings {
-            let is_variable =
-                binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
-            let count = if is_variable {
-                variable.unwrap_or(0)
-            } else {
-                binding.count
-            };
-            entries.push(lampas_model::vulkan::DescriptorCount {
-                binding: binding.binding,
-                count,
-            });
-        }
-        Some(DescriptorCounts::new(entries))
-    }
-    pub fn layout_binding_capacities(
-        &self,
-        layout: ObjectId,
-        counts: Option<&DescriptorCounts>,
-    ) -> Option<Vec<BindingCapacity>> {
-        let Object::DescriptorSetLayout(layout) =
-            self.pending.get(&layout).map(|entry| &entry.object)?
-        else {
-            return None;
-        };
-        const INLINE_UNIFORM: u32 = 1_000_138_000;
-        let mut capacity: Vec<BindingCapacity> = layout
-            .bindings
-            .iter()
-            .filter(|binding| binding.count > 0)
-            .map(|binding| BindingCapacity {
-                binding: binding.binding,
-                count: counts
-                    .and_then(|counts| counts.get(binding.binding))
-                    .unwrap_or(binding.count),
-                inline: binding.descriptor_type == INLINE_UNIFORM,
-            })
-            .collect();
-        capacity.sort_by_key(|entry| entry.binding);
-        Some(capacity)
-    }
-
-    pub fn descriptor_write_targets(
-        &self,
-        set: ObjectId,
-        binding: u32,
-        array_element: u32,
-        count: usize,
-    ) -> Option<Vec<(u32, u32)>> {
-        let Object::DescriptorSet(descriptor_set) =
-            self.pending.get(&set).map(|entry| &entry.object)?
-        else {
-            return None;
-        };
-        let capacity =
-            self.layout_binding_capacities(descriptor_set.layout, Some(&descriptor_set.counts))?;
-        Some(consecutive_targets(
-            &capacity,
-            binding,
-            array_element,
-            count,
-        ))
-    }
-
-    pub fn push_descriptor_targets(
-        &self,
-        layout: ObjectId,
-        set: u32,
-        binding: u32,
-        array_element: u32,
-        count: usize,
-    ) -> Option<Vec<(u32, u32)>> {
-        let Object::PipelineLayout(pipeline_layout) =
-            self.pending.get(&layout).map(|entry| &entry.object)?
-        else {
-            return None;
-        };
-        let set_layout = pipeline_layout.set_layouts.get(set as usize).copied()?;
-        let capacity = self.layout_binding_capacities(set_layout, None)?;
-        Some(consecutive_targets(
-            &capacity,
-            binding,
-            array_element,
-            count,
-        ))
+        layout_binding_counts(layout, variable)
     }
 
     pub fn snapshot_descriptor_sets(&mut self, sets: &BTreeSet<ObjectId>) -> u64 {
@@ -2293,10 +2968,17 @@ impl Layer {
             if set.is_none() {
                 continue;
             }
-            let Some(state) = self.descriptor_sets.get(set) else {
-                continue;
+            let snapshot = {
+                let descriptor_sets = tables()
+                    .descriptor_sets
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(state) = descriptor_sets.get(set) else {
+                    continue;
+                };
+                (state.generation, state.bindings.clone())
             };
-            let generation = state.generation;
+            let generation = snapshot.0;
             if self
                 .descriptor_snapshot_sequences
                 .contains_key(&(*set, generation))
@@ -2310,11 +2992,10 @@ impl Layer {
             let sequence = self.descriptor_sequence;
             self.descriptor_snapshot_sequences
                 .insert((*set, generation), sequence);
-            let bindings = state.bindings.clone();
             self.record(Record::DescriptorSetSnapshot {
                 set: *set,
                 sequence,
-                bindings,
+                bindings: snapshot.1,
             });
         }
         self.descriptor_sequence
@@ -2322,10 +3003,16 @@ impl Layer {
 
     pub fn referenced_sets(&self, recordings: &[Recording]) -> BTreeSet<ObjectId> {
         let mut sets = BTreeSet::new();
+        let table = tables().recordings_read();
         for recording in recordings {
             for reachable in self.reachable_recordings(recording.recording) {
-                if let Some(referenced) = self.referenced_descriptor_sets.get(&reachable) {
-                    sets.extend(referenced.iter().copied());
+                if let Some(entry) = table.get(&reachable) {
+                    let referenced: Vec<ObjectId> = crate::state::lock_recording(entry)
+                        .descriptor_sets
+                        .iter()
+                        .copied()
+                        .collect();
+                    sets.extend(referenced);
                 }
             }
         }
@@ -2343,23 +3030,29 @@ impl Layer {
     pub fn reachable_recordings(&self, root: u32) -> BTreeSet<u32> {
         let mut reachable = BTreeSet::new();
         let mut pending = vec![root];
+        let table = tables().recordings_read();
         while let Some(recording) = pending.pop() {
             if !reachable.insert(recording) {
                 continue;
             }
-            if let Some(children) = self.recording_children.get(&recording) {
-                pending.extend(children.iter().copied());
+            if let Some(entry) = table.get(&recording) {
+                let children: Vec<u32> = crate::state::lock_recording(entry)
+                    .children
+                    .iter()
+                    .copied()
+                    .collect();
+                pending.extend(children);
             }
         }
         reachable
     }
 
     pub fn flush_objects(&mut self) {
-        let ids: Vec<ObjectId> = self.pending.keys().copied().collect();
+        let ids: Vec<ObjectId> = tables().pending_read().keys().copied().collect();
         for id in ids {
             self.write_object(id);
         }
-        self.pending.clear();
+        tables().pending_write().clear();
     }
 
     fn push(&mut self, record: Record) {
@@ -2378,10 +3071,14 @@ impl Layer {
         kind: DescriptorKind,
         content: DescriptorContent,
     ) {
-        let Some((memory, offset)) = self.memory_at_pointer(pointer, size) else {
+        let Some((memory, offset)) = memory_at_pointer(pointer, size) else {
             return;
         };
-        self.descriptor_writes.insert(
+        let mut table = tables()
+            .descriptor_writes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.writes.insert(
             (memory, offset),
             DescriptorWrite {
                 size,
@@ -2389,17 +3086,21 @@ impl Layer {
                 content,
             },
         );
-        self.descriptor_write_generation = self.descriptor_write_generation.saturating_add(1);
+        table.generation = table.generation.saturating_add(1);
     }
 
     pub fn forget_memory_writes(&mut self, memory: ObjectId) {
-        let stale: Vec<(ObjectId, u64)> = self
+        let mut table = tables()
             .descriptor_writes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stale: Vec<(ObjectId, u64)> = table
+            .writes
             .range((memory, 0)..=(memory, u64::MAX))
             .map(|(key, _)| *key)
             .collect();
         for key in stale {
-            self.descriptor_writes.remove(&key);
+            table.writes.remove(&key);
         }
     }
 
@@ -2409,123 +3110,15 @@ impl Layer {
         offset: u64,
         layout: ObjectId,
     ) -> Result<DescriptorBufferSetResolve, String> {
-        let Some(Object::Buffer(buffer_object)) =
-            self.pending.get(&buffer).map(|entry| &entry.object)
-        else {
-            return Err(format!("buffer #{buffer} is not part of the capture"));
-        };
-        let Some(memory) = buffer_object.memory.memory else {
-            return Err(format!("buffer #{buffer} has no memory binding"));
-        };
-        let Some(Object::DescriptorSetLayout(layout_object)) =
-            self.pending.get(&layout).map(|entry| &entry.object)
-        else {
-            return Err(format!("set layout #{layout} is not part of the capture"));
-        };
-        let Some(descriptor_buffer) = layout_object.descriptor_buffer.as_ref() else {
-            return Err(format!(
-                "set layout #{layout} carries no descriptor buffer layout, so its content cannot be read back"
-            ));
-        };
-        if descriptor_buffer.binding_offsets.len() != layout_object.bindings.len() {
-            return Err(format!(
-                "set layout #{layout} records {} binding offsets for {} bindings",
-                descriptor_buffer.binding_offsets.len(),
-                layout_object.bindings.len()
-            ));
-        }
-        let base = buffer_object.memory.offset.saturating_add(offset);
-        let mut slots: Vec<(u64, usize)> = descriptor_buffer
-            .binding_offsets
-            .iter()
-            .enumerate()
-            .map(|(index, binding_offset)| (*binding_offset, index))
-            .collect();
-        slots.sort_unstable();
-        let mut bindings = Vec::new();
-        let mut counts = Vec::with_capacity(layout_object.bindings.len());
-        let mut missing = 0usize;
-        let mut unsupported = None;
-        for (position, (start, index)) in slots.iter().enumerate() {
-            let binding = &layout_object.bindings[*index];
-            let end = slots
-                .get(position + 1)
-                .map(|(next, _)| *next)
-                .unwrap_or(descriptor_buffer.size);
-            let Some(declared) = DescriptorKind::from_vulkan(binding.descriptor_type) else {
-                unsupported = Some(binding.descriptor_type);
-                continue;
-            };
-            if declared == DescriptorKind::Mutable {
-                unsupported = Some(binding.descriptor_type);
-                continue;
-            }
-            let lower = base.saturating_add(*start);
-            let upper = base.saturating_add(end).max(lower);
-            let stride = self
-                .descriptor_writes
-                .range((memory, lower)..(memory, upper))
-                .map(|(_, write)| write.size)
-                .max()
-                .unwrap_or(0);
-            let variable =
-                binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
-            let count = if variable {
-                if stride == 0 {
-                    return Err(format!(
-                        "set layout #{layout} declares variable binding {} in a descriptor buffer, but no descriptor of it was written, so its allocated count is unknown",
-                        binding.binding
-                    ));
-                }
-                let span = end.saturating_sub(*start);
-                let count = u32::try_from(span / stride).unwrap_or(u32::MAX);
-                if count == 0 {
-                    return Err(format!(
-                        "set layout #{layout} variable binding {} spans {span} bytes, less than one {stride} byte descriptor",
-                        binding.binding
-                    ));
-                }
-                count
-            } else {
-                binding.count
-            };
-            counts.push(lampas_model::vulkan::DescriptorCount {
-                binding: binding.binding,
-                count,
-            });
-            let mut written = 0u32;
-            for (key, write) in self
-                .descriptor_writes
-                .range((memory, lower)..(memory, upper))
-            {
-                let descriptor_size = write.size.max(1);
-                let relative = key.1.saturating_sub(lower);
-                let array_index = u32::try_from(relative / descriptor_size).unwrap_or(u32::MAX);
-                if array_index >= count || write.kind != declared {
-                    continue;
-                }
-                bindings.push(DescriptorBindingContent {
-                    binding: binding.binding,
-                    array_index,
-                    descriptor_type: declared,
-                    content: write.content.clone(),
-                });
-                written += 1;
-            }
-            missing += count.saturating_sub(written) as usize;
-        }
-        if let Some(code) = unsupported {
-            return Err(format!(
-                "set layout #{layout} declares descriptor type {code}, which a descriptor buffer capture cannot express"
-            ));
-        }
-        bindings.sort_by_key(|binding| (binding.binding, binding.array_index));
-        bindings.dedup_by_key(|binding| (binding.binding, binding.array_index));
-        Ok(DescriptorBufferSetResolve {
-            bindings,
-            counts: DescriptorCounts::new(counts),
-            missing,
-        })
+        resolve_descriptor_buffer_set_shared(buffer, offset, layout)
+    }
+
+    pub fn descriptor_write_generation(&self) -> u64 {
+        tables()
+            .descriptor_writes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
     }
 
     pub fn referenced_descriptor_buffers(
@@ -2533,10 +3126,17 @@ impl Layer {
         recordings: &[Recording],
     ) -> BTreeSet<(ObjectId, u64, ObjectId)> {
         let mut entries = BTreeSet::new();
+        let table = tables().recordings_read();
         for recording in recordings {
             for reachable in self.reachable_recordings(recording.recording) {
-                if let Some(referenced) = self.referenced_descriptor_buffers.get(&reachable) {
-                    entries.extend(referenced.iter().copied());
+                if let Some(entry) = table.get(&reachable) {
+                    let referenced: Vec<(ObjectId, u64, ObjectId)> =
+                        crate::state::lock_recording(entry)
+                            .descriptor_buffers
+                            .iter()
+                            .copied()
+                            .collect();
+                    entries.extend(referenced);
                 }
             }
         }
@@ -2551,7 +3151,7 @@ impl Layer {
             if let Some((generation, _)) = self
                 .descriptor_buffer_sequences
                 .get(&(buffer, offset, layout))
-                && *generation == self.descriptor_write_generation
+                && *generation == self.descriptor_write_generation()
             {
                 continue;
             }
@@ -2581,7 +3181,7 @@ impl Layer {
             let sequence = self.descriptor_sequence;
             self.descriptor_buffer_sequences.insert(
                 (buffer, offset, layout),
-                (self.descriptor_write_generation, sequence),
+                (self.descriptor_write_generation(), sequence),
             );
             self.record(Record::DescriptorBufferSet {
                 buffer,
@@ -2629,8 +3229,11 @@ pub fn missing_function(name: &str) {
 }
 
 pub fn warning_now(message: String) {
-    let mut layer = layer();
-    layer.warning(message);
+    tables().push_warning(message);
+}
+
+pub fn blocker_now(message: String) {
+    tables().push_blocker(message);
 }
 
 pub fn instance_next(instance: vk::Instance) -> Option<InstanceNext> {
@@ -2704,14 +3307,46 @@ pub fn detach_capture(
         layer.release_capture_state();
         return Ok(None);
     };
+    let recordings: Vec<RecordingBuffer> = {
+        let entries: Vec<Arc<Mutex<RecordingBuffer>>> =
+            tables().recordings_write().values().cloned().collect();
+        entries
+            .iter()
+            .map(|entry| {
+                let mut buffer = crate::state::lock_recording(entry);
+                let recording = buffer.recording;
+                let stream =
+                    std::mem::replace(&mut buffer.stream, ChunkSpool::new(&tables().spool));
+                let block = std::mem::replace(
+                    &mut buffer.block,
+                    lampas_model::CommandBlockEncoder::new(recording),
+                );
+                RecordingBuffer {
+                    recording,
+                    id: buffer.id,
+                    level: buffer.level,
+                    begin: buffer.begin.clone(),
+                    stream,
+                    block,
+                    commands: buffer.commands,
+                    updates: Vec::new(),
+                    resources: BTreeSet::new(),
+                    passes: Vec::new(),
+                    colors: ColorState::Absent,
+                    children: BTreeSet::new(),
+                    descriptor_sets: BTreeSet::new(),
+                    descriptor_buffers: BTreeSet::new(),
+                    submitted: buffer.submitted,
+                }
+            })
+            .collect()
+    };
     let payload = crate::io::CapturePayload {
         path,
         spool: layer.spool.clone(),
         objects: std::mem::replace(&mut layer.objects, ChunkSpool::new(&layer.spool)),
         contents: std::mem::replace(&mut layer.contents, ChunkSpool::new(&layer.spool)),
-        recordings: std::mem::take(&mut layer.recordings)
-            .into_values()
-            .collect(),
+        recordings,
         frames: std::mem::replace(&mut layer.frames, ChunkSpool::new(&layer.spool)),
     };
     layer.release_capture_state();

@@ -361,7 +361,7 @@ pub fn run() -> Result<(), Error> {
         }
         Command::Calls { capture } => {
             let data = Capture::load_metadata(&capture)?;
-            calls::text(&data)
+            calls::text(&data)?
         }
         Command::Draw { capture, event } => {
             let data = Capture::load_metadata(&capture)?;

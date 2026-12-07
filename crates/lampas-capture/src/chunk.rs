@@ -72,10 +72,11 @@ pub mod ids {
     pub const SHADER_GROUP_HANDLES: ChunkId = chunk_id(b"SGHH");
     pub const ACCELERATION_STRUCTURE_BUILDS: ChunkId = chunk_id(b"ABLD");
     pub const REPLAY_BLOCKER: ChunkId = chunk_id(b"BLKR");
+    pub const COMMAND_INDEX: ChunkId = chunk_id(b"RIDX");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 33] = [
+    pub const KNOWN: [ChunkId; 34] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -107,6 +108,7 @@ pub mod ids {
         SHADER_GROUP_HANDLES,
         ACCELERATION_STRUCTURE_BUILDS,
         REPLAY_BLOCKER,
+        COMMAND_INDEX,
         SECTION_DIRECTORY,
         END,
     ];

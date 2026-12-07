@@ -8,7 +8,7 @@ use lampas_model::vulkan::{
     SbtRegion, SubresourceLayers, SubresourceRange, Viewport,
 };
 
-use crate::state::{self, Layer};
+use crate::state;
 
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
@@ -46,14 +46,11 @@ fn clear_attachment_value(
     }
 }
 
-fn view_pixel_format(
-    layer: &mut Layer,
-    view: lampas_core::ObjectId,
-) -> Option<lampas_image::PixelFormat> {
-    if let Some(Object::ImageView(image_view)) = layer.object(view) {
+fn view_pixel_format(view: lampas_core::ObjectId) -> Option<lampas_image::PixelFormat> {
+    if let Some(Object::ImageView(image_view)) = state::object_clone_of(view) {
         return lampas_image::PixelFormat::from_vulkan_raw(image_view.format);
     }
-    layer.pixel_format_of_view(view)
+    state::pixel_format_of_view(view)
 }
 
 fn typed_color_clear(
@@ -92,7 +89,6 @@ fn memory_barriers_one(
 }
 
 fn buffer_barriers_one_staged(
-    layer: &mut Layer,
     count: u32,
     barriers: *const vk::BufferMemoryBarrier,
     source_stage: u64,
@@ -103,12 +99,11 @@ fn buffer_barriers_one_staged(
     }
     unsafe { std::slice::from_raw_parts(barriers, count as usize) }
         .iter()
-        .map(|barrier| buffer_barrier_one(layer, barrier, source_stage, destination_stage))
+        .map(|barrier| buffer_barrier_one(barrier, source_stage, destination_stage))
         .collect()
 }
 
 fn image_barriers_one_staged(
-    layer: &mut Layer,
     count: u32,
     barriers: *const vk::ImageMemoryBarrier,
     source_stage: u64,
@@ -119,7 +114,7 @@ fn image_barriers_one_staged(
     }
     unsafe { std::slice::from_raw_parts(barriers, count as usize) }
         .iter()
-        .map(|barrier| image_barrier_one(layer, barrier, source_stage, destination_stage))
+        .map(|barrier| image_barrier_one(barrier, source_stage, destination_stage))
         .collect()
 }
 
@@ -143,7 +138,6 @@ fn subresource_layers(layers: &vk::ImageSubresourceLayers) -> SubresourceLayers 
 }
 
 fn image_barrier_one(
-    layer: &mut Layer,
     barrier: &vk::ImageMemoryBarrier,
     source_stage: u64,
     destination_stage: u64,
@@ -151,7 +145,10 @@ fn image_barrier_one(
     let image = if barrier.image.is_null() {
         None
     } else {
-        Some(layer.object_id(ObjectKind::Image, handle_of(barrier.image)))
+        Some(state::object_id_of(
+            ObjectKind::Image,
+            handle_of(barrier.image),
+        ))
     };
     ImageBarrier {
         image,
@@ -167,11 +164,14 @@ fn image_barrier_one(
     }
 }
 
-fn image_barrier_two(layer: &mut Layer, barrier: &vk::ImageMemoryBarrier2<'_>) -> ImageBarrier {
+fn image_barrier_two(barrier: &vk::ImageMemoryBarrier2<'_>) -> ImageBarrier {
     let image = if barrier.image.is_null() {
         None
     } else {
-        Some(layer.object_id(ObjectKind::Image, handle_of(barrier.image)))
+        Some(state::object_id_of(
+            ObjectKind::Image,
+            handle_of(barrier.image),
+        ))
     };
     ImageBarrier {
         image,
@@ -188,7 +188,6 @@ fn image_barrier_two(layer: &mut Layer, barrier: &vk::ImageMemoryBarrier2<'_>) -
 }
 
 fn buffer_barrier_one(
-    layer: &mut Layer,
     barrier: &vk::BufferMemoryBarrier,
     source_stage: u64,
     destination_stage: u64,
@@ -197,7 +196,10 @@ fn buffer_barrier_one(
         buffer: if barrier.buffer.is_null() {
             None
         } else {
-            Some(layer.object_id(ObjectKind::Buffer, handle_of(barrier.buffer)))
+            Some(state::object_id_of(
+                ObjectKind::Buffer,
+                handle_of(barrier.buffer),
+            ))
         },
         offset: barrier.offset,
         size: barrier.size,
@@ -210,12 +212,15 @@ fn buffer_barrier_one(
     }
 }
 
-fn buffer_barrier_two(layer: &mut Layer, barrier: &vk::BufferMemoryBarrier2<'_>) -> BufferBarrier {
+fn buffer_barrier_two(barrier: &vk::BufferMemoryBarrier2<'_>) -> BufferBarrier {
     BufferBarrier {
         buffer: if barrier.buffer.is_null() {
             None
         } else {
-            Some(layer.object_id(ObjectKind::Buffer, handle_of(barrier.buffer)))
+            Some(state::object_id_of(
+                ObjectKind::Buffer,
+                handle_of(barrier.buffer),
+            ))
         },
         offset: barrier.offset,
         size: barrier.size,
@@ -228,7 +233,7 @@ fn buffer_barrier_two(layer: &mut Layer, barrier: &vk::BufferMemoryBarrier2<'_>)
     }
 }
 
-fn dependency(layer: &mut Layer, info: &vk::DependencyInfo<'_>) -> EventDependency {
+fn dependency(info: &vk::DependencyInfo<'_>) -> EventDependency {
     let memories: Vec<MemoryBarrier> = if info.p_memory_barriers.is_null() {
         Vec::new()
     } else {
@@ -254,7 +259,7 @@ fn dependency(layer: &mut Layer, info: &vk::DependencyInfo<'_>) -> EventDependen
             )
         }
         .iter()
-        .map(|barrier| buffer_barrier_two(layer, barrier))
+        .map(|barrier| buffer_barrier_two(barrier))
         .collect()
     };
     let images: Vec<ImageBarrier> = if info.p_image_memory_barriers.is_null() {
@@ -267,7 +272,7 @@ fn dependency(layer: &mut Layer, info: &vk::DependencyInfo<'_>) -> EventDependen
             )
         }
         .iter()
-        .map(|barrier| image_barrier_two(layer, barrier))
+        .map(|barrier| image_barrier_two(barrier))
         .collect()
     };
     EventDependency {
@@ -300,18 +305,17 @@ fn execution_barrier(source_stage: u64, destination_stage: u64) -> MemoryBarrier
     }
 }
 
-fn attachment(
-    layer: &mut Layer,
-    info: &vk::RenderingAttachmentInfo<'_>,
-    depth_stencil: bool,
-) -> Attachment {
-    warn_unmodeled_chain(layer, "a rendering attachment", info.p_next);
+fn attachment(info: &vk::RenderingAttachmentInfo<'_>, depth_stencil: bool) -> Attachment {
+    warn_unmodeled_chain("a rendering attachment", info.p_next);
     let resolve_view = if info.resolve_image_view.is_null() {
         None
     } else {
-        Some(layer.object_id(ObjectKind::ImageView, handle_of(info.resolve_image_view)))
+        Some(state::object_id_of(
+            ObjectKind::ImageView,
+            handle_of(info.resolve_image_view),
+        ))
     };
-    let view = layer.object_id(ObjectKind::ImageView, handle_of(info.image_view));
+    let view = state::object_id_of(ObjectKind::ImageView, handle_of(info.image_view));
     let clear = if depth_stencil {
         ClearValue::DepthStencil {
             depth: unsafe { info.clear_value.depth_stencil.depth },
@@ -319,7 +323,7 @@ fn attachment(
         }
     } else {
         let color = unsafe { info.clear_value.color };
-        typed_color_clear(view_pixel_format(layer, view), &color)
+        typed_color_clear(view_pixel_format(view), &color)
     };
     Attachment {
         view,
@@ -346,7 +350,7 @@ pub unsafe extern "system" fn allocate_command_buffers(
         return result;
     }
     let mut layer = state::layer();
-    let capturing = layer.capturing();
+    let capturing = state::tables().capturing();
     let info = unsafe { &*allocate_info };
     let count = info.command_buffer_count as usize;
     let level = info.level.as_raw() as u32;
@@ -389,10 +393,10 @@ pub unsafe extern "system" fn free_command_buffers(
     if command_buffers.is_null() {
         return;
     }
-    let mut layer = state::layer();
     let freed = unsafe { std::slice::from_raw_parts(command_buffers, count as usize) };
+    let mut layer = state::layer();
     for command_buffer in freed {
-        layer.free_command_buffer(*command_buffer);
+        crate::frame::free_command_buffer_shared(*command_buffer);
         layer.destroy_object(ObjectKind::CommandBuffer, handle_of(*command_buffer));
     }
 }
@@ -408,8 +412,7 @@ pub unsafe extern "system" fn reset_command_buffer(
     if result != vk::Result::SUCCESS {
         return result;
     }
-    let mut layer = state::layer();
-    layer.reset_recording(command_buffer);
+    crate::frame::reset_recording_shared(command_buffer);
     result
 }
 
@@ -429,8 +432,7 @@ pub unsafe extern "system" fn begin_command_buffer(
     } else {
         Some(unsafe { &*begin_info })
     };
-    let mut layer = state::layer();
-    layer.begin_recording(command_buffer, begin);
+    crate::frame::begin_recording_shared(command_buffer, begin);
     result
 }
 
@@ -442,13 +444,14 @@ pub unsafe extern "system" fn end_command_buffer(command_buffer: vk::CommandBuff
 }
 
 fn record_begin_render_pass(
-    layer: &mut Layer,
     command_buffer: vk::CommandBuffer,
     begin_info: &vk::RenderPassBeginInfo<'_>,
     contents: vk::SubpassContents,
 ) {
-    let framebuffer = layer.object_id(ObjectKind::Framebuffer, handle_of(begin_info.framebuffer));
-    let render_pass = layer.object_id(ObjectKind::RenderPass, handle_of(begin_info.render_pass));
+    let framebuffer =
+        state::object_id_of(ObjectKind::Framebuffer, handle_of(begin_info.framebuffer));
+    let render_pass =
+        state::object_id_of(ObjectKind::RenderPass, handle_of(begin_info.render_pass));
     let render_area = rect(
         [
             begin_info.render_area.offset.x,
@@ -464,7 +467,7 @@ fn record_begin_render_pass(
     } else {
         (0..begin_info.clear_value_count as usize)
             .map(|index| {
-                layer.render_pass_clear(render_pass, index as u32, unsafe {
+                state::render_pass_clear(render_pass, index as u32, unsafe {
                     &*begin_info.p_clear_values.add(index)
                 })
             })
@@ -485,12 +488,12 @@ fn record_begin_render_pass(
                 std::slice::from_raw_parts(info.p_attachments, info.attachment_count as usize)
             }
             .iter()
-            .map(|view| layer.object_id(ObjectKind::ImageView, handle_of(*view)))
+            .map(|view| state::object_id_of(ObjectKind::ImageView, handle_of(*view)))
             .collect()
         }
     })
     .unwrap_or_default();
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::BeginRenderPass {
             framebuffer,
@@ -503,12 +506,8 @@ fn record_begin_render_pass(
     );
 }
 
-fn record_next_subpass(
-    layer: &mut Layer,
-    command_buffer: vk::CommandBuffer,
-    contents: vk::SubpassContents,
-) {
-    layer.record_command(
+fn record_next_subpass(command_buffer: vk::CommandBuffer, contents: vk::SubpassContents) {
+    crate::frame::record_command(
         command_buffer,
         Command::NextSubpass {
             subpass_contents: contents.as_raw() as u32,
@@ -516,8 +515,8 @@ fn record_next_subpass(
     );
 }
 
-fn record_end_render_pass(layer: &mut Layer, command_buffer: vk::CommandBuffer) {
-    layer.record_command(command_buffer, Command::EndRenderPass);
+fn record_end_render_pass(command_buffer: vk::CommandBuffer) {
+    crate::frame::record_command(command_buffer, Command::EndRenderPass);
 }
 pub unsafe extern "system" fn begin_render_pass(
     command_buffer: vk::CommandBuffer,
@@ -531,16 +530,10 @@ pub unsafe extern "system" fn begin_render_pass(
     if begin_info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    record_begin_render_pass(
-        &mut layer,
-        command_buffer,
-        unsafe { &*begin_info },
-        contents,
-    );
+    record_begin_render_pass(command_buffer, unsafe { &*begin_info }, contents);
 }
 
 pub unsafe extern "system" fn begin_render_pass2(
@@ -558,17 +551,11 @@ pub unsafe extern "system" fn begin_render_pass2(
     if begin_info.is_null() || subpass_info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let contents = unsafe { (*subpass_info).contents };
-    record_begin_render_pass(
-        &mut layer,
-        command_buffer,
-        unsafe { &*begin_info },
-        contents,
-    );
+    record_begin_render_pass(command_buffer, unsafe { &*begin_info }, contents);
 }
 
 pub unsafe extern "system" fn next_subpass(
@@ -579,11 +566,10 @@ pub unsafe extern "system" fn next_subpass(
         return;
     };
     unsafe { (next.cmd_next_subpass)(command_buffer, contents) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    record_next_subpass(&mut layer, command_buffer, contents);
+    record_next_subpass(command_buffer, contents);
 }
 
 pub unsafe extern "system" fn next_subpass2(
@@ -601,13 +587,10 @@ pub unsafe extern "system" fn next_subpass2(
     if subpass_info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    record_next_subpass(&mut layer, command_buffer, unsafe {
-        (*subpass_info).contents
-    });
+    record_next_subpass(command_buffer, unsafe { (*subpass_info).contents });
 }
 
 pub unsafe extern "system" fn end_render_pass(command_buffer: vk::CommandBuffer) {
@@ -615,11 +598,10 @@ pub unsafe extern "system" fn end_render_pass(command_buffer: vk::CommandBuffer)
         return;
     };
     unsafe { (next.cmd_end_render_pass)(command_buffer) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    record_end_render_pass(&mut layer, command_buffer);
+    record_end_render_pass(command_buffer);
 }
 
 pub unsafe extern "system" fn end_render_pass2(
@@ -633,11 +615,10 @@ pub unsafe extern "system" fn end_render_pass2(
         return;
     };
     unsafe { end(command_buffer, end_info) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    record_end_render_pass(&mut layer, command_buffer);
+    record_end_render_pass(command_buffer);
 }
 
 pub unsafe extern "system" fn begin_rendering(
@@ -655,12 +636,11 @@ pub unsafe extern "system" fn begin_rendering(
     if rendering_info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*rendering_info };
-    unsupported_rendering_attachment(&mut layer, info.p_next);
+    unsupported_rendering_attachment(info.p_next);
     let colors = if info.p_color_attachments.is_null() {
         Vec::new()
     } else {
@@ -671,26 +651,18 @@ pub unsafe extern "system" fn begin_rendering(
             )
         }
         .iter()
-        .map(|color| attachment(&mut layer, color, false))
+        .map(|color| attachment(color, false))
         .collect()
     };
     let depth = if info.p_depth_attachment.is_null() {
         None
     } else {
-        Some(attachment(
-            &mut layer,
-            unsafe { &*info.p_depth_attachment },
-            true,
-        ))
+        Some(attachment(unsafe { &*info.p_depth_attachment }, true))
     };
     let stencil = if info.p_stencil_attachment.is_null() {
         None
     } else {
-        Some(attachment(
-            &mut layer,
-            unsafe { &*info.p_stencil_attachment },
-            true,
-        ))
+        Some(attachment(unsafe { &*info.p_stencil_attachment }, true))
     };
     let area = rect(
         [info.render_area.offset.x, info.render_area.offset.y],
@@ -699,7 +671,7 @@ pub unsafe extern "system" fn begin_rendering(
             info.render_area.extent.height,
         ],
     );
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::BeginRendering {
             flags: info.flags.as_raw(),
@@ -713,10 +685,7 @@ pub unsafe extern "system" fn begin_rendering(
     );
 }
 
-fn unsupported_rendering_attachment(
-    layer: &mut crate::state::Layer,
-    next: *const std::ffi::c_void,
-) {
+fn unsupported_rendering_attachment(next: *const std::ffi::c_void) {
     let mut shading_rate = false;
     let mut density_map = false;
     unsafe {
@@ -730,37 +699,33 @@ fn unsupported_rendering_attachment(
             {
                 density_map = true;
             } else {
-                layer.warning(format!(
+                state::warning_now(format!(
                     "a dynamic render pass carries a pNext structure of type {structure_type}, which lampas does not model, so the captured frame does not include it"
                 ));
             }
         });
     }
     if shading_rate {
-        layer.warning(
+        state::warning_now(
             "a dynamic render pass carries a fragment shading rate attachment, which lampas does not model, so the captured frame does not include it"
                 .to_owned(),
         );
     }
     if density_map {
-        layer.warning(
+        state::warning_now(
             "a dynamic render pass carries a fragment density map attachment, which lampas does not model, so the captured frame does not include it"
                 .to_owned(),
         );
     }
 }
 
-fn warn_unmodeled_chain(
-    layer: &mut crate::state::Layer,
-    subject: &str,
-    next: *const std::ffi::c_void,
-) {
+fn warn_unmodeled_chain(subject: &str, next: *const std::ffi::c_void) {
     if next.is_null() {
         return;
     }
     let mut types = Vec::new();
     unsafe { crate::ffi::chain_each(next, |structure_type| types.push(structure_type)) };
-    layer.warning(format!(
+    state::warning_now(format!(
         "{subject} carries pNext structures {types:?}, which lampas does not model, so the replay ignores them"
     ));
 }
@@ -793,11 +758,10 @@ pub unsafe extern "system" fn end_rendering2(
 }
 
 fn record_end_rendering(command_buffer: vk::CommandBuffer) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(command_buffer, Command::EndRendering);
+    crate::frame::record_command(command_buffer, Command::EndRendering);
 }
 
 pub unsafe extern "system" fn bind_pipeline(
@@ -809,8 +773,7 @@ pub unsafe extern "system" fn bind_pipeline(
         return;
     };
     unsafe { (next.cmd_bind_pipeline)(command_buffer, bind_point, pipeline) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let kind = match bind_point {
@@ -818,15 +781,15 @@ pub unsafe extern "system" fn bind_pipeline(
         vk::PipelineBindPoint::COMPUTE => ObjectKind::ComputePipeline,
         vk::PipelineBindPoint::RAY_TRACING_KHR => ObjectKind::RayTracingPipeline,
         _ => {
-            layer.warning(format!(
+            state::warning_now(format!(
                 "vkCmdBindPipeline used bind point {}, which lampas cannot model, so the binding was not recorded",
                 bind_point.as_raw()
             ));
             return;
         }
     };
-    let pipeline = layer.object_id(kind, handle_of(pipeline));
-    layer.record_command(
+    let pipeline = state::object_id_of(kind, handle_of(pipeline));
+    crate::frame::record_command(
         command_buffer,
         Command::BindPipeline {
             bind_point: bind_point.as_raw() as u32,
@@ -860,17 +823,16 @@ pub unsafe extern "system" fn bind_descriptor_sets(
             dynamic_offsets,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
     let sets = if set_count == 0 || descriptor_sets.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(descriptor_sets, set_count as usize) }
             .iter()
-            .map(|set| layer.object_id(ObjectKind::DescriptorSet, handle_of(*set)))
+            .map(|set| state::object_id_of(ObjectKind::DescriptorSet, handle_of(*set)))
             .collect()
     };
     let offsets = if dynamic_offset_count == 0 || dynamic_offsets.is_null() {
@@ -879,7 +841,7 @@ pub unsafe extern "system" fn bind_descriptor_sets(
         unsafe { std::slice::from_raw_parts(dynamic_offsets, dynamic_offset_count as usize) }
             .to_vec()
     };
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::BindDescriptorSets {
             bind_point: bind_point.as_raw() as u32,
@@ -921,11 +883,10 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
         return;
     }
     let info = unsafe { &*info };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(info.layout));
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(info.layout));
     let sets = if info.descriptor_set_count == 0 || info.p_descriptor_sets.is_null() {
         Vec::new()
     } else {
@@ -933,7 +894,7 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
             std::slice::from_raw_parts(info.p_descriptor_sets, info.descriptor_set_count as usize)
         }
         .iter()
-        .map(|set| layer.object_id(ObjectKind::DescriptorSet, handle_of(*set)))
+        .map(|set| state::object_id_of(ObjectKind::DescriptorSet, handle_of(*set)))
         .collect()
     };
     let offsets = if info.dynamic_offset_count == 0 || info.p_dynamic_offsets.is_null() {
@@ -946,14 +907,14 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
     };
     let bind_points = bind_points_for_stage_mask(info.stage_flags);
     if bind_points.is_empty() {
-        layer.warning(format!(
+        state::warning_now(format!(
             "vkCmdBindDescriptorSets2KHR used stage flags 0x{:x}, which match no pipeline bind point",
             info.stage_flags.as_raw()
         ));
         return;
     }
     for bind_point in bind_points {
-        layer.record_command(
+        crate::frame::record_command(
             command_buffer,
             Command::BindDescriptorSets {
                 bind_point: bind_point.as_raw() as u32,
@@ -982,21 +943,20 @@ pub unsafe extern "system" fn bind_descriptor_buffers(
     if infos.is_null() || buffer_count == 0 {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let mut buffers = Vec::with_capacity(buffer_count as usize);
     let infos = unsafe { std::slice::from_raw_parts(infos, buffer_count as usize) };
     for info in infos {
-        match layer.buffer_at_address(info.address) {
+        match state::buffer_at_address(info.address) {
             Some((buffer, offset)) => buffers.push(DescriptorBufferBinding {
                 buffer,
                 offset,
                 usage: info.usage.as_raw(),
             }),
             None => {
-                layer.warning(format!(
+                state::warning_now(format!(
                     "vkCmdBindDescriptorBuffersEXT bound device address {:#x}, which belongs to no captured buffer",
                     info.address
                 ));
@@ -1008,8 +968,8 @@ pub unsafe extern "system" fn bind_descriptor_buffers(
             }
         }
     }
-    layer.set_descriptor_buffers(command_buffer, buffers.clone());
-    layer.record_command(command_buffer, Command::BindDescriptorBuffers { buffers });
+    crate::frame::set_descriptor_buffers_shared(command_buffer, buffers.clone());
+    crate::frame::record_command(command_buffer, Command::BindDescriptorBuffers { buffers });
 }
 
 pub unsafe extern "system" fn set_descriptor_buffer_offsets(
@@ -1042,26 +1002,25 @@ pub unsafe extern "system" fn set_descriptor_buffer_offsets(
     if set_count == 0 || buffer_indices.is_null() || offsets.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let layout_id = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
-    let set_layouts = layer.pipeline_layout_sets(layout_id);
-    let bound = layer.command_buffer_descriptor_buffers(command_buffer);
+    let layout_id = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
+    let set_layouts = state::pipeline_layout_sets(layout_id);
+    let bound = crate::frame::command_buffer_descriptor_buffers_shared(command_buffer);
     let indices = unsafe { std::slice::from_raw_parts(buffer_indices, set_count as usize) };
     let offsets = unsafe { std::slice::from_raw_parts(offsets, set_count as usize) };
     let mut sets = Vec::with_capacity(set_count as usize);
     for (index, (buffer_index, offset)) in indices.iter().zip(offsets.iter()).enumerate() {
         let set = first_set.saturating_add(index as u32);
         let Some(set_layout) = set_layouts.get(set as usize).copied() else {
-            layer.warning(format!(
+            state::warning_now(format!(
                 "vkCmdSetDescriptorBufferOffsetsEXT bound set {set}, which pipeline layout #{layout_id} does not declare"
             ));
             continue;
         };
         let Some(binding) = bound.get(*buffer_index as usize) else {
-            layer.warning(format!(
+            state::warning_now(format!(
                 "vkCmdSetDescriptorBufferOffsetsEXT bound set {set} to descriptor buffer {buffer_index}, which the command buffer never bound"
             ));
             continue;
@@ -1073,7 +1032,7 @@ pub unsafe extern "system" fn set_descriptor_buffer_offsets(
             layout: set_layout,
         });
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::SetDescriptorBufferOffsets {
             bind_point: bind_point.as_raw() as u32,
@@ -1127,11 +1086,10 @@ pub unsafe extern "system" fn push_descriptor_set2(
     let info = unsafe { &*info };
     let bind_points = bind_points_for_stage_mask(info.stage_flags);
     if bind_points.is_empty() {
-        let mut layer = state::layer();
-        if !layer.capturing() {
+        if !state::tables().capturing() {
             return;
         }
-        layer.warning(format!(
+        state::warning_now(format!(
             "vkCmdPushDescriptorSet2KHR used stage flags 0x{:x}, which match no pipeline bind point, so the push descriptor writes were not recorded",
             info.stage_flags.as_raw()
         ));
@@ -1155,22 +1113,19 @@ fn record_push_descriptor_set(
     writes: *const vk::WriteDescriptorSet<'_>,
     write_count: u32,
 ) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
     let mut bindings = Vec::new();
     if !writes.is_null() && write_count > 0 {
         let writes = unsafe { std::slice::from_raw_parts(writes, write_count as usize) };
         for write in writes {
-            bindings.extend(crate::object::push_descriptor_writes(
-                &mut layer, layout, set, write,
-            ));
+            bindings.extend(crate::object::push_descriptor_writes(layout, set, write));
         }
     }
     for bind_point in bind_points {
-        layer.record_command(
+        crate::frame::record_command(
             command_buffer,
             Command::PushDescriptorSet {
                 bind_point: bind_point.as_raw() as u32,
@@ -1232,21 +1187,20 @@ fn record_push_descriptor_template(
     set: u32,
     data: *const std::ffi::c_void,
 ) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let Some(template_data) = layer.update_templates.get(&handle_of(template)).cloned() else {
-        layer.warning(format!(
+    let Some(template_data) = state::update_template_of(handle_of(template)) else {
+        state::warning_now(format!(
             "push descriptor template 0x{:x} was never captured",
             template.as_raw()
         ));
         return;
     };
-    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
     let bind_point = template_data.bind_point;
-    let bindings = crate::object::template_bindings(&mut layer, &template_data, data);
-    layer.record_command(
+    let bindings = crate::object::template_bindings(&template_data, data);
+    crate::frame::record_command(
         command_buffer,
         Command::PushDescriptorSet {
             bind_point,
@@ -1276,8 +1230,7 @@ pub unsafe extern "system" fn bind_vertex_buffers(
             offsets,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() || binding_count == 0 || buffers.is_null() {
+    if !state::tables().capturing() || binding_count == 0 || buffers.is_null() {
         return;
     }
     let buffer_slice = unsafe { std::slice::from_raw_parts(buffers, binding_count as usize) };
@@ -1287,8 +1240,8 @@ pub unsafe extern "system" fn bind_vertex_buffers(
         unsafe { std::slice::from_raw_parts(offsets, binding_count as usize) }.to_vec()
     };
     for (index, buffer) in buffer_slice.iter().enumerate() {
-        let buffer = layer.object_id(ObjectKind::Buffer, handle_of(*buffer));
-        layer.record_command(
+        let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(*buffer));
+        crate::frame::record_command(
             command_buffer,
             Command::BindVertexBuffer {
                 binding: first_binding + index as u32,
@@ -1327,8 +1280,7 @@ pub unsafe extern "system" fn bind_vertex_buffers2(
             strides,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() || binding_count == 0 || buffers.is_null() {
+    if !state::tables().capturing() || binding_count == 0 || buffers.is_null() {
         return;
     }
     let count = binding_count as usize;
@@ -1349,8 +1301,8 @@ pub unsafe extern "system" fn bind_vertex_buffers2(
         Some(unsafe { std::slice::from_raw_parts(strides, count) }.to_vec())
     };
     for (index, buffer) in buffer_slice.iter().enumerate() {
-        let buffer = layer.object_id(ObjectKind::Buffer, handle_of(*buffer));
-        layer.record_command(
+        let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(*buffer));
+        crate::frame::record_command(
             command_buffer,
             Command::BindVertexBuffer {
                 binding: first_binding + index as u32,
@@ -1370,12 +1322,11 @@ fn record_bind_index_buffer(
     size: Option<u64>,
     index_type: vk::IndexType,
 ) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::BindIndexBuffer {
             buffer,
@@ -1478,12 +1429,11 @@ fn record_push_constants(
     } else {
         unsafe { std::slice::from_raw_parts(values.cast::<u8>(), size as usize) }.to_vec()
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let layout = layer.object_id(ObjectKind::PipelineLayout, handle_of(layout));
-    layer.record_command(
+    let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
+    crate::frame::record_command(
         command_buffer,
         Command::PushConstants {
             layout,
@@ -1519,11 +1469,10 @@ pub unsafe extern "system" fn set_viewport(
             max_depth: viewport.max_depth,
         })
         .collect();
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::SetViewport {
             first: first_viewport,
@@ -1572,11 +1521,10 @@ pub fn record_scissor(
             )
         })
         .collect();
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::SetScissor {
             first: first_scissor,
@@ -1613,11 +1561,10 @@ pub unsafe extern "system" fn set_viewport_with_count(
             max_depth: viewport.max_depth,
         })
         .collect();
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::SetViewport {
             first: 0,
@@ -1661,8 +1608,7 @@ pub unsafe extern "system" fn draw(
             first_instance,
         )
     };
-    let mut layer = state::layer();
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::Draw {
             vertex_count,
@@ -1694,8 +1640,7 @@ pub unsafe extern "system" fn draw_indexed(
             first_instance,
         )
     };
-    let mut layer = state::layer();
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::DrawIndexed {
             index_count,
@@ -1718,12 +1663,11 @@ pub unsafe extern "system" fn draw_indirect(
         return;
     };
     unsafe { (next.cmd_draw_indirect)(command_buffer, buffer, offset, draw_count, stride) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::DrawIndirect {
             buffer,
@@ -1746,12 +1690,11 @@ pub unsafe extern "system" fn draw_indexed_indirect(
         return;
     };
     unsafe { (next.cmd_draw_indexed_indirect)(command_buffer, buffer, offset, draw_count, stride) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::DrawIndirect {
             buffer,
@@ -1849,13 +1792,12 @@ fn record_draw_indirect_count(
     stride: u32,
     indexed: bool,
 ) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    let count_buffer = layer.object_id(ObjectKind::Buffer, handle_of(count_buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    let count_buffer = state::object_id_of(ObjectKind::Buffer, handle_of(count_buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::DrawIndirectCount {
             buffer,
@@ -1879,8 +1821,7 @@ pub unsafe extern "system" fn dispatch(
         return;
     };
     unsafe { (next.cmd_dispatch)(command_buffer, group_count_x, group_count_y, group_count_z) };
-    let mut layer = state::layer();
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::Dispatch {
             x: group_count_x,
@@ -1899,12 +1840,11 @@ pub unsafe extern "system" fn dispatch_indirect(
         return;
     };
     unsafe { (next.cmd_dispatch_indirect)(command_buffer, buffer, offset) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(command_buffer, Command::DispatchIndirect { buffer, offset });
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(command_buffer, Command::DispatchIndirect { buffer, offset });
 }
 
 fn buffer_copy_regions(count: u32, regions: *const vk::BufferCopy) -> Vec<BufferCopy> {
@@ -2194,15 +2134,14 @@ fn buffer_image_copy_regions2(
 }
 
 fn record_copy_buffer(
-    layer: &mut Layer,
     command_buffer: vk::CommandBuffer,
     source: vk::Buffer,
     destination: vk::Buffer,
     regions: Vec<BufferCopy>,
 ) {
-    let source = layer.object_id(ObjectKind::Buffer, handle_of(source));
-    let destination = layer.object_id(ObjectKind::Buffer, handle_of(destination));
-    layer.record_command(
+    let source = state::object_id_of(ObjectKind::Buffer, handle_of(source));
+    let destination = state::object_id_of(ObjectKind::Buffer, handle_of(destination));
+    crate::frame::record_command(
         command_buffer,
         Command::CopyBuffer {
             source,
@@ -2213,7 +2152,6 @@ fn record_copy_buffer(
 }
 
 fn record_copy_image(
-    layer: &mut Layer,
     command_buffer: vk::CommandBuffer,
     source: vk::Image,
     source_layout: vk::ImageLayout,
@@ -2221,9 +2159,9 @@ fn record_copy_image(
     destination_layout: vk::ImageLayout,
     regions: Vec<ImageCopy>,
 ) {
-    let source = layer.object_id(ObjectKind::Image, handle_of(source));
-    let destination = layer.object_id(ObjectKind::Image, handle_of(destination));
-    layer.record_command(
+    let source = state::object_id_of(ObjectKind::Image, handle_of(source));
+    let destination = state::object_id_of(ObjectKind::Image, handle_of(destination));
+    crate::frame::record_command(
         command_buffer,
         Command::CopyImage {
             source,
@@ -2236,7 +2174,6 @@ fn record_copy_image(
 }
 
 fn record_blit_image(
-    layer: &mut Layer,
     command_buffer: vk::CommandBuffer,
     source: vk::Image,
     source_layout: vk::ImageLayout,
@@ -2245,9 +2182,9 @@ fn record_blit_image(
     filter: vk::Filter,
     regions: Vec<ImageBlit>,
 ) {
-    let source = layer.object_id(ObjectKind::Image, handle_of(source));
-    let destination = layer.object_id(ObjectKind::Image, handle_of(destination));
-    layer.record_command(
+    let source = state::object_id_of(ObjectKind::Image, handle_of(source));
+    let destination = state::object_id_of(ObjectKind::Image, handle_of(destination));
+    crate::frame::record_command(
         command_buffer,
         Command::BlitImage {
             source,
@@ -2261,7 +2198,6 @@ fn record_blit_image(
 }
 
 fn record_resolve_image(
-    layer: &mut Layer,
     command_buffer: vk::CommandBuffer,
     source: vk::Image,
     source_layout: vk::ImageLayout,
@@ -2269,9 +2205,9 @@ fn record_resolve_image(
     destination_layout: vk::ImageLayout,
     regions: Vec<ImageResolve>,
 ) {
-    let source = layer.object_id(ObjectKind::Image, handle_of(source));
-    let destination = layer.object_id(ObjectKind::Image, handle_of(destination));
-    layer.record_command(
+    let source = state::object_id_of(ObjectKind::Image, handle_of(source));
+    let destination = state::object_id_of(ObjectKind::Image, handle_of(destination));
+    crate::frame::record_command(
         command_buffer,
         Command::ResolveImage {
             source,
@@ -2284,7 +2220,6 @@ fn record_resolve_image(
 }
 
 fn record_copy_buffer_image(
-    layer: &mut Layer,
     command_buffer: vk::CommandBuffer,
     buffer: vk::Buffer,
     image: vk::Image,
@@ -2292,9 +2227,9 @@ fn record_copy_buffer_image(
     to_image: bool,
     regions: Vec<BufferImageCopy>,
 ) {
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    let image = layer.object_id(ObjectKind::Image, handle_of(image));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    let image = state::object_id_of(ObjectKind::Image, handle_of(image));
+    crate::frame::record_command(
         command_buffer,
         Command::CopyBufferImage {
             buffer,
@@ -2317,12 +2252,10 @@ pub unsafe extern "system" fn copy_buffer(
         return;
     };
     unsafe { (next.cmd_copy_buffer)(command_buffer, source, destination, region_count, regions) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     record_copy_buffer(
-        &mut layer,
         command_buffer,
         source,
         destination,
@@ -2344,13 +2277,11 @@ pub unsafe extern "system" fn copy_buffer2(
     if info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*info };
     warn_unmodeled_chain(
-        &mut layer,
         "vkCmdCopyBuffer2",
         if info.p_regions.is_null() || info.region_count == 0 {
             std::ptr::null()
@@ -2359,7 +2290,6 @@ pub unsafe extern "system" fn copy_buffer2(
         },
     );
     record_copy_buffer(
-        &mut layer,
         command_buffer,
         info.src_buffer,
         info.dst_buffer,
@@ -2390,12 +2320,10 @@ pub unsafe extern "system" fn copy_image(
             regions,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     record_copy_image(
-        &mut layer,
         command_buffer,
         source,
         source_layout,
@@ -2419,13 +2347,11 @@ pub unsafe extern "system" fn copy_image2(
     if info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*info };
     warn_unmodeled_chain(
-        &mut layer,
         "vkCmdCopyImage2",
         if info.p_regions.is_null() || info.region_count == 0 {
             std::ptr::null()
@@ -2434,7 +2360,6 @@ pub unsafe extern "system" fn copy_image2(
         },
     );
     record_copy_image(
-        &mut layer,
         command_buffer,
         info.src_image,
         info.src_image_layout,
@@ -2469,12 +2394,10 @@ pub unsafe extern "system" fn blit_image(
             filter,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     record_blit_image(
-        &mut layer,
         command_buffer,
         source,
         source_layout,
@@ -2499,13 +2422,11 @@ pub unsafe extern "system" fn blit_image2(
     if info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*info };
     warn_unmodeled_chain(
-        &mut layer,
         "vkCmdBlitImage2",
         if info.p_regions.is_null() || info.region_count == 0 {
             std::ptr::null()
@@ -2514,7 +2435,6 @@ pub unsafe extern "system" fn blit_image2(
         },
     );
     record_blit_image(
-        &mut layer,
         command_buffer,
         info.src_image,
         info.src_image_layout,
@@ -2548,12 +2468,10 @@ pub unsafe extern "system" fn resolve_image(
             regions,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     record_resolve_image(
-        &mut layer,
         command_buffer,
         source,
         source_layout,
@@ -2577,13 +2495,11 @@ pub unsafe extern "system" fn resolve_image2(
     if info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*info };
     warn_unmodeled_chain(
-        &mut layer,
         "vkCmdResolveImage2",
         if info.p_regions.is_null() || info.region_count == 0 {
             std::ptr::null()
@@ -2592,7 +2508,6 @@ pub unsafe extern "system" fn resolve_image2(
         },
     );
     record_resolve_image(
-        &mut layer,
         command_buffer,
         info.src_image,
         info.src_image_layout,
@@ -2616,12 +2531,11 @@ pub unsafe extern "system" fn clear_color_image(
     unsafe {
         (next.cmd_clear_color_image)(command_buffer, image, layout, value, range_count, ranges)
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let id = layer.object_id(ObjectKind::Image, handle_of(image));
-    let format = match layer.resource(id) {
+    let id = state::object_id_of(ObjectKind::Image, handle_of(image));
+    let format = match state::tables().resources_read().get(&id) {
         Some(crate::state::ResourceEntry::Image { pixel_format, .. }) => *pixel_format,
         _ => None,
     };
@@ -2630,7 +2544,7 @@ pub unsafe extern "system" fn clear_color_image(
     } else {
         typed_color_clear(format, unsafe { &*value })
     };
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::ClearColorImage {
             image: id,
@@ -2675,18 +2589,17 @@ pub unsafe extern "system" fn clear_depth_stencil_image(
             ranges,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let id = layer.object_id(ObjectKind::Image, handle_of(image));
+    let id = state::object_id_of(ObjectKind::Image, handle_of(image));
     let (depth, stencil) = if value.is_null() {
         (0.0, 0)
     } else {
         let value = unsafe { &*value };
         (value.depth, value.stencil)
     };
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::ClearDepthStencilImage {
             image: id,
@@ -2709,12 +2622,11 @@ pub unsafe extern "system" fn fill_buffer(
         return;
     };
     unsafe { (next.cmd_fill_buffer)(command_buffer, buffer, offset, size, data) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::FillBuffer {
             buffer,
@@ -2736,8 +2648,7 @@ pub unsafe extern "system" fn update_buffer(
         return;
     };
     unsafe { (next.cmd_update_buffer)(command_buffer, buffer, offset, size, data) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let contents = if data.is_null() || size == 0 {
@@ -2745,8 +2656,8 @@ pub unsafe extern "system" fn update_buffer(
     } else {
         unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
     };
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::UpdateBuffer {
             buffer,
@@ -2777,12 +2688,10 @@ pub unsafe extern "system" fn copy_buffer_to_image(
             regions,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     record_copy_buffer_image(
-        &mut layer,
         command_buffer,
         buffer,
         image,
@@ -2806,13 +2715,11 @@ pub unsafe extern "system" fn copy_buffer_to_image2(
     if info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*info };
     warn_unmodeled_chain(
-        &mut layer,
         "vkCmdCopyBufferToImage2",
         if info.p_regions.is_null() || info.region_count == 0 {
             std::ptr::null()
@@ -2821,7 +2728,6 @@ pub unsafe extern "system" fn copy_buffer_to_image2(
         },
     );
     record_copy_buffer_image(
-        &mut layer,
         command_buffer,
         info.src_buffer,
         info.dst_image,
@@ -2852,12 +2758,10 @@ pub unsafe extern "system" fn copy_image_to_buffer(
             regions,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     record_copy_buffer_image(
-        &mut layer,
         command_buffer,
         buffer,
         image,
@@ -2881,13 +2785,11 @@ pub unsafe extern "system" fn copy_image_to_buffer2(
     if info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*info };
     warn_unmodeled_chain(
-        &mut layer,
         "vkCmdCopyImageToBuffer2",
         if info.p_regions.is_null() || info.region_count == 0 {
             std::ptr::null()
@@ -2896,7 +2798,6 @@ pub unsafe extern "system" fn copy_image_to_buffer2(
         },
     );
     record_copy_buffer_image(
-        &mut layer,
         command_buffer,
         info.dst_buffer,
         info.src_image,
@@ -2916,60 +2817,38 @@ enum ColorAttachmentSource {
     InheritedFormats(Vec<u32>),
 }
 
-fn color_attachment_source(
-    layer: &Layer,
-    command_buffer: vk::CommandBuffer,
-) -> ColorAttachmentSource {
-    let Some(recording) = layer.recording_of(command_buffer) else {
+fn color_attachment_source(command_buffer: vk::CommandBuffer) -> ColorAttachmentSource {
+    let Some(recording) = crate::frame::recording_of_shared(command_buffer) else {
         return ColorAttachmentSource::Absent;
     };
-    let Some(buffer) = layer.recordings.get(&recording.recording) else {
-        return ColorAttachmentSource::Absent;
+    let colors = {
+        let recordings = state::tables().recordings_read();
+        let Some(entry) = recordings.get(&recording.recording) else {
+            return ColorAttachmentSource::Absent;
+        };
+        state::lock_recording(entry).colors.clone()
     };
-    let mut subpass = 0u32;
-    for command in buffer.commands.iter().rev() {
-        match command {
-            Command::EndRenderPass | Command::EndRendering => {
-                return ColorAttachmentSource::Absent;
-            }
-            Command::NextSubpass { .. } => subpass = subpass.saturating_add(1),
-            Command::BeginRenderPass { render_pass, .. } => {
-                return ColorAttachmentSource::RenderPass {
-                    render_pass: *render_pass,
-                    subpass,
-                };
-            }
-            Command::BeginRendering { colors, .. } => {
-                return ColorAttachmentSource::Views(
-                    colors.iter().map(|attachment| attachment.view).collect(),
-                );
-            }
-            _ => {}
-        }
-    }
-    match buffer.begin.inheritance.as_ref() {
-        Some(inheritance) if !inheritance.render_pass.is_none() => {
-            ColorAttachmentSource::RenderPass {
-                render_pass: inheritance.render_pass,
-                subpass: inheritance.subpass,
-            }
-        }
-        Some(inheritance) => match &inheritance.rendering {
-            Some(rendering) => {
-                ColorAttachmentSource::InheritedFormats(rendering.color_formats.clone())
-            }
-            None => ColorAttachmentSource::Absent,
+    match colors {
+        crate::state::ColorState::Absent => ColorAttachmentSource::Absent,
+        crate::state::ColorState::Views(views) => ColorAttachmentSource::Views(views),
+        crate::state::ColorState::RenderPass {
+            render_pass,
+            subpass,
+        } => ColorAttachmentSource::RenderPass {
+            render_pass,
+            subpass,
         },
-        None => ColorAttachmentSource::Absent,
+        crate::state::ColorState::InheritedFormats(formats) => {
+            ColorAttachmentSource::InheritedFormats(formats)
+        }
     }
 }
 
 fn render_pass_color_formats(
-    layer: &Layer,
     render_pass: lampas_core::ObjectId,
     subpass: u32,
 ) -> Vec<Option<lampas_image::PixelFormat>> {
-    let Some(pass) = layer.render_pass(render_pass) else {
+    let Some(pass) = state::render_pass_of(render_pass) else {
         return Vec::new();
     };
     let Some(described) = pass.subpasses.get(subpass as usize) else {
@@ -2989,15 +2868,13 @@ fn render_pass_color_formats(
 }
 
 fn color_attachment_formats(
-    layer: &mut Layer,
     command_buffer: vk::CommandBuffer,
 ) -> Vec<Option<lampas_image::PixelFormat>> {
-    match color_attachment_source(layer, command_buffer) {
+    match color_attachment_source(command_buffer) {
         ColorAttachmentSource::Absent => Vec::new(),
-        ColorAttachmentSource::Views(views) => views
-            .iter()
-            .map(|view| view_pixel_format(layer, *view))
-            .collect(),
+        ColorAttachmentSource::Views(views) => {
+            views.iter().map(|view| view_pixel_format(*view)).collect()
+        }
         ColorAttachmentSource::InheritedFormats(formats) => formats
             .iter()
             .map(|format| lampas_image::PixelFormat::from_vulkan_raw(*format))
@@ -3005,7 +2882,7 @@ fn color_attachment_formats(
         ColorAttachmentSource::RenderPass {
             render_pass,
             subpass,
-        } => render_pass_color_formats(layer, render_pass, subpass),
+        } => render_pass_color_formats(render_pass, subpass),
     }
 }
 
@@ -3031,14 +2908,13 @@ pub unsafe extern "system" fn clear_attachments(
             rects,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let attachments = if attachments.is_null() || attachment_count == 0 {
         Vec::new()
     } else {
-        let formats = color_attachment_formats(&mut layer, command_buffer);
+        let formats = color_attachment_formats(command_buffer);
         let source = unsafe { std::slice::from_raw_parts(attachments, attachment_count as usize) };
         let mut recorded = Vec::with_capacity(source.len());
         for attachment in source {
@@ -3054,7 +2930,7 @@ pub unsafe extern "system" fn clear_attachments(
                     .and_then(lampas_image::PixelFormat::numeric_class)
                     .is_none()
             {
-                layer.warning(format!(
+                state::warning_now(format!(
                     "vkCmdClearAttachments cleared color attachment {} but lampas does not know its format, so the clear value was recorded as float",
                     attachment.color_attachment
                 ));
@@ -3086,7 +2962,7 @@ pub unsafe extern "system" fn clear_attachments(
             })
             .collect()
     };
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::ClearAttachments { attachments, rects },
     );
@@ -3118,11 +2994,10 @@ pub unsafe extern "system" fn dispatch_base(
             group_count_z,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::DispatchBase {
             base_x,
@@ -3136,11 +3011,10 @@ pub unsafe extern "system" fn dispatch_base(
 }
 
 fn record_dynamic(command_buffer: vk::CommandBuffer, state: lampas_model::vulkan::DynamicState) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(command_buffer, Command::SetDynamic(state));
+    crate::frame::record_command(command_buffer, Command::SetDynamic(state));
 }
 
 pub unsafe extern "system" fn set_cull_mode(
@@ -3563,11 +3437,10 @@ pub unsafe extern "system" fn draw_mesh_tasks(
         return;
     };
     unsafe { draw(command_buffer, group_count_x, group_count_y, group_count_z) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::DrawMeshTasks {
             group_count_x,
@@ -3589,11 +3462,10 @@ pub unsafe extern "system" fn draw_mesh_tasks_nv(
         return;
     };
     unsafe { draw(command_buffer, task_count, first_task) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::DrawMeshTasksNv {
             task_count,
@@ -3616,12 +3488,11 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect(
         return;
     };
     unsafe { draw(command_buffer, buffer, offset, draw_count, stride) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::DrawMeshTasksIndirect {
             buffer,
@@ -3658,13 +3529,12 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect_count(
             stride,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    let count_buffer = layer.object_id(ObjectKind::Buffer, handle_of(count_buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    let count_buffer = state::object_id_of(ObjectKind::Buffer, handle_of(count_buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::DrawMeshTasksIndirectCount {
             buffer,
@@ -3706,15 +3576,14 @@ pub unsafe extern "system" fn trace_rays(
             depth,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let raygen = sbt_region(&mut layer, raygen);
-    let miss = sbt_region(&mut layer, miss);
-    let hit = sbt_region(&mut layer, hit);
-    let callable = sbt_region(&mut layer, callable);
-    layer.record_command(
+    let raygen = sbt_region(raygen);
+    let miss = sbt_region(miss);
+    let hit = sbt_region(hit);
+    let callable = sbt_region(callable);
+    crate::frame::record_command(
         command_buffer,
         Command::TraceRays {
             raygen,
@@ -3728,7 +3597,7 @@ pub unsafe extern "system" fn trace_rays(
     );
 }
 
-fn sbt_region(layer: &mut Layer, region: *const vk::StridedDeviceAddressRegionKHR) -> SbtRegion {
+fn sbt_region(region: *const vk::StridedDeviceAddressRegionKHR) -> SbtRegion {
     let Some(region) = (unsafe { region.as_ref() }) else {
         return SbtRegion {
             buffer: lampas_core::ObjectId::NONE,
@@ -3746,8 +3615,8 @@ fn sbt_region(layer: &mut Layer, region: *const vk::StridedDeviceAddressRegionKH
     if region.device_address == 0 || region.size == 0 {
         return empty;
     }
-    let Some((buffer, offset)) = layer.buffer_at_address(region.device_address) else {
-        layer.blocker(format!(
+    let Some((buffer, offset)) = state::buffer_at_address(region.device_address) else {
+        state::blocker_now(format!(
             "a shader binding table region at device address 0x{:x} does not belong to a buffer whose address the capture saw, so the table cannot be rebuilt",
             region.device_address
         ));
@@ -3761,16 +3630,12 @@ fn sbt_region(layer: &mut Layer, region: *const vk::StridedDeviceAddressRegionKH
     }
 }
 
-fn buffer_slice(
-    layer: &mut Layer,
-    address: vk::DeviceAddress,
-    subject: &str,
-) -> Option<BufferSlice> {
+fn buffer_slice(address: vk::DeviceAddress, subject: &str) -> Option<BufferSlice> {
     if address == 0 {
         return None;
     }
-    let Some((buffer, offset)) = layer.buffer_at_address(address) else {
-        layer.blocker(format!(
+    let Some((buffer, offset)) = state::buffer_at_address(address) else {
+        state::blocker_now(format!(
             "{subject} uses device address 0x{address:x}, which does not belong to a buffer whose address the capture saw, so the build cannot be replayed"
         ));
         return Some(BufferSlice {
@@ -3782,7 +3647,6 @@ fn buffer_slice(
 }
 
 fn build_geometry(
-    layer: &mut Layer,
     geometry: &vk::AccelerationStructureGeometryKHR<'_>,
     range: BuildRange,
 ) -> Option<BuildGeometry> {
@@ -3793,7 +3657,6 @@ fn build_geometry(
             BuildGeometry::Triangles {
                 flags,
                 vertex: buffer_slice(
-                    layer,
                     unsafe { triangles.vertex_data.device_address },
                     "acceleration structure triangle vertices",
                 )
@@ -3805,13 +3668,11 @@ fn build_geometry(
                 vertex_stride: triangles.vertex_stride,
                 max_vertex: triangles.max_vertex,
                 index: buffer_slice(
-                    layer,
                     unsafe { triangles.index_data.device_address },
                     "acceleration structure triangle indices",
                 ),
                 index_type: triangles.index_type.as_raw() as u32,
                 transform: buffer_slice(
-                    layer,
                     unsafe { triangles.transform_data.device_address },
                     "acceleration structure triangle transforms",
                 ),
@@ -3823,7 +3684,6 @@ fn build_geometry(
             BuildGeometry::Aabbs {
                 flags,
                 aabbs: buffer_slice(
-                    layer,
                     unsafe { aabbs.data.device_address },
                     "acceleration structure bounding boxes",
                 )
@@ -3838,7 +3698,7 @@ fn build_geometry(
         vk::GeometryTypeKHR::INSTANCES => {
             let instances = unsafe { geometry.geometry.instances };
             if instances.array_of_pointers == vk::TRUE {
-                layer.blocker(
+                state::blocker_now(
                     "an acceleration structure instance geometry addressed its instances through an array of pointers, which lampas does not model"
                         .to_owned(),
                 );
@@ -3846,7 +3706,6 @@ fn build_geometry(
             BuildGeometry::Instances {
                 flags,
                 instances: buffer_slice(
-                    layer,
                     unsafe { instances.data.device_address },
                     "acceleration structure instances",
                 )
@@ -3858,7 +3717,7 @@ fn build_geometry(
             }
         }
         other => {
-            layer.blocker(format!(
+            state::blocker_now(format!(
                 "an acceleration structure build used geometry type {}, which lampas does not model",
                 other.as_raw()
             ));
@@ -3868,18 +3727,17 @@ fn build_geometry(
 }
 
 fn acceleration_structure_build(
-    layer: &mut Layer,
     info: &vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
     ranges: *const vk::AccelerationStructureBuildRangeInfoKHR,
 ) -> AccelerationStructureBuild {
-    let destination = layer.object_id(
+    let destination = state::object_id_of(
         ObjectKind::AccelerationStructure,
         handle_of(info.dst_acceleration_structure),
     );
     let source = if info.src_acceleration_structure.is_null() {
         None
     } else {
-        Some(layer.object_id(
+        Some(state::object_id_of(
             ObjectKind::AccelerationStructure,
             handle_of(info.src_acceleration_structure),
         ))
@@ -3897,7 +3755,7 @@ fn acceleration_structure_build(
         Vec::new()
     };
     if !info.p_next.is_null() {
-        layer.blocker(
+        state::blocker_now(
             "an acceleration structure build carried pNext structures, which lampas does not model"
                 .to_owned(),
         );
@@ -3911,15 +3769,15 @@ fn acceleration_structure_build(
             } else {
                 unsafe { ranges.add(index).as_ref() }
             };
-            let captured = build_range_from(layer, range);
+            let captured = build_range_from(range);
             let geometry = unsafe { geometry.as_ref() }?;
             if !geometry.p_next.is_null() {
-                layer.blocker(
+                state::blocker_now(
                     "an acceleration structure geometry carried pNext structures, which lampas does not model"
                         .to_owned(),
                 );
             }
-            build_geometry(layer, geometry, captured)
+            build_geometry(geometry, captured)
         })
         .collect();
     AccelerationStructureBuild {
@@ -3931,12 +3789,9 @@ fn acceleration_structure_build(
     }
 }
 
-fn build_range_from(
-    layer: &mut Layer,
-    range: Option<&vk::AccelerationStructureBuildRangeInfoKHR>,
-) -> BuildRange {
+fn build_range_from(range: Option<&vk::AccelerationStructureBuildRangeInfoKHR>) -> BuildRange {
     let Some(range) = range else {
-        layer.blocker(
+        state::blocker_now(
             "an acceleration structure build omitted its range info, so the build cannot be replayed"
                 .to_owned(),
         );
@@ -3964,12 +3819,11 @@ pub unsafe extern "system" fn build_acceleration_structures(
         return;
     };
     unsafe { build(command_buffer, build_count, build_infos, ranges) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     if build_infos.is_null() {
-        layer.warning(
+        state::warning_now(
             "vkCmdBuildAccelerationStructuresKHR was recorded with no build infos, so nothing was captured"
                 .to_owned(),
         );
@@ -3989,13 +3843,13 @@ pub unsafe extern "system" fn build_acceleration_structures(
                 .get(index)
                 .copied()
                 .unwrap_or(std::ptr::null());
-            acceleration_structure_build(&mut layer, info, range)
+            acceleration_structure_build(info, range)
         })
         .collect();
     for build in &builds {
-        layer.note_acceleration_build(build);
+        state::note_acceleration_build(build);
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::BuildAccelerationStructures { builds },
     );
@@ -4026,11 +3880,10 @@ pub unsafe extern "system" fn build_acceleration_structures_indirect(
             counts,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.blocker(
+    state::blocker_now(
         "vkCmdBuildAccelerationStructuresIndirectKHR read its build parameters from a device buffer, which lampas does not model"
             .to_owned(),
     );
@@ -4048,21 +3901,20 @@ pub unsafe extern "system" fn copy_acceleration_structure(
         return;
     };
     unsafe { copy(command_buffer, info) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let Some(info) = (unsafe { info.as_ref() }) else {
         return;
     };
-    let source = layer.object_id(ObjectKind::AccelerationStructure, handle_of(info.src));
-    let destination = layer.object_id(ObjectKind::AccelerationStructure, handle_of(info.dst));
+    let source = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(info.src));
+    let destination = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(info.dst));
     if info.mode == vk::CopyAccelerationStructureModeKHR::CLONE
         || info.mode == vk::CopyAccelerationStructureModeKHR::COMPACT
     {
-        layer.note_acceleration_clone(source, destination);
+        state::note_acceleration_clone(source, destination);
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::CopyAccelerationStructure {
             source,
@@ -4084,11 +3936,10 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
         return;
     };
     unsafe { copy(command_buffer, info) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.blocker(
+    state::blocker_now(
         "vkCmdCopyAccelerationStructureToMemoryKHR serialized an acceleration structure, which lampas cannot rebuild"
             .to_owned(),
     );
@@ -4106,11 +3957,10 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
         return;
     };
     unsafe { copy(command_buffer, info) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.blocker(
+    state::blocker_now(
         "vkCmdCopyMemoryToAccelerationStructureKHR deserialized an acceleration structure, which lampas cannot rebuild"
             .to_owned(),
     );
@@ -4132,23 +3982,22 @@ pub unsafe extern "system" fn trace_rays_indirect(
         return;
     };
     unsafe { trace(command_buffer, raygen, miss, hit, callable, address) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let dispatch = buffer_slice(&mut layer, address, "vkCmdTraceRaysIndirectKHR dispatch")
-        .unwrap_or(BufferSlice {
+    let dispatch =
+        buffer_slice(address, "vkCmdTraceRaysIndirectKHR dispatch").unwrap_or(BufferSlice {
             buffer: lampas_core::ObjectId::NONE,
             offset: 0,
         });
     let command = Command::TraceRaysIndirect {
-        raygen: sbt_region(&mut layer, raygen),
-        miss: sbt_region(&mut layer, miss),
-        hit: sbt_region(&mut layer, hit),
-        callable: sbt_region(&mut layer, callable),
+        raygen: sbt_region(raygen),
+        miss: sbt_region(miss),
+        hit: sbt_region(hit),
+        callable: sbt_region(callable),
         dispatch,
     };
-    layer.record_command(command_buffer, command);
+    crate::frame::record_command(command_buffer, command);
 }
 
 pub unsafe extern "system" fn trace_rays_indirect2(
@@ -4163,11 +4012,10 @@ pub unsafe extern "system" fn trace_rays_indirect2(
         return;
     };
     unsafe { trace(command_buffer, address) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.blocker(
+    state::blocker_now(
         "vkCmdTraceRaysIndirect2KHR read its dispatch size and its shader binding table addresses from a device buffer, which lampas does not model"
             .to_owned(),
     );
@@ -4216,11 +4064,10 @@ pub unsafe extern "system" fn trace_rays_nv(
             depth,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.blocker(
+    state::blocker_now(
         "vkCmdTraceRaysNV traced rays through the NVIDIA extension, which lampas does not model"
             .to_owned(),
     );
@@ -4255,8 +4102,7 @@ pub unsafe extern "system" fn pipeline_barrier(
             image_barriers,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let source_stage = u64::from(source_stage.as_raw());
@@ -4279,7 +4125,7 @@ pub unsafe extern "system" fn pipeline_barrier(
     } else {
         unsafe { std::slice::from_raw_parts(buffer_barriers, buffer_barrier_count as usize) }
             .iter()
-            .map(|barrier| buffer_barrier_one(&mut layer, barrier, source_stage, destination_stage))
+            .map(|barrier| buffer_barrier_one(barrier, source_stage, destination_stage))
             .collect()
     };
     let images: Vec<ImageBarrier> = if image_barriers.is_null() {
@@ -4287,13 +4133,13 @@ pub unsafe extern "system" fn pipeline_barrier(
     } else {
         unsafe { std::slice::from_raw_parts(image_barriers, image_barrier_count as usize) }
             .iter()
-            .map(|barrier| image_barrier_one(&mut layer, barrier, source_stage, destination_stage))
+            .map(|barrier| image_barrier_one(barrier, source_stage, destination_stage))
             .collect()
     };
     if memories.is_empty() && buffers.is_empty() && images.is_empty() {
         memories.push(execution_barrier(source_stage, destination_stage));
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::Barrier {
             dependency_flags: dependency_flags.as_raw(),
@@ -4318,8 +4164,7 @@ pub unsafe extern "system" fn pipeline_barrier2(
     if dependency_info.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let info = unsafe { &*dependency_info };
@@ -4348,7 +4193,7 @@ pub unsafe extern "system" fn pipeline_barrier2(
             )
         }
         .iter()
-        .map(|barrier| buffer_barrier_two(&mut layer, barrier))
+        .map(|barrier| buffer_barrier_two(barrier))
         .collect()
     };
     let images: Vec<ImageBarrier> = if info.p_image_memory_barriers.is_null() {
@@ -4361,10 +4206,10 @@ pub unsafe extern "system" fn pipeline_barrier2(
             )
         }
         .iter()
-        .map(|barrier| image_barrier_two(&mut layer, barrier))
+        .map(|barrier| image_barrier_two(barrier))
         .collect()
     };
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::Barrier {
             dependency_flags: info.dependency_flags.as_raw(),
@@ -4392,8 +4237,7 @@ pub unsafe extern "system" fn begin_debug_utils_label(
     let info = unsafe { &*label_info };
     let name = crate::translate::c_string(info.p_label_name);
     let color = info.color;
-    let mut layer = state::layer();
-    layer.record_command(command_buffer, Command::MarkerBegin { name, color });
+    crate::frame::record_command(command_buffer, Command::MarkerBegin { name, color });
 }
 
 pub unsafe extern "system" fn end_debug_utils_label(command_buffer: vk::CommandBuffer) {
@@ -4404,8 +4248,7 @@ pub unsafe extern "system" fn end_debug_utils_label(command_buffer: vk::CommandB
         return;
     };
     unsafe { next_end(command_buffer) };
-    let mut layer = state::layer();
-    layer.record_command(command_buffer, Command::MarkerEnd);
+    crate::frame::record_command(command_buffer, Command::MarkerEnd);
 }
 
 pub unsafe extern "system" fn insert_debug_utils_label(
@@ -4423,8 +4266,7 @@ pub unsafe extern "system" fn insert_debug_utils_label(
         return;
     }
     let name = crate::translate::c_string(unsafe { &*label_info }.p_label_name);
-    let mut layer = state::layer();
-    layer.record_command(command_buffer, Command::InsertLabel { name });
+    crate::frame::record_command(command_buffer, Command::InsertLabel { name });
 }
 
 pub unsafe extern "system" fn debug_marker_begin(
@@ -4444,8 +4286,7 @@ pub unsafe extern "system" fn debug_marker_begin(
     let info = unsafe { &*marker_info };
     let name = crate::translate::c_string(info.p_marker_name);
     let color = info.color;
-    let mut layer = state::layer();
-    layer.record_command(command_buffer, Command::MarkerBegin { name, color });
+    crate::frame::record_command(command_buffer, Command::MarkerBegin { name, color });
 }
 
 pub unsafe extern "system" fn debug_marker_end(command_buffer: vk::CommandBuffer) {
@@ -4456,8 +4297,7 @@ pub unsafe extern "system" fn debug_marker_end(command_buffer: vk::CommandBuffer
         return;
     };
     unsafe { next_end(command_buffer) };
-    let mut layer = state::layer();
-    layer.record_command(command_buffer, Command::MarkerEnd);
+    crate::frame::record_command(command_buffer, Command::MarkerEnd);
 }
 
 pub unsafe extern "system" fn debug_marker_insert(
@@ -4475,8 +4315,7 @@ pub unsafe extern "system" fn debug_marker_insert(
         return;
     }
     let name = crate::translate::c_string(unsafe { &*marker_info }.p_marker_name);
-    let mut layer = state::layer();
-    layer.record_command(command_buffer, Command::InsertLabel { name });
+    crate::frame::record_command(command_buffer, Command::InsertLabel { name });
 }
 
 pub unsafe extern "system" fn execute_commands(
@@ -4491,28 +4330,27 @@ pub unsafe extern "system" fn execute_commands(
     if command_buffers.is_null() {
         return;
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let handles: Vec<vk::CommandBuffer> =
         unsafe { std::slice::from_raw_parts(command_buffers, count as usize) }.to_vec();
     let mut children = Vec::with_capacity(handles.len());
     for child in handles {
-        match layer.recording_of(child) {
+        match crate::frame::recording_of_shared(child) {
             Some(recording) => children.push(recording),
             None => {
-                layer.warning(
+                state::warning_now(
                     "capture executed a command buffer that was never recorded".to_owned(),
                 );
                 children.push(lampas_model::vulkan::Recording {
-                    buffer: layer.object_id(ObjectKind::CommandBuffer, handle_of(child)),
+                    buffer: state::object_id_of(ObjectKind::CommandBuffer, handle_of(child)),
                     recording: 0,
                 });
             }
         }
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::ExecuteCommands {
             command_buffers: children,
@@ -4533,12 +4371,11 @@ pub unsafe extern "system" fn reset_query_pool(
         return;
     };
     unsafe { reset(command_buffer, query_pool, first, count) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
-    layer.record_command(
+    let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+    crate::frame::record_command(
         command_buffer,
         Command::ResetQueryPool { pool, first, count },
     );
@@ -4584,12 +4421,11 @@ fn record_query_begin(
     flags: vk::QueryControlFlags,
     index: u32,
 ) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
-    layer.record_command(
+    let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+    crate::frame::record_command(
         command_buffer,
         Command::BeginQuery {
             pool,
@@ -4637,12 +4473,11 @@ fn record_query_end(
     query: u32,
     index: u32,
 ) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
-    layer.record_command(command_buffer, Command::EndQuery { pool, query, index });
+    let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+    crate::frame::record_command(command_buffer, Command::EndQuery { pool, query, index });
 }
 
 pub unsafe extern "system" fn write_timestamp(
@@ -4683,12 +4518,11 @@ fn record_timestamp(
     query_pool: vk::QueryPool,
     query: u32,
 ) {
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
-    layer.record_command(
+    let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+    crate::frame::record_command(
         command_buffer,
         Command::WriteTimestamp { stage, pool, query },
     );
@@ -4722,13 +4556,12 @@ pub unsafe extern "system" fn copy_query_pool_results(
             flags,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let pool = layer.object_id(ObjectKind::QueryPool, handle_of(query_pool));
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(destination));
-    layer.record_command(
+    let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(destination));
+    crate::frame::record_command(
         command_buffer,
         Command::CopyQueryPoolResults {
             pool,
@@ -4754,13 +4587,12 @@ pub unsafe extern "system" fn set_event(
         return;
     };
     unsafe { call(command_buffer, event, stage) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let event = layer.object_id(ObjectKind::Event, handle_of(event));
+    let event = state::object_id_of(ObjectKind::Event, handle_of(event));
     let dependency = execution_dependency(stage.as_raw() as u64, 0);
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::SetEvent {
             event,
@@ -4782,13 +4614,12 @@ pub unsafe extern "system" fn set_event2(
         return;
     };
     unsafe { call(command_buffer, event, dependency_info) };
-    let mut layer = state::layer();
-    if !layer.capturing() || dependency_info.is_null() {
+    if !state::tables().capturing() || dependency_info.is_null() {
         return;
     }
-    let event = layer.object_id(ObjectKind::Event, handle_of(event));
-    let dependency = dependency(&mut layer, unsafe { &*dependency_info });
-    layer.record_command(
+    let event = state::object_id_of(ObjectKind::Event, handle_of(event));
+    let dependency = dependency(unsafe { &*dependency_info });
+    crate::frame::record_command(
         command_buffer,
         Command::SetEvent {
             event,
@@ -4810,12 +4641,11 @@ pub unsafe extern "system" fn reset_event(
         return;
     };
     unsafe { call(command_buffer, event, stage) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let event = layer.object_id(ObjectKind::Event, handle_of(event));
-    layer.record_command(
+    let event = state::object_id_of(ObjectKind::Event, handle_of(event));
+    crate::frame::record_command(
         command_buffer,
         Command::ResetEvent {
             event,
@@ -4837,12 +4667,11 @@ pub unsafe extern "system" fn reset_event2(
         return;
     };
     unsafe { call(command_buffer, event, stage) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let event = layer.object_id(ObjectKind::Event, handle_of(event));
-    layer.record_command(
+    let event = state::object_id_of(ObjectKind::Event, handle_of(event));
+    crate::frame::record_command(
         command_buffer,
         Command::ResetEvent {
             event,
@@ -4886,8 +4715,7 @@ pub unsafe extern "system" fn wait_events(
             image_barriers,
         )
     };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
     let events: Vec<lampas_core::ObjectId> = if events.is_null() || event_count == 0 {
@@ -4895,7 +4723,7 @@ pub unsafe extern "system" fn wait_events(
     } else {
         unsafe { std::slice::from_raw_parts(events, event_count as usize) }
             .iter()
-            .map(|event| layer.object_id(ObjectKind::Event, handle_of(*event)))
+            .map(|event| state::object_id_of(ObjectKind::Event, handle_of(*event)))
             .collect()
     };
     let source = source_stage.as_raw() as u64;
@@ -4911,21 +4739,19 @@ pub unsafe extern "system" fn wait_events(
             destination,
         ),
         buffer_barriers: buffer_barriers_one_staged(
-            &mut layer,
             buffer_barrier_count,
             buffer_barriers,
             source,
             destination,
         ),
         image_barriers: image_barriers_one_staged(
-            &mut layer,
             image_barrier_count,
             image_barriers,
             source,
             destination,
         ),
     };
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::WaitEvents {
             events,
@@ -4948,21 +4774,24 @@ pub unsafe extern "system" fn wait_events2(
         return;
     };
     unsafe { call(command_buffer, event_count, events, dependencies) };
-    let mut layer = state::layer();
-    if !layer.capturing() || events.is_null() || event_count == 0 || dependencies.is_null() {
+    if !state::tables().capturing()
+        || events.is_null()
+        || event_count == 0
+        || dependencies.is_null()
+    {
         return;
     }
     let events: Vec<lampas_core::ObjectId> =
         unsafe { std::slice::from_raw_parts(events, event_count as usize) }
             .iter()
-            .map(|event| layer.object_id(ObjectKind::Event, handle_of(*event)))
+            .map(|event| state::object_id_of(ObjectKind::Event, handle_of(*event)))
             .collect();
     let dependencies: Vec<EventDependency> =
         unsafe { std::slice::from_raw_parts(dependencies, event_count as usize) }
             .iter()
-            .map(|info| dependency(&mut layer, info))
+            .map(|info| dependency(info))
             .collect();
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::WaitEvents {
             events,
@@ -4987,8 +4816,7 @@ pub unsafe extern "system" fn reset_command_pool(
     if result != vk::Result::SUCCESS {
         return result;
     }
-    let mut layer = state::layer();
-    layer.reset_command_pool(handle_of(command_pool));
+    state::layer().reset_command_pool(handle_of(command_pool));
     result
 }
 
@@ -5232,12 +5060,11 @@ pub unsafe extern "system" fn begin_conditional_rendering(
         return;
     }
     let begin = unsafe { &*begin };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(begin.buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(begin.buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::ConditionalRenderingBegin {
             buffer,
@@ -5255,11 +5082,10 @@ pub unsafe extern "system" fn end_conditional_rendering(command_buffer: vk::Comm
         return;
     };
     unsafe { call(command_buffer) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(command_buffer, Command::ConditionalRenderingEnd);
+    crate::frame::record_command(command_buffer, Command::ConditionalRenderingEnd);
 }
 
 pub unsafe extern "system" fn set_polygon_mode(
@@ -5748,11 +5574,10 @@ pub unsafe extern "system" fn draw_multi(
             count: element.vertex_count,
         });
     }
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::DrawMulti {
             draws,
@@ -5807,11 +5632,10 @@ pub unsafe extern "system" fn draw_multi_indexed(
         });
     }
     let vertex_offset = unsafe { vertex_offset.as_ref() }.copied();
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    layer.record_command(
+    crate::frame::record_command(
         command_buffer,
         Command::DrawMultiIndexed {
             draws,
@@ -5836,12 +5660,11 @@ pub unsafe extern "system" fn write_buffer_marker(
         return;
     };
     unsafe { call(command_buffer, stage, buffer, offset, marker) };
-    let mut layer = state::layer();
-    if !layer.capturing() {
+    if !state::tables().capturing() {
         return;
     }
-    let buffer = layer.object_id(ObjectKind::Buffer, handle_of(buffer));
-    layer.record_command(
+    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    crate::frame::record_command(
         command_buffer,
         Command::WriteBufferMarker {
             stage: stage.as_raw(),

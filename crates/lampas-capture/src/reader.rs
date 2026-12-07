@@ -56,15 +56,83 @@ pub struct ContentLocation {
     pub offset: u64,
 }
 
-struct RawHeader {
-    id: ChunkId,
-    flags: u8,
-    category: Category,
-    part: u16,
-    last: bool,
-    stored_len: u32,
-    raw_len: u32,
-    checksum: u64,
+pub(crate) struct RawHeader {
+    pub id: ChunkId,
+    pub flags: u8,
+    pub category: Category,
+    pub part: u16,
+    pub last: bool,
+    pub stored_len: u32,
+    pub raw_len: u32,
+    pub checksum: u64,
+}
+
+pub(crate) fn parse_raw_header(raw_header: &[u8; CHUNK_HEADER_LEN]) -> Result<RawHeader, Error> {
+    let id = ChunkId::from_raw(u32::from_le_bytes([
+        raw_header[0],
+        raw_header[1],
+        raw_header[2],
+        raw_header[3],
+    ]));
+    let flags = raw_header[4];
+    let payload_flags = flags & (FLAG_COMPRESSED | FLAG_FRAGMENT);
+    if flags & !KNOWN_FLAGS != 0 {
+        return Err(Error::ChunkFlags { id });
+    }
+    let category = Category::from_code((flags & CATEGORY_MASK) >> CATEGORY_SHIFT)
+        .ok_or(Error::ChunkFlags { id })?;
+    let part = u16::from_le_bytes([raw_header[5], raw_header[6]]);
+    let last = raw_header[7];
+    if payload_flags & FLAG_FRAGMENT == 0 && (part != 0 || last != 0) {
+        return Err(Error::ChunkFlags { id });
+    }
+    if last > 1 {
+        return Err(Error::ChunkFlags { id });
+    }
+    let stored_len =
+        u32::from_le_bytes([raw_header[8], raw_header[9], raw_header[10], raw_header[11]]);
+    let raw_len = u32::from_le_bytes([
+        raw_header[12],
+        raw_header[13],
+        raw_header[14],
+        raw_header[15],
+    ]);
+    let checksum = u64::from_le_bytes([
+        raw_header[16],
+        raw_header[17],
+        raw_header[18],
+        raw_header[19],
+        raw_header[20],
+        raw_header[21],
+        raw_header[22],
+        raw_header[23],
+    ]);
+    Ok(RawHeader {
+        id,
+        flags: payload_flags,
+        category,
+        part,
+        last: last == 1,
+        stored_len,
+        raw_len,
+        checksum,
+    })
+}
+
+pub(crate) fn decode_payload(header: &RawHeader, stored: Vec<u8>) -> Result<Vec<u8>, Error> {
+    let data = if header.flags & FLAG_COMPRESSED != 0 {
+        zstd::bulk::decompress(&stored, header.raw_len as usize)
+            .map_err(|_| Error::Decompress { id: header.id })?
+    } else {
+        stored
+    };
+    if data.len() != header.raw_len as usize {
+        return Err(Error::PayloadOverflow { id: header.id });
+    }
+    if xxhash_rust::xxh3::xxh3_64(&data) != header.checksum {
+        return Err(Error::Checksum { id: header.id });
+    }
+    Ok(data)
 }
 
 struct Fragment {
@@ -101,6 +169,7 @@ pub struct CaptureReader {
     content_collected: bool,
     locations: Vec<ContentLocation>,
     content_sink: Option<Box<dyn ContentSink>>,
+    skip_commands: bool,
 }
 
 impl CaptureReader {
@@ -168,7 +237,12 @@ impl CaptureReader {
             content_collected: false,
             locations: Vec::new(),
             content_sink,
+            skip_commands: false,
         })
+    }
+
+    pub fn skip_command_payloads(&mut self) {
+        self.skip_commands = true;
     }
 
     pub fn skip_section(&mut self, kind: SectionKind) -> Result<(), Error> {
@@ -181,6 +255,10 @@ impl CaptureReader {
 
     pub fn api(&self) -> GraphicsApi {
         self.api
+    }
+
+    pub fn directory(&self) -> &SectionDirectory {
+        &self.directory
     }
 
     pub fn stats(&self) -> CaptureStats {
@@ -344,6 +422,10 @@ impl CaptureReader {
                     data,
                     offset,
                 }));
+            }
+            if self.skip_commands && header.id == ids::COMMAND {
+                self.skip_payload(&header)?;
+                continue;
             }
             if start.is_none() {
                 start = Some(offset);
@@ -544,47 +626,17 @@ impl CaptureReader {
             Err(error) => return Err(error),
         }
         self.position += CHUNK_HEADER_LEN as u64;
-        let id = ChunkId::from_raw(u32::from_le_bytes([
-            raw_header[0],
-            raw_header[1],
-            raw_header[2],
-            raw_header[3],
-        ]));
-        let flags = raw_header[4];
-        let payload_flags = flags & (FLAG_COMPRESSED | FLAG_FRAGMENT);
-        if flags & !KNOWN_FLAGS != 0 {
-            return Err(Error::ChunkFlags { id });
+        let header = parse_raw_header(&raw_header)?;
+        let id = header.id;
+        if let Some(hasher) = self.hasher.as_mut()
+            && id != ids::END
+        {
+            hasher.update(&raw_header);
         }
-        let category = Category::from_code((flags & CATEGORY_MASK) >> CATEGORY_SHIFT)
-            .ok_or(Error::ChunkFlags { id })?;
-        let part = u16::from_le_bytes([raw_header[5], raw_header[6]]);
-        let last = raw_header[7];
-        if payload_flags & FLAG_FRAGMENT == 0 && (part != 0 || last != 0) {
-            return Err(Error::ChunkFlags { id });
-        }
-        if last > 1 {
-            return Err(Error::ChunkFlags { id });
-        }
-        let stored_len =
-            u32::from_le_bytes([raw_header[8], raw_header[9], raw_header[10], raw_header[11]]);
-        let raw_len = u32::from_le_bytes([
-            raw_header[12],
-            raw_header[13],
-            raw_header[14],
-            raw_header[15],
-        ]);
-        let checksum = u64::from_le_bytes([
-            raw_header[16],
-            raw_header[17],
-            raw_header[18],
-            raw_header[19],
-            raw_header[20],
-            raw_header[21],
-            raw_header[22],
-            raw_header[23],
-        ]);
+        let stored_len = header.stored_len;
+        let raw_len = header.raw_len;
         if id == ids::END {
-            if payload_flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
+            if header.flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
                 return Err(Error::PayloadOverflow { id });
             }
         } else {
@@ -619,21 +671,7 @@ impl CaptureReader {
                 file: self.file_len,
             });
         }
-        if let Some(hasher) = self.hasher.as_mut()
-            && id != ids::END
-        {
-            hasher.update(&raw_header);
-        }
-        Ok(Some(RawHeader {
-            id,
-            flags: payload_flags,
-            category,
-            part,
-            last: last == 1,
-            stored_len,
-            raw_len,
-            checksum,
-        }))
+        Ok(Some(header))
     }
 
     fn account(&mut self, header: &RawHeader) {
@@ -664,18 +702,7 @@ impl CaptureReader {
         if let Some(hasher) = self.hasher.as_mut() {
             hasher.update(&stored);
         }
-        let data = if header.flags & FLAG_COMPRESSED != 0 {
-            zstd::bulk::decompress(&stored, header.raw_len as usize)
-                .map_err(|_| Error::Decompress { id: header.id })?
-        } else {
-            stored
-        };
-        if data.len() != header.raw_len as usize {
-            return Err(Error::PayloadOverflow { id: header.id });
-        }
-        if xxhash_rust::xxh3::xxh3_64(&data) != header.checksum {
-            return Err(Error::Checksum { id: header.id });
-        }
+        let data = decode_payload(header, stored)?;
         self.check_section(start, header.id)?;
         Ok(data)
     }

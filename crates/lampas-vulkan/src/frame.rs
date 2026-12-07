@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ash::vk::{self, Handle};
 use lampas_capture::ChunkSpool;
@@ -14,7 +14,9 @@ use lampas_model::vulkan::{
 };
 
 use crate::readback::{BufferRequest, CaptureJob, ImageRequest, Snapshot};
-use crate::state::{CommandBufferData, Layer, RecordingBuffer, ResourceEntry};
+use crate::state::{
+    ColorState, CommandBufferData, Layer, RecordingBuffer, RecordingUpdate, ResourceEntry, tables,
+};
 
 pub enum PresentOutcome {
     Ignored,
@@ -149,212 +151,28 @@ impl Layer {
         next: Arc<crate::ffi::DeviceNext>,
     ) {
         crate::state::attach_command_buffer(command_buffer, next);
-        self.command_buffers.insert(
-            command_buffer.as_raw() as usize,
-            CommandBufferData {
-                id,
-                recording: 0,
-                level,
-                pool,
-                descriptor_buffers: Vec::new(),
-            },
-        );
-    }
-
-    pub fn begin_recording(
-        &mut self,
-        command_buffer: vk::CommandBuffer,
-        begin: Option<&vk::CommandBufferBeginInfo<'_>>,
-    ) {
-        if !self.capturing() {
-            return;
-        }
-        let handle = command_buffer.as_raw() as usize;
-        let Some((id, level)) = self
+        tables()
             .command_buffers
-            .get(&handle)
-            .map(|data| (data.id, data.level))
-        else {
-            self.warning("capture began an unknown command buffer".to_owned());
-            return;
-        };
-        if id.is_none() {
-            return;
-        }
-        self.recording_sequence = self
-            .recording_sequence
-            .checked_add(1)
-            .expect("lampas recording ids exhausted");
-        let recording = self.recording_sequence;
-        let begin = begin.map(|begin| RecordingBegin {
-            usage: begin.flags.as_raw(),
-            inheritance: (!begin.p_inheritance_info.is_null()).then(|| {
-                let inheritance = unsafe { &*begin.p_inheritance_info };
-                RecordingInheritance {
-                    render_pass: if inheritance.render_pass.as_raw() == 0 {
-                        ObjectId::NONE
-                    } else {
-                        self.object_id(
-                            ObjectKind::RenderPass,
-                            inheritance.render_pass.as_raw() as usize,
-                        )
-                    },
-                    subpass: inheritance.subpass,
-                    framebuffer: if inheritance.framebuffer.as_raw() == 0 {
-                        ObjectId::NONE
-                    } else {
-                        self.object_id(
-                            ObjectKind::Framebuffer,
-                            inheritance.framebuffer.as_raw() as usize,
-                        )
-                    },
-                    occlusion_query: inheritance.occlusion_query_enable != 0,
-                    query_flags: inheritance.query_flags.as_raw(),
-                    pipeline_statistics: inheritance.pipeline_statistics.as_raw(),
-                    rendering: rendering_inheritance(inheritance.p_next),
-                }
-            }),
-        });
-        let begin = begin.unwrap_or_default();
-        self.recordings.insert(
-            recording,
-            RecordingBuffer {
-                recording,
-                id,
-                level,
-                begin,
-                commands: Vec::new(),
-                submitted: false,
-            },
-        );
-        if let Some(data) = self.command_buffers.get_mut(&handle) {
-            data.recording = recording;
-            data.descriptor_buffers.clear();
-        }
-    }
-
-    pub fn set_descriptor_buffers(
-        &mut self,
-        command_buffer: vk::CommandBuffer,
-        buffers: Vec<lampas_model::vulkan::DescriptorBufferBinding>,
-    ) {
-        if let Some(data) = self
-            .command_buffers
-            .get_mut(&(command_buffer.as_raw() as usize))
-        {
-            data.descriptor_buffers = buffers;
-        }
-    }
-
-    pub fn command_buffer_descriptor_buffers(
-        &self,
-        command_buffer: vk::CommandBuffer,
-    ) -> Vec<lampas_model::vulkan::DescriptorBufferBinding> {
-        self.command_buffers
-            .get(&(command_buffer.as_raw() as usize))
-            .map(|data| data.descriptor_buffers.clone())
-            .unwrap_or_default()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                command_buffer.as_raw() as usize,
+                CommandBufferData {
+                    id,
+                    recording: 0,
+                    level,
+                    pool,
+                    descriptor_buffers: Vec::new(),
+                },
+            );
     }
 
     pub fn pipeline_layout_sets(&self, layout: ObjectId) -> Vec<ObjectId> {
-        match self.pending.get(&layout).map(|entry| &entry.object) {
-            Some(Object::PipelineLayout(layout)) => layout.set_layouts.clone(),
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn reset_recording(&mut self, command_buffer: vk::CommandBuffer) {
-        if let Some(data) = self
-            .command_buffers
-            .get_mut(&(command_buffer.as_raw() as usize))
-        {
-            data.recording = 0;
-            data.descriptor_buffers.clear();
-        }
-    }
-
-    pub fn free_command_buffer(&mut self, command_buffer: vk::CommandBuffer) {
-        crate::state::detach_command_buffer(command_buffer);
-        self.command_buffers
-            .remove(&(command_buffer.as_raw() as usize));
-    }
-
-    pub fn recording_of(&self, command_buffer: vk::CommandBuffer) -> Option<Recording> {
-        self.command_buffers
-            .get(&(command_buffer.as_raw() as usize))
-            .filter(|data| data.recording != 0)
-            .map(|data| Recording {
-                buffer: data.id,
-                recording: data.recording,
-            })
+        crate::state::pipeline_layout_sets(layout)
     }
 
     pub fn record_command(&mut self, command_buffer: vk::CommandBuffer, command: Command) {
-        if !self.capturing() {
-            return;
-        }
-        let started = std::time::Instant::now();
-        self.record_command_inner(command_buffer, command);
-        self.overhead.record_commands = self.overhead.record_commands.saturating_add(1);
-        self.overhead.record_nanos = self
-            .overhead
-            .record_nanos
-            .saturating_add(elapsed_nanos(started));
-    }
-
-    fn record_command_inner(&mut self, command_buffer: vk::CommandBuffer, command: Command) {
-        let Some(recording) = self
-            .command_buffers
-            .get(&(command_buffer.as_raw() as usize))
-            .map(|data| data.recording)
-            .filter(|recording| *recording != 0)
-        else {
-            self.warning("capture recorded a command on an unrecorded command buffer".to_owned());
-            return;
-        };
-        self.track_descriptors(recording, &command);
-        let Some(buffer) = self.recordings.get_mut(&recording) else {
-            self.warning(format!(
-                "capture recorded a command on recording {recording}, which the capture no longer holds"
-            ));
-            return;
-        };
-        if buffer.submitted {
-            self.warning(
-                "capture recorded a command on a command buffer that was already submitted"
-                    .to_owned(),
-            );
-            return;
-        }
-        buffer.commands.push(command);
-    }
-
-    fn track_descriptors(&mut self, recording: u32, command: &Command) {
-        match command {
-            Command::BindDescriptorSets { sets, .. } => {
-                let referenced = self
-                    .referenced_descriptor_sets
-                    .entry(recording)
-                    .or_default();
-                referenced.extend(sets.iter().copied().filter(|set| !set.is_none()));
-            }
-            Command::SetDescriptorBufferOffsets { sets, .. } => {
-                let referenced = self
-                    .referenced_descriptor_buffers
-                    .entry(recording)
-                    .or_default();
-                referenced.extend(
-                    sets.iter()
-                        .filter(|set| !set.buffer.is_none())
-                        .map(|set| (set.buffer, set.offset, set.layout)),
-                );
-            }
-            Command::ExecuteCommands { command_buffers } => {
-                let children = self.recording_children.entry(recording).or_default();
-                children.extend(command_buffers.iter().map(|child| child.recording));
-            }
-            _ => {}
-        }
+        record_command(command_buffer, command);
     }
 
     fn push_into(stream: &mut ChunkSpool, record: Record, failure: &str) {
@@ -381,7 +199,7 @@ impl Layer {
             return;
         }
         self.ensure_frame_open();
-        self.referenced.insert(event);
+        tables().referenced.insert(event);
         let sequence = self.next_sequence();
         self.extend_frame_stream(Record::HostEvent(HostEvent {
             sequence,
@@ -394,14 +212,12 @@ impl Layer {
         let mut visited = BTreeSet::new();
         let mut updates = Vec::new();
         let mut transfers = Vec::new();
-        let mut render_passes = Vec::new();
         for recording in recordings {
             self.collect_recording_updates(
                 recording.recording,
                 &mut visited,
                 &mut updates,
                 &mut transfers,
-                &mut render_passes,
             );
         }
         for (image, range, layout) in updates {
@@ -426,7 +242,7 @@ impl Layer {
     }
 
     fn apply_transfer(&mut self, transfer: Transfer, family: Option<u32>, queue: usize) {
-        let (device, current) = match self.resources.get(&transfer.resource) {
+        let (device, current) = match tables().resources_read().get(&transfer.resource) {
             Some(ResourceEntry::Buffer { device, owner, .. })
             | Some(ResourceEntry::Image { device, owner, .. }) => (*device, *owner),
             _ => return,
@@ -451,7 +267,7 @@ impl Layer {
     }
 
     fn set_owner(&mut self, id: ObjectId, ownership: crate::state::Ownership) {
-        match self.resources.get_mut(&id) {
+        match tables().resources_write().get_mut(&id) {
             Some(ResourceEntry::Buffer { owner, .. })
             | Some(ResourceEntry::Image { owner, .. }) => *owner = ownership,
             _ => {}
@@ -459,7 +275,7 @@ impl Layer {
     }
 
     fn ownership_entry(&self, id: ObjectId) -> Option<crate::state::Ownership> {
-        match self.resources.get(&id)? {
+        match tables().resources_read().get(&id)? {
             ResourceEntry::Buffer { owner, .. } | ResourceEntry::Image { owner, .. } => {
                 Some(*owner)
             }
@@ -468,7 +284,7 @@ impl Layer {
     }
 
     fn ownership(&self, id: ObjectId) -> crate::state::Ownership {
-        match self.resources.get(&id) {
+        match tables().resources_read().get(&id) {
             Some(ResourceEntry::Buffer { owner, .. })
             | Some(ResourceEntry::Image { owner, .. }) => *owner,
             _ => crate::state::Ownership::Unused,
@@ -481,7 +297,7 @@ impl Layer {
         }
         self.ensure_frame_open();
         for entry in &present.swapchains {
-            self.referenced.insert(entry.image);
+            tables().referenced.insert(entry.image);
         }
         let target = self
             .request
@@ -545,7 +361,7 @@ impl Layer {
                     targets.insert(id);
                 }
             }
-            self.acceleration_inputs(&mut targets);
+            crate::state::acceleration_inputs(&mut targets);
             targets
         });
         self.snapshot_descriptors_for(&recordings);
@@ -589,7 +405,7 @@ impl Layer {
         else {
             return;
         };
-        if self.finished {
+        if !tables().capturing() {
             return;
         }
         if sequences.len() != submits.len() {
@@ -613,8 +429,12 @@ impl Layer {
         }
         self.commit_submit(&recordings, *family, *queue_handle);
         for recording in &recordings {
-            if let Some(buffer) = self.recordings.get_mut(&recording.recording) {
-                buffer.submitted = true;
+            let entry = tables()
+                .recordings_read()
+                .get(&recording.recording)
+                .cloned();
+            if let Some(entry) = entry {
+                crate::state::lock_recording(&entry).submitted = true;
             }
         }
     }
@@ -625,210 +445,44 @@ impl Layer {
         visited: &mut BTreeSet<u32>,
         updates: &mut Vec<(ObjectId, SubresourceRange, u32)>,
         transfers: &mut Vec<Transfer>,
-        render_passes: &mut Vec<(ObjectId, ObjectId, Vec<ObjectId>)>,
     ) {
         if !visited.insert(recording) {
             return;
         }
-        let Some(commands) = self
-            .recordings
-            .get(&recording)
-            .map(|buffer| &buffer.commands)
-        else {
+        let entry = tables().recordings_read().get(&recording).cloned();
+        let Some(entry) = entry else {
             return;
         };
-        for command in commands {
-            match command {
-                Command::Barrier {
-                    image_barriers,
-                    buffer_barriers,
-                    ..
+        let buffer = crate::state::lock_recording(&entry);
+        let mut children = Vec::new();
+        for update in &buffer.updates {
+            match update {
+                RecordingUpdate::Layout {
+                    image,
+                    range,
+                    layout,
                 } => {
-                    for barrier in image_barriers {
-                        if let Some(image) = barrier.image {
-                            updates.push((image, barrier.range, barrier.new_layout));
-                        }
-                        collect_transfer(
-                            barrier.image,
-                            barrier.source_queue_family,
-                            barrier.destination_queue_family,
-                            transfers,
-                        );
-                    }
-                    for barrier in buffer_barriers {
-                        collect_transfer(
-                            barrier.buffer,
-                            barrier.source_queue_family,
-                            barrier.destination_queue_family,
-                            transfers,
-                        );
-                    }
+                    updates.push((*image, *range, *layout));
                 }
-                Command::BeginRenderPass {
-                    framebuffer,
-                    render_pass,
-                    attachments,
-                    ..
+                RecordingUpdate::Transfer {
+                    resource,
+                    source,
+                    destination,
                 } => {
-                    let views = self.framebuffer_views(*framebuffer, attachments);
-                    if let Some(pass) = self.render_pass(*render_pass) {
-                        for (index, view) in views.iter().enumerate() {
-                            let Some(attachment) = pass.attachments.get(index) else {
-                                continue;
-                            };
-                            if let Some((image, range)) = self.view_range(*view) {
-                                updates.push((image, range, attachment.initial_layout));
-                            }
-                        }
-                    }
-                    render_passes.push((*framebuffer, *render_pass, attachments.clone()));
+                    transfers.push(Transfer {
+                        resource: *resource,
+                        source: *source,
+                        destination: *destination,
+                    });
                 }
-                Command::EndRenderPass => {
-                    if let Some((framebuffer, render_pass, attachments)) = render_passes.pop() {
-                        let attachments = self.framebuffer_view_ranges(framebuffer, &attachments);
-                        let layouts = self
-                            .render_pass_final_layouts
-                            .get(&render_pass)
-                            .cloned()
-                            .unwrap_or_default();
-                        for (resolved, layout) in attachments.iter().zip(layouts.iter()) {
-                            if let Some((image, range)) = resolved {
-                                updates.push((*image, *range, *layout));
-                            }
-                        }
-                    }
+                RecordingUpdate::Execute { recording: child } => {
+                    children.push(*child);
                 }
-                Command::ExecuteCommands { command_buffers } => {
-                    for child in command_buffers {
-                        self.collect_recording_updates(
-                            child.recording,
-                            visited,
-                            updates,
-                            transfers,
-                            render_passes,
-                        );
-                    }
-                }
-                Command::WaitEvents { dependencies, .. } => {
-                    for dependency in dependencies {
-                        for barrier in &dependency.image_barriers {
-                            if let Some(image) = barrier.image {
-                                updates.push((image, barrier.range, barrier.new_layout));
-                            }
-                            collect_transfer(
-                                barrier.image,
-                                barrier.source_queue_family,
-                                barrier.destination_queue_family,
-                                transfers,
-                            );
-                        }
-                        for barrier in &dependency.buffer_barriers {
-                            collect_transfer(
-                                barrier.buffer,
-                                barrier.source_queue_family,
-                                barrier.destination_queue_family,
-                                transfers,
-                            );
-                        }
-                    }
-                }
-                Command::BeginRendering {
-                    colors,
-                    depth,
-                    stencil,
-                    ..
-                } => {
-                    for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                        if let Some((image, range)) = self.view_range(attachment.view) {
-                            updates.push((image, range, attachment.layout));
-                        }
-                        if let Some(resolve) = attachment.resolve_view
-                            && let Some((image, range)) = self.view_range(resolve)
-                        {
-                            let layout = if attachment.resolve_layout != 0 {
-                                attachment.resolve_layout
-                            } else {
-                                attachment.layout
-                            };
-                            updates.push((image, range, layout));
-                        }
-                    }
-                }
-                Command::NextSubpass { .. }
-                | Command::EndRendering
-                | Command::BindPipeline { .. }
-                | Command::BindDescriptorSets { .. }
-                | Command::BindVertexBuffer { .. }
-                | Command::BindIndexBuffer { .. }
-                | Command::PushConstants { .. }
-                | Command::SetViewport { .. }
-                | Command::SetScissor { .. }
-                | Command::Draw { .. }
-                | Command::DrawIndexed { .. }
-                | Command::DrawIndirect { .. }
-                | Command::DrawIndirectCount { .. }
-                | Command::Dispatch { .. }
-                | Command::DispatchIndirect { .. }
-                | Command::CopyBuffer { .. }
-                | Command::CopyBufferImage { .. }
-                | Command::CopyImage { .. }
-                | Command::BlitImage { .. }
-                | Command::ResolveImage { .. }
-                | Command::ClearColorImage { .. }
-                | Command::ClearDepthStencilImage { .. }
-                | Command::FillBuffer { .. }
-                | Command::UpdateBuffer { .. }
-                | Command::MarkerBegin { .. }
-                | Command::MarkerEnd
-                | Command::InsertLabel { .. }
-                | Command::SetDynamic(_)
-                | Command::ClearAttachments { .. }
-                | Command::DrawMeshTasks { .. }
-                | Command::DrawMeshTasksNv { .. }
-                | Command::DrawMeshTasksIndirect { .. }
-                | Command::DrawMeshTasksIndirectCount { .. }
-                | Command::DispatchBase { .. }
-                | Command::TraceRays { .. }
-                | Command::TraceRaysIndirect { .. }
-                | Command::PushDescriptorSet { .. }
-                | Command::ResetQueryPool { .. }
-                | Command::BeginQuery { .. }
-                | Command::EndQuery { .. }
-                | Command::WriteTimestamp { .. }
-                | Command::CopyQueryPoolResults { .. }
-                | Command::SetEvent { .. }
-                | Command::ResetEvent { .. }
-                | Command::ConditionalRenderingBegin { .. }
-                | Command::ConditionalRenderingEnd
-                | Command::DrawMulti { .. }
-                | Command::DrawMultiIndexed { .. }
-                | Command::BuildAccelerationStructures { .. }
-                | Command::CopyAccelerationStructure { .. }
-                | Command::WriteBufferMarker { .. }
-                | Command::BindDescriptorBuffers { .. }
-                | Command::SetDescriptorBufferOffsets { .. } => {}
             }
         }
-    }
-
-    fn framebuffer_view_ranges(
-        &self,
-        framebuffer: ObjectId,
-        attachments: &[ObjectId],
-    ) -> Vec<Option<(ObjectId, SubresourceRange)>> {
-        self.framebuffer_views(framebuffer, attachments)
-            .iter()
-            .map(|view| self.view_range(*view))
-            .collect()
-    }
-
-    fn framebuffer_views(&self, framebuffer: ObjectId, attachments: &[ObjectId]) -> Vec<ObjectId> {
-        if attachments.is_empty() {
-            self.framebuffer(framebuffer)
-                .map(|framebuffer| framebuffer.attachments.clone())
-                .unwrap_or_default()
-        } else {
-            attachments.to_vec()
+        drop(buffer);
+        for child in children {
+            self.collect_recording_updates(child, visited, updates, transfers);
         }
     }
 
@@ -837,6 +491,14 @@ impl Layer {
         let mut visited = BTreeSet::new();
         for recording in recordings {
             self.collect_recording_resources(recording.recording, &mut used, &mut visited);
+        }
+        for set in self.referenced_sets(recordings) {
+            self.collect_descriptor_resources(set, &mut used);
+        }
+        for (buffer, offset, layout) in self.referenced_descriptor_buffers(recordings) {
+            if let Ok(resolved) = self.resolve_descriptor_buffer_set(buffer, offset, layout) {
+                collect_binding_resources(&resolved.bindings, &mut used);
+            }
         }
         used
     }
@@ -850,266 +512,27 @@ impl Layer {
         if !visited.insert(recording) {
             return;
         }
-        let Some(commands) = self
-            .recordings
-            .get(&recording)
-            .map(|buffer| &buffer.commands)
-        else {
+        let entry = tables().recordings_read().get(&recording).cloned();
+        let Some(entry) = entry else {
             return;
         };
-        for command in commands {
-            self.collect_command_resources(command, used, visited);
-        }
-    }
-
-    fn collect_command_resources(
-        &self,
-        command: &Command,
-        used: &mut BTreeSet<ObjectId>,
-        visited: &mut BTreeSet<u32>,
-    ) {
-        match command {
-            Command::BindDescriptorBuffers { buffers } => {
-                used.extend(
-                    buffers
-                        .iter()
-                        .filter(|binding| !binding.buffer.is_none())
-                        .map(|binding| binding.buffer),
-                );
-            }
-            Command::BeginRenderPass {
-                framebuffer,
-                attachments,
-                ..
-            } => {
-                if attachments.is_empty() {
-                    if let Some(images) = self.framebuffer_images.get(framebuffer) {
-                        used.extend(images.iter().copied());
-                    }
-                } else {
-                    for view in attachments {
-                        if let Some(image) = self.image_of_view(*view) {
-                            used.insert(image);
-                        }
-                    }
-                }
-            }
-            Command::BeginRendering {
-                colors,
-                depth,
-                stencil,
-                ..
-            } => {
-                for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                    self.collect_attachment_resources(attachment, used);
-                }
-            }
-            Command::BindDescriptorSets { sets, .. } => {
-                for set in sets {
-                    self.collect_descriptor_resources(*set, used);
-                }
-            }
-            Command::SetDescriptorBufferOffsets { sets, .. } => {
-                for set in sets {
-                    if !set.buffer.is_none() {
-                        used.insert(set.buffer);
-                    }
-                    if let Ok(resolved) =
-                        self.resolve_descriptor_buffer_set(set.buffer, set.offset, set.layout)
-                    {
-                        self.collect_binding_resources(&resolved.bindings, used);
-                    }
-                }
-            }
-            Command::PushDescriptorSet { bindings, .. } => {
-                self.collect_binding_resources(bindings, used);
-            }
-            Command::BindVertexBuffer { buffer, .. } => {
-                used.insert(*buffer);
-            }
-            Command::BindIndexBuffer { buffer, .. } => {
-                used.insert(*buffer);
-            }
-            Command::DrawIndirect { buffer, .. }
-            | Command::DrawMeshTasksIndirect { buffer, .. }
-            | Command::DispatchIndirect { buffer, .. } => {
-                used.insert(*buffer);
-            }
-            Command::DrawIndirectCount {
-                buffer,
-                count_buffer,
-                ..
-            }
-            | Command::DrawMeshTasksIndirectCount {
-                buffer,
-                count_buffer,
-                ..
-            } => {
-                used.insert(*buffer);
-                used.insert(*count_buffer);
-            }
-            Command::CopyBuffer {
-                source,
-                destination,
-                ..
-            } => {
-                used.insert(*source);
-                used.insert(*destination);
-            }
-            Command::CopyBufferImage { buffer, image, .. } => {
-                used.insert(*buffer);
-                used.insert(*image);
-            }
-            Command::CopyImage {
-                source,
-                destination,
-                ..
-            }
-            | Command::BlitImage {
-                source,
-                destination,
-                ..
-            }
-            | Command::ResolveImage {
-                source,
-                destination,
-                ..
-            } => {
-                used.insert(*source);
-                used.insert(*destination);
-            }
-            Command::ClearColorImage { image, .. }
-            | Command::ClearDepthStencilImage { image, .. } => {
-                used.insert(*image);
-            }
-            Command::FillBuffer { buffer, .. } | Command::UpdateBuffer { buffer, .. } => {
-                used.insert(*buffer);
-            }
-            Command::Barrier { image_barriers, .. } => {
-                used.extend(
-                    image_barriers
-                        .iter()
-                        .filter_map(|barrier| barrier.image)
-                        .filter(|image| !image.is_none()),
-                );
-            }
-            Command::WaitEvents { dependencies, .. } => {
-                for dependency in dependencies {
-                    used.extend(
-                        dependency
-                            .image_barriers
-                            .iter()
-                            .filter_map(|barrier| barrier.image)
-                            .filter(|image| !image.is_none()),
-                    );
-                }
-            }
-            Command::CopyQueryPoolResults { destination, .. } => {
-                used.insert(*destination);
-            }
-            Command::ConditionalRenderingBegin { buffer, .. } => {
-                used.insert(*buffer);
-            }
-            Command::ExecuteCommands { command_buffers } => {
-                for recording in command_buffers {
-                    self.collect_recording_resources(recording.recording, used, visited);
-                }
-            }
-            Command::TraceRays {
-                raygen,
-                miss,
-                hit,
-                callable,
-                ..
-            } => {
-                for region in [raygen, miss, hit, callable] {
-                    if !region.buffer.is_none() {
-                        used.insert(region.buffer);
-                    }
-                }
-            }
-            Command::TraceRaysIndirect {
-                raygen,
-                miss,
-                hit,
-                callable,
-                dispatch,
-            } => {
-                for region in [raygen, miss, hit, callable] {
-                    if !region.buffer.is_none() {
-                        used.insert(region.buffer);
-                    }
-                }
-                if !dispatch.buffer.is_none() {
-                    used.insert(dispatch.buffer);
-                }
-            }
-            Command::BuildAccelerationStructures { builds } => {
-                for build in builds {
-                    if !build.destination.is_none() {
-                        used.insert(build.destination);
-                    }
-                    if let Some(source) = build.source.filter(|source| !source.is_none()) {
-                        used.insert(source);
-                    }
-                    for geometry in &build.geometries {
-                        collect_geometry_resources(geometry, used);
-                    }
-                }
-            }
-            Command::CopyAccelerationStructure {
-                source,
-                destination,
-                ..
-            } => {
-                used.insert(*source);
-                used.insert(*destination);
-            }
-            Command::NextSubpass { .. }
-            | Command::EndRenderPass
-            | Command::EndRendering
-            | Command::BindPipeline { .. }
-            | Command::PushConstants { .. }
-            | Command::SetViewport { .. }
-            | Command::SetScissor { .. }
-            | Command::Draw { .. }
-            | Command::DrawIndexed { .. }
-            | Command::Dispatch { .. }
-            | Command::MarkerBegin { .. }
-            | Command::MarkerEnd
-            | Command::InsertLabel { .. }
-            | Command::SetDynamic(_)
-            | Command::ClearAttachments { .. }
-            | Command::DrawMeshTasks { .. }
-            | Command::DrawMeshTasksNv { .. }
-            | Command::DispatchBase { .. }
-            | Command::ResetQueryPool { .. }
-            | Command::BeginQuery { .. }
-            | Command::EndQuery { .. }
-            | Command::WriteTimestamp { .. }
-            | Command::SetEvent { .. }
-            | Command::ResetEvent { .. }
-            | Command::ConditionalRenderingEnd
-            | Command::DrawMulti { .. }
-            | Command::DrawMultiIndexed { .. } => {}
-            Command::WriteBufferMarker { buffer, .. } => {
-                used.insert(*buffer);
-            }
-        }
-    }
-
-    fn collect_attachment_resources(
-        &self,
-        attachment: &lampas_model::vulkan::Attachment,
-        used: &mut BTreeSet<ObjectId>,
-    ) {
-        if let Some(image) = self.image_of_view(attachment.view) {
-            used.insert(image);
-        }
-        if let Some(resolve) = attachment.resolve_view
-            && let Some(image) = self.image_of_view(resolve)
-        {
-            used.insert(image);
+        let (resources, children): (BTreeSet<ObjectId>, Vec<u32>) = {
+            let buffer = crate::state::lock_recording(&entry);
+            (
+                buffer.resources.iter().copied().collect(),
+                buffer
+                    .updates
+                    .iter()
+                    .filter_map(|update| match update {
+                        RecordingUpdate::Execute { recording: child } => Some(*child),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        };
+        used.extend(resources);
+        for child in children {
+            self.collect_recording_resources(child, used, visited);
         }
     }
 
@@ -1118,41 +541,7 @@ impl Layer {
             return;
         }
         if let Some(bindings) = self.descriptor_bindings(set) {
-            self.collect_binding_resources(bindings, used);
-        }
-    }
-
-    fn collect_binding_resources(
-        &self,
-        bindings: &[lampas_model::vulkan::DescriptorBindingContent],
-        used: &mut BTreeSet<ObjectId>,
-    ) {
-        for binding in bindings {
-            match &binding.content {
-                lampas_model::vulkan::DescriptorContent::Buffer { buffer, .. } => {
-                    used.insert(*buffer);
-                }
-                lampas_model::vulkan::DescriptorContent::Image { view, .. } => {
-                    if let Some(image) = self.image_of_view(*view) {
-                        used.insert(image);
-                    }
-                }
-                lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
-                    if let Some(buffer) = self.buffer_of_view(*view) {
-                        used.insert(buffer);
-                    }
-                }
-                lampas_model::vulkan::DescriptorContent::TexelBufferRange { buffer, .. } => {
-                    used.insert(*buffer);
-                }
-                lampas_model::vulkan::DescriptorContent::AccelerationStructure {
-                    acceleration_structure,
-                } => {
-                    used.insert(*acceleration_structure);
-                }
-                lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
-                | lampas_model::vulkan::DescriptorContent::Unused => {}
-            }
+            collect_binding_resources(&bindings, used);
         }
     }
 
@@ -1165,7 +554,9 @@ impl Layer {
                 return None;
             }
             self.frames = std::mem::replace(&mut self.last_frames, self.frames.fork());
-            self.referenced = std::mem::take(&mut self.last_referenced);
+            for id in std::mem::take(&mut self.last_referenced) {
+                tables().referenced.insert(id);
+            }
             self.frame_recordings = std::mem::take(&mut self.last_frame_recordings);
             self.frame_open = true;
         }
@@ -1175,7 +566,7 @@ impl Layer {
 
     fn rotate_frame(&mut self) {
         self.last_frames = std::mem::replace(&mut self.frames, self.last_frames.fork());
-        self.last_referenced = std::mem::take(&mut self.referenced);
+        self.last_referenced = tables().referenced.take();
         self.last_frame_recordings = std::mem::take(&mut self.frame_recordings);
         self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
         self.frame_open = false;
@@ -1205,24 +596,27 @@ impl Layer {
         for recording in &recordings {
             self.collect_recording_resources(*recording, &mut targets, &mut visited);
         }
-        targets.extend(self.referenced.iter().copied());
-        for id in &self.referenced {
-            if let Some(image) = self.image_of_view(*id) {
+        let referenced: Vec<ObjectId> = tables().referenced.snapshot();
+        targets.extend(referenced.iter().copied());
+        for id in &referenced {
+            if let Some(image) = image_of_view_shared(*id) {
                 targets.insert(image);
             }
             if let Some(bindings) = self.descriptor_bindings(*id) {
-                for binding in bindings {
+                let bindings: Vec<lampas_model::vulkan::DescriptorBindingContent> =
+                    bindings.to_vec();
+                for binding in &bindings {
                     match &binding.content {
                         lampas_model::vulkan::DescriptorContent::Buffer { buffer, .. } => {
                             targets.insert(*buffer);
                         }
                         lampas_model::vulkan::DescriptorContent::Image { view, .. } => {
-                            if let Some(image) = self.image_of_view(*view) {
+                            if let Some(image) = image_of_view_shared(*view) {
                                 targets.insert(image);
                             }
                         }
                         lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
-                            if let Some(buffer) = self.buffer_of_view(*view) {
+                            if let Some(buffer) = buffer_of_view_shared(*view) {
                                 targets.insert(buffer);
                             }
                         }
@@ -1263,7 +657,7 @@ impl Layer {
             let owner = self.ownership(id);
             let family = owner.family();
             let released_from = owner.released_from();
-            match self.resources.get(&id).cloned() {
+            match tables().resources_read().get(&id).cloned() {
                 Some(ResourceEntry::Buffer {
                     device,
                     size,
@@ -1279,7 +673,7 @@ impl Layer {
                         ));
                         continue;
                     }
-                    let Some(handle) = self.handles.get(&id).copied() else {
+                    let Some(handle) = tables().ids_read().handles.get(&id).copied() else {
                         continue;
                     };
                     let group = grouped.entry((device, family)).or_default();
@@ -1325,7 +719,7 @@ impl Layer {
                     if !swapchain && !self.image_is_bound(id) {
                         continue;
                     }
-                    let Some(handle) = self.handles.get(&id).copied() else {
+                    let Some(handle) = tables().ids_read().handles.get(&id).copied() else {
                         continue;
                     };
                     let aspects = image_aspects(format);
@@ -1518,14 +912,14 @@ impl Layer {
 
     fn buffer_is_bound(&self, id: ObjectId) -> bool {
         matches!(
-            self.pending.get(&id).map(|entry| &entry.object),
+            tables().pending_read().get(&id).map(|entry| &entry.object),
             Some(Object::Buffer(buffer)) if buffer.memory.memory.is_some()
         )
     }
 
     fn image_is_bound(&self, id: ObjectId) -> bool {
         matches!(
-            self.pending.get(&id).map(|entry| &entry.object),
+            tables().pending_read().get(&id).map(|entry| &entry.object),
             Some(Object::Image(image)) if image.memory.memory.is_some()
         )
     }
@@ -1535,19 +929,18 @@ impl Layer {
     }
 
     fn record_acceleration_prestate(&mut self) {
-        let mut structures: Vec<ObjectId> = self
-            .acceleration_builds
+        let builds_table: BTreeMap<
+            ObjectId,
+            Vec<lampas_model::vulkan::AccelerationStructureBuild>,
+        > = tables().acceleration_builds_read().clone();
+        let mut structures: Vec<ObjectId> = builds_table
             .keys()
             .copied()
-            .filter(|structure| self.pending.contains_key(structure))
+            .filter(|structure| tables().pending_read().contains_key(structure))
             .collect();
         structures.sort();
         for structure in structures {
-            let Some(first) = self
-                .acceleration_builds
-                .get(&structure)
-                .and_then(|chain| chain.first())
-            else {
+            let Some(first) = builds_table.get(&structure).and_then(|chain| chain.first()) else {
                 continue;
             };
             if first.mode == vk::BuildAccelerationStructureModeKHR::UPDATE.as_raw() as u32 {
@@ -1556,11 +949,7 @@ impl Layer {
                 ));
                 continue;
             }
-            let builds = self
-                .acceleration_builds
-                .get(&structure)
-                .cloned()
-                .unwrap_or_default();
+            let builds = builds_table.get(&structure).cloned().unwrap_or_default();
             self.record(Record::AccelerationStructureBuilds { structure, builds });
         }
     }
@@ -1576,6 +965,17 @@ impl Layer {
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
     }
+
+    fn drain_warnings(&mut self) {
+        for message in tables().warnings_since(self.warning_mark) {
+            self.warning_mark = self.warning_mark.saturating_add(1);
+            self.record(Record::Warning(message));
+        }
+        for message in tables().blockers_since(self.blocker_mark) {
+            self.blocker_mark = self.blocker_mark.saturating_add(1);
+            self.record(Record::ReplayBlocker(message));
+        }
+    }
     fn extend_frame_stream(&mut self, record: Record) {
         Self::push_into(
             &mut self.frames,
@@ -1590,10 +990,11 @@ impl Layer {
         if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
+        self.drain_warnings();
         self.record_acceleration_prestate();
         self.flush_objects();
-        let layouts: Vec<ImageLayout> = self
-            .resources
+        let layouts: Vec<ImageLayout> = tables()
+            .resources_read()
             .iter()
             .filter_map(|(id, entry)| match entry {
                 ResourceEntry::Image { layouts, .. } => {
@@ -1608,10 +1009,18 @@ impl Layer {
         }
         let overhead = lampas_model::vulkan::CaptureOverhead {
             session_nanos: self.session_nanos(),
+            record_commands: tables()
+                .overhead_record_commands
+                .load(std::sync::atomic::Ordering::Relaxed),
+            record_nanos: tables()
+                .overhead_record_nanos
+                .load(std::sync::atomic::Ordering::Relaxed),
             ..self.overhead
         };
         self.record(Record::CaptureOverhead(overhead));
-        self.finished = true;
+        tables()
+            .finished
+            .store(true, std::sync::atomic::Ordering::Release);
         match crate::state::detach_capture(self) {
             Ok(Some(payload)) => crate::io::write_reported(payload),
             Ok(None) => {}
@@ -1624,37 +1033,44 @@ impl Layer {
         self.contents = self.contents.fork();
         self.frames = self.frames.fork();
         self.last_frames = self.last_frames.fork();
-        self.recordings.clear();
-        self.recording_children.clear();
+        tables().recordings_write().clear();
         self.frame_recordings.clear();
         self.last_frame_recordings.clear();
         self.submitted_recordings.clear();
         self.last_submitted_recordings.clear();
-        self.referenced.clear();
+        tables().referenced.clear();
         self.last_referenced.clear();
         self.frame_used.clear();
-        self.pending.clear();
-        self.resources.clear();
-        self.object_ids.clear();
-        self.handles.clear();
-        self.buffer_addresses.clear();
-        self.buffer_address_of_handle.clear();
-        self.descriptor_sets.clear();
+        tables().pending_write().clear();
+        tables().resources_write().clear();
+        {
+            let mut ids = tables().ids_write();
+            ids.object_ids.clear();
+            ids.handles.clear();
+        }
+        *tables().addresses_write() = crate::state::AddressTable::default();
+        tables()
+            .descriptor_sets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.descriptor_snapshot_sequences.clear();
-        self.referenced_descriptor_sets.clear();
-        self.descriptor_writes.clear();
         self.descriptor_buffer_sequences.clear();
-        self.referenced_descriptor_buffers.clear();
-        self.mapping_starts.clear();
-        self.acceleration_structures.clear();
-        self.framebuffer_images.clear();
-        self.render_pass_final_layouts.clear();
+        tables()
+            .framebuffer_images
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        tables()
+            .render_pass_final_layouts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.swapchains.clear();
         self.presented_image = None;
         self.discarded.clear();
         self.dirty_queues.clear();
-        self.memory_maps.clear();
-        self.memory_map_counts.clear();
+        *tables().memory_maps_write() = crate::state::MemoryMapTable::default();
         self.content_sequence = 0;
     }
 }
@@ -1697,4 +1113,765 @@ fn image_aspects(
         .into_iter()
         .filter_map(|aspect| format.aspect_layout(aspect).map(|layout| (aspect, layout)))
         .collect()
+}
+
+fn aggregate_barriers(
+    image_barriers: &[lampas_model::vulkan::ImageBarrier],
+    buffer_barriers: &[lampas_model::vulkan::BufferBarrier],
+    updates: &mut Vec<RecordingUpdate>,
+) {
+    let mut transfers = Vec::new();
+    for barrier in image_barriers {
+        if let Some(image) = barrier.image {
+            updates.push(RecordingUpdate::Layout {
+                image,
+                range: barrier.range,
+                layout: barrier.new_layout,
+            });
+        }
+        collect_transfer(
+            barrier.image,
+            barrier.source_queue_family,
+            barrier.destination_queue_family,
+            &mut transfers,
+        );
+        for transfer in transfers.drain(..) {
+            updates.push(RecordingUpdate::Transfer {
+                resource: transfer.resource,
+                source: transfer.source,
+                destination: transfer.destination,
+            });
+        }
+    }
+    for barrier in buffer_barriers {
+        collect_transfer(
+            barrier.buffer,
+            barrier.source_queue_family,
+            barrier.destination_queue_family,
+            &mut transfers,
+        );
+        for transfer in transfers.drain(..) {
+            updates.push(RecordingUpdate::Transfer {
+                resource: transfer.resource,
+                source: transfer.source,
+                destination: transfer.destination,
+            });
+        }
+    }
+}
+
+pub fn record_command(command_buffer: vk::CommandBuffer, command: Command) {
+    if !tables().capturing() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    record_command_inner(command_buffer, command);
+    tables()
+        .overhead_record_commands
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tables()
+        .overhead_record_nanos
+        .fetch_add(elapsed_nanos(started), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn record_command_inner(command_buffer: vk::CommandBuffer, command: Command) {
+    let handle = command_buffer.as_raw() as usize;
+    let recording = {
+        let buffers = tables().command_buffers_read();
+        buffers
+            .get(&handle)
+            .map(|data| data.recording)
+            .filter(|recording| *recording != 0)
+    };
+    let Some(recording) = recording else {
+        crate::state::warning_now(
+            "capture recorded a command on an unrecorded command buffer".to_owned(),
+        );
+        return;
+    };
+    let entry = {
+        let recordings = tables().recordings_read();
+        recordings.get(&recording).cloned()
+    };
+    let Some(entry) = entry else {
+        crate::state::warning_now(format!(
+            "capture recorded a command on recording {recording}, which the capture no longer holds"
+        ));
+        return;
+    };
+    let mut buffer = crate::state::lock_recording(&entry);
+    if buffer.submitted {
+        let warning = buffer.submitted;
+        drop(buffer);
+        if warning {
+            crate::state::warning_now(
+                "capture recorded a command on a command buffer that was already submitted"
+                    .to_owned(),
+            );
+        }
+        return;
+    }
+    aggregate(&mut buffer, &command);
+    buffer
+        .push_command(&command)
+        .expect("lampas capture stream append must succeed");
+}
+
+fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
+    let mut updates: Vec<RecordingUpdate> = Vec::new();
+    match command {
+        Command::Barrier {
+            image_barriers,
+            buffer_barriers,
+            ..
+        } => {
+            aggregate_barriers(image_barriers, buffer_barriers, &mut updates);
+        }
+        Command::WaitEvents { dependencies, .. } => {
+            for dependency in dependencies {
+                aggregate_barriers(
+                    &dependency.image_barriers,
+                    &dependency.buffer_barriers,
+                    &mut updates,
+                );
+            }
+        }
+        Command::BeginRenderPass {
+            framebuffer,
+            render_pass,
+            attachments,
+            ..
+        } => {
+            let views = framebuffer_views_shared(*framebuffer, attachments);
+            let pass_layouts = {
+                let pending = tables().pending_read();
+                match pending.get(render_pass).map(|entry| &entry.object) {
+                    Some(Object::RenderPass(pass)) => pass
+                        .attachments
+                        .iter()
+                        .map(|attachment| attachment.initial_layout)
+                        .collect::<Vec<u32>>(),
+                    _ => Vec::new(),
+                }
+            };
+            for (index, view) in views.iter().enumerate() {
+                let Some(initial) = pass_layouts.get(index).copied() else {
+                    continue;
+                };
+                if let Some((image, range)) = view_range_shared(*view) {
+                    updates.push(RecordingUpdate::Layout {
+                        image,
+                        range,
+                        layout: initial,
+                    });
+                }
+            }
+            buffer
+                .passes
+                .push((*framebuffer, *render_pass, attachments.clone()));
+            buffer.colors = ColorState::RenderPass {
+                render_pass: *render_pass,
+                subpass: 0,
+            };
+        }
+        Command::NextSubpass { .. } => {
+            if let ColorState::RenderPass { subpass, .. } = &mut buffer.colors {
+                *subpass = subpass.saturating_add(1);
+            }
+        }
+        Command::EndRenderPass => {
+            buffer.colors = ColorState::Absent;
+            if let Some((framebuffer, render_pass, attachments)) = buffer.passes.pop() {
+                let views = framebuffer_views_shared(framebuffer, &attachments);
+                let ranges: Vec<Option<(ObjectId, SubresourceRange)>> =
+                    views.iter().map(|view| view_range_shared(*view)).collect();
+                let layouts = tables()
+                    .render_pass_final_layouts
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&render_pass)
+                    .cloned()
+                    .unwrap_or_default();
+                for (resolved, layout) in ranges.iter().zip(layouts.iter()) {
+                    if let Some((image, range)) = resolved {
+                        updates.push(RecordingUpdate::Layout {
+                            image: *image,
+                            range: *range,
+                            layout: *layout,
+                        });
+                    }
+                }
+            }
+        }
+        Command::ExecuteCommands { command_buffers } => {
+            for child in command_buffers {
+                updates.push(RecordingUpdate::Execute {
+                    recording: child.recording,
+                });
+                buffer.children.insert(child.recording);
+            }
+        }
+        Command::BeginRendering {
+            colors,
+            depth,
+            stencil,
+            ..
+        } => {
+            for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
+                if let Some((image, range)) = view_range_shared(attachment.view) {
+                    updates.push(RecordingUpdate::Layout {
+                        image,
+                        range,
+                        layout: attachment.layout,
+                    });
+                }
+                if let Some(resolve) = attachment.resolve_view
+                    && let Some((image, range)) = view_range_shared(resolve)
+                {
+                    let layout = if attachment.resolve_layout != 0 {
+                        attachment.resolve_layout
+                    } else {
+                        attachment.layout
+                    };
+                    updates.push(RecordingUpdate::Layout {
+                        image,
+                        range,
+                        layout,
+                    });
+                }
+            }
+            buffer.colors =
+                ColorState::Views(colors.iter().map(|attachment| attachment.view).collect());
+        }
+        Command::EndRendering => {
+            buffer.colors = ColorState::Absent;
+        }
+        Command::BindDescriptorSets { sets, .. } => {
+            buffer
+                .descriptor_sets
+                .extend(sets.iter().copied().filter(|set| !set.is_none()));
+        }
+        Command::SetDescriptorBufferOffsets { sets, .. } => {
+            buffer.descriptor_buffers.extend(
+                sets.iter()
+                    .filter(|set| !set.buffer.is_none())
+                    .map(|set| (set.buffer, set.offset, set.layout)),
+            );
+        }
+        _ => {}
+    }
+    buffer.updates.extend(updates);
+    aggregate_resources(buffer, command);
+}
+
+fn aggregate_resources(buffer: &mut RecordingBuffer, command: &Command) {
+    if matches!(command, Command::ExecuteCommands { .. }) {
+        return;
+    }
+    let mut used = BTreeSet::new();
+    collect_command_resources(command, &mut used);
+    buffer.resources.extend(used);
+}
+
+pub fn view_range_shared(view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
+    let pending = tables().pending_read();
+    match pending.get(&view).map(|entry| &entry.object) {
+        Some(Object::ImageView(image_view)) => Some((
+            image_view.image,
+            SubresourceRange {
+                aspect: image_view.aspects,
+                base_mip_level: image_view.base_mip_level,
+                level_count: image_view.level_count,
+                base_array_layer: image_view.base_array_layer,
+                layer_count: image_view.layer_count,
+            },
+        )),
+        _ => None,
+    }
+}
+
+fn framebuffer_views_shared(framebuffer: ObjectId, attachments: &[ObjectId]) -> Vec<ObjectId> {
+    if attachments.is_empty() {
+        let pending = tables().pending_read();
+        return match pending.get(&framebuffer).map(|entry| &entry.object) {
+            Some(Object::Framebuffer(framebuffer)) => framebuffer.attachments.clone(),
+            _ => Vec::new(),
+        };
+    }
+    attachments.to_vec()
+}
+
+pub fn begin_recording_shared(
+    command_buffer: vk::CommandBuffer,
+    begin: Option<&vk::CommandBufferBeginInfo<'_>>,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let handle = command_buffer.as_raw() as usize;
+    let registered = {
+        let buffers = tables().command_buffers_read();
+        buffers.get(&handle).map(|data| (data.id, data.level))
+    };
+    let Some((id, level)) = registered else {
+        crate::state::warning_now("capture began an unknown command buffer".to_owned());
+        return;
+    };
+    if id.is_none() {
+        return;
+    }
+    let recording = tables()
+        .recording_sequence
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .checked_add(1)
+        .expect("lampas recording ids exhausted");
+    let begin = begin.map(|begin| RecordingBegin {
+        usage: begin.flags.as_raw(),
+        inheritance: (!begin.p_inheritance_info.is_null()).then(|| {
+            let inheritance = unsafe { &*begin.p_inheritance_info };
+            RecordingInheritance {
+                render_pass: if inheritance.render_pass.as_raw() == 0 {
+                    ObjectId::NONE
+                } else {
+                    crate::state::object_id_of(
+                        ObjectKind::RenderPass,
+                        inheritance.render_pass.as_raw() as usize,
+                    )
+                },
+                subpass: inheritance.subpass,
+                framebuffer: if inheritance.framebuffer.as_raw() == 0 {
+                    ObjectId::NONE
+                } else {
+                    crate::state::object_id_of(
+                        ObjectKind::Framebuffer,
+                        inheritance.framebuffer.as_raw() as usize,
+                    )
+                },
+                occlusion_query: inheritance.occlusion_query_enable != 0,
+                query_flags: inheritance.query_flags.as_raw(),
+                pipeline_statistics: inheritance.pipeline_statistics.as_raw(),
+                rendering: rendering_inheritance(inheritance.p_next),
+            }
+        }),
+    });
+    let begin = begin.unwrap_or_default();
+    let colors = begin
+        .inheritance
+        .as_ref()
+        .map(|inheritance| {
+            if !inheritance.render_pass.is_none() {
+                ColorState::RenderPass {
+                    render_pass: inheritance.render_pass,
+                    subpass: inheritance.subpass,
+                }
+            } else {
+                match &inheritance.rendering {
+                    Some(rendering) => {
+                        ColorState::InheritedFormats(rendering.color_formats.clone())
+                    }
+                    None => ColorState::Absent,
+                }
+            }
+        })
+        .unwrap_or(ColorState::Absent);
+    let mut stream = ChunkSpool::new(&tables().spool);
+    let record = Record::CommandBuffer {
+        id,
+        recording,
+        level,
+        begin: begin.clone(),
+    };
+    let payload = record
+        .encode()
+        .expect("lampas command buffer record encoding must succeed");
+    stream
+        .push(record.chunk_id(), record.category(), &payload)
+        .expect("lampas capture stream append must succeed");
+    let entry = Arc::new(Mutex::new(RecordingBuffer {
+        recording,
+        id,
+        level,
+        begin,
+        stream,
+        block: lampas_model::CommandBlockEncoder::new(recording),
+        commands: 0,
+        updates: Vec::new(),
+        resources: BTreeSet::new(),
+        passes: Vec::new(),
+        colors,
+        children: BTreeSet::new(),
+        descriptor_sets: BTreeSet::new(),
+        descriptor_buffers: BTreeSet::new(),
+        submitted: false,
+    }));
+    tables().recordings_write().insert(recording, entry);
+    if let Some(data) = tables().command_buffers_write().get_mut(&handle) {
+        data.recording = recording;
+        data.descriptor_buffers.clear();
+    }
+}
+
+pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
+    if let Some(data) = tables()
+        .command_buffers_write()
+        .get_mut(&(command_buffer.as_raw() as usize))
+    {
+        data.recording = 0;
+        data.descriptor_buffers.clear();
+    }
+}
+
+pub fn free_command_buffer_shared(command_buffer: vk::CommandBuffer) {
+    crate::state::detach_command_buffer(command_buffer);
+    tables()
+        .command_buffers_write()
+        .remove(&(command_buffer.as_raw() as usize));
+}
+
+pub fn recording_of_shared(command_buffer: vk::CommandBuffer) -> Option<Recording> {
+    tables()
+        .command_buffers_read()
+        .get(&(command_buffer.as_raw() as usize))
+        .filter(|data| data.recording != 0)
+        .map(|data| Recording {
+            buffer: data.id,
+            recording: data.recording,
+        })
+}
+
+pub fn set_descriptor_buffers_shared(
+    command_buffer: vk::CommandBuffer,
+    buffers: Vec<lampas_model::vulkan::DescriptorBufferBinding>,
+) {
+    if let Some(data) = tables()
+        .command_buffers_write()
+        .get_mut(&(command_buffer.as_raw() as usize))
+    {
+        data.descriptor_buffers = buffers;
+    }
+}
+
+pub fn command_buffer_descriptor_buffers_shared(
+    command_buffer: vk::CommandBuffer,
+) -> Vec<lampas_model::vulkan::DescriptorBufferBinding> {
+    tables()
+        .command_buffers_read()
+        .get(&(command_buffer.as_raw() as usize))
+        .map(|data| data.descriptor_buffers.clone())
+        .unwrap_or_default()
+}
+
+pub fn image_of_view_shared(view: ObjectId) -> Option<ObjectId> {
+    match tables().resources_read().get(&view) {
+        Some(ResourceEntry::View { image }) => Some(*image),
+        _ => None,
+    }
+}
+
+pub fn buffer_of_view_shared(view: ObjectId) -> Option<ObjectId> {
+    match tables().resources_read().get(&view) {
+        Some(ResourceEntry::BufferView { buffer }) => Some(*buffer),
+        _ => None,
+    }
+}
+
+fn collect_attachment_resources_shared(
+    attachment: &lampas_model::vulkan::Attachment,
+    used: &mut BTreeSet<ObjectId>,
+) {
+    if let Some(image) = image_of_view_shared(attachment.view) {
+        used.insert(image);
+    }
+    if let Some(resolve) = attachment.resolve_view
+        && let Some(image) = image_of_view_shared(resolve)
+    {
+        used.insert(image);
+    }
+}
+
+fn collect_binding_resources(
+    bindings: &[lampas_model::vulkan::DescriptorBindingContent],
+    used: &mut BTreeSet<ObjectId>,
+) {
+    for binding in bindings {
+        match &binding.content {
+            lampas_model::vulkan::DescriptorContent::Buffer { buffer, .. } => {
+                used.insert(*buffer);
+            }
+            lampas_model::vulkan::DescriptorContent::Image { view, .. } => {
+                if let Some(image) = image_of_view_shared(*view) {
+                    used.insert(image);
+                }
+            }
+            lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
+                if let Some(buffer) = buffer_of_view_shared(*view) {
+                    used.insert(buffer);
+                }
+            }
+            lampas_model::vulkan::DescriptorContent::TexelBufferRange { buffer, .. } => {
+                used.insert(*buffer);
+            }
+            lampas_model::vulkan::DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } => {
+                used.insert(*acceleration_structure);
+            }
+            lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
+            | lampas_model::vulkan::DescriptorContent::Unused => {}
+        }
+    }
+}
+
+fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
+    match command {
+        Command::BindDescriptorBuffers { buffers } => {
+            used.extend(
+                buffers
+                    .iter()
+                    .filter(|binding| !binding.buffer.is_none())
+                    .map(|binding| binding.buffer),
+            );
+        }
+        Command::BeginRenderPass {
+            framebuffer,
+            attachments,
+            ..
+        } => {
+            if attachments.is_empty() {
+                let images = tables()
+                    .framebuffer_images
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(framebuffer)
+                    .cloned()
+                    .unwrap_or_default();
+                used.extend(images);
+            } else {
+                for view in attachments {
+                    if let Some(image) = image_of_view_shared(*view) {
+                        used.insert(image);
+                    }
+                }
+            }
+        }
+        Command::BeginRendering {
+            colors,
+            depth,
+            stencil,
+            ..
+        } => {
+            for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
+                collect_attachment_resources_shared(attachment, used);
+            }
+        }
+        Command::BindDescriptorSets { sets, .. } => {
+            for set in sets {
+                if set.is_none() {
+                    continue;
+                }
+                let bindings: Option<Vec<lampas_model::vulkan::DescriptorBindingContent>> =
+                    tables()
+                        .descriptor_sets
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(set)
+                        .map(|state| state.bindings.clone());
+                if let Some(bindings) = bindings {
+                    collect_binding_resources(&bindings, used);
+                }
+            }
+        }
+        Command::SetDescriptorBufferOffsets { sets, .. } => {
+            for set in sets {
+                if !set.buffer.is_none() {
+                    used.insert(set.buffer);
+                }
+                if let Ok(resolved) = crate::state::resolve_descriptor_buffer_set_shared(
+                    set.buffer, set.offset, set.layout,
+                ) {
+                    collect_binding_resources(&resolved.bindings, used);
+                }
+            }
+        }
+        Command::PushDescriptorSet { bindings, .. } => {
+            collect_binding_resources(bindings, used);
+        }
+        Command::BindVertexBuffer { buffer, .. } => {
+            used.insert(*buffer);
+        }
+        Command::BindIndexBuffer { buffer, .. } => {
+            used.insert(*buffer);
+        }
+        Command::DrawIndirect { buffer, .. }
+        | Command::DrawMeshTasksIndirect { buffer, .. }
+        | Command::DispatchIndirect { buffer, .. } => {
+            used.insert(*buffer);
+        }
+        Command::DrawIndirectCount {
+            buffer,
+            count_buffer,
+            ..
+        }
+        | Command::DrawMeshTasksIndirectCount {
+            buffer,
+            count_buffer,
+            ..
+        } => {
+            used.insert(*buffer);
+            used.insert(*count_buffer);
+        }
+        Command::CopyBuffer {
+            source,
+            destination,
+            ..
+        } => {
+            used.insert(*source);
+            used.insert(*destination);
+        }
+        Command::CopyBufferImage { buffer, image, .. } => {
+            used.insert(*buffer);
+            used.insert(*image);
+        }
+        Command::CopyImage {
+            source,
+            destination,
+            ..
+        }
+        | Command::BlitImage {
+            source,
+            destination,
+            ..
+        }
+        | Command::ResolveImage {
+            source,
+            destination,
+            ..
+        } => {
+            used.insert(*source);
+            used.insert(*destination);
+        }
+        Command::ClearColorImage { image, .. } | Command::ClearDepthStencilImage { image, .. } => {
+            used.insert(*image);
+        }
+        Command::FillBuffer { buffer, .. } | Command::UpdateBuffer { buffer, .. } => {
+            used.insert(*buffer);
+        }
+        Command::Barrier {
+            image_barriers,
+            buffer_barriers,
+            ..
+        } => {
+            used.extend(
+                image_barriers
+                    .iter()
+                    .filter_map(|barrier| barrier.image)
+                    .chain(buffer_barriers.iter().filter_map(|barrier| barrier.buffer))
+                    .filter(|resource| !resource.is_none()),
+            );
+        }
+        Command::WaitEvents { dependencies, .. } => {
+            for dependency in dependencies {
+                used.extend(
+                    dependency
+                        .image_barriers
+                        .iter()
+                        .filter_map(|barrier| barrier.image)
+                        .chain(
+                            dependency
+                                .buffer_barriers
+                                .iter()
+                                .filter_map(|barrier| barrier.buffer),
+                        )
+                        .filter(|resource| !resource.is_none()),
+                );
+            }
+        }
+        Command::CopyQueryPoolResults { destination, .. } => {
+            used.insert(*destination);
+        }
+        Command::ConditionalRenderingBegin { buffer, .. } => {
+            used.insert(*buffer);
+        }
+        Command::TraceRays {
+            raygen,
+            miss,
+            hit,
+            callable,
+            ..
+        } => {
+            for region in [raygen, miss, hit, callable] {
+                if !region.buffer.is_none() {
+                    used.insert(region.buffer);
+                }
+            }
+        }
+        Command::TraceRaysIndirect {
+            raygen,
+            miss,
+            hit,
+            callable,
+            dispatch,
+        } => {
+            for region in [raygen, miss, hit, callable] {
+                if !region.buffer.is_none() {
+                    used.insert(region.buffer);
+                }
+            }
+            if !dispatch.buffer.is_none() {
+                used.insert(dispatch.buffer);
+            }
+        }
+        Command::BuildAccelerationStructures { builds } => {
+            for build in builds {
+                if !build.destination.is_none() {
+                    used.insert(build.destination);
+                }
+                if let Some(source) = build.source.filter(|source| !source.is_none()) {
+                    used.insert(source);
+                }
+                for geometry in &build.geometries {
+                    collect_geometry_resources(geometry, used);
+                }
+            }
+        }
+        Command::CopyAccelerationStructure {
+            source,
+            destination,
+            ..
+        } => {
+            used.insert(*source);
+            used.insert(*destination);
+        }
+        Command::WriteBufferMarker { buffer, .. } => {
+            used.insert(*buffer);
+        }
+        Command::NextSubpass { .. }
+        | Command::EndRenderPass
+        | Command::EndRendering
+        | Command::BindPipeline { .. }
+        | Command::ExecuteCommands { .. }
+        | Command::PushConstants { .. }
+        | Command::SetViewport { .. }
+        | Command::SetScissor { .. }
+        | Command::Draw { .. }
+        | Command::DrawIndexed { .. }
+        | Command::Dispatch { .. }
+        | Command::MarkerBegin { .. }
+        | Command::MarkerEnd
+        | Command::InsertLabel { .. }
+        | Command::SetDynamic(_)
+        | Command::ClearAttachments { .. }
+        | Command::DrawMeshTasks { .. }
+        | Command::DrawMeshTasksNv { .. }
+        | Command::DispatchBase { .. }
+        | Command::ResetQueryPool { .. }
+        | Command::BeginQuery { .. }
+        | Command::EndQuery { .. }
+        | Command::WriteTimestamp { .. }
+        | Command::SetEvent { .. }
+        | Command::ResetEvent { .. }
+        | Command::ConditionalRenderingEnd
+        | Command::DrawMulti { .. }
+        | Command::DrawMultiIndexed { .. } => {}
+    }
 }

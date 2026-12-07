@@ -70,6 +70,22 @@ impl Writer {
         self.buffer.len()
     }
 
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buffer
+    }
+
+    pub fn patch_u32(&mut self, position: usize, value: u32) -> Result<()> {
+        let end = position
+            .checked_add(4)
+            .ok_or(Error::LengthOverflow(position))?;
+        let target = self
+            .buffer
+            .get_mut(position..end)
+            .ok_or(Error::LengthOverflow(position))?;
+        target.copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
     }
@@ -216,6 +232,10 @@ impl<'a> Reader<'a> {
     pub fn bytes(&mut self) -> Result<Vec<u8>> {
         let length = self.count()?;
         Ok(self.take(length)?.to_vec())
+    }
+
+    pub fn slice(&mut self, length: usize) -> Result<&'a [u8]> {
+        self.take(length)
     }
 
     pub fn count(&mut self) -> Result<usize> {

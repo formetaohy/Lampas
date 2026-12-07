@@ -493,7 +493,11 @@ fn register_render_pass(layer: &mut Layer, render_pass: vk::RenderPass, object: 
         object,
         ResourceEntry::Other,
     );
-    layer.render_pass_final_layouts.insert(id, final_layouts);
+    state::tables()
+        .render_pass_final_layouts
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, final_layouts);
 }
 
 pub unsafe extern "system" fn destroy_render_pass(
@@ -507,12 +511,17 @@ pub unsafe extern "system" fn destroy_render_pass(
     unsafe { (next.destroy_render_pass)(device, render_pass, allocator) };
     let mut layer = state::layer();
     let handle = handle_of(render_pass);
-    if let Some(id) = layer
+    if let Some(id) = state::tables()
+        .ids_read()
         .object_ids
         .get(&(ObjectKind::RenderPass, handle))
         .copied()
     {
-        layer.render_pass_final_layouts.remove(&id);
+        state::tables()
+            .render_pass_final_layouts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
     }
     layer.destroy_object(ObjectKind::RenderPass, handle);
 }
@@ -653,7 +662,7 @@ pub unsafe extern "system" fn create_framebuffer(
         Object::Framebuffer(framebuffer) => framebuffer
             .attachments
             .iter()
-            .map(|view| layer.image_of_view(*view).unwrap_or(*view))
+            .map(|view| crate::frame::image_of_view_shared(*view).unwrap_or(*view))
             .collect(),
         _ => Vec::new(),
     };
@@ -663,7 +672,11 @@ pub unsafe extern "system" fn create_framebuffer(
         object,
         ResourceEntry::Other,
     );
-    layer.framebuffer_images.insert(id, images);
+    state::tables()
+        .framebuffer_images
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, images);
     result
 }
 
@@ -678,12 +691,17 @@ pub unsafe extern "system" fn destroy_framebuffer(
     unsafe { (next.destroy_framebuffer)(device, framebuffer, allocator) };
     let mut layer = state::layer();
     let handle = handle_of(framebuffer);
-    if let Some(id) = layer
+    if let Some(id) = state::tables()
+        .ids_read()
         .object_ids
         .get(&(ObjectKind::Framebuffer, handle))
         .copied()
     {
-        layer.framebuffer_images.remove(&id);
+        state::tables()
+            .framebuffer_images
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
     }
     layer.destroy_object(ObjectKind::Framebuffer, handle);
 }
@@ -814,7 +832,7 @@ fn descriptor_buffer_content(
     format: u32,
     texel: bool,
 ) -> DescriptorContent {
-    let Some((buffer, offset)) = layer.buffer_at_address(address) else {
+    let Some((buffer, offset)) = state::buffer_at_address(address) else {
         if address != 0 {
             layer.warning(format!(
                 "a descriptor buffer write names device address {address:#x}, which belongs to no captured buffer"
@@ -923,7 +941,7 @@ fn descriptor_get_info(
                 let structure = if address == 0 {
                     lampas_core::ObjectId::NONE
                 } else {
-                    match layer.acceleration_structure_at_address(address) {
+                    match state::acceleration_structure_at_address(address) {
                         Some(structure) => structure,
                         None => {
                             layer.warning(format!(
@@ -1242,12 +1260,11 @@ struct RawBufferInfo {
 }
 
 pub(crate) fn template_bindings(
-    layer: &mut Layer,
     template: &state::UpdateTemplateData,
     data: *const std::ffi::c_void,
 ) -> Vec<DescriptorBindingContent> {
     if data.is_null() {
-        layer.warning("a descriptor update template was applied with null data".to_owned());
+        state::warning_now("a descriptor update template was applied with null data".to_owned());
         return Vec::new();
     }
     let base = data.cast::<u8>();
@@ -1266,7 +1283,7 @@ pub(crate) fn template_bindings(
             let pointer = unsafe { base.add((entry.offset + stride * u64::from(index)) as usize) };
             let array_index = entry.array_element + index;
             let Some(kind) = DescriptorKind::from_raw(entry.descriptor_type) else {
-                layer.warning(format!(
+                state::warning_now(format!(
                     "descriptor update template descriptor type {} is not captured",
                     entry.descriptor_type
                 ));
@@ -1278,12 +1295,15 @@ pub(crate) fn template_bindings(
                     let view = if info.image_view == 0 {
                         lampas_core::ObjectId::NONE
                     } else {
-                        layer.object_id(ObjectKind::ImageView, info.image_view as usize)
+                        state::object_id_of(ObjectKind::ImageView, info.image_view as usize)
                     };
                     let sampler = if info.sampler == 0 {
                         None
                     } else {
-                        Some(layer.object_id(ObjectKind::Sampler, info.sampler as usize))
+                        Some(state::object_id_of(
+                            ObjectKind::Sampler,
+                            info.sampler as usize,
+                        ))
                     };
                     bindings.push(DescriptorBindingContent {
                         binding: entry.binding,
@@ -1298,7 +1318,7 @@ pub(crate) fn template_bindings(
                 }
                 6..=9 => {
                     let info = unsafe { std::ptr::read_unaligned(pointer.cast::<RawBufferInfo>()) };
-                    let buffer = layer.object_id(ObjectKind::Buffer, info.buffer as usize);
+                    let buffer = state::object_id_of(ObjectKind::Buffer, info.buffer as usize);
                     bindings.push(DescriptorBindingContent {
                         binding: entry.binding,
                         array_index,
@@ -1317,11 +1337,11 @@ pub(crate) fn template_bindings(
                         array_index,
                         descriptor_type: kind,
                         content: DescriptorContent::TexelBuffer {
-                            view: layer.object_id(ObjectKind::BufferView, view as usize),
+                            view: state::object_id_of(ObjectKind::BufferView, view as usize),
                         },
                     });
                 }
-                descriptor_type => layer.warning(format!(
+                descriptor_type => state::warning_now(format!(
                     "descriptor update template descriptor type {descriptor_type} is not captured"
                 )),
             }
@@ -1346,7 +1366,7 @@ pub unsafe extern "system" fn create_descriptor_update_template(
     if result != vk::Result::SUCCESS || create_info.is_null() || template.is_null() {
         return result;
     }
-    let mut layer = state::layer();
+    let layer = state::layer();
     if !layer.capturing() {
         return result;
     }
@@ -1371,26 +1391,10 @@ pub unsafe extern "system" fn create_descriptor_update_template(
         })
         .collect()
     };
-    let set_layout = if info.descriptor_set_layout.as_raw() == 0 {
-        lampas_core::ObjectId::NONE
-    } else {
-        layer.object_id(
-            ObjectKind::DescriptorSetLayout,
-            handle_of(info.descriptor_set_layout),
-        )
-    };
-    let pipeline_layout = if info.pipeline_layout.as_raw() == 0 {
-        lampas_core::ObjectId::NONE
-    } else {
-        layer.object_id(ObjectKind::PipelineLayout, handle_of(info.pipeline_layout))
-    };
-    layer.update_templates.insert(
+    state::tables().update_templates_write().insert(
         handle_of(unsafe { *template }),
         state::UpdateTemplateData {
-            set_layout,
-            pipeline_layout,
             bind_point: info.pipeline_bind_point.as_raw() as u32,
-            set: info.set,
             entries,
         },
     );
@@ -1409,9 +1413,11 @@ pub unsafe extern "system" fn destroy_descriptor_update_template(
         return;
     };
     unsafe { destroy(device, template, allocator) };
-    let mut layer = state::layer();
+    let layer = state::layer();
     if layer.capturing() {
-        layer.update_templates.remove(&handle_of(template));
+        state::tables()
+            .update_templates_write()
+            .remove(&handle_of(template));
     }
 }
 
@@ -1432,7 +1438,7 @@ pub unsafe extern "system" fn update_descriptor_set_with_template(
     if !layer.capturing() || set.is_null() {
         return;
     }
-    let Some(template_data) = layer.update_templates.get(&handle_of(template)).cloned() else {
+    let Some(template_data) = state::update_template_of(handle_of(template)) else {
         layer.warning(format!(
             "descriptor update template 0x{:x} was never captured",
             template.as_raw()
@@ -1440,7 +1446,7 @@ pub unsafe extern "system" fn update_descriptor_set_with_template(
         return;
     };
     let set = layer.object_id(ObjectKind::DescriptorSet, handle_of(set));
-    let bindings = template_bindings(&mut layer, &template_data, data);
+    let bindings = template_bindings(&template_data, data);
     if !bindings.is_empty() {
         layer.apply_descriptor_write(set, &bindings);
     }
@@ -1472,7 +1478,7 @@ pub unsafe extern "system" fn update_descriptor_sets(
                 continue;
             }
             let set = layer.object_id(ObjectKind::DescriptorSet, handle_of(write.dst_set));
-            let bindings = descriptor_writes(&mut layer, write);
+            let bindings = descriptor_writes(write);
             updates.entry(set).or_default().extend(bindings);
         }
     }
@@ -1484,10 +1490,7 @@ pub unsafe extern "system" fn update_descriptor_sets(
             }
             let source = layer.object_id(ObjectKind::DescriptorSet, handle_of(copy.src_set));
             let destination = layer.object_id(ObjectKind::DescriptorSet, handle_of(copy.dst_set));
-            let Some(bindings) = layer
-                .descriptor_bindings(source)
-                .map(<[DescriptorBindingContent]>::to_vec)
-            else {
+            let Some(bindings) = layer.descriptor_bindings(source) else {
                 continue;
             };
             let copied: Vec<DescriptorBindingContent> = bindings
@@ -1518,27 +1521,26 @@ pub unsafe extern "system" fn update_descriptor_sets(
 }
 
 pub(crate) fn descriptor_writes(
-    layer: &mut Layer,
     write: &vk::WriteDescriptorSet<'_>,
 ) -> Vec<DescriptorBindingContent> {
-    let contents = descriptor_contents(layer, write);
+    let contents = descriptor_contents(write);
     if contents.is_empty() {
         return Vec::new();
     }
-    let set = layer.object_id(ObjectKind::DescriptorSet, handle_of(write.dst_set));
-    let Some(targets) = layer.descriptor_write_targets(
+    let set = state::object_id_of(ObjectKind::DescriptorSet, handle_of(write.dst_set));
+    let Some(targets) = state::descriptor_write_targets(
         set,
         write.dst_binding,
         write.dst_array_element,
         contents.len(),
     ) else {
-        layer.warning(format!(
+        state::warning_now(format!(
             "descriptor write targets set #{set}, which the capture does not hold"
         ));
         return Vec::new();
     };
     if targets.len() != contents.len() {
-        layer.warning(format!(
+        state::warning_now(format!(
             "descriptor write to set #{set} binding {} updates {} descriptors, but the set holds only {} array elements from that element on",
             write.dst_binding,
             contents.len(),
@@ -1550,29 +1552,28 @@ pub(crate) fn descriptor_writes(
 }
 
 pub(crate) fn push_descriptor_writes(
-    layer: &mut Layer,
     layout: ObjectId,
     set: u32,
     write: &vk::WriteDescriptorSet<'_>,
 ) -> Vec<DescriptorBindingContent> {
-    let contents = descriptor_contents(layer, write);
+    let contents = descriptor_contents(write);
     if contents.is_empty() {
         return Vec::new();
     }
-    let Some(targets) = layer.push_descriptor_targets(
+    let Some(targets) = state::push_descriptor_targets(
         layout,
         set,
         write.dst_binding,
         write.dst_array_element,
         contents.len(),
     ) else {
-        layer.warning(format!(
+        state::warning_now(format!(
             "push descriptor write targets set {set} of layout #{layout}, which the capture does not hold"
         ));
         return Vec::new();
     };
     if targets.len() != contents.len() {
-        layer.warning(format!(
+        state::warning_now(format!(
             "push descriptor write to set {set} binding {} updates {} descriptors, but the set layout holds only {} array elements from that element on",
             write.dst_binding,
             contents.len(),
@@ -1602,12 +1603,11 @@ fn assemble(
 }
 
 fn descriptor_contents(
-    layer: &mut Layer,
     write: &vk::WriteDescriptorSet<'_>,
 ) -> Vec<(DescriptorKind, DescriptorContent)> {
     let descriptor_type = write.descriptor_type.as_raw() as u32;
     let Some(kind) = DescriptorKind::from_vulkan(descriptor_type) else {
-        layer.warning(format!("descriptor type {descriptor_type} is not captured"));
+        state::warning_now(format!("descriptor type {descriptor_type} is not captured"));
         return Vec::new();
     };
     match write.descriptor_type {
@@ -1625,11 +1625,15 @@ fn descriptor_contents(
             images
                 .iter()
                 .map(|image| {
-                    let view = layer.object_id(ObjectKind::ImageView, handle_of(image.image_view));
+                    let view =
+                        state::object_id_of(ObjectKind::ImageView, handle_of(image.image_view));
                     let sampler = if image.sampler.is_null() {
                         None
                     } else {
-                        Some(layer.object_id(ObjectKind::Sampler, handle_of(image.sampler)))
+                        Some(state::object_id_of(
+                            ObjectKind::Sampler,
+                            handle_of(image.sampler),
+                        ))
                     };
                     (
                         kind,
@@ -1655,7 +1659,8 @@ fn descriptor_contents(
             buffers
                 .iter()
                 .map(|buffer| {
-                    let buffer_id = layer.object_id(ObjectKind::Buffer, handle_of(buffer.buffer));
+                    let buffer_id =
+                        state::object_id_of(ObjectKind::Buffer, handle_of(buffer.buffer));
                     (
                         kind,
                         DescriptorContent::Buffer {
@@ -1683,7 +1688,7 @@ fn descriptor_contents(
                     (
                         kind,
                         DescriptorContent::TexelBuffer {
-                            view: layer.object_id(ObjectKind::BufferView, handle_of(*view)),
+                            view: state::object_id_of(ObjectKind::BufferView, handle_of(*view)),
                         },
                     )
                 })
@@ -1714,7 +1719,7 @@ fn descriptor_contents(
                     (
                         kind,
                         DescriptorContent::AccelerationStructure {
-                            acceleration_structure: layer.object_id(
+                            acceleration_structure: state::object_id_of(
                                 ObjectKind::AccelerationStructure,
                                 handle_of(*structure),
                             ),
@@ -1744,7 +1749,7 @@ fn descriptor_contents(
             vec![(kind, DescriptorContent::InlineUniform { bytes })]
         }
         _ => {
-            layer.warning(format!("descriptor type {descriptor_type} is not captured"));
+            state::warning_now(format!("descriptor type {descriptor_type} is not captured"));
             Vec::new()
         }
     }
@@ -2110,10 +2115,12 @@ pub unsafe extern "system" fn get_swapchain_images(
         layer.register_swapchain_image(swapchain, id);
     }
     let swapchain_id = layer.object_id(ObjectKind::Swapchain, handle_of(swapchain));
-    if let Some(Object::Swapchain(swapchain_object)) = layer.object(swapchain_id) {
-        swapchain_object.image_count = unsafe { *count };
-    }
-    layer.refresh_object(swapchain_id);
+    let image_count = unsafe { *count };
+    layer.update_object(swapchain_id, |object| {
+        if let Object::Swapchain(swapchain_object) = object {
+            swapchain_object.image_count = image_count;
+        }
+    });
     result
 }
 
@@ -2260,7 +2267,7 @@ pub unsafe extern "system" fn free_memory(
     state::layer().settle_memory(handle_of(memory));
     unsafe { (next.free_memory)(device, memory, allocator) };
     let mut layer = state::layer();
-    layer.forget_map(memory);
+    state::forget_memory_map(memory);
     if layer.object_known(ObjectKind::Memory, handle_of(memory)) {
         let id = layer.object_id(ObjectKind::Memory, handle_of(memory));
         layer.forget_memory_writes(id);
@@ -2391,9 +2398,9 @@ pub unsafe extern "system" fn map_memory(
     };
     let result = unsafe { (next.map_memory)(device, memory, offset, size, flags, data) };
     if result == vk::Result::SUCCESS && !data.is_null() {
-        let mut layer = state::layer();
+        let layer = state::layer();
         if layer.capturing() {
-            layer.record_map(memory, offset, size, unsafe { *data });
+            state::record_memory_map(memory, offset, size, unsafe { *data });
         }
     }
     result
@@ -2414,10 +2421,10 @@ pub unsafe extern "system" fn map_memory2(
     if result != vk::Result::SUCCESS || info.is_null() || data.is_null() {
         return result;
     }
-    let mut layer = state::layer();
+    let layer = state::layer();
     if layer.capturing() {
         let info = unsafe { &*info };
-        layer.record_map(info.memory, info.offset, info.size, unsafe { *data });
+        state::record_memory_map(info.memory, info.offset, info.size, unsafe { *data });
     }
     result
 }
@@ -2427,9 +2434,9 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
         return;
     };
     unsafe { (next.unmap_memory)(device, memory) };
-    let mut layer = state::layer();
+    let layer = state::layer();
     if layer.capturing() {
-        layer.forget_map(memory);
+        state::forget_memory_map(memory);
     }
 }
 

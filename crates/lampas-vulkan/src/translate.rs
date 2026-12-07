@@ -1165,11 +1165,13 @@ fn pipeline_libraries(
         .collect()
 }
 
-fn effective_dynamic_states(layer: &Layer, own: Vec<u32>, libraries: &[ObjectId]) -> Vec<u32> {
+fn effective_dynamic_states(_layer: &Layer, own: Vec<u32>, libraries: &[ObjectId]) -> Vec<u32> {
     let mut states = own;
     for library in libraries {
-        let Some(Object::GraphicsPipeline(library)) =
-            layer.pending.get(library).map(|entry| &entry.object)
+        let Some(Object::GraphicsPipeline(library)) = crate::state::tables()
+            .pending_read()
+            .get(library)
+            .map(|entry| entry.object.clone())
         else {
             continue;
         };

@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
-use lampas_capture::{ChunkSpool, Section, SectionKind, SpoolTarget};
+use lampas_capture::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
 use lampas_core::GraphicsApi;
+use lampas_model::CommandRun;
 use lampas_model::Record as CaptureRecord;
 
 use crate::state::RecordingBuffer;
 
-const RECORD_BATCH_COMMANDS: usize = 4096;
+pub const BLOCK_TARGET_BYTES: usize = 256 << 10;
 
 pub struct CapturePayload {
     pub path: PathBuf,
@@ -47,55 +48,27 @@ fn encode_recordings(
     recordings: &mut [RecordingBuffer],
     target: &SpoolTarget,
 ) -> Result<ChunkSpool, lampas_capture::Error> {
+    recordings.sort_by_key(|recording| recording.recording);
     let mut spool = ChunkSpool::new(target);
-    let mut batch: Vec<Vec<CaptureRecord>> = Vec::new();
-    let mut pending = 0usize;
+    let mut runs = Vec::with_capacity(recordings.len());
     for recording in recordings.iter_mut() {
-        let mut unit = Vec::with_capacity(recording.commands.len() + 1);
-        unit.push(CaptureRecord::CommandBuffer {
-            id: recording.id,
+        recording.seal()?;
+        let offset = spool.len();
+        spool.merge(std::mem::replace(
+            &mut recording.stream,
+            ChunkSpool::new(target),
+        ))?;
+        runs.push(CommandRun {
             recording: recording.recording,
-            level: recording.level,
-            begin: recording.begin.clone(),
+            offset,
+            commands: recording.commands,
         });
-        for command in std::mem::take(&mut recording.commands) {
-            unit.push(CaptureRecord::Command {
-                recording: recording.recording,
-                command,
-            });
-        }
-        pending += unit.len();
-        batch.push(unit);
-        if pending >= RECORD_BATCH_COMMANDS {
-            seal_batch(&mut spool, &mut batch)?;
-            pending = 0;
-        }
     }
-    seal_batch(&mut spool, &mut batch)?;
-    Ok(spool)
-}
-
-fn seal_batch(
-    spool: &mut ChunkSpool,
-    batch: &mut Vec<Vec<CaptureRecord>>,
-) -> Result<(), lampas_capture::Error> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let units: Vec<Vec<lampas_capture::Record>> = batch
-        .iter()
-        .map(|unit| unit.iter().map(encoded).collect())
-        .collect();
-    spool.push_batch(&units)?;
-    batch.clear();
-    Ok(())
-}
-
-fn encoded(record: &CaptureRecord) -> lampas_capture::Record {
-    let payload = record
+    let payload = CaptureRecord::CommandIndex { runs }
         .encode()
-        .expect("lampas command record encoding must succeed");
-    lampas_capture::Record::new(record.chunk_id(), record.category(), payload)
+        .expect("lampas capture record encoding must succeed");
+    spool.push(ids::COMMAND_INDEX, Category::Command, &payload)?;
+    Ok(spool)
 }
 
 pub fn write_reported(payload: CapturePayload) {

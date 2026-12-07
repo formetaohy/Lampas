@@ -2,15 +2,15 @@ use std::collections::BTreeSet;
 
 use lampas_frame::{Capture, FrameOp};
 
-pub struct Call<'a> {
+pub struct Call {
     pub sequence: u64,
     pub queue: u32,
     pub recording: u32,
     pub depth: u32,
-    pub command: &'a lampas_model::vulkan::Command,
+    pub command: lampas_model::vulkan::Command,
 }
 
-pub fn visit<'a>(capture: &'a Capture, sink: &mut impl FnMut(Call<'a>)) {
+pub fn visit(capture: &Capture, sink: &mut impl FnMut(&Call)) -> Result<(), lampas_frame::Error> {
     for operation in &capture.frame_ops {
         let FrameOp::Submit(submission) = operation else {
             continue;
@@ -25,53 +25,57 @@ pub fn visit<'a>(capture: &'a Capture, sink: &mut impl FnMut(Call<'a>)) {
                 0,
                 &mut visited,
                 sink,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
-fn walk<'a>(
-    capture: &'a Capture,
+fn walk(
+    capture: &Capture,
     sequence: u64,
     queue: u32,
     recording: u32,
     depth: u32,
     visited: &mut BTreeSet<u32>,
-    sink: &mut impl FnMut(Call<'a>),
-) {
-    if !visited.insert(recording) {
-        return;
+    sink: &mut impl FnMut(&Call),
+) -> Result<(), lampas_frame::Error> {
+    if !visited.insert(recording) || !capture.recordings.contains_key(&recording) {
+        return Ok(());
     }
-    let Some(commands) = capture.commands(recording) else {
-        visited.remove(&recording);
-        return;
-    };
-    for command in commands {
-        sink(Call {
+    let mut stream = capture.command_stream(recording)?;
+    for command in stream.by_ref() {
+        let command = command?;
+        let children = match &command {
+            lampas_model::vulkan::Command::ExecuteCommands { command_buffers } => {
+                command_buffers.clone()
+            }
+            _ => Vec::new(),
+        };
+        sink(&Call {
             sequence,
             queue,
             recording,
             depth,
             command,
         });
-        if let lampas_model::vulkan::Command::ExecuteCommands { command_buffers } = command {
-            for child in command_buffers {
-                walk(
-                    capture,
-                    sequence,
-                    queue,
-                    child.recording,
-                    depth + 1,
-                    visited,
-                    sink,
-                );
-            }
+        for child in children {
+            walk(
+                capture,
+                sequence,
+                queue,
+                child.recording,
+                depth + 1,
+                visited,
+                sink,
+            )?;
         }
     }
     visited.remove(&recording);
+    Ok(())
 }
 
-pub fn text(capture: &Capture) -> String {
+pub fn text(capture: &Capture) -> Result<String, lampas_frame::Error> {
     let mut output = String::from("seq queue depth call\n");
     let mut count = 0usize;
     visit(capture, &mut |call| {
@@ -80,9 +84,9 @@ pub fn text(capture: &Capture) -> String {
             call.sequence, call.queue, call.depth, call.command
         ));
         count += 1;
-    });
+    })?;
     if count == 0 {
         output.push_str("calls 0\n");
     }
-    output
+    Ok(output)
 }

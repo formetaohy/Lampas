@@ -1,18 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 use lampas_capture::{CaptureReader, Verification};
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Acquire, CaptureInfo, Command, Content, ContentSnapshot,
-    ContentStage, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
-    DescriptorSetContent, DescriptorSetLayout, DeviceInfo, HostEvent, InstanceInfo, LayoutRange,
-    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin,
-    Submission,
+    AccelerationStructureBuild, Acquire, CaptureInfo, Content, ContentSnapshot, ContentStage,
+    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorSetContent,
+    DescriptorSetLayout, DeviceInfo, HostEvent, InstanceInfo, LayoutRange, MemoryBinding, Object,
+    PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
+
+use crate::stream::CommandRunEntry;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -27,6 +27,8 @@ pub enum Error {
         chunk: lampas_capture::ChunkId,
         source: lampas_model::Error,
     },
+    #[error("binary: {0}")]
+    Binary(#[from] lampas_core::binary::Error),
     #[error("record type {chunk} is not part of this build's capture model")]
     UnknownRecord { chunk: lampas_capture::ChunkId },
     #[error(
@@ -37,6 +39,19 @@ pub enum Error {
         ordinal: u32,
         limit: u32,
     },
+    #[error("recording {recording} command stream ended before its indexed command count")]
+    StreamTruncated { recording: u32 },
+    #[error("recording {recording} command stream carries unexpected chunk {chunk}")]
+    StreamOrder {
+        recording: u32,
+        chunk: lampas_capture::ChunkId,
+    },
+    #[error("command stream for recording {expected} carries commands of recording {found}")]
+    StreamRecording { expected: u32, found: u32 },
+    #[error("recording {recording} command block count exceeds the indexed commands")]
+    StreamCount { recording: u32 },
+    #[error("recording {recording} has no command index entry")]
+    MissingRun { recording: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -222,7 +237,7 @@ pub struct Capture {
     pub descriptor_snapshots: BTreeMap<(ObjectId, u64), Vec<DescriptorBindingContent>>,
     pub descriptor_buffer_sets: BTreeMap<(ObjectId, u64, ObjectId, u64), DescriptorSetContent>,
     pub descriptor_sequences: BTreeMap<u64, u64>,
-    pub commands: BTreeMap<u32, Arc<[Command]>>,
+    pub command_runs: BTreeMap<u32, CommandRunEntry>,
     pub contents: BTreeMap<ObjectId, ResourceContent>,
     pub content_summaries: BTreeMap<(ObjectId, ContentStage), ContentSummary>,
     pub content_resources: BTreeSet<ObjectId>,
@@ -236,6 +251,7 @@ pub struct Capture {
     pub warnings: Vec<String>,
     pub frame_begin: Option<u32>,
     pub frame_end: Option<u32>,
+    pub path: PathBuf,
     pub stored_bytes: u64,
     pub file_bytes: u64,
     pub chunks: u64,
@@ -357,12 +373,17 @@ impl Capture {
         for kind in skipped {
             reader.skip_section(*kind)?;
         }
+        reader.skip_command_payloads();
         let api = reader.api();
         let statistics = lampas_capture::CaptureStats {
             api,
             chunks: 0,
             stream: lampas_capture::StreamStats::default(),
         };
+        let recordings_base = reader
+            .directory()
+            .find(lampas_capture::SectionKind::Recordings)
+            .map(|section| section.offset);
         let mut capture = Self {
             api,
             info: None,
@@ -375,7 +396,7 @@ impl Capture {
             descriptor_snapshots: BTreeMap::new(),
             descriptor_buffer_sets: BTreeMap::new(),
             descriptor_sequences: BTreeMap::new(),
-            commands: BTreeMap::new(),
+            command_runs: BTreeMap::new(),
             contents: BTreeMap::new(),
             content_summaries: BTreeMap::new(),
             content_resources: BTreeSet::new(),
@@ -389,6 +410,7 @@ impl Capture {
             warnings: Vec::new(),
             frame_begin: None,
             frame_end: None,
+            path: path.to_owned(),
             stored_bytes: 0,
             file_bytes: 0,
             chunks: 0,
@@ -399,7 +421,6 @@ impl Capture {
             blockers: Vec::new(),
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut pending_commands: BTreeMap<u32, Vec<Command>> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             let Some(record) = decode_record(&chunk)? else {
                 continue;
@@ -474,10 +495,18 @@ impl Capture {
                             begin,
                         },
                     );
-                    pending_commands.entry(recording).or_default();
                 }
-                Record::Command { recording, command } => {
-                    pending_commands.entry(recording).or_default().push(command);
+                Record::CommandIndex { runs } => {
+                    let base = recordings_base.unwrap_or(0);
+                    for run in runs {
+                        capture.command_runs.insert(
+                            run.recording,
+                            CommandRunEntry {
+                                offset: base.saturating_add(run.offset),
+                                commands: run.commands,
+                            },
+                        );
+                    }
                 }
                 Record::Submit(submission) => {
                     capture
@@ -525,10 +554,6 @@ impl Capture {
         capture.stored_bytes = stats.stream.stored_bytes;
         capture.chunks = stats.chunks;
         capture.stats = stats;
-        capture.commands = pending_commands
-            .into_iter()
-            .map(|(recording, commands)| (recording, Arc::from(commands)))
-            .collect();
         let mut latest: BTreeMap<ObjectId, u64> = BTreeMap::new();
         for (set, sequence) in capture.descriptor_snapshots.keys() {
             let entry = latest.entry(*set).or_insert(*sequence);
@@ -682,12 +707,20 @@ impl Capture {
         Some(data)
     }
 
-    pub fn commands(&self, recording: u32) -> Option<&[Command]> {
-        self.commands.get(&recording).map(|commands| &commands[..])
+    pub fn command_stream(&self, recording: u32) -> Result<crate::stream::CommandStream, Error> {
+        let entry = self
+            .command_runs
+            .get(&recording)
+            .copied()
+            .ok_or(Error::MissingRun { recording })?;
+        crate::stream::CommandStream::open(&self.path, recording, entry)
     }
 
-    pub fn commands_arc(&self, recording: u32) -> Option<Arc<[Command]>> {
-        self.commands.get(&recording).cloned()
+    pub fn command_count(&self, recording: u32) -> u32 {
+        self.command_runs
+            .get(&recording)
+            .map(|entry| entry.commands)
+            .unwrap_or(0)
     }
 
     pub fn recording_buffer(&self, recording: u32) -> Option<ObjectId> {
