@@ -2026,7 +2026,7 @@ pub fn timing(capture: &Capture, frame: &Frame) -> String {
     out
 }
 
-pub fn replay(report: &lampas_replay_vulkan::Report, output: Option<&Path>) -> String {
+pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str(&format!("device {}\n", quote(&report.device)));
     out.push_str(&format!(

@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "lampas-format"
 version.workspace = true
 edition.workspace = true

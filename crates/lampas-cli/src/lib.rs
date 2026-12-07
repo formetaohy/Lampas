@@ -21,9 +21,9 @@ pub enum Error {
     #[error("{0}")]
     Frame(#[from] lampas_frame::Error),
     #[error("{0}")]
-    Vulkan(#[from] lampas_capture_vulkan::Error),
+    Vulkan(#[from] lampas_capture::Error),
     #[error("{0}")]
-    Replay(#[from] lampas_replay_vulkan::Error),
+    Replay(#[from] lampas_replay::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -531,7 +531,7 @@ pub fn run() -> Result<(), Error> {
                         .map(lampas_core::ObjectId::from_raw)
                         .or_else(|| entry.targets.first().copied().or(entry.depth_target))
                         .filter(|id| !id.is_none());
-                    Some(lampas_replay_vulkan::Boundary {
+                    Some(lampas_replay::Boundary {
                         event,
                         depth: entry.depth,
                         resource,
@@ -552,9 +552,9 @@ pub fn run() -> Result<(), Error> {
             data.attach_content(&capture, |resource, stage| {
                 stage == ContentStage::Start || resource == target
             })?;
-            let report = lampas_replay_vulkan::replay(
+            let report = lampas_replay::replay(
                 &data,
-                &lampas_replay_vulkan::Options {
+                &lampas_replay::Options {
                     compare: !skip_compare,
                     validate,
                     boundary,
@@ -640,7 +640,7 @@ pub fn run() -> Result<(), Error> {
                 let directory = executable
                     .parent()
                     .ok_or(Error::MissingExecutableDirectory)?;
-                let library = lampas_capture_vulkan::resolve_library(directory)?;
+                let library = lampas_capture::resolve_library(directory)?;
                 format!("{}\n", library.display())
             }
             LayerCommand::Manifest { output } => {
@@ -648,8 +648,8 @@ pub fn run() -> Result<(), Error> {
                 let directory = executable
                     .parent()
                     .ok_or(Error::MissingExecutableDirectory)?;
-                let library = lampas_capture_vulkan::resolve_library(directory)?;
-                let manifest = lampas_capture_vulkan::write_manifest(&output, &library)?;
+                let library = lampas_capture::resolve_library(directory)?;
+                let manifest = lampas_capture::write_manifest(&output, &library)?;
                 format!("{}\n", manifest.display())
             }
         },

@@ -362,7 +362,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-capture-vulkan"
+name = "lampas-capture"
 version = "0.1.0"
 dependencies = [
  "ash",
@@ -380,13 +380,13 @@ name = "lampas-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "lampas-capture-vulkan",
+ "lampas-capture",
  "lampas-core",
  "lampas-format",
  "lampas-frame",
  "lampas-image",
  "lampas-model",
- "lampas-replay-vulkan",
+ "lampas-replay",
  "lampas-shader",
  "thiserror",
  "time",
@@ -449,7 +449,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-replay-vulkan"
+name = "lampas-replay"
 version = "0.1.0"
 dependencies = [
  "ash",

@@ -30,11 +30,11 @@ pub enum Error {
 
 pub fn library_file_name() -> &'static str {
     if cfg!(target_os = "windows") {
-        "lampas_capture_vulkan.dll"
+        "lampas_capture.dll"
     } else if cfg!(target_os = "macos") {
-        "liblampas_capture_vulkan.dylib"
+        "liblampas_capture.dylib"
     } else {
-        "liblampas_capture_vulkan.so"
+        "liblampas_capture.so"
     }
 }
 
