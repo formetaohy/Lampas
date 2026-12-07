@@ -43,6 +43,7 @@ pub struct Plan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalSource {
     Acquired,
+    History,
     Unknown,
 }
 
@@ -51,7 +52,7 @@ struct Producer {
     value: u64,
 }
 
-pub fn plan(capture: &Capture, operations: &[Operation<'_>]) -> Result<Plan, Error> {
+pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Result<Plan, Error> {
     let mut timeline: BTreeSet<ObjectId> = BTreeSet::new();
     for entry in capture.objects.iter() {
         if let Object::Semaphore(semaphore) = &entry.object
@@ -61,8 +62,11 @@ pub fn plan(capture: &Capture, operations: &[Operation<'_>]) -> Result<Plan, Err
         }
     }
     let acquired: BTreeSet<ObjectId> = capture
-        .acquires()
-        .filter_map(|acquire| acquire.semaphore)
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            lampas_frame::FrameOp::Acquire(acquire) => acquire.semaphore,
+            _ => None,
+        })
         .collect();
 
     let mut producers: BTreeMap<ObjectId, Vec<Producer>> = BTreeMap::new();
@@ -134,6 +138,8 @@ pub fn plan(capture: &Capture, operations: &[Operation<'_>]) -> Result<Plan, Err
                     .map(|wait| {
                         let source = if acquired.contains(&wait.semaphore) {
                             ExternalSource::Acquired
+                        } else if timeline.contains(&wait.semaphore) {
+                            ExternalSource::History
                         } else {
                             ExternalSource::Unknown
                         };

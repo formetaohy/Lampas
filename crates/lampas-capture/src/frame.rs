@@ -22,6 +22,7 @@ use crate::state::{
 pub enum PresentOutcome {
     Ignored,
     RecordOnly,
+    Snapshot(CaptureJob),
     Boundary(CaptureJob),
 }
 
@@ -224,11 +225,26 @@ impl Layer {
         self.sequence
     }
 
-    fn target_frame(&self) -> u32 {
+    fn capture_first(&self) -> u32 {
         self.request
             .as_ref()
-            .map(|request| request.frame)
+            .map(|request| request.first_frame)
             .unwrap_or(1)
+    }
+
+    fn capture_last(&self) -> u32 {
+        self.request
+            .as_ref()
+            .map(|request| request.last_frame)
+            .unwrap_or(1)
+    }
+
+    fn captures_frame(&self) -> bool {
+        self.frame_index >= self.capture_first() && self.frame_index <= self.capture_last()
+    }
+
+    fn range_started(&self) -> bool {
+        self.frame_index >= self.capture_first()
     }
 
     pub fn record_host_event(&mut self, event: ObjectId, set: bool) {
@@ -241,6 +257,7 @@ impl Layer {
         self.extend_frame_stream(Record::HostEvent(HostEvent {
             sequence,
             event,
+            frame_index: self.frame_index,
             set,
         }));
     }
@@ -337,15 +354,14 @@ impl Layer {
         for entry in &present.swapchains {
             tables().referenced.insert(entry.image);
         }
-        let target = self
-            .request
-            .as_ref()
-            .map(|request| request.frame)
-            .unwrap_or(1);
-        if self.present_count + 1 < target {
+        if self.present_count + 1 < self.capture_first() {
             return PresentOutcome::RecordOnly;
         }
-        PresentOutcome::Boundary(self.build_job(Some(queue), false, present.presented()))
+        let job = self.build_job(Some(queue), false, present.presented());
+        if self.present_count + 1 < self.capture_last() {
+            return PresentOutcome::Snapshot(job);
+        }
+        PresentOutcome::Boundary(job)
     }
     pub fn finish_present(&mut self, present: Present) {
         if !self.capturing() {
@@ -362,13 +378,8 @@ impl Layer {
         }
         self.presented_image = present.presented();
         self.present_count = self.present_count.saturating_add(1);
-        let target = self
-            .request
-            .as_ref()
-            .map(|request| request.frame)
-            .unwrap_or(1);
         self.extend_frame_stream(Record::Present(present));
-        if self.present_count >= target {
+        if self.present_count >= self.capture_last() {
             self.boundary_taken = true;
         } else {
             self.rotate_frame();
@@ -386,11 +397,13 @@ impl Layer {
             .collect();
         self.ensure_frame_open();
         self.seed_sparse_binds(queue);
-        let captures_frame = self.frame_index == self.target_frame();
+        let captures_frame = self.captures_frame();
         for recording in &recordings {
             for reachable in crate::state::reachable_recordings(recording.recording) {
                 self.frame_recordings.insert(reachable);
-                self.submitted_recordings.insert(reachable);
+                if captures_frame {
+                    self.submitted_recordings.insert(reachable);
+                }
             }
         }
         let snapshot_targets = captures_frame.then(|| {
@@ -421,7 +434,14 @@ impl Layer {
         let job = snapshot_targets
             .filter(|targets| !targets.is_empty())
             .map(|targets| {
-                self.snapshot_job(targets, Some(queue), ContentStage::Start, Vec::new(), false)
+                self.snapshot_job(
+                    targets,
+                    Some(queue),
+                    ContentStage::Start,
+                    Vec::new(),
+                    false,
+                    self.frame_index,
+                )
             });
         SubmitPlan::Reserved {
             sequences,
@@ -496,6 +516,7 @@ impl Layer {
         self.extend_frame_stream(Record::SparseBind(lampas_model::vulkan::SparseBind {
             sequence,
             queue: queue_id,
+            frame_index: self.frame_index,
             buffers,
             opaque_images,
             images,
@@ -532,6 +553,7 @@ impl Layer {
             self.extend_frame_stream(Record::Submit(Submission {
                 sequence,
                 queue: *queue,
+                frame_index: self.frame_index,
                 descriptor_sequence: *descriptor_sequence,
                 command_buffers: submit.recordings,
                 waits: submit.waits,
@@ -655,6 +677,24 @@ impl Layer {
         if !self.capturing() || self.boundary_taken {
             return None;
         }
+        if self.captures_frame() {
+            if self.frame_open {
+                self.extend_frame_stream(Record::FrameEnd(self.frame_index));
+                self.frame_open = false;
+            } else {
+                self.boundary_taken = true;
+                return Some(self.snapshot_job(
+                    BTreeSet::new(),
+                    queue,
+                    ContentStage::End,
+                    Vec::new(),
+                    false,
+                    self.capture_last(),
+                ));
+            }
+            self.boundary_taken = true;
+            return Some(self.build_job(queue, true, self.presented_image));
+        }
         if !self.frame_open {
             if self.last_frames.is_empty() {
                 return None;
@@ -671,12 +711,17 @@ impl Layer {
     }
 
     fn rotate_frame(&mut self) {
-        self.last_frames = std::mem::replace(&mut self.frames, self.last_frames.fork());
-        self.last_referenced = tables().referenced.take();
-        self.last_frame_recordings = std::mem::take(&mut self.frame_recordings);
-        self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
+        if self.captures_frame() {
+            self.extend_frame_stream(Record::FrameEnd(self.frame_index));
+            self.frame_recordings.clear();
+            drop(tables().referenced.take());
+        } else {
+            self.last_frames = std::mem::replace(&mut self.frames, self.last_frames.fork());
+            self.last_referenced = tables().referenced.take();
+            self.last_frame_recordings = std::mem::take(&mut self.frame_recordings);
+            self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
+        }
         self.frame_open = false;
-        self.sparse_seed_done = false;
         self.prune_recordings();
     }
 
@@ -747,7 +792,14 @@ impl Layer {
         {
             targets.insert(presented);
         }
-        self.snapshot_job(targets, trigger, ContentStage::End, warnings, flush)
+        self.snapshot_job(
+            targets,
+            trigger,
+            ContentStage::End,
+            warnings,
+            flush,
+            self.frame_index,
+        )
     }
 
     fn snapshot_job(
@@ -757,6 +809,7 @@ impl Layer {
         stage: ContentStage,
         mut warnings: Vec<String>,
         flush: bool,
+        frame_index: u32,
     ) -> CaptureJob {
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
         let mut skipped_presented = false;
@@ -1087,6 +1140,7 @@ impl Layer {
             snapshots,
             warnings,
             stage,
+            frame_index,
         }
     }
 
@@ -1237,12 +1291,18 @@ impl Layer {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        if self.captures_frame() {
+            self.last_frames = self.last_frames.fork();
+            self.last_referenced.clear();
+            self.last_frame_recordings.clear();
+            self.last_submitted_recordings.clear();
+        }
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
     }
 
     fn seed_sparse_binds(&mut self, queue: vk::Queue) {
-        if self.sparse_seed_done || self.frame_index != self.target_frame() {
+        if self.sparse_seed_done || !self.range_started() {
             return;
         }
         self.sparse_seed_done = true;
@@ -1317,6 +1377,7 @@ impl Layer {
         self.extend_frame_stream(Record::SparseBind(lampas_model::vulkan::SparseBind {
             sequence,
             queue: queue_id,
+            frame_index: self.frame_index,
             buffers,
             opaque_images,
             images,

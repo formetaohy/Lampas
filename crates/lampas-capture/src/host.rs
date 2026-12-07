@@ -115,15 +115,24 @@ pub fn write_manifest(directory: &Path, library: &Path) -> Result<PathBuf, Error
 #[derive(Clone, Debug)]
 pub struct CaptureRequest {
     pub path: PathBuf,
-    pub frame: u32,
+    pub first_frame: u32,
+    pub last_frame: u32,
 }
 
 impl CaptureRequest {
-    pub fn new(path: PathBuf, frame: u32) -> Result<Self, Error> {
-        if frame == 0 {
-            return Err(Error::InvalidFrame(frame.to_string()));
+    pub fn new(path: PathBuf, first_frame: u32, last_frame: u32) -> Result<Self, Error> {
+        if first_frame == 0 || last_frame < first_frame {
+            return Err(Error::InvalidFrame(format!("{first_frame}..{last_frame}")));
         }
-        Ok(Self { path, frame })
+        Ok(Self {
+            path,
+            first_frame,
+            last_frame,
+        })
+    }
+
+    pub fn frames(&self, frame: u32) -> bool {
+        (self.first_frame..=self.last_frame).contains(&frame)
     }
 
     pub fn from_environment() -> Result<Option<Self>, Error> {
@@ -134,13 +143,11 @@ impl CaptureRequest {
         let path = std::env::var_os(CAPTURE_PATH_ENV)
             .map(PathBuf::from)
             .ok_or_else(|| Error::Io(std::io::Error::other("capture path is not configured")))?;
-        let frame = match std::env::var(CAPTURE_FRAME_ENV) {
-            Ok(value) => value
-                .parse::<u32>()
-                .map_err(|_| Error::InvalidFrame(value))?,
-            Err(_) => 1,
+        let (first_frame, last_frame) = match std::env::var(CAPTURE_FRAME_ENV) {
+            Ok(value) => parse_frame_range(&value).ok_or(Error::InvalidFrame(value))?,
+            Err(_) => (1, 1),
         };
-        Self::new(path, frame).map(Some)
+        Self::new(path, first_frame, last_frame).map(Some)
     }
 
     pub fn environment(&self, layer_directory: &Path) -> Vec<(OsString, OsString)> {
@@ -175,10 +182,20 @@ impl CaptureRequest {
         ));
         environment.push((
             OsString::from(CAPTURE_FRAME_ENV),
-            OsString::from(self.frame.to_string()),
+            OsString::from(format!("{}..{}", self.first_frame, self.last_frame)),
         ));
         environment
     }
+}
+
+pub fn parse_frame_range(value: &str) -> Option<(u32, u32)> {
+    if let Some((start, end)) = value.split_once("..") {
+        let start = start.trim().parse::<u32>().ok()?;
+        let end = end.trim().parse::<u32>().ok()?;
+        return Some((start, end));
+    }
+    let single = value.trim().parse::<u32>().ok()?;
+    Some((single, single))
 }
 
 fn prepend_path(existing: &OsStr, directory: &Path) -> OsString {

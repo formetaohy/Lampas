@@ -236,8 +236,13 @@ impl Reader<'_> {
     }
 }
 
-pub fn run(scene: &Scene, context: &Context, capture: &Capture) -> Result<Totals, Error> {
-    let (queue, family) = context.upload_queue(capture)?;
+pub fn run(
+    scene: &Scene,
+    context: &Context,
+    capture: &Capture,
+    frame: u32,
+) -> Result<Totals, Error> {
+    let (queue, family) = context.upload_queue(capture, frame)?;
     let reader = Reader {
         scene,
         context,
@@ -245,9 +250,13 @@ pub fn run(scene: &Scene, context: &Context, capture: &Capture) -> Result<Totals
         family,
     };
     let mut totals = Totals::default();
-    let ids: Vec<ObjectId> = capture.contents.keys().copied().collect();
+    let ids: Vec<ObjectId> = capture
+        .contents
+        .keys()
+        .filter_map(|(content_frame, id)| (*content_frame == frame).then_some(*id))
+        .collect();
     for id in ids {
-        let Some(content) = capture.resource_content(id) else {
+        let Some(content) = capture.resource_content(frame, id) else {
             continue;
         };
         let (Some(start), Some(end)) = (content.start.as_ref(), content.end.as_ref()) else {

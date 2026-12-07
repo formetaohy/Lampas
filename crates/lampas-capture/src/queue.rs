@@ -593,6 +593,7 @@ pub unsafe extern "system" fn present(
         }
     };
     let mut record_only = None;
+    let mut snapshot = None;
     let mut boundary = None;
     let mut job = None;
     match pending {
@@ -600,9 +601,14 @@ pub unsafe extern "system" fn present(
             job = Some(capture);
             boundary = Some(present);
         }
+        Some((present, crate::frame::PresentOutcome::Snapshot(capture))) => {
+            job = Some(capture);
+            snapshot = Some(present);
+        }
         Some((present, crate::frame::PresentOutcome::RecordOnly)) => record_only = Some(present),
         Some((_, crate::frame::PresentOutcome::Ignored)) | None => {}
     }
+    let final_frame = boundary.is_some();
     let staged = stage_job(job);
     let result = unsafe {
         let _call = crate::gate::driver().enter();
@@ -610,7 +616,7 @@ pub unsafe extern "system" fn present(
     };
     let presented = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);
     if !presented {
-        if record_only.is_some() || boundary.is_some() {
+        if record_only.is_some() || snapshot.is_some() || boundary.is_some() {
             let mut layer = state::layer();
             if let Some(sequence) = staged {
                 layer.discard_content(sequence);
@@ -624,10 +630,13 @@ pub unsafe extern "system" fn present(
         if let Some(present) = record_only {
             state::layer().finish_present(present);
         }
+        if let Some(present) = snapshot {
+            state::layer().finish_present(present);
+        }
         if let Some(present) = boundary {
             state::layer().finish_present(present);
         }
-        if staged.is_some() {
+        if staged.is_some() && final_frame {
             state::complete_capture();
         }
     }

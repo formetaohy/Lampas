@@ -262,6 +262,7 @@ impl SparseImageBatch {
 pub struct SparseBind {
     pub sequence: u64,
     pub queue: u32,
+    pub frame_index: u32,
     pub buffers: Vec<SparseBindBatch>,
     pub opaque_images: Vec<SparseBindBatch>,
     pub images: Vec<SparseImageBatch>,
@@ -273,6 +274,7 @@ impl SparseBind {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
         writer.u32(self.queue);
+        writer.u32(self.frame_index);
         put_vec(writer, &self.buffers, |writer, batch| batch.encode(writer))?;
         put_vec(writer, &self.opaque_images, |writer, batch| {
             batch.encode(writer)
@@ -292,6 +294,7 @@ impl SparseBind {
         Ok(Self {
             sequence: reader.u64()?,
             queue: reader.u32()?,
+            frame_index: reader.u32()?,
             buffers: get_vec(reader, SparseBindBatch::decode)?,
             opaque_images: get_vec(reader, SparseBindBatch::decode)?,
             images: get_vec(reader, SparseImageBatch::decode)?,
@@ -328,6 +331,7 @@ impl SemaphoreSignal {
 pub struct Submission {
     pub sequence: u64,
     pub queue: u32,
+    pub frame_index: u32,
     pub descriptor_sequence: u64,
     pub command_buffers: Vec<Recording>,
     pub waits: Vec<SemaphoreSignal>,
@@ -338,6 +342,7 @@ impl Submission {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
         writer.u32(self.queue);
+        writer.u32(self.frame_index);
         writer.u64(self.descriptor_sequence);
         put_vec(writer, &self.command_buffers, |writer, recording| {
             recording.encode(writer);
@@ -357,6 +362,7 @@ impl Submission {
         Ok(Self {
             sequence: reader.u64()?,
             queue: reader.u32()?,
+            frame_index: reader.u32()?,
             descriptor_sequence: reader.u64()?,
             command_buffers: get_vec(reader, Recording::decode)?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,
@@ -465,6 +471,7 @@ impl Present {
 pub struct HostEvent {
     pub sequence: u64,
     pub event: ObjectId,
+    pub frame_index: u32,
     pub set: bool,
 }
 
@@ -472,6 +479,7 @@ impl HostEvent {
     pub fn encode(&self, writer: &mut Writer) {
         writer.u64(self.sequence);
         writer.u32(self.event.raw());
+        writer.u32(self.frame_index);
         writer.bool(self.set);
     }
 
@@ -479,6 +487,7 @@ impl HostEvent {
         Ok(Self {
             sequence: reader.u64()?,
             event: ObjectId::from_raw(reader.u32()?),
+            frame_index: reader.u32()?,
             set: reader.bool()?,
         })
     }

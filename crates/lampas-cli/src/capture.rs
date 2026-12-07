@@ -10,7 +10,7 @@ use crate::Error;
 
 pub struct CaptureArgs {
     pub out: Option<PathBuf>,
-    pub frame: u32,
+    pub frames: String,
     pub timeout: Option<u64>,
     pub exit_after_capture: bool,
     pub program: Vec<OsString>,
@@ -34,7 +34,9 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
     if output.exists() {
         return Err(Error::DestinationExists { path: output });
     }
-    let request = CaptureRequest::new(output.clone(), args.frame)?;
+    let (first_frame, last_frame) = lampas_capture::host::parse_frame_range(&args.frames)
+        .ok_or_else(|| lampas_capture::Error::InvalidFrame(args.frames.clone()))?;
+    let request = CaptureRequest::new(output.clone(), first_frame, last_frame)?;
 
     let mut command = Command::new(&executable);
     command.args(program.1);
@@ -79,7 +81,11 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         return Err(Error::NoCapture {
             path: output,
             exit_code: status.code(),
-            frame: args.frame,
+            frames: if first_frame == last_frame {
+                first_frame.to_string()
+            } else {
+                format!("{first_frame}..{last_frame}")
+            },
         });
     }
     Ok(CaptureOutcome {

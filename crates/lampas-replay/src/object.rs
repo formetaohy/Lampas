@@ -311,6 +311,7 @@ impl Scene {
     pub fn create(
         context: &Context,
         capture: &Capture,
+        frame: u32,
         warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
         let mut families: Vec<u32> = capture
@@ -495,8 +496,9 @@ impl Scene {
             }
         }
         crate::pipeline::create_pipelines(&mut scene, context, capture)?;
-        for id in capture.contents.keys().copied() {
-            if let Some(content) = capture.resource_content(id)
+        for (content_frame, id) in capture.contents.keys().copied() {
+            if content_frame == frame
+                && let Some(content) = capture.resource_content(frame, id)
                 && let Some(start) = content.start.as_ref()
             {
                 scene.start_contents.insert(id, start.clone());

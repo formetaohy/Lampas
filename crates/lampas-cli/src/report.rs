@@ -349,12 +349,23 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             format!("{} family={} index={}", queue.id, queue.family, queue.index),
         );
     }
+    let mut indices = capture.frames.clone();
+    indices.dedup();
     fact(
-        "frame",
-        capture
-            .frame_index()
-            .map(|index| index.to_string())
-            .unwrap_or_else(|| "-".to_owned()),
+        if indices.len() == 1 {
+            "frame"
+        } else {
+            "frames"
+        },
+        match indices.as_slice() {
+            [] => "-".to_owned(),
+            [single] => single.to_string(),
+            [first, ..] => format!(
+                "{}..{}",
+                first,
+                indices.last().expect("more than one frame index")
+            ),
+        },
     );
     fact(
         "events",
@@ -413,7 +424,7 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             bytes(capture.content_bytes())
         ),
     );
-    let lossy = capture.lossy_content();
+    let lossy = capture.lossy_content(frame.frame);
     if !lossy.is_empty() {
         fact("fidelity", lossy_summary(&lossy));
     }
@@ -462,14 +473,15 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             ),
         );
     }
-    fact(
-        "submits",
-        format!(
-            "{} presents={}",
-            capture.submissions().count(),
-            capture.presents().count()
-        ),
-    );
+    let submissions = capture
+        .frame_ops_for(frame.frame)
+        .filter(|operation| matches!(operation, FrameOp::Submit(_)))
+        .count();
+    let presents = capture
+        .frame_ops_for(frame.frame)
+        .filter(|operation| matches!(operation, FrameOp::Present(_)))
+        .count();
+    fact("submits", format!("{submissions} presents={presents}"));
     fact("warnings", capture.warnings.len().to_string());
     for warning in &capture.warnings {
         fact("w", quote(warning));
@@ -968,6 +980,7 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
 
 pub fn resources(
     capture: &Capture,
+    frame: u32,
     kind: Option<&str>,
     filter: Option<&BTreeSet<lampas_core::ObjectId>>,
 ) -> String {
@@ -996,7 +1009,7 @@ pub fn resources(
             entry.object.kind().name().replace(' ', "_"),
             name,
             state,
-            detail(capture, entry)
+            detail(capture, frame, entry)
         ));
         rows += 1;
     }
@@ -1116,7 +1129,7 @@ fn memory_label(capture: &Capture, binding: &MemoryBinding) -> String {
     }
 }
 
-pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
+pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
     match &entry.object {
         Object::Buffer(buffer) => format!(
             "size={} usage={} mem={}",
@@ -1145,7 +1158,7 @@ pub fn detail(capture: &Capture, entry: &ObjectEntry) -> String {
                 names::image_tiling(image.tiling).unwrap_or("?"),
                 layout_summary(capture, entry.id),
                 capture
-                    .preferred_content_size(entry.id)
+                    .preferred_content_size(frame, entry.id)
                     .map(bytes)
                     .unwrap_or_else(|| "-".to_owned()),
                 memory_label(capture, &image.memory)
@@ -1547,10 +1560,10 @@ pub fn pipelines(capture: &Capture) -> String {
     out
 }
 
-pub fn submissions(capture: &Capture) -> String {
+pub fn submissions(capture: &Capture, frame: u32) -> String {
     let mut out = String::from("seq kind queue family detail\n");
     let mut rows = 0usize;
-    for operation in &capture.frame_ops {
+    for operation in capture.frame_ops_for(frame) {
         match operation {
             FrameOp::Submit(submission) => {
                 let mut detail = format!(
@@ -1743,8 +1756,16 @@ impl Validation {
             content_bytes: capture.content_bytes(),
             content_resources: capture.content_count(),
             events: frame.map(|frame| frame.events.len()),
-            submissions: capture.submissions().count(),
-            presents: capture.presents().count(),
+            submissions: capture
+                .frame_ops
+                .iter()
+                .filter(|operation| matches!(operation, FrameOp::Submit(_)))
+                .count(),
+            presents: capture
+                .frame_ops
+                .iter()
+                .filter(|operation| matches!(operation, FrameOp::Present(_)))
+                .count(),
             warnings: capture.warnings.len(),
             frame_warnings: frame.map(|frame| frame.warnings.len()).unwrap_or(0),
             categories: lampas_format::Category::ALL
@@ -1870,10 +1891,19 @@ pub fn difference(
             })
             .sum()
     };
+    let frame_submissions = |capture: &Capture, frame: &Frame| -> usize {
+        capture
+            .frame_ops_for(frame.frame)
+            .filter(|operation| matches!(operation, FrameOp::Submit(_)))
+            .count()
+    };
     let left_keys = resource_keys(left);
     let right_keys = resource_keys(right);
     Difference {
-        submissions: (left.submissions().count(), right.submissions().count()),
+        submissions: (
+            frame_submissions(left, left_frame),
+            frame_submissions(right, right_frame),
+        ),
         events: (left_stats.events, right_stats.events),
         draws: (left_stats.draws, right_stats.draws),
         dispatches: (left_stats.dispatches, right_stats.dispatches),

@@ -682,37 +682,49 @@ pub struct QueueTree {
     pub dependencies: Vec<QueueDependency>,
 }
 
-fn link_dependencies(capture: &Capture, queues: &mut [QueueTree]) {
+fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
+    let operations: Vec<&FrameOp> = capture.frame_ops_for(frame).collect();
     let mut producers: BTreeMap<ObjectId, Vec<(u64, u32, u64)>> = BTreeMap::new();
-    for submission in capture.submissions() {
-        for signal in &submission.signals {
-            producers.entry(signal.semaphore).or_default().push((
-                submission.sequence,
-                submission.queue,
-                signal.value,
-            ));
-        }
-    }
-    for acquire in capture.acquires() {
-        if let Some(semaphore) = acquire.semaphore {
-            producers
-                .entry(semaphore)
-                .or_default()
-                .push((acquire.sequence, acquire.queue, 0));
+    for operation in &operations {
+        match operation {
+            FrameOp::Submit(submission) => {
+                for signal in &submission.signals {
+                    producers.entry(signal.semaphore).or_default().push((
+                        submission.sequence,
+                        submission.queue,
+                        signal.value,
+                    ));
+                }
+            }
+            FrameOp::Acquire(acquire) => {
+                if let Some(semaphore) = acquire.semaphore {
+                    producers.entry(semaphore).or_default().push((
+                        acquire.sequence,
+                        acquire.queue,
+                        0,
+                    ));
+                }
+            }
+            FrameOp::Present(_) | FrameOp::HostEvent(_) | FrameOp::SparseBind(_) => {}
         }
     }
     for candidates in producers.values_mut() {
         candidates.sort_by_key(|(sequence, _, _)| *sequence);
     }
     let mut consumers: Vec<(u64, u32, &lampas_model::vulkan::SemaphoreSignal)> = Vec::new();
-    for submission in capture.submissions() {
-        for wait in &submission.waits {
-            consumers.push((submission.sequence, submission.queue, wait));
-        }
-    }
-    for present in capture.presents() {
-        for wait in &present.waits {
-            consumers.push((present.sequence, present.queue, wait));
+    for operation in &operations {
+        match operation {
+            FrameOp::Submit(submission) => {
+                for wait in &submission.waits {
+                    consumers.push((submission.sequence, submission.queue, wait));
+                }
+            }
+            FrameOp::Present(present) => {
+                for wait in &present.waits {
+                    consumers.push((present.sequence, present.queue, wait));
+                }
+            }
+            FrameOp::Acquire(_) | FrameOp::HostEvent(_) | FrameOp::SparseBind(_) => {}
         }
     }
     consumers.sort_by_key(|(sequence, _, _)| *sequence);
@@ -760,6 +772,7 @@ fn link_dependencies(capture: &Capture, queues: &mut [QueueTree]) {
 }
 
 pub struct Frame {
+    pub frame: u32,
     pub events: Vec<Event>,
     pub roots: Vec<usize>,
     pub draws: Vec<usize>,
@@ -769,9 +782,9 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn build(capture: &Capture) -> Result<Self, crate::Error> {
+    pub fn build(capture: &Capture, frame: u32) -> Result<Self, crate::Error> {
         let mut walker = Walker::new(capture);
-        for operation in &capture.frame_ops {
+        for operation in capture.frame_ops_for(frame) {
             if walker.budget.is_some() {
                 break;
             }
@@ -841,7 +854,7 @@ impl Frame {
             }
         }
         let mut queues = walker.queues;
-        link_dependencies(capture, &mut queues);
+        link_dependencies(capture, frame, &mut queues);
         if let Some(budget) = walker.budget {
             return Err(crate::Error::CommandBudget {
                 recording: budget.recording,
@@ -850,8 +863,9 @@ impl Frame {
             });
         }
         let mut warnings = walker.warnings;
-        let unordered = unordered_cross_queue_access(&walker.events, capture, &mut warnings);
+        let unordered = unordered_cross_queue_access(&walker.events, capture, frame, &mut warnings);
         Ok(Self {
+            frame,
             events: walker.events,
             roots: walker.roots,
             draws: walker.draws,
@@ -2920,10 +2934,18 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<ObjectId> {
 fn unordered_cross_queue_access(
     events: &[Event],
     capture: &Capture,
+    frame: u32,
     warnings: &mut Vec<String>,
 ) -> Vec<ObjectId> {
-    let signals: BTreeMap<u64, BTreeSet<ObjectId>> = capture
-        .submissions()
+    let submissions = || {
+        capture
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                crate::capture::FrameOp::Submit(submission) => Some(submission),
+                _ => None,
+            })
+    };
+    let signals: BTreeMap<u64, BTreeSet<ObjectId>> = submissions()
         .map(|submission| {
             (
                 submission.sequence,
@@ -2935,8 +2957,7 @@ fn unordered_cross_queue_access(
             )
         })
         .collect();
-    let waits: BTreeMap<u64, BTreeSet<ObjectId>> = capture
-        .submissions()
+    let waits: BTreeMap<u64, BTreeSet<ObjectId>> = submissions()
         .map(|submission| {
             (
                 submission.sequence,

@@ -225,6 +225,16 @@ impl FrameOp {
             Self::SparseBind(bind) => bind.sequence,
         }
     }
+
+    pub fn frame_index(&self) -> u32 {
+        match self {
+            Self::Submit(submission) => submission.frame_index,
+            Self::Acquire(acquire) => acquire.frame_index,
+            Self::Present(present) => present.frame_index,
+            Self::HostEvent(event) => event.frame_index,
+            Self::SparseBind(bind) => bind.frame_index,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Capture {
@@ -240,8 +250,8 @@ pub struct Capture {
     pub descriptor_buffer_sets: BTreeMap<(ObjectId, u64, ObjectId, u64), DescriptorSetContent>,
     pub descriptor_sequences: BTreeMap<u64, u64>,
     pub command_runs: BTreeMap<u32, CommandRunEntry>,
-    pub contents: BTreeMap<ObjectId, ResourceContent>,
-    pub content_summaries: BTreeMap<(ObjectId, ContentStage), ContentSummary>,
+    pub contents: BTreeMap<(u32, ObjectId), ResourceContent>,
+    pub content_summaries: BTreeMap<(u32, ObjectId, ContentStage), ContentSummary>,
     pub content_resources: BTreeSet<ObjectId>,
     pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
     pub linear_images: BTreeMap<ObjectId, lampas_model::vulkan::LinearImageMemory>,
@@ -252,8 +262,7 @@ pub struct Capture {
     pub frame_ops: Vec<FrameOp>,
     pub host_images: Vec<lampas_model::vulkan::HostImageEvent>,
     pub warnings: Vec<String>,
-    pub frame_begin: Option<u32>,
-    pub frame_end: Option<u32>,
+    pub frames: Vec<u32>,
     pub path: PathBuf,
     pub stored_bytes: u64,
     pub file_bytes: u64,
@@ -319,43 +328,16 @@ impl Capture {
                 continue;
             }
             let chunk = reader.read_record_at(location.offset)?;
-            let Some(record) = decode_record(&chunk)? else {
+            let Some(Record::Content(content)) = decode_record(&chunk)? else {
                 continue;
             };
-            self.insert_content(record);
+            self.content_resources.insert(content.resource());
+            self.contents
+                .entry((location.frame, content.resource()))
+                .or_default()
+                .insert(content);
         }
         Ok(())
-    }
-
-    fn insert_content(&mut self, record: Record) {
-        match record {
-            Record::Content(content) => {
-                self.record_content_summary(
-                    content.resource(),
-                    content.stage,
-                    content.byte_len(),
-                    content.content.source_samples(),
-                    content.content.samples(),
-                );
-                self.content_resources.insert(content.resource());
-                self.contents
-                    .entry(content.resource())
-                    .or_default()
-                    .insert(content);
-            }
-            Record::ContentSummary {
-                resource,
-                stage,
-                bytes,
-                source_samples,
-                samples,
-            } => {
-                self.record_content_summary(resource, stage, bytes, source_samples, samples);
-                self.content_resources.insert(resource);
-            }
-            Record::ContentHeader { .. } => {}
-            _ => {}
-        }
     }
 
     fn load_with(
@@ -412,8 +394,7 @@ impl Capture {
             frame_ops: Vec::new(),
             host_images: Vec::new(),
             warnings: Vec::new(),
-            frame_begin: None,
-            frame_end: None,
+            frames: Vec::new(),
             path: path.to_owned(),
             stored_bytes: 0,
             file_bytes: 0,
@@ -482,9 +463,25 @@ impl Capture {
                 Record::CaptureOverhead(overhead) => {
                     capture.overhead = Some(overhead);
                 }
-                Record::Content(_)
-                | Record::ContentSummary { .. }
-                | Record::ContentHeader { .. } => capture.insert_content(record),
+                Record::ContentSummary {
+                    resource,
+                    stage,
+                    frame,
+                    bytes,
+                    source_samples,
+                    samples,
+                } => {
+                    capture.record_content_summary(
+                        frame,
+                        resource,
+                        stage,
+                        bytes,
+                        source_samples,
+                        samples,
+                    );
+                    capture.content_resources.insert(resource);
+                }
+                Record::Content(_) | Record::ContentHeader { .. } => {}
                 Record::CommandBuffer {
                     id,
                     recording,
@@ -552,8 +549,8 @@ impl Capture {
                     capture.warnings.push(reason.clone());
                     capture.blockers.push(reason);
                 }
-                Record::FrameBegin(index) => capture.frame_begin = Some(index),
-                Record::FrameEnd(index) => capture.frame_end = Some(index),
+                Record::FrameBegin(index) => capture.frames.push(index),
+                Record::FrameEnd(_) => {}
                 Record::Warning(message) => capture.warnings.push(message),
             }
         }
@@ -576,39 +573,11 @@ impl Capture {
                     .apply_descriptor_snapshot(set, sequence, bindings);
             }
         }
-        if capture.frame_ops.is_empty() && capture.frame_begin.is_none() {
+        if capture.frame_ops.is_empty() && capture.frames.is_empty() {
             capture.warnings.push(
                 "the capture records no queue activity, so it carries no replayable frame"
                     .to_owned(),
             );
-        }
-        if let Some(target) = capture.frame_end.or(capture.frame_begin) {
-            let mut waited: BTreeSet<ObjectId> = BTreeSet::new();
-            for operation in &capture.frame_ops {
-                if let FrameOp::Submit(submission) = operation {
-                    waited.extend(submission.waits.iter().map(|wait| wait.semaphore));
-                }
-            }
-            let current: BTreeSet<ObjectId> = capture
-                .frame_ops
-                .iter()
-                .filter_map(|operation| match operation {
-                    FrameOp::Acquire(acquire) if acquire.frame_index == target => acquire.semaphore,
-                    _ => None,
-                })
-                .collect();
-            capture.frame_ops.retain(|operation| match operation {
-                FrameOp::Acquire(acquire) => {
-                    acquire.frame_index == target
-                        || acquire.semaphore.is_some_and(|semaphore| {
-                            waited.contains(&semaphore) && !current.contains(&semaphore)
-                        })
-                }
-                FrameOp::Submit(_)
-                | FrameOp::Present(_)
-                | FrameOp::HostEvent(_)
-                | FrameOp::SparseBind(_) => true,
-            });
         }
         capture.frame_ops.sort_by_key(FrameOp::sequence);
         capture.build_query_index();
@@ -660,59 +629,67 @@ impl Capture {
     }
 
     pub fn frame_index(&self) -> Option<u32> {
-        self.frame_end.or(self.frame_begin)
+        self.frames.last().copied()
     }
 
-    pub fn submissions(&self) -> impl Iterator<Item = &Submission> {
-        self.frame_ops
-            .iter()
-            .filter_map(|operation| match operation {
-                FrameOp::Submit(submission) => Some(submission),
-                FrameOp::Acquire(_)
-                | FrameOp::Present(_)
-                | FrameOp::HostEvent(_)
-                | FrameOp::SparseBind(_) => None,
-            })
+    pub fn selected_frame(&self, frame: Option<u32>) -> Option<u32> {
+        match frame {
+            Some(frame) if self.frames.contains(&frame) => Some(frame),
+            Some(_) => None,
+            None => self.frames.last().copied(),
+        }
     }
-    pub fn acquires(&self) -> impl Iterator<Item = &Acquire> {
-        self.frame_ops
+
+    pub fn frame_ops_for(&self, frame: u32) -> impl Iterator<Item = &FrameOp> {
+        let waited: BTreeSet<ObjectId> = self
+            .frame_ops
             .iter()
             .filter_map(|operation| match operation {
-                FrameOp::Acquire(acquire) => Some(acquire),
-                FrameOp::Submit(_)
-                | FrameOp::Present(_)
-                | FrameOp::HostEvent(_)
-                | FrameOp::SparseBind(_) => None,
+                FrameOp::Submit(submission) if submission.frame_index == frame => {
+                    Some(submission.waits.iter().map(|wait| wait.semaphore))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let current: BTreeSet<ObjectId> = self
+            .frame_ops
+            .iter()
+            .filter_map(|operation| match operation {
+                FrameOp::Acquire(acquire) if acquire.frame_index == frame => acquire.semaphore,
+                _ => None,
+            })
+            .collect();
+        self.frame_ops
+            .iter()
+            .filter(move |operation| match operation {
+                FrameOp::Acquire(acquire) => {
+                    acquire.frame_index == frame
+                        || acquire.semaphore.is_some_and(|semaphore| {
+                            acquire.frame_index < frame
+                                && waited.contains(&semaphore)
+                                && !current.contains(&semaphore)
+                        })
+                }
+                FrameOp::Submit(submission) => submission.frame_index == frame,
+                FrameOp::Present(present) => present.frame_index == frame,
+                FrameOp::HostEvent(event) => event.frame_index == frame,
+                FrameOp::SparseBind(bind) => bind.frame_index <= frame,
             })
     }
 
-    pub fn host_events(&self) -> impl Iterator<Item = &HostEvent> {
+    pub fn presented_image(&self, frame: u32) -> Option<ObjectId> {
         self.frame_ops
             .iter()
             .filter_map(|operation| match operation {
-                FrameOp::HostEvent(event) => Some(event),
+                FrameOp::Present(present) if present.frame_index == frame => Some(present),
                 FrameOp::Submit(_)
                 | FrameOp::Acquire(_)
                 | FrameOp::Present(_)
-                | FrameOp::SparseBind(_) => None,
-            })
-    }
-
-    pub fn presents(&self) -> impl Iterator<Item = &Present> {
-        self.frame_ops
-            .iter()
-            .filter_map(|operation| match operation {
-                FrameOp::Present(present) => Some(present),
-                FrameOp::Submit(_)
-                | FrameOp::Acquire(_)
                 | FrameOp::HostEvent(_)
                 | FrameOp::SparseBind(_) => None,
             })
-    }
-
-    pub fn presented_image(&self) -> Option<ObjectId> {
-        self.presents()
-            .last()
+            .next_back()
             .and_then(|present| present.presented())
     }
 
@@ -760,17 +737,17 @@ impl Capture {
             .map(|info| info.begin.clone())
     }
 
-    pub fn content(&self, id: ObjectId) -> Option<&Content> {
+    pub fn content(&self, frame: u32, id: ObjectId) -> Option<&Content> {
         self.contents
-            .get(&id)
+            .get(&(frame, id))
             .and_then(ResourceContent::preferred)
             .map(|snapshot| &snapshot.content)
     }
 
-    pub fn lossy_content(&self) -> Vec<LossyContent> {
+    pub fn lossy_content(&self, frame: u32) -> Vec<LossyContent> {
         let mut lossy = Vec::new();
-        for ((resource, stage), summary) in &self.content_summaries {
-            if !summary.lossy() {
+        for ((content_frame, resource, stage), summary) in &self.content_summaries {
+            if *content_frame != frame || !summary.lossy() {
                 continue;
             }
             lossy.push(LossyContent {
@@ -783,31 +760,43 @@ impl Capture {
         lossy
     }
 
-    pub fn content_at(&self, id: ObjectId, stage: ContentStage) -> Option<&ContentSnapshot> {
-        self.contents.get(&id).and_then(|content| content.at(stage))
+    pub fn content_at(
+        &self,
+        frame: u32,
+        id: ObjectId,
+        stage: ContentStage,
+    ) -> Option<&ContentSnapshot> {
+        self.contents
+            .get(&(frame, id))
+            .and_then(|content| content.at(stage))
     }
 
-    pub fn resource_content(&self, id: ObjectId) -> Option<&ResourceContent> {
-        self.contents.get(&id)
+    pub fn resource_content(&self, frame: u32, id: ObjectId) -> Option<&ResourceContent> {
+        self.contents.get(&(frame, id))
     }
 
-    pub fn content_size(&self, id: ObjectId, stage: ContentStage) -> Option<u64> {
+    pub fn content_size(&self, frame: u32, id: ObjectId, stage: ContentStage) -> Option<u64> {
         self.content_summaries
-            .get(&(id, stage))
+            .get(&(frame, id, stage))
             .map(|summary| summary.bytes)
     }
 
-    pub fn content_summary(&self, id: ObjectId, stage: ContentStage) -> Option<&ContentSummary> {
-        self.content_summaries.get(&(id, stage))
+    pub fn content_summary(
+        &self,
+        frame: u32,
+        id: ObjectId,
+        stage: ContentStage,
+    ) -> Option<&ContentSummary> {
+        self.content_summaries.get(&(frame, id, stage))
     }
 
-    pub fn preferred_content_summary(&self, id: ObjectId) -> Option<&ContentSummary> {
-        self.content_summary(id, ContentStage::End)
-            .or_else(|| self.content_summary(id, ContentStage::Start))
+    pub fn preferred_content_summary(&self, frame: u32, id: ObjectId) -> Option<&ContentSummary> {
+        self.content_summary(frame, id, ContentStage::End)
+            .or_else(|| self.content_summary(frame, id, ContentStage::Start))
     }
 
-    pub fn preferred_content_size(&self, id: ObjectId) -> Option<u64> {
-        self.preferred_content_summary(id)
+    pub fn preferred_content_size(&self, frame: u32, id: ObjectId) -> Option<u64> {
+        self.preferred_content_summary(frame, id)
             .map(|summary| summary.bytes)
     }
 
@@ -825,12 +814,13 @@ impl Capture {
     pub fn content_stage_count(&self, stage: ContentStage) -> usize {
         self.content_summaries
             .keys()
-            .filter(|(_, candidate)| *candidate == stage)
+            .filter(|(_, _, candidate)| *candidate == stage)
             .count()
     }
 
     fn record_content_summary(
         &mut self,
+        frame: u32,
         resource: ObjectId,
         stage: ContentStage,
         bytes: u64,
@@ -838,7 +828,7 @@ impl Capture {
         samples: lampas_model::vulkan::ContentSamples,
     ) {
         self.content_summaries
-            .entry((resource, stage))
+            .entry((frame, resource, stage))
             .or_insert(ContentSummary {
                 bytes,
                 source_samples,
@@ -1162,7 +1152,7 @@ impl lampas_format::ContentSink for ContentCheck {
         }
     }
 
-    fn end(&mut self, resource: u32, stage: u8) -> std::result::Result<(), String> {
+    fn end(&mut self, resource: u32, _frame: u32, stage: u8) -> std::result::Result<(), String> {
         let Some(verifier) = self.verifier.take() else {
             return Err("content record carries no payload".to_owned());
         };

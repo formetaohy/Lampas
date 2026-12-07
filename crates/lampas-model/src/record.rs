@@ -180,10 +180,12 @@ pub enum Record {
     ContentHeader {
         resource: ObjectId,
         stage: ContentStage,
+        frame: u32,
     },
     ContentSummary {
         resource: ObjectId,
         stage: ContentStage,
+        frame: u32,
         bytes: u64,
         source_samples: u32,
         samples: ContentSamples,
@@ -318,18 +320,25 @@ impl Record {
             Self::ImageLayout(layout) => layout.encode(&mut writer)?,
             Self::LinearImageMemory(memory) => memory.encode(&mut writer)?,
             Self::Content(content) => content.encode_into(&mut writer)?,
-            Self::ContentHeader { resource, stage } => {
+            Self::ContentHeader {
+                resource,
+                stage,
+                frame,
+            } => {
                 writer.u32(resource.raw());
+                writer.u32(*frame);
                 stage.encode(&mut writer);
             }
             Self::ContentSummary {
                 resource,
                 stage,
+                frame,
                 bytes,
                 source_samples,
                 samples,
             } => {
                 writer.u32(resource.raw());
+                writer.u32(*frame);
                 stage.encode(&mut writer);
                 writer.u64(*bytes);
                 writer.u32(*source_samples);
@@ -439,16 +448,19 @@ impl Record {
         } else if id == ids::CONTENT_HEADER {
             Self::ContentHeader {
                 resource: ObjectId::from_raw(reader.u32()?),
+                frame: reader.u32()?,
                 stage: ContentStage::decode(&mut reader)?,
             }
         } else if id == ids::CONTENT_SUMMARY {
             let resource = ObjectId::from_raw(reader.u32()?);
+            let frame = reader.u32()?;
             let stage = ContentStage::decode(&mut reader)?;
             let bytes = reader.u64()?;
             let source_samples = reader.u32()?;
             Self::ContentSummary {
                 resource,
                 stage,
+                frame,
                 bytes,
                 source_samples,
                 samples: ContentSamples::decode(&mut reader, source_samples)?,

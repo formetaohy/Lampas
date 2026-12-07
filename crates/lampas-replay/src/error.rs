@@ -51,6 +51,10 @@ pub enum Error {
     },
     #[error("no event {0}")]
     MissingEvent(u32),
+    #[error("the capture carries no frame {frame}")]
+    MissingFrame { frame: u32 },
+    #[error("the capture carries no frame")]
+    NoFrames,
     #[error(
         "event {0} runs inside a secondary command buffer, which replay cannot stop at; replay the whole frame instead"
     )]

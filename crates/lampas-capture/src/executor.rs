@@ -41,10 +41,16 @@ impl Shared {
     }
 }
 
-fn abandoned(sequence: u64, stage: ContentStage, spool: &SpoolTarget) -> Resolved {
+fn abandoned(
+    sequence: u64,
+    stage: ContentStage,
+    frame_index: u32,
+    spool: &SpoolTarget,
+) -> Resolved {
     Resolved {
         stage,
         sequence,
+        frame_index,
         stream: ChunkSpool::new(spool),
         warnings: vec![format!(
             "content snapshot {sequence} was lost because the readback worker failed"
@@ -60,8 +66,9 @@ fn serve(receiver: &Receiver<Pending>, shared: &Shared, spool: &SpoolTarget) {
     while let Ok(pending) = receiver.recv() {
         let sequence = pending.sequence;
         let stage = pending.stage;
+        let frame_index = pending.frame_index;
         let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pending.resolve()))
-            .unwrap_or_else(|_| abandoned(sequence, stage, spool));
+            .unwrap_or_else(|_| abandoned(sequence, stage, frame_index, spool));
         shared.deposit(resolved);
     }
 }

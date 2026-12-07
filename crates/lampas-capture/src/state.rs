@@ -1949,7 +1949,7 @@ impl Layer {
         let started = std::time::Instant::now();
         self.drain_content();
         let stage = job.stage;
-        let mut pending = crate::readback::Pending::new(stage, &self.spool);
+        let mut pending = crate::readback::Pending::new(stage, job.frame_index, &self.spool);
         let mut messages = job.warnings;
         messages.extend(warnings);
         let memory_maps = tables().memory_maps_read().memory_maps.clone();
@@ -1963,7 +1963,14 @@ impl Layer {
                     .fold(0u64, u64::saturating_add);
                 let Self { readback, .. } = self;
                 let pool = readback.entry(key).or_default();
-                match snapshot.stage(pool, &memory_maps, stage, &mut messages, busy) {
+                match snapshot.stage(
+                    pool,
+                    &memory_maps,
+                    stage,
+                    job.frame_index,
+                    &mut messages,
+                    busy,
+                ) {
                     crate::readback::Staged::Ready(staged) => {
                         pending.merge(staged);
                         break;
@@ -1977,9 +1984,14 @@ impl Layer {
                             ));
                             let Self { readback, .. } = self;
                             let pool = readback.entry(key).or_default();
-                            let crate::readback::Staged::Ready(staged) =
-                                snapshot.stage(pool, &memory_maps, stage, &mut messages, 0)
-                            else {
+                            let crate::readback::Staged::Ready(staged) = snapshot.stage(
+                                pool,
+                                &memory_maps,
+                                stage,
+                                job.frame_index,
+                                &mut messages,
+                                0,
+                            ) else {
                                 unreachable!("lampas staging without a budget always proceeds");
                             };
                             pending.merge(staged);

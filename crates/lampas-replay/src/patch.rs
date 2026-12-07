@@ -32,6 +32,7 @@ pub struct Patcher {
 impl Patcher {
     pub fn build(
         capture: &Capture,
+        frame: u32,
         scene: &Scene,
         recordings: &BTreeSet<u32>,
     ) -> Result<Self, Error> {
@@ -103,7 +104,7 @@ impl Patcher {
             }
         }
         propagate_copies(capture, recordings, &mut positions)?;
-        verify_contents(capture, &positions, handle_size)?;
+        verify_contents(capture, frame, &positions, handle_size)?;
         Ok(Self {
             handles,
             handle_size,
@@ -204,12 +205,13 @@ fn table_positions(region: &SbtRegion) -> Option<Vec<u64>> {
 
 fn verify_contents(
     capture: &Capture,
+    frame: u32,
     positions: &BTreeMap<ObjectId, Vec<PatchPosition>>,
     handle_size: usize,
 ) -> Result<(), Error> {
     for buffer in positions.keys() {
         let snapshot = capture
-            .resource_content(*buffer)
+            .resource_content(frame, *buffer)
             .and_then(|content| content.start.as_ref());
         if !snapshot.is_some_and(|snapshot| snapshot.complete) {
             return Err(Error::MissingContent(*buffer));

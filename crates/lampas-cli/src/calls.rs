@@ -10,8 +10,12 @@ pub struct Call {
     pub command: lampas_model::vulkan::Command,
 }
 
-pub fn visit(capture: &Capture, sink: &mut impl FnMut(&Call)) -> Result<(), lampas_frame::Error> {
-    for operation in &capture.frame_ops {
+pub fn visit(
+    capture: &Capture,
+    frame: u32,
+    sink: &mut impl FnMut(&Call),
+) -> Result<(), lampas_frame::Error> {
+    for operation in capture.frame_ops_for(frame) {
         let FrameOp::Submit(submission) = operation else {
             continue;
         };
@@ -75,10 +79,10 @@ fn walk(
     Ok(())
 }
 
-pub fn text(capture: &Capture) -> Result<String, lampas_frame::Error> {
+pub fn text(capture: &Capture, frame: u32) -> Result<String, lampas_frame::Error> {
     let mut output = String::from("seq queue depth call\n");
     let mut count = 0usize;
-    visit(capture, &mut |call| {
+    visit(capture, frame, &mut |call| {
         output.push_str(&format!(
             "{} q{} {} {}\n",
             call.sequence, call.queue, call.depth, call.command

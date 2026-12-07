@@ -617,11 +617,14 @@ impl Context {
         self.queues.get(&id).copied().ok_or(Error::MissingQueue(id))
     }
 
-    pub fn upload_queue(&self, capture: &Capture) -> Result<(vk::Queue, u32), Error> {
+    pub fn upload_queue(&self, capture: &Capture, frame: u32) -> Result<(vk::Queue, u32), Error> {
         let selected = capture
-            .submissions()
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                lampas_frame::FrameOp::Submit(submission) => Some(submission.queue),
+                _ => None,
+            })
             .next()
-            .map(|submission| submission.queue)
             .or_else(|| capture.queues.keys().next().copied())
             .ok_or(Error::NoQueue)?;
         let selected_family = capture

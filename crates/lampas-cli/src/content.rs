@@ -35,7 +35,12 @@ pub struct Selection {
     pub depth_slice: Option<u32>,
 }
 
-pub fn target(capture: &Capture, capture_path: &Path, id: Option<u32>) -> Result<ObjectId, Error> {
+pub fn target(
+    capture: &Capture,
+    capture_path: &Path,
+    frame: u32,
+    id: Option<u32>,
+) -> Result<ObjectId, Error> {
     match id {
         Some(id) => {
             let target = ObjectId::from_raw(id);
@@ -48,18 +53,19 @@ pub fn target(capture: &Capture, capture_path: &Path, id: Option<u32>) -> Result
             Ok(target)
         }
         None => capture
-            .presented_image()
+            .presented_image(frame)
             .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf())),
     }
 }
 
 fn snapshot(
     capture: &Capture,
+    frame: u32,
     id: ObjectId,
     stage: ContentStage,
 ) -> Result<&lampas_model::vulkan::ContentSnapshot, Error> {
     let content = capture
-        .content_at(id, stage)
+        .content_at(frame, id, stage)
         .ok_or(Error::MissingContent(id.raw(), stage))?;
     if !content.complete {
         return Err(Error::IncompleteContent(id.raw()));
@@ -70,27 +76,29 @@ fn snapshot(
 pub fn export(
     capture: &Capture,
     capture_path: &Path,
+    frame: u32,
     id: Option<u32>,
     stage: ContentStage,
     selection: Selection,
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
-    let id = target(capture, capture_path, id)?;
-    let content = snapshot(capture, id, stage)?;
+    let id = target(capture, capture_path, frame, id)?;
+    let content = snapshot(capture, frame, id, stage)?;
     write_content(&content.content, selection, out, force)
 }
 
 pub fn export_presented(
     capture: &Capture,
     capture_path: &Path,
+    frame: u32,
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
     let image = capture
-        .presented_image()
+        .presented_image(frame)
         .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf()))?;
-    let content = snapshot(capture, image, ContentStage::End)?;
+    let content = snapshot(capture, frame, image, ContentStage::End)?;
     write_content(
         &content.content,
         Selection {
@@ -108,6 +116,7 @@ pub fn export_presented(
 pub fn export_all(
     capture: &Capture,
     capture_path: &Path,
+    frame: u32,
     id: Option<u32>,
     stage: ContentStage,
     aspect: Option<AspectChoice>,
@@ -115,8 +124,8 @@ pub fn export_all(
     directory: &Path,
     force: bool,
 ) -> Result<ExportedSet, Error> {
-    let id = target(capture, capture_path, id)?;
-    let content = snapshot(capture, id, stage)?;
+    let id = target(capture, capture_path, frame, id)?;
+    let content = snapshot(capture, frame, id, stage)?;
     std::fs::create_dir_all(directory)?;
     let Content::Image {
         image,

@@ -122,6 +122,7 @@ pub struct CaptureJob {
     pub snapshots: Vec<Snapshot>,
     pub warnings: Vec<String>,
     pub stage: ContentStage,
+    pub frame_index: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -451,6 +452,7 @@ impl Drop for PreparedRead {
 pub struct Pending {
     pub sequence: u64,
     pub stage: ContentStage,
+    pub frame_index: u32,
     spool: SpoolTarget,
     pub warnings: Vec<String>,
     pub resources: BTreeSet<ObjectId>,
@@ -521,6 +523,7 @@ impl LayerData for ItemData<'_> {
 pub struct Resolved {
     pub stage: ContentStage,
     pub sequence: u64,
+    pub frame_index: u32,
     pub stream: ChunkSpool,
     pub warnings: Vec<String>,
     pub slots: Vec<SlotId>,
@@ -563,12 +566,20 @@ impl Pending {
             item.captured.complete = item.complete();
             let resource = item.captured.content.resource();
             bytes = bytes.saturating_add(item.byte_len());
-            push_record(&mut stream, Record::ContentHeader { resource, stage });
+            push_record(
+                &mut stream,
+                Record::ContentHeader {
+                    resource,
+                    stage,
+                    frame: self.frame_index,
+                },
+            );
             push_record(
                 &mut stream,
                 Record::ContentSummary {
                     resource,
                     stage,
+                    frame: self.frame_index,
                     bytes: item.byte_len(),
                     source_samples: item.captured.content.source_samples(),
                     samples: item.captured.content.samples(),
@@ -592,6 +603,7 @@ impl Pending {
         Resolved {
             stage,
             sequence: self.sequence,
+            frame_index: self.frame_index,
             stream,
             warnings,
             slots,
@@ -690,6 +702,7 @@ impl Snapshot {
         pool: &mut Pool,
         mappings: &HashMap<usize, crate::memory::Mapping>,
         stage: ContentStage,
+        frame_index: u32,
         warnings: &mut Vec<String>,
         busy: u64,
     ) -> Staged {
@@ -700,7 +713,7 @@ impl Snapshot {
             total,
         } = self.plan();
         if total == 0 {
-            return Staged::Ready(Pending::new(stage, &self.spool));
+            return Staged::Ready(Pending::new(stage, frame_index, &self.spool));
         }
         let mut items: Vec<Option<Item>> =
             Vec::with_capacity(buffers.len() + images.len() + memories.len());
@@ -772,7 +785,7 @@ impl Snapshot {
             Some(index) => index,
             None => match self.create_slot(pool, &sizes, warnings) {
                 Some(index) => index,
-                None => return Staged::Ready(Pending::new(stage, &self.spool)),
+                None => return Staged::Ready(Pending::new(stage, frame_index, &self.spool)),
             },
         };
         let groups = group_images(&images);
@@ -1005,6 +1018,7 @@ impl Snapshot {
         Staged::Ready(Pending {
             sequence: 0,
             stage,
+            frame_index,
             spool: self.spool.clone(),
             warnings: Vec::new(),
             resources,
@@ -1979,10 +1993,11 @@ impl Snapshot {
 }
 
 impl Pending {
-    pub fn new(stage: ContentStage, spool: &SpoolTarget) -> Self {
+    pub fn new(stage: ContentStage, frame_index: u32, spool: &SpoolTarget) -> Self {
         Self {
             sequence: 0,
             stage,
+            frame_index,
             spool: spool.clone(),
             warnings: Vec::new(),
             resources: BTreeSet::new(),

@@ -3,7 +3,6 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
 use lampas_model::vulkan::ContentStage;
 use thiserror::Error;
@@ -42,12 +41,12 @@ pub enum Error {
     #[error("exists: {path}")]
     DestinationExists { path: PathBuf },
     #[error(
-        "no capture {path} (frame {frame}, exit {exit_code:?}); the layer may not have loaded or the program presented fewer frames"
+        "no capture {path} (frames {frames}, exit {exit_code:?}); the layer may not have loaded or the program presented fewer frames"
     )]
     NoCapture {
         path: PathBuf,
         exit_code: Option<i32>,
-        frame: u32,
+        frames: String,
     },
     #[error("resource {0} has no {1} content")]
     MissingContent(u32, lampas_model::vulkan::ContentStage),
@@ -83,6 +82,10 @@ pub enum Error {
     },
     #[error("{path} has no event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
+    #[error("{path} has no frame {frame}")]
+    MissingFrame { path: PathBuf, frame: u32 },
+    #[error("{path} carries no frame")]
+    NoFrames { path: PathBuf },
     #[error("event {event} has no target; pass --image")]
     MissingEventTarget { event: u32 },
     #[error("{path} has no resource {resource}")]
@@ -154,12 +157,16 @@ pub struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Capture a single frame from a program")]
+    #[command(about = "Capture frames from a program")]
     Capture {
         #[arg(long, help = "Capture file to write")]
         out: Option<PathBuf>,
-        #[arg(long, default_value_t = 1, help = "Frame index to capture (1-based)")]
-        frame: u32,
+        #[arg(
+            long,
+            default_value = "1",
+            help = "Frame index or inclusive range to capture (1-based), such as 3 or 3..5"
+        )]
+        frames: String,
         #[arg(long, help = "Terminate the program after this many seconds")]
         timeout: Option<u64>,
         #[arg(long, help = "Terminate the program once the capture is written")]
@@ -174,7 +181,14 @@ enum Command {
         program: Vec<OsString>,
     },
     #[command(about = "Show a capture overview")]
-    Summary { capture: PathBuf },
+    Summary {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
     #[command(about = "List frame events")]
     Events {
         capture: PathBuf,
@@ -182,14 +196,31 @@ enum Command {
         draws: bool,
         #[arg(long, help = "Stop after this many events")]
         limit: Option<usize>,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
     },
     #[command(about = "List the API calls a frame submitted")]
-    Calls { capture: PathBuf },
+    Calls {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
     #[command(about = "Show the full state of one frame event")]
     Draw {
         capture: PathBuf,
         #[arg(help = "Event id from the events listing")]
         event: u32,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
     },
     #[command(about = "List captured resources")]
     Resources {
@@ -198,12 +229,22 @@ enum Command {
         kind: Option<String>,
         #[arg(long, help = "Only list resources read or written by this event")]
         used_by: Option<u32>,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
     },
     #[command(about = "Show which events read or write a resource")]
     Usage {
         capture: PathBuf,
         #[arg(help = "Resource id from the resources listing")]
         resource: u32,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
     },
     #[command(about = "Export captured buffer or image content")]
     Content {
@@ -259,6 +300,11 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
     },
     #[command(about = "Export the presented image")]
     Screenshot {
@@ -267,6 +313,11 @@ enum Command {
         out: PathBuf,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
     },
     #[command(about = "Replay the captured frame on a Vulkan device")]
     Replay {
@@ -292,6 +343,11 @@ enum Command {
             help = "Image to read back; defaults to the presented image, or the event target"
         )]
         image: Option<u32>,
+        #[arg(
+            long,
+            help = "Frame index to replay; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
     },
     #[command(about = "List shader modules")]
     Shaders {
@@ -306,13 +362,35 @@ enum Command {
     #[command(about = "List pipelines")]
     Pipelines { capture: PathBuf },
     #[command(about = "List queue submissions and presents")]
-    Submissions { capture: PathBuf },
+    Submissions {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
     #[command(about = "Verify a capture file")]
     Validate { capture: PathBuf },
     #[command(about = "Decode GPU queries captured in the frame")]
-    Timing { capture: PathBuf },
+    Timing {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
     #[command(about = "Compare two captures")]
-    Diff { left: PathBuf, right: PathBuf },
+    Diff {
+        left: PathBuf,
+        right: PathBuf,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
     #[command(about = "Inspect the capture layer installation")]
     Layer {
         #[command(subcommand)]
@@ -331,28 +409,41 @@ enum LayerCommand {
     },
 }
 
+fn select_frame(data: &Capture, path: &std::path::Path, frame: Option<u32>) -> Result<u32, Error> {
+    data.selected_frame(frame).ok_or_else(|| match frame {
+        Some(frame) => Error::MissingFrame {
+            path: path.to_path_buf(),
+            frame,
+        },
+        None => Error::NoFrames {
+            path: path.to_path_buf(),
+        },
+    })
+}
+
 pub fn run() -> Result<(), Error> {
     let arguments = Arguments::parse();
     let output = match arguments.command {
         Command::Capture {
             out,
-            frame,
+            frames,
             timeout,
             exit_after_capture,
             program,
         } => {
             let outcome = capture::run(capture::CaptureArgs {
                 out,
-                frame,
+                frames,
                 timeout,
                 exit_after_capture,
                 program,
             })?;
             format!("capture {}\n", outcome.path.display())
         }
-        Command::Summary { capture } => {
+        Command::Summary { capture, frame } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let frame = Frame::build(&data, index)?;
             report::issues(&frame);
             report::summary(&data, &capture, &frame)
         }
@@ -360,19 +451,27 @@ pub fn run() -> Result<(), Error> {
             capture,
             draws,
             limit,
+            frame,
         } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let frame = Frame::build(&data, index)?;
             report::issues(&frame);
             report::events(&data, &frame, draws, limit)
         }
-        Command::Calls { capture } => {
+        Command::Calls { capture, frame } => {
             let data = Capture::load_metadata(&capture)?;
-            calls::text(&data)?
+            let index = select_frame(&data, &capture, frame)?;
+            calls::text(&data, index)?
         }
-        Command::Draw { capture, event } => {
+        Command::Draw {
+            capture,
+            event,
+            frame,
+        } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let frame = Frame::build(&data, index)?;
             report::issues(&frame);
             report::event(&data, &frame, event).ok_or(Error::MissingEvent {
                 path: capture,
@@ -383,15 +482,17 @@ pub fn run() -> Result<(), Error> {
             capture,
             kind,
             used_by,
+            frame,
         } => {
             let data = if used_by.is_some() {
                 Capture::load_metadata(&capture)?
             } else {
                 Capture::load_catalog(&capture)?
             };
+            let index = select_frame(&data, &capture, frame)?;
             let filter = match used_by {
                 Some(event) => {
-                    let frame = Frame::build(&data)?;
+                    let frame = Frame::build(&data, index)?;
                     report::issues(&frame);
                     let edges = frame
                         .events
@@ -411,11 +512,16 @@ pub fn run() -> Result<(), Error> {
                 }
                 None => None,
             };
-            report::resources(&data, kind.as_deref(), filter.as_ref())
+            report::resources(&data, index, kind.as_deref(), filter.as_ref())
         }
-        Command::Usage { capture, resource } => {
+        Command::Usage {
+            capture,
+            resource,
+            frame,
+        } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let frame = Frame::build(&data, index)?;
             report::issues(&frame);
             let target = lampas_core::ObjectId::from_raw(resource);
             if data.objects.get(target).is_none() {
@@ -438,20 +544,17 @@ pub fn run() -> Result<(), Error> {
             slice,
             out,
             force,
+            frame,
         } => {
-            let data = Capture::load_content_of(&capture, |metadata| {
-                content::target(metadata, &capture, id).unwrap_or(ObjectId::NONE)
-            })?;
-            let target = if id.is_none() {
-                data.presented_image()
-                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?
-            } else {
-                content::target(&data, &capture, id)?
-            };
+            let mut data = Capture::load_catalog(&capture)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let target = content::target(&data, &capture, index, id)?;
+            data.attach_content(&capture, |candidate, _stage| candidate == target)?;
             if let Some(directory) = dir {
                 let exported = content::export_all(
                     &data,
                     &capture,
+                    index,
                     Some(target.raw()),
                     stage.into(),
                     aspect.map(Into::into),
@@ -470,6 +573,7 @@ pub fn run() -> Result<(), Error> {
                 let exported = content::export(
                     &data,
                     &capture,
+                    index,
                     Some(target.raw()),
                     stage.into(),
                     content::Selection {
@@ -494,11 +598,15 @@ pub fn run() -> Result<(), Error> {
             capture,
             out,
             force,
+            frame,
         } => {
-            let data = Capture::load_content_of(&capture, |metadata| {
-                metadata.presented_image().unwrap_or(ObjectId::NONE)
-            })?;
-            let exported = content::export_presented(&data, &capture, &out, force)?;
+            let mut data = Capture::load_catalog(&capture)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let target = data
+                .presented_image(index)
+                .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?;
+            data.attach_content(&capture, |candidate, _stage| candidate == target)?;
+            let exported = content::export_presented(&data, &capture, index, &out, force)?;
             format!(
                 "wrote {} {} {}\n",
                 out.display(),
@@ -514,9 +622,11 @@ pub fn run() -> Result<(), Error> {
             validate,
             event,
             image,
+            frame: frame_index,
         } => {
             let mut data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data)?;
+            let index = select_frame(&data, &capture, frame_index)?;
+            let frame = Frame::build(&data, index)?;
             let boundary = match event {
                 Some(event) => {
                     let entry = frame
@@ -542,7 +652,7 @@ pub fn run() -> Result<(), Error> {
             let readback = match image
                 .map(lampas_core::ObjectId::from_raw)
                 .or_else(|| boundary.and_then(|boundary| boundary.resource))
-                .or_else(|| data.presented_image())
+                .or_else(|| data.presented_image(index))
             {
                 Some(target) => target,
                 None => match event {
@@ -561,6 +671,7 @@ pub fn run() -> Result<(), Error> {
                     validate,
                     boundary,
                     target: Some(readback),
+                    frame: Some(index),
                 },
             )?;
             if let Some(path) = out.as_ref() {
@@ -607,30 +718,36 @@ pub fn run() -> Result<(), Error> {
             let data = Capture::load_catalog(&capture)?;
             report::pipelines(&data)
         }
-        Command::Submissions { capture } => {
+        Command::Submissions { capture, frame } => {
             let data = Capture::load_metadata(&capture)?;
-            report::submissions(&data)
+            let index = select_frame(&data, &capture, frame)?;
+            report::submissions(&data, index)
         }
         Command::Validate { capture } => {
             let data = Capture::load_verified(&capture)?;
-            let frame = Frame::build(&data);
-            if let Ok(frame) = &frame {
+            let frame = data
+                .frame_index()
+                .and_then(|index| Frame::build(&data, index).ok());
+            if let Some(frame) = &frame {
                 report::issues(frame);
             }
-            let validation = report::Validation::of(&data, frame.as_ref().ok());
+            let validation = report::Validation::of(&data, frame.as_ref());
             report::validate(&validation, &capture)
         }
-        Command::Timing { capture } => {
+        Command::Timing { capture, frame } => {
             let data = Capture::load_metadata(&capture)?;
-            let frame = Frame::build(&data)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let frame = Frame::build(&data, index)?;
             report::issues(&frame);
             report::timing(&data, &frame)
         }
-        Command::Diff { left, right } => {
+        Command::Diff { left, right, frame } => {
             let left_data = Capture::load_metadata(&left)?;
             let right_data = Capture::load_metadata(&right)?;
-            let left_frame = Frame::build(&left_data)?;
-            let right_frame = Frame::build(&right_data)?;
+            let left_index = select_frame(&left_data, &left, frame)?;
+            let right_index = select_frame(&right_data, &right, frame)?;
+            let left_frame = Frame::build(&left_data, left_index)?;
+            let right_frame = Frame::build(&right_data, right_index)?;
             report::issues(&left_frame);
             report::issues(&right_frame);
             let difference = report::difference(&left_data, &left_frame, &right_data, &right_frame);

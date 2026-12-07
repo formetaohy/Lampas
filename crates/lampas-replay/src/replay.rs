@@ -22,6 +22,7 @@ pub struct Options {
     pub validate: bool,
     pub boundary: Option<Boundary>,
     pub target: Option<ObjectId>,
+    pub frame: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +39,7 @@ impl Default for Options {
             validate: false,
             boundary: None,
             target: None,
+            frame: None,
         }
     }
 }
@@ -79,20 +81,26 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     if !capture.blockers.is_empty() {
         return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
     }
-    verify_acceleration_structures(capture)?;
+    let frame = capture
+        .selected_frame(options.frame)
+        .ok_or(match options.frame {
+            Some(frame) => Error::MissingFrame { frame },
+            None => Error::NoFrames,
+        })?;
+    verify_acceleration_structures(capture, frame)?;
     trace("create context");
     let context = Context::create(capture, options.validate)?;
     trace("create scene");
     let mut warnings = capture.warnings.clone();
     warnings.extend(context.warnings.iter().cloned());
-    let mut scene = Scene::create(&context, capture, &mut warnings)?;
-    let (upload_queue, upload_family) = context.upload_queue(capture)?;
+    let mut scene = Scene::create(&context, capture, frame, &mut warnings)?;
+    let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
     context.one_shot(upload_queue, upload_family, |command_buffer| {
         scene.transition_dummy(&context.device, command_buffer);
         Ok::<(), Error>(())
     })??;
-    let recordings = frame_recordings(capture)?;
-    let patcher = crate::patch::Patcher::build(capture, &scene, &recordings)?;
+    let recordings = frame_recordings(capture, frame)?;
+    let patcher = crate::patch::Patcher::build(capture, frame, &scene, &recordings)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture)?;
     trace("upload contents");
@@ -108,14 +116,14 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let mut pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> =
         capture.host_images.clone();
     pending_host_images.sort_by_key(|event| event.sequence);
-    let (upload_queue, upload_family) = context.upload_queue(capture)?;
+    let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
     let remaining = options
         .boundary
-        .map(|boundary| locate(capture, boundary))
+        .map(|boundary| locate(capture, frame, boundary))
         .transpose()?;
     trace("reserve acceleration scratch");
-    let prestate = prestate_order(capture, &frame_built_structures(capture)?)?;
-    if let Some(scratch) = scratch_requirement(&scene, &context, capture, &prestate)? {
+    let prestate = prestate_order(capture, frame, &frame_built_structures(capture, frame)?)?;
+    if let Some(scratch) = scratch_requirement(&scene, &context, capture, frame, &prestate)? {
         scene.reserve_scratch(&context, scratch)?;
     }
     let mut replayer = Replayer {
@@ -133,25 +141,25 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         active_attachments: BTreeSet::new(),
         in_rendering: false,
         open_queries: Vec::new(),
-        builds: collect_builds(capture)?,
+        builds: collect_builds(capture, frame)?,
         scratch_mark: 0,
         pending_host_images,
         host_image_queue: (upload_queue, upload_family),
     };
     trace("acceleration prestate");
-    replayer.execute_prestate(capture, &prestate)?;
+    replayer.execute_prestate(capture, frame, &prestate)?;
     trace("load sparse binds");
-    let sparse_binds = sparse_binds(capture);
+    let sparse_binds = sparse_binds(capture, frame);
     trace("execute");
-    replayer.execute(capture, &sparse_binds)?;
+    replayer.execute(capture, frame, &sparse_binds)?;
     trace("queries");
     let queries = replayer.verify_queries(capture)?;
     trace("readback");
     let target = options
         .target
         .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
-    let unordered = lampas_frame::Frame::build(capture)?.unordered;
-    let mut readback = replayer.readback(capture, options.compare, target)?;
+    let unordered = lampas_frame::Frame::build(capture, frame)?.unordered;
+    let mut readback = replayer.readback(capture, frame, options.compare, target)?;
     if let Some(comparison) = readback.comparison.as_mut()
         && !comparison.identical
         && !unordered.is_empty()
@@ -177,17 +185,19 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         comparison: readback.comparison,
         queries,
         warnings: std::mem::take(&mut replayer.warnings),
-        submissions: capture.submissions().count(),
+        submissions: capture
+            .frame_ops_for(frame)
+            .filter(|operation| matches!(operation, lampas_frame::FrameOp::Submit(_)))
+            .count(),
         command_buffers: replayer.command_buffer_count,
         boundary: options.boundary.map(|boundary| boundary.event),
     };
     Ok(report)
 }
 
-fn sparse_binds(capture: &Capture) -> Vec<lampas_model::vulkan::SparseBind> {
+fn sparse_binds(capture: &Capture, frame: u32) -> Vec<lampas_model::vulkan::SparseBind> {
     capture
-        .frame_ops
-        .iter()
+        .frame_ops_for(frame)
         .filter_map(|operation| match operation {
             lampas_frame::FrameOp::SparseBind(bind) => Some(bind.clone()),
             _ => None,
@@ -195,8 +205,8 @@ fn sparse_binds(capture: &Capture) -> Vec<lampas_model::vulkan::SparseBind> {
         .collect()
 }
 
-fn locate(capture: &Capture, boundary: Boundary) -> Result<Remaining, Error> {
-    let frame = lampas_frame::Frame::build(capture)?;
+fn locate(capture: &Capture, frame: u32, boundary: Boundary) -> Result<Remaining, Error> {
+    let frame = lampas_frame::Frame::build(capture, frame)?;
     let event = frame
         .events
         .iter()
@@ -3166,12 +3176,13 @@ impl Replayer {
     fn execute_prestate(
         &mut self,
         capture: &Capture,
+        frame: u32,
         prestate: &[(ObjectId, Vec<AccelerationStructureBuild>)],
     ) -> Result<(), Error> {
         if prestate.is_empty() {
             return Ok(());
         }
-        let (queue, family) = self.context.upload_queue(capture)?;
+        let (queue, family) = self.context.upload_queue(capture, frame)?;
         let Replayer {
             scene,
             context,
@@ -3200,9 +3211,16 @@ impl Replayer {
     fn execute(
         &mut self,
         capture: &Capture,
+        frame: u32,
         sparse_binds: &[lampas_model::vulkan::SparseBind],
     ) -> Result<(), Error> {
-        let submissions: Vec<&Submission> = capture.submissions().collect();
+        let submissions: Vec<&Submission> = capture
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                lampas_frame::FrameOp::Submit(submission) => Some(submission),
+                _ => None,
+            })
+            .collect();
         let mut operations: Vec<crate::schedule::Operation<'_>> = submissions
             .iter()
             .map(|submission| crate::schedule::Operation::Submit(submission))
@@ -3213,10 +3231,10 @@ impl Replayer {
                 .map(crate::schedule::Operation::SparseBind),
         );
         operations.sort_by_key(crate::schedule::Operation::sequence);
-        let plan = crate::schedule::plan(capture, &operations)?;
+        let plan = crate::schedule::plan(capture, frame, &operations)?;
         for waits in &plan.external {
             for (wait, source, sequence) in waits {
-                if *source == crate::schedule::ExternalSource::Acquired {
+                if *source != crate::schedule::ExternalSource::Unknown {
                     continue;
                 }
                 return Err(Error::MissingSemaphoreProducer {
@@ -3258,8 +3276,13 @@ impl Replayer {
             }));
             trace(&format!("recorded {count} command buffers"));
         }
-        let mut host_events: Vec<lampas_model::vulkan::HostEvent> =
-            capture.host_events().copied().collect();
+        let mut host_events: Vec<lampas_model::vulkan::HostEvent> = capture
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                lampas_frame::FrameOp::HostEvent(event) => Some(*event),
+                _ => None,
+            })
+            .collect();
         host_events.sort_by_key(|event| event.sequence);
         let mut pending_host_events = host_events.as_slice();
         for index in &plan.order {
@@ -3663,15 +3686,18 @@ impl Replayer {
     fn readback(
         &mut self,
         capture: &Capture,
+        frame: u32,
         compare: bool,
         target: Option<ObjectId>,
     ) -> Result<Readback, Error> {
         let image = match target {
             Some(image) => image,
-            None => capture.presented_image().ok_or(Error::NoPresentedImage)?,
+            None => capture
+                .presented_image(frame)
+                .ok_or(Error::NoPresentedImage)?,
         };
         let snapshot = capture
-            .content_at(image, lampas_model::vulkan::ContentStage::End)
+            .content_at(frame, image, lampas_model::vulkan::ContentStage::End)
             .ok_or(Error::MissingContent(image))?;
         if !snapshot.complete {
             return Err(Error::IncompleteContent(image));
@@ -3698,7 +3724,8 @@ impl Replayer {
             if *source_samples > samples.stored_samples() {
                 return Err(Error::MultisampledReadback(image));
             }
-            return self.readback_multisample(capture, compare, image, format, extent, layers);
+            return self
+                .readback_multisample(capture, frame, compare, image, format, extent, layers);
         }
         let comparison_enabled = compare && self.remaining.is_none();
         let mut comparison = None;
@@ -3736,7 +3763,7 @@ impl Replayer {
             merged.push(entry);
         }
         let transitions = merged;
-        let (queue, family) = self.context.upload_queue(capture)?;
+        let (queue, family) = self.context.upload_queue(capture, frame)?;
         unsafe {
             self.context.one_shot(queue, family, |command_buffer| {
                 for (range, current) in &transitions {
@@ -3842,7 +3869,7 @@ impl Replayer {
         };
         if let Some(target) = &target_comparison {
             let mut totals = target.clone();
-            if let Some(resources) = self.verify_resources(capture)? {
+            if let Some(resources) = self.verify_resources(capture, frame)? {
                 totals.add(&resources);
             }
             comparison = Some(Comparison {
@@ -3868,8 +3895,9 @@ impl Replayer {
     fn verify_resources(
         &mut self,
         capture: &Capture,
+        frame: u32,
     ) -> Result<Option<crate::verify::Totals>, Error> {
-        let totals = crate::verify::run(&self.scene, &self.context, capture)?;
+        let totals = crate::verify::run(&self.scene, &self.context, capture, frame)?;
         if totals.resources == 0 {
             return Ok(None);
         }
@@ -3879,6 +3907,7 @@ impl Replayer {
     fn readback_multisample(
         &mut self,
         capture: &Capture,
+        frame: u32,
         compare: bool,
         image: ObjectId,
         format: &PixelFormat,
@@ -3987,7 +4016,7 @@ impl Replayer {
             merged.push(entry);
         }
         let transitions = merged;
-        let (queue, family) = self.context.upload_queue(capture)?;
+        let (queue, family) = self.context.upload_queue(capture, frame)?;
         let device = &self.context.device;
         let recorded = unsafe {
             self.context.one_shot(queue, family, |command_buffer| {
@@ -4114,7 +4143,7 @@ impl Replayer {
                 first_difference,
                 resources: 1,
             };
-            if let Some(resources) = self.verify_resources(capture)? {
+            if let Some(resources) = self.verify_resources(capture, frame)? {
                 totals.add(&resources);
             }
             comparison = Some(Comparison {
@@ -4535,6 +4564,7 @@ fn scratch_requirement(
     scene: &Scene,
     context: &Context,
     capture: &Capture,
+    frame: u32,
     prestate: &[(ObjectId, Vec<AccelerationStructureBuild>)],
 ) -> Result<Option<u64>, Error> {
     let mut total = 0u64;
@@ -4547,7 +4577,7 @@ fn scratch_requirement(
         }
         total = total.saturating_add(largest);
     }
-    for recording in frame_recordings(capture)? {
+    for recording in frame_recordings(capture, frame)? {
         if !capture.recordings.contains_key(&recording) {
             continue;
         }
@@ -4600,6 +4630,7 @@ fn barrier_orders_builds(
 
 fn collect_builds(
     capture: &Capture,
+    frame: u32,
 ) -> Result<HashMap<ObjectId, AccelerationStructureBuild>, Error> {
     let mut builds = HashMap::new();
     for chain in capture.acceleration_builds.values() {
@@ -4607,8 +4638,11 @@ fn collect_builds(
             builds.insert(build.destination, build.clone());
         }
     }
-    for recording in capture.command_runs.keys() {
-        for command in capture.command_stream(*recording)? {
+    for recording in frame_recordings(capture, frame)? {
+        if !capture.recordings.contains_key(&recording) {
+            continue;
+        }
+        for command in capture.command_stream(recording)? {
             let command = command?;
             if let Command::BuildAccelerationStructures { builds: group } = &command {
                 for build in group {
@@ -4620,9 +4654,9 @@ fn collect_builds(
     Ok(builds)
 }
 
-fn frame_built_structures(capture: &Capture) -> Result<BTreeSet<ObjectId>, Error> {
+fn frame_built_structures(capture: &Capture, frame: u32) -> Result<BTreeSet<ObjectId>, Error> {
     let mut builds = BTreeSet::new();
-    for recording in frame_recordings(capture)? {
+    for recording in frame_recordings(capture, frame)? {
         if !capture.recordings.contains_key(&recording) {
             continue;
         }
@@ -4680,6 +4714,7 @@ fn instance_references(build: &AccelerationStructureBuild, content: Option<&[u8]
 
 fn instance_contents<'a>(
     capture: &'a Capture,
+    frame: u32,
     build: &AccelerationStructureBuild,
 ) -> Option<&'a [u8]> {
     for geometry in &build.geometries {
@@ -4687,7 +4722,7 @@ fn instance_contents<'a>(
             continue;
         };
         let snapshot = capture
-            .resource_content(instances.buffer)
+            .resource_content(frame, instances.buffer)
             .and_then(|content| content.preferred())?;
         let Content::Buffer { data, .. } = &snapshot.content else {
             return None;
@@ -4699,13 +4734,14 @@ fn instance_contents<'a>(
 
 fn acceleration_dependencies(
     capture: &Capture,
+    frame: u32,
 ) -> Result<BTreeMap<ObjectId, BTreeSet<ObjectId>>, Error> {
     let addresses = acceleration_addresses(capture);
     let mut builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
     for (structure, chain) in &capture.acceleration_builds {
         builds.insert(*structure, chain.clone());
     }
-    for recording in frame_recordings(capture)? {
+    for recording in frame_recordings(capture, frame)? {
         if !capture.recordings.contains_key(&recording) {
             continue;
         }
@@ -4726,7 +4762,7 @@ fn acceleration_dependencies(
     for (structure, chain) in &builds {
         let mut needed = BTreeSet::new();
         for build in chain {
-            let content = instance_contents(capture, build);
+            let content = instance_contents(capture, frame, build);
             for reference in instance_references(build, content) {
                 let Some(id) = addresses.get(&reference).copied() else {
                     return Err(Error::UnsupportedCapture(format!(
@@ -4745,9 +4781,10 @@ fn acceleration_dependencies(
 
 fn prestate_order(
     capture: &Capture,
+    frame: u32,
     built: &BTreeSet<ObjectId>,
 ) -> Result<Vec<(ObjectId, Vec<AccelerationStructureBuild>)>, Error> {
-    let dependencies = acceleration_dependencies(capture)?;
+    let dependencies = acceleration_dependencies(capture, frame)?;
     let mut reachable: BTreeSet<ObjectId> = BTreeSet::new();
     let mut walking: Vec<ObjectId> = Vec::new();
     for bindings in capture.descriptor_snapshots.values() {
@@ -4838,9 +4875,9 @@ fn prestate_order(
     Ok(order)
 }
 
-fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
-    let built = frame_built_structures(capture)?;
-    let prestate: BTreeSet<ObjectId> = prestate_order(capture, &built)?
+fn verify_acceleration_structures(capture: &Capture, frame: u32) -> Result<(), Error> {
+    let built = frame_built_structures(capture, frame)?;
+    let prestate: BTreeSet<ObjectId> = prestate_order(capture, frame, &built)?
         .into_iter()
         .map(|(structure, _)| structure)
         .collect();
@@ -4863,7 +4900,7 @@ fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
         }
     }
     let addresses = acceleration_addresses(capture);
-    for recording in frame_recordings(capture)? {
+    for recording in frame_recordings(capture, frame)? {
         if !capture.recordings.contains_key(&recording) {
             continue;
         }
@@ -4873,7 +4910,7 @@ fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
                 continue;
             };
             for build in group {
-                let content = instance_contents(capture, build);
+                let content = instance_contents(capture, frame, build);
                 for reference in instance_references(build, content) {
                     let Some(id) = addresses.get(&reference).copied() else {
                         return Err(Error::UnsupportedCapture(format!(
@@ -4894,10 +4931,14 @@ fn verify_acceleration_structures(capture: &Capture) -> Result<(), Error> {
     }
     Ok(())
 }
-fn frame_recordings(capture: &Capture) -> Result<BTreeSet<u32>, Error> {
+fn frame_recordings(capture: &Capture, frame: u32) -> Result<BTreeSet<u32>, Error> {
     let mut recordings = BTreeSet::new();
     let mut pending: Vec<u32> = capture
-        .submissions()
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            lampas_frame::FrameOp::Submit(submission) => Some(submission),
+            _ => None,
+        })
         .flat_map(|submission| submission.command_buffers.iter())
         .map(|recording| recording.recording)
         .collect();

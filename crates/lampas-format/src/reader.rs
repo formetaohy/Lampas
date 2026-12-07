@@ -46,13 +46,14 @@ pub trait ContentSink {
 
     fn fragment(&mut self, payload: &[u8]);
 
-    fn end(&mut self, resource: u32, stage: u8) -> Result<(), String>;
+    fn end(&mut self, resource: u32, frame: u32, stage: u8) -> Result<(), String>;
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ContentLocation {
     pub resource: u32,
     pub stage: u8,
+    pub frame: u32,
     pub offset: u64,
 }
 
@@ -161,7 +162,7 @@ pub struct CaptureReader {
     declared_raw: u64,
     raw_budget: u64,
     skipped: BTreeSet<SectionKind>,
-    content_pending: Option<(u32, u8)>,
+    content_pending: Option<(u32, u32, u8)>,
     content_next_part: Option<u16>,
     section_counts: BTreeMap<SectionKind, u64>,
     stats: StreamStats,
@@ -290,7 +291,7 @@ impl CaptureReader {
         if let Some(section) = self.directory.find(SectionKind::Contents) {
             self.seek_to(section.offset)?;
             self.limit = section.end();
-            let mut pending: Option<(u32, u8)> = None;
+            let mut pending: Option<(u32, u32, u8)> = None;
             while self.position < self.limit {
                 let header = self.read_header()?.ok_or(Error::MissingEnd)?;
                 let offset = self.position - CHUNK_HEADER_LEN as u64;
@@ -301,19 +302,21 @@ impl CaptureReader {
                     let data = self.read_payload(&header)?;
                     let mut payload = PayloadReader::new(&data);
                     let resource = payload.u32()?;
+                    let frame = payload.u32()?;
                     let stage = payload.u8()?;
                     payload.finish()?;
-                    pending = Some((resource, stage));
+                    pending = Some((resource, frame, stage));
                     continue;
                 }
                 if header.id == ids::CONTENT
                     && (header.flags & FLAG_FRAGMENT == 0 || header.part == 0)
                 {
-                    let (resource, stage) =
+                    let (resource, frame, stage) =
                         pending.take().ok_or(Error::ContentPairing { offset })?;
                     self.locations.push(ContentLocation {
                         resource,
                         stage,
+                        frame,
                         offset,
                     });
                     self.skip_payload(&header)?;
@@ -454,16 +457,17 @@ impl CaptureReader {
                 let data = self.read_payload(header)?;
                 let mut payload = PayloadReader::new(&data);
                 let resource = payload.u32()?;
+                let frame = payload.u32()?;
                 let stage = payload.u8()?;
                 payload.finish()?;
-                self.content_pending = Some((resource, stage));
+                self.content_pending = Some((resource, frame, stage));
                 if let Some(sink) = self.content_sink.as_mut() {
                     sink.begin();
                 }
                 Ok(None)
             }
             ids::CONTENT => {
-                let Some((resource, stage)) = self.content_pending else {
+                let Some((resource, frame, stage)) = self.content_pending else {
                     return Err(Error::ContentPairing { offset });
                 };
                 let expected = self.content_next_part.unwrap_or(0);
@@ -476,7 +480,7 @@ impl CaptureReader {
                 }
                 if header.last || header.flags & FLAG_FRAGMENT == 0 {
                     if let Some(sink) = self.content_sink.as_mut() {
-                        sink.end(resource, stage)
+                        sink.end(resource, frame, stage)
                             .map_err(|reason| Error::ContentInvalid { resource, reason })?;
                     }
                     self.content_pending = None;
