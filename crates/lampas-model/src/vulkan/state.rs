@@ -2,6 +2,7 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::codec::{get_option_u32, put_option_u32};
 use crate::error::{Error, Result};
+use crate::vulkan::command::Rect;
 use crate::vulkan::object::{VertexAttribute, VertexBinding};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -129,6 +130,18 @@ pub enum DynamicKind {
     SampleLocationsEnable,
     ColorBlendAdvanced,
     FragmentShadingRate,
+    DiscardRectangle,
+    DiscardRectangleEnable,
+    DiscardRectangleMode,
+    ExclusiveScissor,
+    ExclusiveScissorEnable,
+    ViewportWScaling,
+    ViewportWScalingEnable,
+    CoarseSampleOrder,
+    CoverageModulationTable,
+    CoverageModulationMode,
+    CoverageModulationTableEnable,
+    CoverageReductionMode,
 }
 
 impl DynamicKind {
@@ -184,6 +197,18 @@ impl DynamicKind {
             Self::SampleLocationsEnable => 47,
             Self::ColorBlendAdvanced => 48,
             Self::FragmentShadingRate => 49,
+            Self::DiscardRectangle => 50,
+            Self::DiscardRectangleEnable => 51,
+            Self::DiscardRectangleMode => 52,
+            Self::ExclusiveScissor => 53,
+            Self::ExclusiveScissorEnable => 54,
+            Self::ViewportWScaling => 55,
+            Self::ViewportWScalingEnable => 56,
+            Self::CoarseSampleOrder => 57,
+            Self::CoverageModulationTable => 58,
+            Self::CoverageModulationMode => 59,
+            Self::CoverageModulationTableEnable => 60,
+            Self::CoverageReductionMode => 61,
         }
     }
 
@@ -237,6 +262,18 @@ impl DynamicKind {
             Self::SampleLocationsEnable => Some(1_000_455_017),
             Self::ColorBlendAdvanced => Some(1_000_455_018),
             Self::FragmentShadingRate => Some(1_000_226_000),
+            Self::DiscardRectangle => Some(1_000_099_000),
+            Self::DiscardRectangleEnable => Some(1_000_099_001),
+            Self::DiscardRectangleMode => Some(1_000_099_002),
+            Self::ExclusiveScissor => Some(1_000_205_001),
+            Self::ExclusiveScissorEnable => Some(1_000_205_000),
+            Self::ViewportWScaling => Some(1_000_087_000),
+            Self::ViewportWScalingEnable => Some(1_000_455_023),
+            Self::CoarseSampleOrder => Some(1_000_164_006),
+            Self::CoverageModulationTable => Some(1_000_455_029),
+            Self::CoverageModulationMode => Some(1_000_455_027),
+            Self::CoverageModulationTableEnable => Some(1_000_455_028),
+            Self::CoverageReductionMode => Some(1_000_455_032),
         }
     }
 
@@ -292,6 +329,18 @@ impl DynamicKind {
             Self::SampleLocationsEnable => "sample locations enable",
             Self::ColorBlendAdvanced => "color blend advanced",
             Self::FragmentShadingRate => "fragment shading rate",
+            Self::DiscardRectangle => "discard rectangle",
+            Self::DiscardRectangleEnable => "discard rectangle enable",
+            Self::DiscardRectangleMode => "discard rectangle mode",
+            Self::ExclusiveScissor => "exclusive scissor",
+            Self::ExclusiveScissorEnable => "exclusive scissor enable",
+            Self::ViewportWScaling => "viewport w scaling",
+            Self::ViewportWScalingEnable => "viewport w scaling enable",
+            Self::CoarseSampleOrder => "coarse sample order",
+            Self::CoverageModulationTable => "coverage modulation table",
+            Self::CoverageModulationMode => "coverage modulation mode",
+            Self::CoverageModulationTableEnable => "coverage modulation table enable",
+            Self::CoverageReductionMode => "coverage reduction mode",
         }
     }
 }
@@ -410,6 +459,33 @@ pub enum DynamicState {
         extent: [u32; 2],
         combiner_ops: [u32; 2],
     },
+    DiscardRectangle {
+        first: u32,
+        rectangles: Vec<Rect>,
+    },
+    DiscardRectangleEnable(bool),
+    DiscardRectangleMode(u32),
+    ExclusiveScissor {
+        first: u32,
+        rectangles: Vec<Rect>,
+    },
+    ExclusiveScissorEnable {
+        first: u32,
+        enables: Vec<u32>,
+    },
+    ViewportWScaling {
+        first: u32,
+        scalings: Vec<ViewportWScaling>,
+    },
+    ViewportWScalingEnable(bool),
+    CoarseSampleOrder {
+        order_type: u32,
+        customs: Vec<CoarseSampleOrder>,
+    },
+    CoverageModulationTable(Vec<f32>),
+    CoverageModulationMode(u32),
+    CoverageModulationTableEnable(bool),
+    CoverageReductionMode(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -435,6 +511,26 @@ pub struct ColorBlendEquation {
 pub struct SampleLocation {
     pub x: f32,
     pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewportWScaling {
+    pub xcoeff: f32,
+    pub ycoeff: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoarseSampleLocation {
+    pub pixel_x: u32,
+    pub pixel_y: u32,
+    pub sample: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoarseSampleOrder {
+    pub shading_rate: u32,
+    pub sample_count: u32,
+    pub locations: Vec<CoarseSampleLocation>,
 }
 
 impl DynamicState {
@@ -494,6 +590,18 @@ impl DynamicState {
             Self::SampleLocationsEnable(_) => DynamicKind::SampleLocationsEnable,
             Self::ColorBlendAdvanced { .. } => DynamicKind::ColorBlendAdvanced,
             Self::FragmentShadingRate { .. } => DynamicKind::FragmentShadingRate,
+            Self::DiscardRectangle { .. } => DynamicKind::DiscardRectangle,
+            Self::DiscardRectangleEnable(_) => DynamicKind::DiscardRectangleEnable,
+            Self::DiscardRectangleMode(_) => DynamicKind::DiscardRectangleMode,
+            Self::ExclusiveScissor { .. } => DynamicKind::ExclusiveScissor,
+            Self::ExclusiveScissorEnable { .. } => DynamicKind::ExclusiveScissorEnable,
+            Self::ViewportWScaling { .. } => DynamicKind::ViewportWScaling,
+            Self::ViewportWScalingEnable(_) => DynamicKind::ViewportWScalingEnable,
+            Self::CoarseSampleOrder { .. } => DynamicKind::CoarseSampleOrder,
+            Self::CoverageModulationTable(_) => DynamicKind::CoverageModulationTable,
+            Self::CoverageModulationMode(_) => DynamicKind::CoverageModulationMode,
+            Self::CoverageModulationTableEnable(_) => DynamicKind::CoverageModulationTableEnable,
+            Self::CoverageReductionMode(_) => DynamicKind::CoverageReductionMode,
         }
     }
 
@@ -737,6 +845,66 @@ impl DynamicState {
                 writer.u32(combiner_ops[0]);
                 writer.u32(combiner_ops[1]);
             }
+            Self::DiscardRectangle { first, rectangles } => {
+                put_rect_range(writer, self.kind(), *first, rectangles)?;
+            }
+            Self::ExclusiveScissor { first, rectangles } => {
+                put_rect_range(writer, self.kind(), *first, rectangles)?;
+            }
+            Self::DiscardRectangleEnable(value)
+            | Self::ViewportWScalingEnable(value)
+            | Self::CoverageModulationTableEnable(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.bool(*value);
+            }
+            Self::DiscardRectangleMode(value)
+            | Self::CoverageModulationMode(value)
+            | Self::CoverageReductionMode(value) => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*value);
+            }
+            Self::ExclusiveScissorEnable { first, enables } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer.count(enables.len())?;
+                for enable in enables {
+                    writer.u32(*enable);
+                }
+            }
+            Self::ViewportWScaling { first, scalings } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*first);
+                writer.count(scalings.len())?;
+                for scaling in scalings {
+                    writer.f32(scaling.xcoeff);
+                    writer.f32(scaling.ycoeff);
+                }
+            }
+            Self::CoarseSampleOrder {
+                order_type,
+                customs,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*order_type);
+                writer.count(customs.len())?;
+                for custom in customs {
+                    writer.u32(custom.shading_rate);
+                    writer.u32(custom.sample_count);
+                    writer.count(custom.locations.len())?;
+                    for location in &custom.locations {
+                        writer.u32(location.pixel_x);
+                        writer.u32(location.pixel_y);
+                        writer.u32(location.sample);
+                    }
+                }
+            }
+            Self::CoverageModulationTable(table) => {
+                writer.u8(state_tag(self.kind()));
+                writer.count(table.len())?;
+                for value in table {
+                    writer.f32(*value);
+                }
+            }
         }
         Ok(())
     }
@@ -950,6 +1118,84 @@ impl DynamicState {
                 extent: [reader.u32()?, reader.u32()?],
                 combiner_ops: [reader.u32()?, reader.u32()?],
             },
+            50 => {
+                let (first, rectangles) = get_rect_range(reader)?;
+                Self::DiscardRectangle { first, rectangles }
+            }
+            51 => Self::DiscardRectangleEnable(reader.bool()?),
+            52 => Self::DiscardRectangleMode(reader.u32()?),
+            53 => {
+                let (first, rectangles) = get_rect_range(reader)?;
+                Self::ExclusiveScissor { first, rectangles }
+            }
+            54 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut enables = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    let enable = reader.u32()?;
+                    if enable > 1 {
+                        return Err(Error::OutOfRange {
+                            kind: "exclusive scissor enable",
+                            value: u64::from(enable),
+                            limit: 1,
+                        });
+                    }
+                    enables.push(enable);
+                }
+                Self::ExclusiveScissorEnable { first, enables }
+            }
+            55 => {
+                let first = reader.u32()?;
+                let count = reader.count()?;
+                let mut scalings = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    scalings.push(ViewportWScaling {
+                        xcoeff: reader.f32()?,
+                        ycoeff: reader.f32()?,
+                    });
+                }
+                Self::ViewportWScaling { first, scalings }
+            }
+            56 => Self::ViewportWScalingEnable(reader.bool()?),
+            57 => {
+                let order_type = reader.u32()?;
+                let count = reader.count()?;
+                let mut customs = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    let shading_rate = reader.u32()?;
+                    let sample_count = reader.u32()?;
+                    let location_count = reader.count()?;
+                    let mut locations = Vec::with_capacity(location_count.min(64));
+                    for _ in 0..location_count {
+                        locations.push(CoarseSampleLocation {
+                            pixel_x: reader.u32()?,
+                            pixel_y: reader.u32()?,
+                            sample: reader.u32()?,
+                        });
+                    }
+                    customs.push(CoarseSampleOrder {
+                        shading_rate,
+                        sample_count,
+                        locations,
+                    });
+                }
+                Self::CoarseSampleOrder {
+                    order_type,
+                    customs,
+                }
+            }
+            58 => {
+                let count = reader.count()?;
+                let mut table = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    table.push(reader.f32()?);
+                }
+                Self::CoverageModulationTable(table)
+            }
+            59 => Self::CoverageModulationMode(reader.u32()?),
+            60 => Self::CoverageModulationTableEnable(reader.bool()?),
+            61 => Self::CoverageReductionMode(reader.u32()?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",
@@ -962,6 +1208,37 @@ impl DynamicState {
 
 const fn state_tag(kind: DynamicKind) -> u8 {
     kind.tag() as u8
+}
+
+fn put_rect_range(
+    writer: &mut Writer,
+    kind: DynamicKind,
+    first: u32,
+    rectangles: &[Rect],
+) -> Result<()> {
+    writer.u8(state_tag(kind));
+    writer.u32(first);
+    writer.count(rectangles.len())?;
+    for rectangle in rectangles {
+        writer.i32(rectangle.offset[0]);
+        writer.i32(rectangle.offset[1]);
+        writer.u32(rectangle.extent[0]);
+        writer.u32(rectangle.extent[1]);
+    }
+    Ok(())
+}
+
+fn get_rect_range(reader: &mut Reader<'_>) -> Result<(u32, Vec<Rect>)> {
+    let first = reader.u32()?;
+    let count = reader.count()?;
+    let mut rectangles = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        rectangles.push(Rect {
+            offset: [reader.i32()?, reader.i32()?],
+            extent: [reader.u32()?, reader.u32()?],
+        });
+    }
+    Ok((first, rectangles))
 }
 
 pub const MAX_COLOR_ATTACHMENT_SLOTS: u32 = 64;

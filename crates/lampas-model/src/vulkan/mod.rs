@@ -40,8 +40,9 @@ pub use object::{
     DescriptorBinding, DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent,
     DescriptorCount, DescriptorCounts, DescriptorKind, DescriptorSet, DescriptorSetContent,
     DescriptorSetLayout, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
-    GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineLayout,
-    PipelineSampleLocations, PipelineStage, PushConstantRange, RayTracingPipeline, RenderPass,
+    GraphicsPipeline, Image, ImageView, Memory, MemoryBinding, Object, PipelineCoarseSampleOrder,
+    PipelineCoverage, PipelineDiscardRectangles, PipelineLayout, PipelineSampleLocations,
+    PipelineStage, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline, RenderPass,
     RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
     SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, ShadingRateReference, Specialization,
     SpecializationConstant, SubpassDependency, Swapchain, VertexAttribute, VertexBinding,
@@ -52,8 +53,9 @@ pub use query::{
     QueryResult, TimeDomain, statistics_names,
 };
 pub use state::{
-    ColorBlendAdvanced, ColorBlendAttachment, ColorBlendEquation, DynamicKind, DynamicState,
-    SampleLocation, StencilOpState,
+    CoarseSampleLocation, CoarseSampleOrder, ColorBlendAdvanced, ColorBlendAttachment,
+    ColorBlendEquation, DynamicKind, DynamicState, SampleLocation, StencilOpState,
+    ViewportWScaling,
 };
 pub use stats::CaptureOverhead;
 pub use submit::{

@@ -24,7 +24,7 @@ pub struct ClearRect {
     pub layer_count: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub offset: [i32; 2],
     pub extent: [u32; 2],

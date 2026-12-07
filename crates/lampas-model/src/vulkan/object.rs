@@ -784,6 +784,55 @@ pub struct PipelineSampleLocations {
 }
 
 #[derive(Clone, Debug)]
+pub struct PipelineDiscardRectangles {
+    pub mode: u32,
+    pub rectangles: Vec<Rect>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineViewportWScaling {
+    pub enable: bool,
+    pub scalings: Vec<crate::vulkan::state::ViewportWScaling>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineCoarseSampleOrder {
+    pub order_type: u32,
+    pub customs: Vec<crate::vulkan::state::CoarseSampleOrder>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineCoverage {
+    pub modulation_mode: u32,
+    pub modulation_table_enable: bool,
+    pub modulation_table: Vec<f32>,
+    pub reduction_mode: u32,
+}
+
+fn put_rects(writer: &mut Writer, rectangles: &[Rect]) -> Result<()> {
+    writer.count(rectangles.len())?;
+    for rectangle in rectangles {
+        writer.i32(rectangle.offset[0]);
+        writer.i32(rectangle.offset[1]);
+        writer.u32(rectangle.extent[0]);
+        writer.u32(rectangle.extent[1]);
+    }
+    Ok(())
+}
+
+fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
+    let count = reader.count()?;
+    let mut rectangles = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        rectangles.push(Rect {
+            offset: [reader.i32()?, reader.i32()?],
+            extent: [reader.u32()?, reader.u32()?],
+        });
+    }
+    Ok(rectangles)
+}
+
+#[derive(Clone, Debug)]
 pub struct GraphicsPipeline {
     pub layout: ObjectId,
     pub stages: Vec<PipelineStage>,
@@ -840,6 +889,10 @@ pub struct GraphicsPipeline {
     pub conservative: Option<ConservativeRasterization>,
     pub fragment_shading_rate: Option<FragmentShadingRate>,
     pub sample_locations: Option<PipelineSampleLocations>,
+    pub discard_rectangles: Option<PipelineDiscardRectangles>,
+    pub viewport_w_scaling: Option<PipelineViewportWScaling>,
+    pub coarse_sample_order: Option<PipelineCoarseSampleOrder>,
+    pub coverage: Option<PipelineCoverage>,
 }
 
 pub mod pipeline_state {
@@ -1022,6 +1075,57 @@ impl GraphicsPipeline {
             }
             None => writer.bool(false),
         }
+        match &self.discard_rectangles {
+            Some(discard) => {
+                writer.bool(true);
+                writer.u32(discard.mode);
+                put_rects(writer, &discard.rectangles)?;
+            }
+            None => writer.bool(false),
+        }
+        match &self.viewport_w_scaling {
+            Some(scaling) => {
+                writer.bool(true);
+                writer.bool(scaling.enable);
+                put_vec(writer, &scaling.scalings, |writer, entry| {
+                    writer.f32(entry.xcoeff);
+                    writer.f32(entry.ycoeff);
+                    Ok(())
+                })?;
+            }
+            None => writer.bool(false),
+        }
+        match &self.coarse_sample_order {
+            Some(order) => {
+                writer.bool(true);
+                writer.u32(order.order_type);
+                writer.count(order.customs.len())?;
+                for custom in &order.customs {
+                    writer.u32(custom.shading_rate);
+                    writer.u32(custom.sample_count);
+                    writer.count(custom.locations.len())?;
+                    for location in &custom.locations {
+                        writer.u32(location.pixel_x);
+                        writer.u32(location.pixel_y);
+                        writer.u32(location.sample);
+                    }
+                }
+            }
+            None => writer.bool(false),
+        }
+        match &self.coverage {
+            Some(coverage) => {
+                writer.bool(true);
+                writer.u32(coverage.modulation_mode);
+                writer.bool(coverage.modulation_table_enable);
+                writer.count(coverage.modulation_table.len())?;
+                for value in &coverage.modulation_table {
+                    writer.f32(*value);
+                }
+                writer.u32(coverage.reduction_mode);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -1142,6 +1246,73 @@ impl GraphicsPipeline {
         } else {
             None
         };
+        let discard_rectangles = if reader.bool()? {
+            Some(PipelineDiscardRectangles {
+                mode: reader.u32()?,
+                rectangles: get_rects(reader)?,
+            })
+        } else {
+            None
+        };
+        let viewport_w_scaling = if reader.bool()? {
+            Some(PipelineViewportWScaling {
+                enable: reader.bool()?,
+                scalings: get_vec(reader, |reader| {
+                    Ok(crate::vulkan::state::ViewportWScaling {
+                        xcoeff: reader.f32()?,
+                        ycoeff: reader.f32()?,
+                    })
+                })?,
+            })
+        } else {
+            None
+        };
+        let coarse_sample_order = if reader.bool()? {
+            let order_type = reader.u32()?;
+            let count = reader.count()?;
+            let mut customs = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                let shading_rate = reader.u32()?;
+                let sample_count = reader.u32()?;
+                let location_count = reader.count()?;
+                let mut locations = Vec::with_capacity(location_count.min(64));
+                for _ in 0..location_count {
+                    locations.push(crate::vulkan::state::CoarseSampleLocation {
+                        pixel_x: reader.u32()?,
+                        pixel_y: reader.u32()?,
+                        sample: reader.u32()?,
+                    });
+                }
+                customs.push(crate::vulkan::state::CoarseSampleOrder {
+                    shading_rate,
+                    sample_count,
+                    locations,
+                });
+            }
+            Some(PipelineCoarseSampleOrder {
+                order_type,
+                customs,
+            })
+        } else {
+            None
+        };
+        let coverage = if reader.bool()? {
+            let modulation_mode = reader.u32()?;
+            let modulation_table_enable = reader.bool()?;
+            let count = reader.count()?;
+            let mut modulation_table = Vec::with_capacity(count.min(256));
+            for _ in 0..count {
+                modulation_table.push(reader.f32()?);
+            }
+            Some(PipelineCoverage {
+                modulation_mode,
+                modulation_table_enable,
+                modulation_table,
+                reduction_mode: reader.u32()?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             layout,
             stages,
@@ -1198,6 +1369,10 @@ impl GraphicsPipeline {
             conservative,
             fragment_shading_rate,
             sample_locations,
+            discard_rectangles,
+            viewport_w_scaling,
+            coarse_sample_order,
+            coverage,
         })
     }
 }

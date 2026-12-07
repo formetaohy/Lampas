@@ -13,8 +13,8 @@ const UNMODELED: [Unmodeled; 3] = [
         consequence: "shader objects, so its draws carry no shader state",
     },
     Unmodeled {
-        extension: "VK_EXT_host_image_copy",
-        consequence: "host image copy operations and the layouts they set",
+        extension: "VK_NV_shading_rate_image",
+        consequence: "the shading rate image and its per-viewport shading rate palettes",
     },
 ];
 

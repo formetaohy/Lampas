@@ -288,6 +288,26 @@ pub fn verify() {
             same(crate::command::begin_conditional_rendering);
         let _: vk::PFN_vkCmdEndConditionalRenderingEXT =
             same(crate::command::end_conditional_rendering);
+        let _: vk::PFN_vkCmdSetDiscardRectangleEXT = same(crate::command::set_discard_rectangle);
+        let _: vk::PFN_vkCmdSetDiscardRectangleEnableEXT =
+            same(crate::command::set_discard_rectangle_enable);
+        let _: vk::PFN_vkCmdSetDiscardRectangleModeEXT =
+            same(crate::command::set_discard_rectangle_mode);
+        let _: vk::PFN_vkCmdSetExclusiveScissorNV = same(crate::command::set_exclusive_scissor);
+        let _: vk::PFN_vkCmdSetExclusiveScissorEnableNV =
+            same(crate::command::set_exclusive_scissor_enable);
+        let _: vk::PFN_vkCmdSetViewportWScalingNV = same(crate::command::set_viewport_w_scaling);
+        let _: vk::PFN_vkCmdSetViewportWScalingEnableNV =
+            same(crate::command::set_viewport_w_scaling_enable);
+        let _: vk::PFN_vkCmdSetCoarseSampleOrderNV = same(crate::command::set_coarse_sample_order);
+        let _: vk::PFN_vkCmdSetCoverageModulationTableNV =
+            same(crate::command::set_coverage_modulation_table);
+        let _: vk::PFN_vkCmdSetCoverageModulationModeNV =
+            same(crate::command::set_coverage_modulation_mode);
+        let _: vk::PFN_vkCmdSetCoverageModulationTableEnableNV =
+            same(crate::command::set_coverage_modulation_table_enable);
+        let _: vk::PFN_vkCmdSetCoverageReductionModeNV =
+            same(crate::command::set_coverage_reduction_mode);
 
         let _: vk::PFN_vkQueueSubmit = same(crate::queue::submit);
         let _: vk::PFN_vkQueueSubmit2 = same(crate::queue::submit2);

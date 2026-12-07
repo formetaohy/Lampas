@@ -1045,6 +1045,12 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR.as_raw(),
             vk::StructureType::PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT.as_raw(),
             vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw(),
+            vk::StructureType::PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT.as_raw(),
+            vk::StructureType::PIPELINE_VIEWPORT_EXCLUSIVE_SCISSOR_STATE_CREATE_INFO_NV.as_raw(),
+            vk::StructureType::PIPELINE_VIEWPORT_W_SCALING_STATE_CREATE_INFO_NV.as_raw(),
+            vk::StructureType::PIPELINE_VIEWPORT_COARSE_SAMPLE_ORDER_STATE_CREATE_INFO_NV.as_raw(),
+            vk::StructureType::PIPELINE_COVERAGE_MODULATION_STATE_CREATE_INFO_NV.as_raw(),
+            vk::StructureType::PIPELINE_COVERAGE_REDUCTION_STATE_CREATE_INFO_NV.as_raw(),
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -1158,6 +1164,180 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             }
         })
     };
+    let discard_rectangles = unsafe {
+        crate::ffi::chain_find::<vk::PipelineDiscardRectangleStateCreateInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineDiscardRectangles {
+            mode: state_info.discard_rectangle_mode.as_raw() as u32,
+            rectangles: if state_info.p_discard_rectangles.is_null() {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        state_info.p_discard_rectangles,
+                        state_info.discard_rectangle_count as usize,
+                    )
+                }
+                .iter()
+                .map(|rectangle| lampas_model::vulkan::Rect {
+                    offset: [rectangle.offset.x, rectangle.offset.y],
+                    extent: [rectangle.extent.width, rectangle.extent.height],
+                })
+                .collect()
+            },
+        }
+    });
+    let viewport_next = unsafe { info.p_viewport_state.as_ref() }
+        .map(|state| state.p_next)
+        .unwrap_or(std::ptr::null());
+    let multisample_next = unsafe { info.p_multisample_state.as_ref() }
+        .map(|state| state.p_next)
+        .unwrap_or(std::ptr::null());
+    let viewport_w_scaling = unsafe {
+        crate::ffi::chain_find::<vk::PipelineViewportWScalingStateCreateInfoNV<'_>>(
+            viewport_next,
+            vk::StructureType::PIPELINE_VIEWPORT_W_SCALING_STATE_CREATE_INFO_NV.as_raw(),
+        )
+        .or_else(|| {
+            crate::ffi::chain_find::<vk::PipelineViewportWScalingStateCreateInfoNV<'_>>(
+                info.p_next,
+                vk::StructureType::PIPELINE_VIEWPORT_W_SCALING_STATE_CREATE_INFO_NV.as_raw(),
+            )
+        })
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineViewportWScaling {
+            enable: state_info.viewport_w_scaling_enable != 0,
+            scalings: if state_info.p_viewport_w_scalings.is_null() {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        state_info.p_viewport_w_scalings,
+                        state_info.viewport_count as usize,
+                    )
+                }
+                .iter()
+                .map(|scaling| lampas_model::vulkan::ViewportWScaling {
+                    xcoeff: scaling.xcoeff,
+                    ycoeff: scaling.ycoeff,
+                })
+                .collect()
+            },
+        }
+    });
+    let coarse_sample_order = unsafe {
+        crate::ffi::chain_find::<vk::PipelineViewportCoarseSampleOrderStateCreateInfoNV<'_>>(
+            viewport_next,
+            vk::StructureType::PIPELINE_VIEWPORT_COARSE_SAMPLE_ORDER_STATE_CREATE_INFO_NV.as_raw(),
+        )
+        .or_else(|| {
+            crate::ffi::chain_find::<vk::PipelineViewportCoarseSampleOrderStateCreateInfoNV<'_>>(
+                info.p_next,
+                vk::StructureType::PIPELINE_VIEWPORT_COARSE_SAMPLE_ORDER_STATE_CREATE_INFO_NV
+                    .as_raw(),
+            )
+        })
+    }
+    .map(|pointer| {
+        let state_info = unsafe { &*pointer };
+        lampas_model::vulkan::PipelineCoarseSampleOrder {
+            order_type: state_info.sample_order_type.as_raw() as u32,
+            customs: if state_info.p_custom_sample_orders.is_null() {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        state_info.p_custom_sample_orders,
+                        state_info.custom_sample_order_count as usize,
+                    )
+                }
+                .iter()
+                .map(|custom| lampas_model::vulkan::CoarseSampleOrder {
+                    shading_rate: custom.shading_rate.as_raw() as u32,
+                    sample_count: custom.sample_count,
+                    locations: if custom.p_sample_locations.is_null() {
+                        Vec::new()
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                custom.p_sample_locations,
+                                custom.sample_location_count as usize,
+                            )
+                        }
+                        .iter()
+                        .map(|location| lampas_model::vulkan::CoarseSampleLocation {
+                            pixel_x: location.pixel_x,
+                            pixel_y: location.pixel_y,
+                            sample: location.sample,
+                        })
+                        .collect()
+                    },
+                })
+                .collect()
+            },
+        }
+    });
+    let coverage_modulation = unsafe {
+        crate::ffi::chain_find::<vk::PipelineCoverageModulationStateCreateInfoNV<'_>>(
+            multisample_next,
+            vk::StructureType::PIPELINE_COVERAGE_MODULATION_STATE_CREATE_INFO_NV.as_raw(),
+        )
+        .or_else(|| {
+            crate::ffi::chain_find::<vk::PipelineCoverageModulationStateCreateInfoNV<'_>>(
+                info.p_next,
+                vk::StructureType::PIPELINE_COVERAGE_MODULATION_STATE_CREATE_INFO_NV.as_raw(),
+            )
+        })
+    };
+    let coverage_reduction = unsafe {
+        crate::ffi::chain_find::<vk::PipelineCoverageReductionStateCreateInfoNV<'_>>(
+            multisample_next,
+            vk::StructureType::PIPELINE_COVERAGE_REDUCTION_STATE_CREATE_INFO_NV.as_raw(),
+        )
+        .or_else(|| {
+            crate::ffi::chain_find::<vk::PipelineCoverageReductionStateCreateInfoNV<'_>>(
+                info.p_next,
+                vk::StructureType::PIPELINE_COVERAGE_REDUCTION_STATE_CREATE_INFO_NV.as_raw(),
+            )
+        })
+    };
+    let coverage = if coverage_modulation.is_none() && coverage_reduction.is_none() {
+        None
+    } else {
+        let modulation = coverage_modulation.map(|pointer| {
+            let state_info = unsafe { &*pointer };
+            (
+                state_info.coverage_modulation_mode.as_raw() as u32,
+                state_info.coverage_modulation_table_enable != 0,
+                if state_info.p_coverage_modulation_table.is_null() {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            state_info.p_coverage_modulation_table,
+                            state_info.coverage_modulation_table_count as usize,
+                        )
+                    }
+                    .to_vec()
+                },
+            )
+        });
+        let reduction = coverage_reduction
+            .map(|pointer| unsafe { &*pointer }.coverage_reduction_mode.as_raw() as u32);
+        Some(lampas_model::vulkan::PipelineCoverage {
+            modulation_mode: modulation.as_ref().map_or(0, |entry| entry.0),
+            modulation_table_enable: modulation.as_ref().is_some_and(|entry| entry.1),
+            modulation_table: modulation.map(|entry| entry.2).unwrap_or_default(),
+            reduction_mode: reduction.unwrap_or(0),
+        })
+    };
     GraphicsPipeline {
         layout: crate::state::object_id_of(
             ObjectKind::PipelineLayout,
@@ -1217,6 +1397,10 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         conservative: rasterization.conservative,
         fragment_shading_rate,
         sample_locations,
+        discard_rectangles,
+        viewport_w_scaling,
+        coarse_sample_order,
+        coverage,
     }
 }
 

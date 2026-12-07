@@ -5807,3 +5807,307 @@ pub unsafe extern "system" fn write_buffer_marker(
         },
     );
 }
+
+pub unsafe extern "system" fn set_discard_rectangle(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    rectangles: *const vk::Rect2D,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_discard_rectangle else {
+        state::missing_function("vkCmdSetDiscardRectangleEXT");
+        return;
+    };
+    unsafe { set(command_buffer, first, count, rectangles) };
+    if rectangles.is_null() || count == 0 {
+        return;
+    }
+    let rectangles = unsafe { std::slice::from_raw_parts(rectangles, count as usize) }
+        .iter()
+        .map(|rectangle| Rect {
+            offset: [rectangle.offset.x, rectangle.offset.y],
+            extent: [rectangle.extent.width, rectangle.extent.height],
+        })
+        .collect();
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DiscardRectangle { first, rectangles },
+    );
+}
+
+pub unsafe extern "system" fn set_discard_rectangle_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_discard_rectangle_enable else {
+        state::missing_function("vkCmdSetDiscardRectangleEnableEXT");
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DiscardRectangleEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_discard_rectangle_mode(
+    command_buffer: vk::CommandBuffer,
+    mode: vk::DiscardRectangleModeEXT,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_discard_rectangle_mode else {
+        state::missing_function("vkCmdSetDiscardRectangleModeEXT");
+        return;
+    };
+    unsafe { set(command_buffer, mode) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::DiscardRectangleMode(mode.as_raw() as u32),
+    );
+}
+
+pub unsafe extern "system" fn set_exclusive_scissor(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    rectangles: *const vk::Rect2D,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_exclusive_scissor else {
+        state::missing_function("vkCmdSetExclusiveScissorNV");
+        return;
+    };
+    unsafe { set(command_buffer, first, count, rectangles) };
+    if rectangles.is_null() || count == 0 {
+        return;
+    }
+    let rectangles = unsafe { std::slice::from_raw_parts(rectangles, count as usize) }
+        .iter()
+        .map(|rectangle| Rect {
+            offset: [rectangle.offset.x, rectangle.offset.y],
+            extent: [rectangle.extent.width, rectangle.extent.height],
+        })
+        .collect();
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ExclusiveScissor { first, rectangles },
+    );
+}
+
+pub unsafe extern "system" fn set_exclusive_scissor_enable(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    enables: *const vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_exclusive_scissor_enable else {
+        state::missing_function("vkCmdSetExclusiveScissorEnableNV");
+        return;
+    };
+    unsafe { set(command_buffer, first, count, enables) };
+    if enables.is_null() || count == 0 {
+        return;
+    }
+    let enables = unsafe { std::slice::from_raw_parts(enables, count as usize) }
+        .iter()
+        .map(|enable| u32::from(*enable != 0))
+        .collect();
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ExclusiveScissorEnable { first, enables },
+    );
+}
+
+pub unsafe extern "system" fn set_viewport_w_scaling(
+    command_buffer: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    scalings: *const vk::ViewportWScalingNV,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_viewport_w_scaling else {
+        state::missing_function("vkCmdSetViewportWScalingNV");
+        return;
+    };
+    unsafe { set(command_buffer, first, count, scalings) };
+    if scalings.is_null() || count == 0 {
+        return;
+    }
+    let scalings = unsafe { std::slice::from_raw_parts(scalings, count as usize) }
+        .iter()
+        .map(|scaling| lampas_model::vulkan::ViewportWScaling {
+            xcoeff: scaling.xcoeff,
+            ycoeff: scaling.ycoeff,
+        })
+        .collect();
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ViewportWScaling { first, scalings },
+    );
+}
+
+pub unsafe extern "system" fn set_viewport_w_scaling_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_viewport_w_scaling_enable else {
+        state::missing_function("vkCmdSetViewportWScalingEnableNV");
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::ViewportWScalingEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_coarse_sample_order(
+    command_buffer: vk::CommandBuffer,
+    order_type: vk::CoarseSampleOrderTypeNV,
+    count: u32,
+    customs: *const vk::CoarseSampleOrderCustomNV<'_>,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_coarse_sample_order else {
+        state::missing_function("vkCmdSetCoarseSampleOrderNV");
+        return;
+    };
+    unsafe { set(command_buffer, order_type, count, customs) };
+    let customs = if customs.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(customs, count as usize) }
+            .iter()
+            .map(|custom| {
+                let locations =
+                    if custom.p_sample_locations.is_null() || custom.sample_location_count == 0 {
+                        Vec::new()
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                custom.p_sample_locations,
+                                custom.sample_location_count as usize,
+                            )
+                        }
+                        .iter()
+                        .map(|location| lampas_model::vulkan::CoarseSampleLocation {
+                            pixel_x: location.pixel_x,
+                            pixel_y: location.pixel_y,
+                            sample: location.sample,
+                        })
+                        .collect()
+                    };
+                lampas_model::vulkan::CoarseSampleOrder {
+                    shading_rate: custom.shading_rate.as_raw() as u32,
+                    sample_count: custom.sample_count,
+                    locations,
+                }
+            })
+            .collect()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::CoarseSampleOrder {
+            order_type: order_type.as_raw() as u32,
+            customs,
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_coverage_modulation_table(
+    command_buffer: vk::CommandBuffer,
+    count: u32,
+    table: *const f32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_coverage_modulation_table else {
+        state::missing_function("vkCmdSetCoverageModulationTableNV");
+        return;
+    };
+    unsafe { set(command_buffer, count, table) };
+    let table = if table.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(table, count as usize) }.to_vec()
+    };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::CoverageModulationTable(table),
+    );
+}
+
+pub unsafe extern "system" fn set_coverage_modulation_mode(
+    command_buffer: vk::CommandBuffer,
+    mode: vk::CoverageModulationModeNV,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_coverage_modulation_mode else {
+        state::missing_function("vkCmdSetCoverageModulationModeNV");
+        return;
+    };
+    unsafe { set(command_buffer, mode) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::CoverageModulationMode(mode.as_raw() as u32),
+    );
+}
+
+pub unsafe extern "system" fn set_coverage_modulation_table_enable(
+    command_buffer: vk::CommandBuffer,
+    enable: vk::Bool32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_coverage_modulation_table_enable else {
+        state::missing_function("vkCmdSetCoverageModulationTableEnableNV");
+        return;
+    };
+    unsafe { set(command_buffer, enable) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::CoverageModulationTableEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn set_coverage_reduction_mode(
+    command_buffer: vk::CommandBuffer,
+    mode: vk::CoverageReductionModeNV,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_coverage_reduction_mode else {
+        state::missing_function("vkCmdSetCoverageReductionModeNV");
+        return;
+    };
+    unsafe { set(command_buffer, mode) };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::CoverageReductionMode(mode.as_raw() as u32),
+    );
+}

@@ -967,6 +967,28 @@ pub type FnCmdSetRenderingInputAttachmentIndices = for<'a> unsafe extern "system
     vk::CommandBuffer,
     *const vk::RenderingInputAttachmentIndexInfoKHR<'a>,
 );
+pub type FnCmdSetDiscardRectangle =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Rect2D);
+pub type FnCmdSetExclusiveScissor =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Rect2D);
+pub type FnCmdSetViewportWScaling =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ViewportWScalingNV);
+pub type FnCmdSetCoarseSampleOrder = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::CoarseSampleOrderTypeNV,
+    u32,
+    *const vk::CoarseSampleOrderCustomNV<'_>,
+);
+pub type FnCmdSetCoverageModulationTable =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const f32);
+pub type FnCmdSetDiscardRectangleMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::DiscardRectangleModeEXT);
+pub type FnCmdSetExclusiveScissorEnable =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Bool32);
+pub type FnCmdSetCoverageModulationMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageModulationModeNV);
+pub type FnCmdSetCoverageReductionMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageReductionModeNV);
 pub type FnCmdSetConservativeRasterizationMode =
     unsafe extern "system" fn(vk::CommandBuffer, vk::ConservativeRasterizationModeEXT);
 pub type FnCmdSetExtraPrimitiveOverestimationSize =
@@ -1554,6 +1576,18 @@ pub struct DeviceNext {
     pub cmd_set_color_blend_advanced: Option<FnCmdSetColorBlendAdvanced>,
     pub cmd_set_fragment_shading_rate: Option<FnCmdSetFragmentShadingRate>,
     pub cmd_set_device_mask: Option<FnCmdSetDeviceMask>,
+    pub cmd_set_discard_rectangle: Option<FnCmdSetDiscardRectangle>,
+    pub cmd_set_discard_rectangle_enable: Option<FnCmdSetBool>,
+    pub cmd_set_discard_rectangle_mode: Option<FnCmdSetDiscardRectangleMode>,
+    pub cmd_set_exclusive_scissor: Option<FnCmdSetExclusiveScissor>,
+    pub cmd_set_exclusive_scissor_enable: Option<FnCmdSetExclusiveScissorEnable>,
+    pub cmd_set_viewport_w_scaling: Option<FnCmdSetViewportWScaling>,
+    pub cmd_set_viewport_w_scaling_enable: Option<FnCmdSetBool>,
+    pub cmd_set_coarse_sample_order: Option<FnCmdSetCoarseSampleOrder>,
+    pub cmd_set_coverage_modulation_table: Option<FnCmdSetCoverageModulationTable>,
+    pub cmd_set_coverage_modulation_mode: Option<FnCmdSetCoverageModulationMode>,
+    pub cmd_set_coverage_modulation_table_enable: Option<FnCmdSetBool>,
+    pub cmd_set_coverage_reduction_mode: Option<FnCmdSetCoverageReductionMode>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -1981,6 +2015,30 @@ impl DeviceNext {
                 cmd_set_color_blend_advanced: load_optional!(c"vkCmdSetColorBlendAdvancedEXT"),
                 cmd_set_fragment_shading_rate: load_optional!(c"vkCmdSetFragmentShadingRateKHR"),
                 cmd_set_device_mask: load_alias!(c"vkCmdSetDeviceMask", c"vkCmdSetDeviceMaskKHR"),
+                cmd_set_discard_rectangle: load_optional!(c"vkCmdSetDiscardRectangleEXT"),
+                cmd_set_discard_rectangle_enable: load_optional!(
+                    c"vkCmdSetDiscardRectangleEnableEXT"
+                ),
+                cmd_set_discard_rectangle_mode: load_optional!(c"vkCmdSetDiscardRectangleModeEXT"),
+                cmd_set_exclusive_scissor: load_optional!(c"vkCmdSetExclusiveScissorNV"),
+                cmd_set_exclusive_scissor_enable: load_optional!(
+                    c"vkCmdSetExclusiveScissorEnableNV"
+                ),
+                cmd_set_viewport_w_scaling: load_optional!(c"vkCmdSetViewportWScalingNV"),
+                cmd_set_viewport_w_scaling_enable: load_optional!(
+                    c"vkCmdSetViewportWScalingEnableNV"
+                ),
+                cmd_set_coarse_sample_order: load_optional!(c"vkCmdSetCoarseSampleOrderNV"),
+                cmd_set_coverage_modulation_table: load_optional!(
+                    c"vkCmdSetCoverageModulationTableNV"
+                ),
+                cmd_set_coverage_modulation_mode: load_optional!(
+                    c"vkCmdSetCoverageModulationModeNV"
+                ),
+                cmd_set_coverage_modulation_table_enable: load_optional!(
+                    c"vkCmdSetCoverageModulationTableEnableNV"
+                ),
+                cmd_set_coverage_reduction_mode: load_optional!(c"vkCmdSetCoverageReductionModeNV"),
                 get_calibrated_timestamps: load_alias!(
                     c"vkGetCalibratedTimestampsKHR",
                     c"vkGetCalibratedTimestampsEXT"

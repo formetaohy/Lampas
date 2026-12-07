@@ -437,6 +437,36 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdEndConditionalRenderingEXT" => {
             entry(crate::command::end_conditional_rendering as *const ())
         }
+        b"vkCmdSetDiscardRectangleEXT" => entry(crate::command::set_discard_rectangle as *const ()),
+        b"vkCmdSetDiscardRectangleEnableEXT" => {
+            entry(crate::command::set_discard_rectangle_enable as *const ())
+        }
+        b"vkCmdSetDiscardRectangleModeEXT" => {
+            entry(crate::command::set_discard_rectangle_mode as *const ())
+        }
+        b"vkCmdSetExclusiveScissorNV" => entry(crate::command::set_exclusive_scissor as *const ()),
+        b"vkCmdSetExclusiveScissorEnableNV" => {
+            entry(crate::command::set_exclusive_scissor_enable as *const ())
+        }
+        b"vkCmdSetViewportWScalingNV" => entry(crate::command::set_viewport_w_scaling as *const ()),
+        b"vkCmdSetViewportWScalingEnableNV" => {
+            entry(crate::command::set_viewport_w_scaling_enable as *const ())
+        }
+        b"vkCmdSetCoarseSampleOrderNV" => {
+            entry(crate::command::set_coarse_sample_order as *const ())
+        }
+        b"vkCmdSetCoverageModulationTableNV" => {
+            entry(crate::command::set_coverage_modulation_table as *const ())
+        }
+        b"vkCmdSetCoverageModulationModeNV" => {
+            entry(crate::command::set_coverage_modulation_mode as *const ())
+        }
+        b"vkCmdSetCoverageModulationTableEnableNV" => {
+            entry(crate::command::set_coverage_modulation_table_enable as *const ())
+        }
+        b"vkCmdSetCoverageReductionModeNV" => {
+            entry(crate::command::set_coverage_reduction_mode as *const ())
+        }
         b"vkGetDescriptorSetLayoutSizeEXT" => {
             entry(crate::object::get_descriptor_set_layout_size as *const ())
         }

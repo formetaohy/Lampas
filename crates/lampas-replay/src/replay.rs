@@ -2691,6 +2691,139 @@ impl Replayer {
                     ];
                     set(buffer, &size, &ops);
                 }
+                DynamicState::DiscardRectangle { first, rectangles } => {
+                    let Some(set) = self.context.optional.set_discard_rectangle else {
+                        return Err(Error::UnsupportedCommand("dynamic discard rectangle"));
+                    };
+                    let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
+                    set(buffer, first, values.len() as u32, values.as_ptr());
+                }
+                DynamicState::DiscardRectangleEnable(value) => {
+                    let Some(set) = self.context.optional.set_discard_rectangle_enable else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic discard rectangle enable",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::DiscardRectangleMode(value) => {
+                    let Some(set) = self.context.optional.set_discard_rectangle_mode else {
+                        return Err(Error::UnsupportedCommand("dynamic discard rectangle mode"));
+                    };
+                    set(buffer, vk::DiscardRectangleModeEXT::from_raw(value as i32));
+                }
+                DynamicState::ExclusiveScissor { first, rectangles } => {
+                    let Some(set) = self.context.optional.set_exclusive_scissor else {
+                        return Err(Error::UnsupportedCommand("dynamic exclusive scissor"));
+                    };
+                    let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
+                    set(buffer, first, values.len() as u32, values.as_ptr());
+                }
+                DynamicState::ExclusiveScissorEnable { first, enables } => {
+                    let Some(set) = self.context.optional.set_exclusive_scissor_enable else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic exclusive scissor enable",
+                        ));
+                    };
+                    let values: Vec<vk::Bool32> = enables
+                        .iter()
+                        .map(|enable| vk::Bool32::from(*enable != 0))
+                        .collect();
+                    set(buffer, first, values.len() as u32, values.as_ptr());
+                }
+                DynamicState::ViewportWScaling { first, scalings } => {
+                    let Some(set) = self.context.optional.set_viewport_w_scaling else {
+                        return Err(Error::UnsupportedCommand("dynamic viewport w scaling"));
+                    };
+                    let values: Vec<vk::ViewportWScalingNV> = scalings
+                        .iter()
+                        .map(|scaling| vk::ViewportWScalingNV {
+                            xcoeff: scaling.xcoeff,
+                            ycoeff: scaling.ycoeff,
+                        })
+                        .collect();
+                    set(buffer, first, values.len() as u32, values.as_ptr());
+                }
+                DynamicState::ViewportWScalingEnable(value) => {
+                    let Some(set) = self.context.optional.set_viewport_w_scaling_enable else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic viewport w scaling enable",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::CoarseSampleOrder {
+                    order_type,
+                    customs,
+                } => {
+                    let Some(set) = self.context.optional.set_coarse_sample_order else {
+                        return Err(Error::UnsupportedCommand("dynamic coarse sample order"));
+                    };
+                    let locations: Vec<Vec<vk::CoarseSampleLocationNV>> = customs
+                        .iter()
+                        .map(|custom| {
+                            custom
+                                .locations
+                                .iter()
+                                .map(|location| vk::CoarseSampleLocationNV {
+                                    pixel_x: location.pixel_x,
+                                    pixel_y: location.pixel_y,
+                                    sample: location.sample,
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let values: Vec<vk::CoarseSampleOrderCustomNV<'_>> = customs
+                        .iter()
+                        .zip(locations.iter())
+                        .map(|(custom, locations)| vk::CoarseSampleOrderCustomNV {
+                            shading_rate: vk::ShadingRatePaletteEntryNV::from_raw(
+                                custom.shading_rate as i32,
+                            ),
+                            sample_count: custom.sample_count,
+                            sample_location_count: locations.len() as u32,
+                            p_sample_locations: locations.as_ptr(),
+                            _marker: std::marker::PhantomData,
+                        })
+                        .collect();
+                    set(
+                        buffer,
+                        vk::CoarseSampleOrderTypeNV::from_raw(order_type as i32),
+                        values.len() as u32,
+                        values.as_ptr(),
+                    );
+                }
+                DynamicState::CoverageModulationTable(table) => {
+                    let Some(set) = self.context.optional.set_coverage_modulation_table else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic coverage modulation table",
+                        ));
+                    };
+                    set(buffer, table.len() as u32, table.as_ptr());
+                }
+                DynamicState::CoverageModulationMode(value) => {
+                    let Some(set) = self.context.optional.set_coverage_modulation_mode else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic coverage modulation mode",
+                        ));
+                    };
+                    set(buffer, vk::CoverageModulationModeNV::from_raw(value as i32));
+                }
+                DynamicState::CoverageModulationTableEnable(value) => {
+                    let Some(set) = self.context.optional.set_coverage_modulation_table_enable
+                    else {
+                        return Err(Error::UnsupportedCommand(
+                            "dynamic coverage modulation table enable",
+                        ));
+                    };
+                    set(buffer, vk::Bool32::from(value));
+                }
+                DynamicState::CoverageReductionMode(value) => {
+                    let Some(set) = self.context.optional.set_coverage_reduction_mode else {
+                        return Err(Error::UnsupportedCommand("dynamic coverage reduction mode"));
+                    };
+                    set(buffer, vk::CoverageReductionModeNV::from_raw(value as i32));
+                }
             }
         }
         Ok(())

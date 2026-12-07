@@ -59,6 +59,18 @@ pub struct OptionalCommands {
     pub set_sample_locations_enable: Option<FnCmdSetBool>,
     pub set_color_blend_advanced: Option<FnCmdSetColorBlendAdvanced>,
     pub set_fragment_shading_rate: Option<FnCmdSetFragmentShadingRate>,
+    pub set_discard_rectangle: Option<FnCmdSetRectRange>,
+    pub set_discard_rectangle_enable: Option<FnCmdSetBool>,
+    pub set_discard_rectangle_mode: Option<FnCmdSetDiscardRectangleMode>,
+    pub set_exclusive_scissor: Option<FnCmdSetRectRange>,
+    pub set_exclusive_scissor_enable: Option<FnCmdSetExclusiveScissorEnable>,
+    pub set_viewport_w_scaling: Option<FnCmdSetViewportWScaling>,
+    pub set_viewport_w_scaling_enable: Option<FnCmdSetBool>,
+    pub set_coarse_sample_order: Option<FnCmdSetCoarseSampleOrder>,
+    pub set_coverage_modulation_table: Option<FnCmdSetCoverageModulationTable>,
+    pub set_coverage_modulation_mode: Option<FnCmdSetCoverageModulationMode>,
+    pub set_coverage_modulation_table_enable: Option<FnCmdSetBool>,
+    pub set_coverage_reduction_mode: Option<FnCmdSetCoverageReductionMode>,
     pub draw_mesh_tasks: Option<FnCmdDrawMeshTasks>,
     pub draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
     pub draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
@@ -177,6 +189,26 @@ pub type FnCmdSetFragmentShadingRate = unsafe extern "system" fn(
     *const vk::Extent2D,
     *const [vk::FragmentShadingRateCombinerOpKHR; 2],
 );
+pub type FnCmdSetRectRange =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Rect2D);
+pub type FnCmdSetViewportWScaling =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ViewportWScalingNV);
+pub type FnCmdSetExclusiveScissorEnable =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::Bool32);
+pub type FnCmdSetCoarseSampleOrder = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::CoarseSampleOrderTypeNV,
+    u32,
+    *const vk::CoarseSampleOrderCustomNV<'_>,
+);
+pub type FnCmdSetCoverageModulationTable =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const f32);
+pub type FnCmdSetDiscardRectangleMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::DiscardRectangleModeEXT);
+pub type FnCmdSetCoverageModulationMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageModulationModeNV);
+pub type FnCmdSetCoverageReductionMode =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageReductionModeNV);
 
 pub struct Context {
     entry: ash::Entry,
@@ -474,6 +506,18 @@ impl Context {
             set_sample_locations_enable: None,
             set_color_blend_advanced: None,
             set_fragment_shading_rate: None,
+            set_discard_rectangle: None,
+            set_discard_rectangle_enable: None,
+            set_discard_rectangle_mode: None,
+            set_exclusive_scissor: None,
+            set_exclusive_scissor_enable: None,
+            set_viewport_w_scaling: None,
+            set_viewport_w_scaling_enable: None,
+            set_coarse_sample_order: None,
+            set_coverage_modulation_table: None,
+            set_coverage_modulation_mode: None,
+            set_coverage_modulation_table_enable: None,
+            set_coverage_reduction_mode: None,
             draw_mesh_tasks: None,
             draw_mesh_tasks_indirect: None,
             draw_mesh_tasks_indirect_count: None,
@@ -564,6 +608,42 @@ impl Context {
         );
         extended!(set_color_blend_advanced, c"vkCmdSetColorBlendAdvancedEXT");
         extended!(set_fragment_shading_rate, c"vkCmdSetFragmentShadingRateKHR");
+        extended!(set_discard_rectangle, c"vkCmdSetDiscardRectangleEXT");
+        extended!(
+            set_discard_rectangle_enable,
+            c"vkCmdSetDiscardRectangleEnableEXT"
+        );
+        extended!(
+            set_discard_rectangle_mode,
+            c"vkCmdSetDiscardRectangleModeEXT"
+        );
+        extended!(set_exclusive_scissor, c"vkCmdSetExclusiveScissorNV");
+        extended!(
+            set_exclusive_scissor_enable,
+            c"vkCmdSetExclusiveScissorEnableNV"
+        );
+        extended!(set_viewport_w_scaling, c"vkCmdSetViewportWScalingNV");
+        extended!(
+            set_viewport_w_scaling_enable,
+            c"vkCmdSetViewportWScalingEnableNV"
+        );
+        extended!(set_coarse_sample_order, c"vkCmdSetCoarseSampleOrderNV");
+        extended!(
+            set_coverage_modulation_table,
+            c"vkCmdSetCoverageModulationTableNV"
+        );
+        extended!(
+            set_coverage_modulation_mode,
+            c"vkCmdSetCoverageModulationModeNV"
+        );
+        extended!(
+            set_coverage_modulation_table_enable,
+            c"vkCmdSetCoverageModulationTableEnableNV"
+        );
+        extended!(
+            set_coverage_reduction_mode,
+            c"vkCmdSetCoverageReductionModeNV"
+        );
         optional.set_viewport_with_count =
             command_pointer(&instance, handle, c"vkCmdSetViewportWithCount")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdSetViewportWithCountEXT"))

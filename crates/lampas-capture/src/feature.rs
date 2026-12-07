@@ -138,6 +138,8 @@ feature_structs! {
     PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT => vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
     PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR => vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
     PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR => vk::PhysicalDeviceCooperativeMatrixFeaturesKHR,
+    PHYSICAL_DEVICE_EXCLUSIVE_SCISSOR_FEATURES_NV => vk::PhysicalDeviceExclusiveScissorFeaturesNV,
+    PHYSICAL_DEVICE_COVERAGE_REDUCTION_MODE_FEATURES_NV => vk::PhysicalDeviceCoverageReductionModeFeaturesNV,
     PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT => vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT,
     PHYSICAL_DEVICE_YCBCR_2_PLANE_444_FORMATS_FEATURES_EXT => vk::PhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT,
     PHYSICAL_DEVICE_RELAXED_LINE_RASTERIZATION_FEATURES_IMG => vk::PhysicalDeviceRelaxedLineRasterizationFeaturesIMG,

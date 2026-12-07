@@ -1,4 +1,4 @@
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 
 use ash::vk;
 use lampas_core::ObjectId;
@@ -15,6 +15,21 @@ use crate::object::Scene;
 fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
     let descriptor_buffer = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT.as_raw();
     vk::PipelineCreateFlags::from_raw(flags & !descriptor_buffer)
+}
+
+#[repr(C)]
+struct ChainHeader {
+    s_type: i32,
+    p_next: *mut c_void,
+}
+
+fn chain_nodes(nodes: &mut [Option<*mut c_void>]) -> *mut c_void {
+    let mut head: *mut c_void = std::ptr::null_mut();
+    for node in nodes.iter_mut().rev().flatten() {
+        unsafe { (*node.cast::<ChainHeader>()).p_next = head };
+        head = *node;
+    }
+    head
 }
 
 pub fn create_pipelines(
@@ -323,9 +338,84 @@ impl Scene {
                 })
                 .collect()
         };
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
+        let mut viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewports(&viewports)
             .scissors(&scissors);
+        let scaling_tables: Vec<vk::ViewportWScalingNV> = pipeline
+            .viewport_w_scaling
+            .as_ref()
+            .map(|scaling| {
+                scaling
+                    .scalings
+                    .iter()
+                    .map(|entry| vk::ViewportWScalingNV {
+                        xcoeff: entry.xcoeff,
+                        ycoeff: entry.ycoeff,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut viewport_w_scaling = pipeline.viewport_w_scaling.as_ref().map(|scaling| {
+            vk::PipelineViewportWScalingStateCreateInfoNV::default()
+                .viewport_w_scaling_enable(scaling.enable)
+                .viewport_w_scalings(&scaling_tables)
+        });
+        let order_locations: Vec<Vec<vk::CoarseSampleLocationNV>> = pipeline
+            .coarse_sample_order
+            .as_ref()
+            .map(|order| {
+                order
+                    .customs
+                    .iter()
+                    .map(|custom| {
+                        custom
+                            .locations
+                            .iter()
+                            .map(|location| vk::CoarseSampleLocationNV {
+                                pixel_x: location.pixel_x,
+                                pixel_y: location.pixel_y,
+                                sample: location.sample,
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let order_customs: Vec<vk::CoarseSampleOrderCustomNV<'_>> = pipeline
+            .coarse_sample_order
+            .as_ref()
+            .map(|order| {
+                order
+                    .customs
+                    .iter()
+                    .zip(order_locations.iter())
+                    .map(|(custom, locations)| vk::CoarseSampleOrderCustomNV {
+                        shading_rate: vk::ShadingRatePaletteEntryNV::from_raw(
+                            custom.shading_rate as i32,
+                        ),
+                        sample_count: custom.sample_count,
+                        sample_location_count: locations.len() as u32,
+                        p_sample_locations: locations.as_ptr(),
+                        _marker: std::marker::PhantomData,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut coarse_sample_order = pipeline.coarse_sample_order.as_ref().map(|order| {
+            vk::PipelineViewportCoarseSampleOrderStateCreateInfoNV::default()
+                .sample_order_type(vk::CoarseSampleOrderTypeNV::from_raw(
+                    order.order_type as i32,
+                ))
+                .custom_sample_orders(&order_customs)
+        });
+        viewport.p_next = chain_nodes(&mut [
+            viewport_w_scaling
+                .as_mut()
+                .map(|node| std::ptr::from_mut(node).cast()),
+            coarse_sample_order
+                .as_mut()
+                .map(|node| std::ptr::from_mut(node).cast()),
+        ]);
         let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
             .provoking_vertex_mode(vk::ProvokingVertexModeEXT::from_raw(
                 pipeline.provoking_vertex_mode as i32,
@@ -382,6 +472,28 @@ impl Scene {
             .sample_mask(&pipeline.sample_mask)
             .alpha_to_coverage_enable(pipeline.alpha_to_coverage)
             .alpha_to_one_enable(pipeline.alpha_to_one);
+        let coverage = pipeline.coverage.as_ref();
+        let mut coverage_modulation = coverage.map(|coverage| {
+            vk::PipelineCoverageModulationStateCreateInfoNV::default()
+                .coverage_modulation_mode(vk::CoverageModulationModeNV::from_raw(
+                    coverage.modulation_mode as i32,
+                ))
+                .coverage_modulation_table_enable(coverage.modulation_table_enable)
+                .coverage_modulation_table(&coverage.modulation_table)
+        });
+        let mut coverage_reduction = coverage.map(|coverage| {
+            vk::PipelineCoverageReductionStateCreateInfoNV::default().coverage_reduction_mode(
+                vk::CoverageReductionModeNV::from_raw(coverage.reduction_mode as i32),
+            )
+        });
+        multisample.p_next = chain_nodes(&mut [
+            coverage_modulation
+                .as_mut()
+                .map(|node| std::ptr::from_mut(node).cast()),
+            coverage_reduction
+                .as_mut()
+                .map(|node| std::ptr::from_mut(node).cast()),
+        ]);
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(pipeline.depth_test)
             .depth_write_enable(pipeline.depth_write)
@@ -555,6 +667,34 @@ impl Scene {
         }
         if let Some(rate) = fragment_shading_rate.as_mut() {
             info = info.push_next(rate);
+        }
+        let discard_tables: Vec<vk::Rect2D> = pipeline
+            .discard_rectangles
+            .as_ref()
+            .map(|discard| {
+                discard
+                    .rectangles
+                    .iter()
+                    .map(|rectangle| vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: rectangle.offset[0],
+                            y: rectangle.offset[1],
+                        },
+                        extent: vk::Extent2D {
+                            width: rectangle.extent[0],
+                            height: rectangle.extent[1],
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut discard_rectangles = pipeline.discard_rectangles.as_ref().map(|discard| {
+            vk::PipelineDiscardRectangleStateCreateInfoEXT::default()
+                .discard_rectangle_mode(vk::DiscardRectangleModeEXT::from_raw(discard.mode as i32))
+                .discard_rectangles(&discard_tables)
+        });
+        if let Some(discard) = discard_rectangles.as_mut() {
+            info = info.push_next(discard);
         }
         let pipelines = unsafe {
             context.device.create_graphics_pipelines(

@@ -229,7 +229,95 @@ fn state_name(state: DynamicState) -> (&'static str, String) {
             "shadingRate",
             format!("{}x{}/{}", extent[0], extent[1], combiner_ops[0]),
         ),
+        DynamicState::DiscardRectangle { first, rectangles } => (
+            "discardRect",
+            format!("{first}:{} {}", rectangles.len(), rect_summary(&rectangles)),
+        ),
+        DynamicState::DiscardRectangleEnable(value) => ("discardRectOn", flag(value).to_string()),
+        DynamicState::DiscardRectangleMode(value) => ("discardRectMode", value.to_string()),
+        DynamicState::ExclusiveScissor { first, rectangles } => (
+            "exclusiveScissor",
+            format!("{first}:{} {}", rectangles.len(), rect_summary(&rectangles)),
+        ),
+        DynamicState::ExclusiveScissorEnable { first, enables } => (
+            "exclusiveScissorOn",
+            format!(
+                "{first}:{}",
+                enables
+                    .iter()
+                    .map(|enable| flag(*enable != 0).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
+        DynamicState::ViewportWScaling { first, scalings } => (
+            "viewportWScaling",
+            format!(
+                "{first}:{}",
+                scalings
+                    .iter()
+                    .map(|scaling| format!(
+                        "{},{}",
+                        short(f64::from(scaling.xcoeff)),
+                        short(f64::from(scaling.ycoeff))
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            ),
+        ),
+        DynamicState::ViewportWScalingEnable(value) => {
+            ("viewportWScalingOn", flag(value).to_string())
+        }
+        DynamicState::CoarseSampleOrder {
+            order_type,
+            customs,
+        } => (
+            "coarseSampleOrder",
+            format!(
+                "{order_type}:{}",
+                customs
+                    .iter()
+                    .map(|custom| format!(
+                        "{}@{}x{}",
+                        custom.shading_rate,
+                        custom.sample_count,
+                        custom.locations.len()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            ),
+        ),
+        DynamicState::CoverageModulationTable(table) => (
+            "coverageModulationTable",
+            format!(
+                "{}:{}",
+                table.len(),
+                table
+                    .iter()
+                    .map(|value| short(f64::from(*value)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
+        DynamicState::CoverageModulationMode(value) => ("coverageModulation", value.to_string()),
+        DynamicState::CoverageModulationTableEnable(value) => {
+            ("coverageModulationTableOn", flag(value).to_string())
+        }
+        DynamicState::CoverageReductionMode(value) => ("coverageReduction", value.to_string()),
     }
+}
+
+fn rect_summary(rectangles: &[lampas_model::vulkan::Rect]) -> String {
+    rectangles
+        .iter()
+        .map(|rectangle| {
+            format!(
+                "{},{} {}x{}",
+                rectangle.offset[0], rectangle.offset[1], rectangle.extent[0], rectangle.extent[1]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 pub fn dynamic_label(state: DynamicState) -> String {
@@ -728,6 +816,10 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 names::logic_op(pipeline.logic_op).unwrap_or("?"),
                 flag(pipeline.logic_op_enable)
             ));
+            for line in pipeline_static_lines(pipeline) {
+                out.push_str(&line);
+                out.push('\n');
+            }
             out.push_str(&format!(
                 "dynamic {}\n",
                 if pipeline.dynamic_states.is_empty() {
@@ -1328,6 +1420,61 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             names::chroma_location(conversion.x_chroma_offset)
         ),
     }
+}
+
+fn pipeline_static_lines(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(discard) = &pipeline.discard_rectangles {
+        lines.push(format!(
+            "discardRect mode={} {} {}",
+            discard.mode,
+            discard.rectangles.len(),
+            rect_summary(&discard.rectangles)
+        ));
+    }
+    if let Some(scaling) = &pipeline.viewport_w_scaling {
+        lines.push(format!(
+            "wScaling on={} {}",
+            flag(scaling.enable),
+            scaling
+                .scalings
+                .iter()
+                .map(|entry| format!(
+                    "{},{}",
+                    short(f64::from(entry.xcoeff)),
+                    short(f64::from(entry.ycoeff))
+                ))
+                .collect::<Vec<_>>()
+                .join(";")
+        ));
+    }
+    if let Some(order) = &pipeline.coarse_sample_order {
+        lines.push(format!(
+            "coarseSampleOrder type={} {}",
+            order.order_type,
+            order
+                .customs
+                .iter()
+                .map(|custom| format!(
+                    "{}@{}x{}",
+                    custom.shading_rate,
+                    custom.sample_count,
+                    custom.locations.len()
+                ))
+                .collect::<Vec<_>>()
+                .join(";")
+        ));
+    }
+    if let Some(coverage) = &pipeline.coverage {
+        lines.push(format!(
+            "coverage modulation={} tableOn={} table={} reduction={}",
+            coverage.modulation_mode,
+            flag(coverage.modulation_table_enable),
+            coverage.modulation_table.len(),
+            coverage.reduction_mode
+        ));
+    }
+    lines
 }
 
 fn stage_summary(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> String {
