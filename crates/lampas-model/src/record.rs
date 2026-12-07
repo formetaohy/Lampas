@@ -1,8 +1,8 @@
-use lampas_capture::Category;
-use lampas_capture::ChunkId;
-use lampas_capture::ids;
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
+use lampas_format::Category;
+use lampas_format::ChunkId;
+use lampas_format::ids;
 
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;

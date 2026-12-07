@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lampas_capture::{CaptureReader, Verification};
 use lampas_core::{GraphicsApi, ObjectId};
+use lampas_format::{CaptureReader, Verification};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, Content, ContentSnapshot, ContentStage,
@@ -17,20 +17,20 @@ use crate::stream::CommandRunEntry;
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("capture: {0}")]
-    Capture(#[from] lampas_capture::Error),
+    Capture(#[from] lampas_format::Error),
     #[error("record: {0}")]
     Model(#[from] lampas_model::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("record {chunk}: {source}")]
     Record {
-        chunk: lampas_capture::ChunkId,
+        chunk: lampas_format::ChunkId,
         source: lampas_model::Error,
     },
     #[error("binary: {0}")]
     Binary(#[from] lampas_core::binary::Error),
     #[error("record type {chunk} is not part of this build's capture model")]
-    UnknownRecord { chunk: lampas_capture::ChunkId },
+    UnknownRecord { chunk: lampas_format::ChunkId },
     #[error(
         "the frame expands past {limit} executed commands; recording {recording} stopped at command {ordinal}, so the frame was not built"
     )]
@@ -44,7 +44,7 @@ pub enum Error {
     #[error("recording {recording} command stream carries unexpected chunk {chunk}")]
     StreamOrder {
         recording: u32,
-        chunk: lampas_capture::ChunkId,
+        chunk: lampas_format::ChunkId,
     },
     #[error("command stream for recording {expected} carries commands of recording {found}")]
     StreamRecording { expected: u32, found: u32 },
@@ -255,7 +255,7 @@ pub struct Capture {
     pub stored_bytes: u64,
     pub file_bytes: u64,
     pub chunks: u64,
-    pub stats: lampas_capture::CaptureStats,
+    pub stats: lampas_format::CaptureStats,
     pub overhead: Option<lampas_model::vulkan::CaptureOverhead>,
     pub shader_group_handles: BTreeMap<ObjectId, BTreeMap<u32, (u32, Vec<u8>)>>,
     pub acceleration_builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>,
@@ -280,7 +280,7 @@ impl Capture {
         Self::load_with(
             path,
             Verification::Structural,
-            &[lampas_capture::SectionKind::Recordings],
+            &[lampas_format::SectionKind::Recordings],
         )
     }
 
@@ -358,7 +358,7 @@ impl Capture {
     fn load_with(
         path: &Path,
         verification: Verification,
-        skipped: &[lampas_capture::SectionKind],
+        skipped: &[lampas_format::SectionKind],
     ) -> Result<Self, Error> {
         Self::load_with_sink(path, verification, skipped, None)
     }
@@ -366,8 +366,8 @@ impl Capture {
     fn load_with_sink(
         path: &Path,
         verification: Verification,
-        skipped: &[lampas_capture::SectionKind],
-        sink: Option<Box<dyn lampas_capture::ContentSink>>,
+        skipped: &[lampas_format::SectionKind],
+        sink: Option<Box<dyn lampas_format::ContentSink>>,
     ) -> Result<Self, Error> {
         let mut reader = CaptureReader::open_with_sink(path, verification, sink)?;
         for kind in skipped {
@@ -375,14 +375,14 @@ impl Capture {
         }
         reader.skip_command_payloads();
         let api = reader.api();
-        let statistics = lampas_capture::CaptureStats {
+        let statistics = lampas_format::CaptureStats {
             api,
             chunks: 0,
-            stream: lampas_capture::StreamStats::default(),
+            stream: lampas_format::StreamStats::default(),
         };
         let recordings_base = reader
             .directory()
-            .find(lampas_capture::SectionKind::Recordings)
+            .find(lampas_format::SectionKind::Recordings)
             .map(|section| section.offset);
         let mut capture = Self {
             api,
@@ -1128,7 +1128,7 @@ impl ContentCheck {
     }
 }
 
-impl lampas_capture::ContentSink for ContentCheck {
+impl lampas_format::ContentSink for ContentCheck {
     fn begin(&mut self) {
         self.verifier = Some(lampas_model::vulkan::ContentVerifier::new());
     }
@@ -1156,7 +1156,7 @@ impl lampas_capture::ContentSink for ContentCheck {
     }
 }
 
-fn decode_record(chunk: &lampas_capture::Chunk) -> Result<Option<Record>, Error> {
+fn decode_record(chunk: &lampas_format::Chunk) -> Result<Option<Record>, Error> {
     match Record::decode(chunk.id, &chunk.data) {
         Ok(record) => Ok(Some(record)),
         Err(lampas_model::Error::UnknownChunk(id)) => Err(Error::UnknownRecord { chunk: id }),

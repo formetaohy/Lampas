@@ -1,4 +1,4 @@
-﻿use lampas_core::ObjectId;
+use lampas_core::ObjectId;
 use lampas_core::binary::{PayloadSink, Reader, Writer};
 use lampas_image::{ImageAspect, PixelFormat};
 
@@ -814,10 +814,10 @@ impl Content {
 }
 
 impl Content {
-    pub const fn category(&self) -> lampas_capture::Category {
+    pub const fn category(&self) -> lampas_format::Category {
         match self {
-            Self::Buffer { .. } => lampas_capture::Category::Geometry,
-            Self::Image { .. } => lampas_capture::Category::Texture,
+            Self::Buffer { .. } => lampas_format::Category::Geometry,
+            Self::Image { .. } => lampas_format::Category::Texture,
         }
     }
 

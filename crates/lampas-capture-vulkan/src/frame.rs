@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use ash::vk::{self, Handle};
-use lampas_capture::ChunkSpool;
 use lampas_core::{ObjectId, ObjectKind};
+use lampas_format::ChunkSpool;
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{
     REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT, aspect_flag,

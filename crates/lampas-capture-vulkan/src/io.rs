@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use lampas_capture::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
 use lampas_core::GraphicsApi;
+use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
 use lampas_model::CommandRun;
 use lampas_model::Record as CaptureRecord;
 
@@ -19,7 +19,7 @@ pub struct CapturePayload {
 }
 
 impl CapturePayload {
-    pub fn write(mut self) -> Result<PathBuf, lampas_capture::Error> {
+    pub fn write(mut self) -> Result<PathBuf, lampas_format::Error> {
         let recordings = encode_recordings(&mut self.recordings, &self.spool)?;
         let sections = [
             Section {
@@ -39,15 +39,14 @@ impl CapturePayload {
                 spool: &self.frames,
             },
         ];
-        lampas_capture::write(&self.path, GraphicsApi::Vulkan, &sections)
-            .map(|written| written.path)
+        lampas_format::write(&self.path, GraphicsApi::Vulkan, &sections).map(|written| written.path)
     }
 }
 
 fn encode_recordings(
     recordings: &mut [RecordingBuffer],
     target: &SpoolTarget,
-) -> Result<ChunkSpool, lampas_capture::Error> {
+) -> Result<ChunkSpool, lampas_format::Error> {
     recordings.sort_by_key(|recording| recording.recording);
     let mut spool = ChunkSpool::new(target);
     let mut runs = Vec::with_capacity(recordings.len());

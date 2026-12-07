@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lampas_capture::{CaptureReader, Verification};
-use lampas_vulkan::CaptureRequest;
+use lampas_capture_vulkan::CaptureRequest;
+use lampas_format::{CaptureReader, Verification};
 
 use crate::Error;
 
@@ -24,9 +24,9 @@ pub struct CaptureOutcome {
 pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
     let program = args.program.split_first().ok_or(Error::MissingProgram)?;
     let executable = PathBuf::from(program.0);
-    let layer_library = lampas_vulkan::resolve_library(&executable_directory()?)?;
+    let layer_library = lampas_capture_vulkan::resolve_library(&executable_directory()?)?;
     let layer_directory = LayerDirectory::create()?;
-    lampas_vulkan::write_manifest(layer_directory.path(), &layer_library)?;
+    lampas_capture_vulkan::write_manifest(layer_directory.path(), &layer_library)?;
     let output = args
         .out
         .unwrap_or_else(|| PathBuf::from(format!("capture-{}.lcap", unix_seconds())));

@@ -21,15 +21,15 @@ pub enum Error {
     #[error("{0}")]
     Frame(#[from] lampas_frame::Error),
     #[error("{0}")]
-    Vulkan(#[from] lampas_vulkan::Error),
+    Vulkan(#[from] lampas_capture_vulkan::Error),
     #[error("{0}")]
-    Replay(#[from] lampas_replay::Error),
+    Replay(#[from] lampas_replay_vulkan::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Image(#[from] lampas_image::Error),
     #[error("{0}")]
-    Capture(#[from] lampas_capture::Error),
+    Capture(#[from] lampas_format::Error),
     #[error("no program; usage: lampas capture -- <program> [args...]")]
     MissingProgram,
     #[error("executable has no parent directory")]
@@ -531,7 +531,7 @@ pub fn run() -> Result<(), Error> {
                         .map(lampas_core::ObjectId::from_raw)
                         .or_else(|| entry.targets.first().copied().or(entry.depth_target))
                         .filter(|id| !id.is_none());
-                    Some(lampas_replay::Boundary {
+                    Some(lampas_replay_vulkan::Boundary {
                         event,
                         depth: entry.depth,
                         resource,
@@ -552,9 +552,9 @@ pub fn run() -> Result<(), Error> {
             data.attach_content(&capture, |resource, stage| {
                 stage == ContentStage::Start || resource == target
             })?;
-            let report = lampas_replay::replay(
+            let report = lampas_replay_vulkan::replay(
                 &data,
-                &lampas_replay::Options {
+                &lampas_replay_vulkan::Options {
                     compare: !skip_compare,
                     validate,
                     boundary,
@@ -640,7 +640,7 @@ pub fn run() -> Result<(), Error> {
                 let directory = executable
                     .parent()
                     .ok_or(Error::MissingExecutableDirectory)?;
-                let library = lampas_vulkan::resolve_library(directory)?;
+                let library = lampas_capture_vulkan::resolve_library(directory)?;
                 format!("{}\n", library.display())
             }
             LayerCommand::Manifest { output } => {
@@ -648,8 +648,8 @@ pub fn run() -> Result<(), Error> {
                 let directory = executable
                     .parent()
                     .ok_or(Error::MissingExecutableDirectory)?;
-                let library = lampas_vulkan::resolve_library(directory)?;
-                let manifest = lampas_vulkan::write_manifest(&output, &library)?;
+                let library = lampas_capture_vulkan::resolve_library(directory)?;
+                let manifest = lampas_capture_vulkan::write_manifest(&output, &library)?;
                 format!("{}\n", manifest.display())
             }
         },

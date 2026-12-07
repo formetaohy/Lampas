@@ -4,8 +4,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lampas_capture::{ChunkSpool, SpoolTarget};
 use lampas_core::ObjectId;
+use lampas_format::{ChunkSpool, SpoolTarget};
 use lampas_model::vulkan::ContentStage;
 
 use crate::readback::Pending;

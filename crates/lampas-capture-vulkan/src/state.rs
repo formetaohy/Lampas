@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use ash::vk::{self, Handle};
-use lampas_capture::{ChunkSpool, SpoolTarget};
 use lampas_core::{ObjectAllocator, ObjectId, ObjectKind};
+use lampas_format::{ChunkSpool, SpoolTarget};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
@@ -422,7 +422,7 @@ impl RecordingBuffer {
     pub fn push_command(
         &mut self,
         command: &lampas_model::vulkan::Command,
-    ) -> Result<(), lampas_capture::Error> {
+    ) -> Result<(), lampas_format::Error> {
         if self.block.commands() > 0 && self.block.bytes() >= crate::io::BLOCK_TARGET_BYTES {
             self.seal()?;
         }
@@ -433,7 +433,7 @@ impl RecordingBuffer {
         Ok(())
     }
 
-    pub fn seal(&mut self) -> Result<(), lampas_capture::Error> {
+    pub fn seal(&mut self) -> Result<(), lampas_format::Error> {
         if self.block.commands() == 0 {
             return Ok(());
         }
@@ -443,8 +443,8 @@ impl RecordingBuffer {
         );
         let payload = block.finish();
         self.stream.push(
-            lampas_capture::ids::COMMAND,
-            lampas_capture::Category::Command,
+            lampas_format::ids::COMMAND,
+            lampas_format::Category::Command,
             &payload,
         )
     }
@@ -3300,7 +3300,7 @@ pub fn complete_capture() {
 
 pub fn detach_capture(
     layer: &mut Layer,
-) -> Result<Option<crate::io::CapturePayload>, lampas_capture::Error> {
+) -> Result<Option<crate::io::CapturePayload>, lampas_format::Error> {
     let Some(path) = layer.request.as_ref().map(|request| request.path.clone()) else {
         layer.release_capture_state();
         return Ok(None);

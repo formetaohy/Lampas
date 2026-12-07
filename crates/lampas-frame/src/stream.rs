@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use lampas_capture::{RecordCursor, ids};
+use lampas_format::{RecordCursor, ids};
 use lampas_model::CommandBlockDecoder;
 use lampas_model::vulkan::Command;
 

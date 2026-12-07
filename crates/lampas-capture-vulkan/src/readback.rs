@@ -3,9 +3,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use ash::vk::{self, Handle};
-use lampas_capture::{ChunkSpool, SpoolTarget, ids};
 use lampas_core::ObjectId;
 use lampas_core::binary::PayloadSink;
+use lampas_format::{ChunkSpool, SpoolTarget, ids};
 use lampas_image::{AspectLayout, ImageAspect, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{

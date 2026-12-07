@@ -1,5 +1,5 @@
 [package]
-name = "lampas-capture"
+name = "lampas-format"
 version.workspace = true
 edition.workspace = true
 description.workspace = true

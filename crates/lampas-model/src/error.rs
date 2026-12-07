@@ -1,4 +1,4 @@
-use lampas_capture::ChunkId;
+use lampas_format::ChunkId;
 use thiserror::Error;
 
 #[derive(Debug, Error)]

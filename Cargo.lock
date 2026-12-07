@@ -362,13 +362,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-capture"
+name = "lampas-capture-vulkan"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "lampas-core",
+ "lampas-format",
+ "lampas-image",
+ "lampas-model",
+ "lampas-multisample",
  "thiserror",
  "xxhash-rust",
- "zstd",
 ]
 
 [[package]]
@@ -376,14 +380,14 @@ name = "lampas-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "lampas-capture",
+ "lampas-capture-vulkan",
  "lampas-core",
+ "lampas-format",
  "lampas-frame",
  "lampas-image",
  "lampas-model",
- "lampas-replay",
+ "lampas-replay-vulkan",
  "lampas-shader",
- "lampas-vulkan",
  "thiserror",
  "time",
 ]
@@ -396,11 +400,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lampas-format"
+version = "0.1.0"
+dependencies = [
+ "lampas-core",
+ "thiserror",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
 name = "lampas-frame"
 version = "0.1.0"
 dependencies = [
- "lampas-capture",
  "lampas-core",
+ "lampas-format",
  "lampas-image",
  "lampas-model",
  "thiserror",
@@ -419,8 +433,8 @@ dependencies = [
 name = "lampas-model"
 version = "0.1.0"
 dependencies = [
- "lampas-capture",
  "lampas-core",
+ "lampas-format",
  "lampas-image",
  "thiserror",
 ]
@@ -435,7 +449,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-replay"
+name = "lampas-replay-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
@@ -453,20 +467,6 @@ version = "0.1.0"
 dependencies = [
  "rspirv",
  "thiserror",
-]
-
-[[package]]
-name = "lampas-vulkan"
-version = "0.1.0"
-dependencies = [
- "ash",
- "lampas-capture",
- "lampas-core",
- "lampas-image",
- "lampas-model",
- "lampas-multisample",
- "thiserror",
- "xxhash-rust",
 ]
 
 [[package]]

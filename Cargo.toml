@@ -19,16 +19,16 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.14"
-lampas-capture = { version = "0.1.0", path = "crates/lampas-capture" }
+lampas-capture-vulkan = { version = "0.1.0", path = "crates/lampas-capture-vulkan" }
 lampas-cli = { version = "0.1.0", path = "crates/lampas-cli" }
 lampas-core = { version = "0.1.0", path = "crates/lampas-core" }
+lampas-format = { version = "0.1.0", path = "crates/lampas-format" }
 lampas-frame = { version = "0.1.0", path = "crates/lampas-frame" }
 lampas-image = { version = "0.1.0", path = "crates/lampas-image" }
 lampas-model = { version = "0.1.0", path = "crates/lampas-model" }
 lampas-multisample = { version = "0.1.0", path = "crates/lampas-multisample" }
-lampas-replay = { version = "0.1.0", path = "crates/lampas-replay" }
+lampas-replay-vulkan = { version = "0.1.0", path = "crates/lampas-replay-vulkan" }
 lampas-shader = { version = "0.1.0", path = "crates/lampas-shader" }
-lampas-vulkan = { version = "0.1.0", path = "crates/lampas-vulkan" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

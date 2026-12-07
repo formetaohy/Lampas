@@ -1,5 +1,5 @@
 [package]
-name = "lampas-replay"
+name = "lampas-replay-vulkan"
 version.workspace = true
 edition.workspace = true
 description.workspace = true
