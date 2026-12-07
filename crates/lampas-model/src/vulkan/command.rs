@@ -7,7 +7,7 @@ use crate::codec::{
     put_ints, put_option_u64, put_uints, put_vec,
 };
 use crate::error::{Error, Result};
-use crate::vulkan::state::DynamicState;
+use crate::vulkan::state::{DynamicState, SampleLocation};
 use crate::vulkan::submit::Recording;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -206,6 +206,27 @@ pub struct Attachment {
     pub clear: ClearValue,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RateAttachment {
+    pub view: ObjectId,
+    pub layout: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShadingRateAttachment {
+    pub view: ObjectId,
+    pub layout: u32,
+    pub texel_size: [u32; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct PassSampleLocations {
+    pub subpass: u32,
+    pub samples: u32,
+    pub grid: [u32; 2],
+    pub locations: Vec<SampleLocation>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct EventDependency {
     pub dependency_flags: u32,
@@ -225,6 +246,7 @@ pub enum Command {
         subpass_contents: u32,
         clear_values: Vec<ClearValue>,
         attachments: Vec<ObjectId>,
+        sample_locations: Vec<PassSampleLocations>,
     },
     NextSubpass {
         subpass_contents: u32,
@@ -238,6 +260,8 @@ pub enum Command {
         colors: Vec<Attachment>,
         depth: Option<Attachment>,
         stencil: Option<Attachment>,
+        shading_rate: Option<ShadingRateAttachment>,
+        density_map: Option<RateAttachment>,
     },
     EndRendering,
     BindPipeline {
@@ -535,6 +559,9 @@ pub enum Command {
         layout: ObjectId,
         sets: Vec<DescriptorBufferSet>,
     },
+    SetDeviceMask {
+        mask: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -701,6 +728,86 @@ fn get_optional_attachment(reader: &mut Reader<'_>) -> Result<Option<Attachment>
     } else {
         Ok(None)
     }
+}
+
+fn put_optional_rate(writer: &mut Writer, attachment: &Option<RateAttachment>) {
+    match attachment {
+        Some(attachment) => {
+            writer.bool(true);
+            put_object(writer, attachment.view);
+            writer.u32(attachment.layout);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_rate(reader: &mut Reader<'_>) -> Result<Option<RateAttachment>> {
+    if reader.bool()? {
+        Ok(Some(RateAttachment {
+            view: get_object(reader)?,
+            layout: reader.u32()?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_optional_shading_rate(writer: &mut Writer, attachment: &Option<ShadingRateAttachment>) {
+    match attachment {
+        Some(attachment) => {
+            writer.bool(true);
+            put_object(writer, attachment.view);
+            writer.u32(attachment.layout);
+            writer.u32(attachment.texel_size[0]);
+            writer.u32(attachment.texel_size[1]);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_optional_shading_rate(reader: &mut Reader<'_>) -> Result<Option<ShadingRateAttachment>> {
+    if reader.bool()? {
+        Ok(Some(ShadingRateAttachment {
+            view: get_object(reader)?,
+            layout: reader.u32()?,
+            texel_size: [reader.u32()?, reader.u32()?],
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_pass_locations(writer: &mut Writer, locations: &PassSampleLocations) -> Result<()> {
+    writer.u32(locations.subpass);
+    writer.u32(locations.samples);
+    writer.u32(locations.grid[0]);
+    writer.u32(locations.grid[1]);
+    writer.count(locations.locations.len())?;
+    for location in &locations.locations {
+        writer.f32(location.x);
+        writer.f32(location.y);
+    }
+    Ok(())
+}
+
+fn get_pass_locations(reader: &mut Reader<'_>) -> Result<PassSampleLocations> {
+    let subpass = reader.u32()?;
+    let samples = reader.u32()?;
+    let grid = [reader.u32()?, reader.u32()?];
+    let count = reader.count()?;
+    let mut locations = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        locations.push(SampleLocation {
+            x: reader.f32()?,
+            y: reader.f32()?,
+        });
+    }
+    Ok(PassSampleLocations {
+        subpass,
+        samples,
+        grid,
+        locations,
+    })
 }
 
 fn put_memory_barrier(writer: &mut Writer, barrier: &MemoryBarrier) {
@@ -1093,6 +1200,7 @@ impl Command {
                 subpass_contents,
                 clear_values,
                 attachments,
+                sample_locations,
             } => {
                 writer.u8(0);
                 put_object(writer, *framebuffer);
@@ -1107,6 +1215,9 @@ impl Command {
                     put_object(writer, *view);
                     Ok(())
                 })?;
+                put_vec(writer, sample_locations, |writer, locations| {
+                    put_pass_locations(writer, locations)
+                })?;
             }
             Self::EndRenderPass => writer.u8(1),
             Self::BeginRendering {
@@ -1117,6 +1228,8 @@ impl Command {
                 colors,
                 depth,
                 stencil,
+                shading_rate,
+                density_map,
             } => {
                 writer.u8(2);
                 writer.u32(*flags);
@@ -1129,6 +1242,8 @@ impl Command {
                 })?;
                 put_optional_attachment(writer, depth);
                 put_optional_attachment(writer, stencil);
+                put_optional_shading_rate(writer, shading_rate);
+                put_optional_rate(writer, density_map);
             }
             Self::EndRendering => writer.u8(3),
             Self::BindPipeline {
@@ -1777,6 +1892,10 @@ impl Command {
                     Ok(())
                 })?;
             }
+            Self::SetDeviceMask { mask } => {
+                writer.u8(59);
+                writer.u32(*mask);
+            }
         }
         Ok(())
     }
@@ -1790,6 +1909,7 @@ impl Command {
                 subpass_contents: reader.u32()?,
                 clear_values: get_vec(reader, get_clear)?,
                 attachments: get_vec(reader, get_object)?,
+                sample_locations: get_vec(reader, get_pass_locations)?,
             },
             1 => Self::EndRenderPass,
             2 => Self::BeginRendering {
@@ -1800,6 +1920,8 @@ impl Command {
                 colors: get_vec(reader, get_attachment)?,
                 depth: get_optional_attachment(reader)?,
                 stencil: get_optional_attachment(reader)?,
+                shading_rate: get_optional_shading_rate(reader)?,
+                density_map: get_optional_rate(reader)?,
             },
             3 => Self::EndRendering,
             4 => Self::BindPipeline {
@@ -2150,6 +2272,9 @@ impl Command {
                         layout: get_object(reader)?,
                     })
                 })?,
+            },
+            59 => Self::SetDeviceMask {
+                mask: reader.u32()?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -2634,6 +2759,7 @@ impl std::fmt::Display for Command {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            Self::SetDeviceMask { mask } => write!(formatter, "SetDeviceMask({mask:#x})"),
         }
     }
 }

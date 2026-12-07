@@ -1604,6 +1604,7 @@ impl Scene {
             resolve_modes: Option<(u32, u32)>,
             resolves: Vec<vk::AttachmentReference2<'static>>,
             preserve: Vec<u32>,
+            shading_rate: Option<(vk::AttachmentReference2<'static>, [u32; 2])>,
         }
         let builds: Vec<Build> = render_pass
             .subpasses
@@ -1656,6 +1657,15 @@ impl Scene {
                     })
                     .collect(),
                 preserve: subpass.preserve.clone(),
+                shading_rate: subpass.shading_rate.map(|rate| {
+                    (
+                        vk::AttachmentReference2::default()
+                            .attachment(rate.reference.attachment)
+                            .layout(image_layout(rate.reference.layout))
+                            .aspect_mask(vk::ImageAspectFlags::from_raw(rate.reference.aspect)),
+                        rate.texel_size,
+                    )
+                }),
             })
             .collect();
         let mut chains: Vec<Option<vk::SubpassDescriptionDepthStencilResolve<'_>>> = builds
@@ -1669,6 +1679,19 @@ impl Scene {
                         .stencil_resolve_mode(vk::ResolveModeFlags::from_raw(stencil_mode))
                         .depth_stencil_resolve_attachment(reference),
                 )
+            })
+            .collect();
+        let mut rate_chains: Vec<Option<vk::FragmentShadingRateAttachmentInfoKHR<'_>>> = builds
+            .iter()
+            .map(|build| {
+                build.shading_rate.as_ref().map(|(reference, texel_size)| {
+                    vk::FragmentShadingRateAttachmentInfoKHR::default()
+                        .fragment_shading_rate_attachment(reference)
+                        .shading_rate_attachment_texel_size(vk::Extent2D {
+                            width: texel_size[0],
+                            height: texel_size[1],
+                        })
+                })
             })
             .collect();
         let mut descriptions: Vec<vk::SubpassDescription2<'_>> = builds
@@ -1694,10 +1717,20 @@ impl Scene {
                 ..Default::default()
             })
             .collect();
-        for (description, chain) in descriptions.iter_mut().zip(chains.iter_mut()) {
-            if let Some(chain) = chain {
-                description.p_next = std::ptr::from_ref(chain).cast();
+        for ((description, chain), rate_chain) in descriptions
+            .iter_mut()
+            .zip(chains.iter_mut())
+            .zip(rate_chains.iter_mut())
+        {
+            let mut head: *mut std::ffi::c_void = std::ptr::null_mut();
+            if let Some(rate) = rate_chain {
+                head = std::ptr::from_mut(rate).cast();
             }
+            if let Some(chain) = chain {
+                chain.p_next = head;
+                head = std::ptr::from_mut(chain).cast();
+            }
+            description.p_next = head.cast_const();
         }
         let dependencies: Vec<vk::SubpassDependency2<'_>> = render_pass
             .dependencies
@@ -1720,12 +1753,22 @@ impl Scene {
                     .view_offset(dependency.view_offset)
             })
             .collect();
-        let info = vk::RenderPassCreateInfo2::default()
+        let mut density_map = render_pass.density_map.map(|reference| {
+            vk::RenderPassFragmentDensityMapCreateInfoEXT::default()
+                .fragment_density_map_attachment(vk::AttachmentReference {
+                    attachment: reference.attachment,
+                    layout: image_layout(reference.layout),
+                })
+        });
+        let mut info = vk::RenderPassCreateInfo2::default()
             .flags(vk::RenderPassCreateFlags::from_raw(render_pass.flags))
             .attachments(&attachments)
             .subpasses(&descriptions)
             .dependencies(&dependencies)
             .correlated_view_masks(&render_pass.correlation_masks);
+        if let Some(density) = density_map.as_mut() {
+            info = info.push_next(density);
+        }
         let handle = check("vkCreateRenderPass2", unsafe {
             context.device.create_render_pass2(&info, None)
         })?;

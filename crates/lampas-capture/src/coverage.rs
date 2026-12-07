@@ -5,7 +5,7 @@ struct Unmodeled {
     consequence: &'static str,
 }
 
-const UNMODELED: [Unmodeled; 7] = [
+const UNMODELED: [Unmodeled; 3] = [
     Unmodeled {
         extension: "VK_EXT_transform_feedback",
         consequence: "transform feedback buffers and draw parameters",
@@ -13,22 +13,6 @@ const UNMODELED: [Unmodeled; 7] = [
     Unmodeled {
         extension: "VK_EXT_shader_object",
         consequence: "shader objects, so its draws carry no shader state",
-    },
-    Unmodeled {
-        extension: "VK_KHR_fragment_shading_rate",
-        consequence: "fragment shading rate state and attachments",
-    },
-    Unmodeled {
-        extension: "VK_EXT_fragment_shading_rate",
-        consequence: "fragment shading rate state and attachments",
-    },
-    Unmodeled {
-        extension: "VK_EXT_fragment_density_map",
-        consequence: "fragment density map attachments",
-    },
-    Unmodeled {
-        extension: "VK_EXT_sample_locations",
-        consequence: "the sample location tables a pipeline or render pass declares up front",
     },
     Unmodeled {
         extension: "VK_EXT_host_image_copy",

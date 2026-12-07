@@ -375,7 +375,7 @@ impl Scene {
         {
             rasterization = rasterization.push_next(&mut line_state);
         }
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        let mut multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::from_raw(pipeline.samples))
             .sample_shading_enable(pipeline.sample_shading)
             .min_sample_shading(pipeline.min_sample_shading)
@@ -473,6 +473,38 @@ impl Scene {
                     vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[1] as i32),
                 ])
         });
+        let location_table: Vec<vk::SampleLocationEXT> = pipeline
+            .sample_locations
+            .as_ref()
+            .map(|locations| {
+                locations
+                    .locations
+                    .iter()
+                    .map(|location| vk::SampleLocationEXT {
+                        x: location.x,
+                        y: location.y,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sample_locations = pipeline.sample_locations.as_ref().map(|locations| {
+            vk::PipelineSampleLocationsStateCreateInfoEXT::default()
+                .sample_locations_enable(locations.enable)
+                .sample_locations_info(
+                    vk::SampleLocationsInfoEXT::default()
+                        .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
+                            locations.samples,
+                        ))
+                        .sample_location_grid_size(vk::Extent2D {
+                            width: locations.grid[0],
+                            height: locations.grid[1],
+                        })
+                        .sample_locations(&location_table),
+                )
+        });
+        if let Some(locations) = sample_locations.as_mut() {
+            multisample = multisample.push_next(locations);
+        }
         let mut library_flags = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(
             vk::GraphicsPipelineLibraryFlagsEXT::from_raw(pipeline.library_flags),
         );

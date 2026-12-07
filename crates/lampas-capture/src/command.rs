@@ -493,6 +493,64 @@ fn record_begin_render_pass(
         }
     })
     .unwrap_or_default();
+    let sample_locations = unsafe {
+        crate::ffi::chain_find::<vk::RenderPassSampleLocationsBeginInfoEXT<'_>>(
+            begin_info.p_next,
+            vk::StructureType::RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let info = unsafe { &*pointer };
+        if info.p_post_subpass_sample_locations.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.p_post_subpass_sample_locations,
+                    info.post_subpass_sample_locations_count as usize,
+                )
+            }
+            .iter()
+            .map(|subpass| {
+                let locations = if subpass.sample_locations_info.p_sample_locations.is_null() {
+                    Vec::new()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            subpass.sample_locations_info.p_sample_locations,
+                            subpass.sample_locations_info.sample_locations_count as usize,
+                        )
+                    }
+                    .iter()
+                    .map(|location| lampas_model::vulkan::SampleLocation {
+                        x: location.x,
+                        y: location.y,
+                    })
+                    .collect()
+                };
+                lampas_model::vulkan::PassSampleLocations {
+                    subpass: subpass.subpass_index,
+                    samples: subpass
+                        .sample_locations_info
+                        .sample_locations_per_pixel
+                        .as_raw(),
+                    grid: [
+                        subpass
+                            .sample_locations_info
+                            .sample_location_grid_size
+                            .width,
+                        subpass
+                            .sample_locations_info
+                            .sample_location_grid_size
+                            .height,
+                    ],
+                    locations,
+                }
+            })
+            .collect()
+        }
+    })
+    .unwrap_or_default();
     crate::frame::record_command(
         command_buffer,
         Command::BeginRenderPass {
@@ -502,6 +560,7 @@ fn record_begin_render_pass(
             subpass_contents: contents.as_raw() as u32,
             clear_values,
             attachments,
+            sample_locations,
         },
     );
 }
@@ -641,6 +700,42 @@ pub unsafe extern "system" fn begin_rendering(
     }
     let info = unsafe { &*rendering_info };
     unsupported_rendering_attachment(info.p_next);
+    let shading_rate = unsafe {
+        crate::ffi::chain_find::<vk::RenderingFragmentShadingRateAttachmentInfoKHR<'_>>(
+            info.p_next,
+            vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw(),
+        )
+    }
+    .and_then(|pointer| {
+        let rate = unsafe { &*pointer };
+        if rate.image_view.is_null() {
+            return None;
+        }
+        Some(lampas_model::vulkan::ShadingRateAttachment {
+            view: state::object_id_of(ObjectKind::ImageView, handle_of(rate.image_view)),
+            layout: rate.image_layout.as_raw() as u32,
+            texel_size: [
+                rate.shading_rate_attachment_texel_size.width,
+                rate.shading_rate_attachment_texel_size.height,
+            ],
+        })
+    });
+    let density_map = unsafe {
+        crate::ffi::chain_find::<vk::RenderingFragmentDensityMapAttachmentInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT.as_raw(),
+        )
+    }
+    .and_then(|pointer| {
+        let density = unsafe { &*pointer };
+        if density.image_view.is_null() {
+            return None;
+        }
+        Some(lampas_model::vulkan::RateAttachment {
+            view: state::object_id_of(ObjectKind::ImageView, handle_of(density.image_view)),
+            layout: density.image_layout.as_raw() as u32,
+        })
+    });
     let colors = if info.p_color_attachments.is_null() {
         Vec::new()
     } else {
@@ -681,41 +776,25 @@ pub unsafe extern "system" fn begin_rendering(
             colors,
             depth,
             stencil,
+            shading_rate,
+            density_map,
         },
     );
 }
 
 fn unsupported_rendering_attachment(next: *const std::ffi::c_void) {
-    let mut shading_rate = false;
-    let mut density_map = false;
+    let modeled = [
+        vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw(),
+        vk::StructureType::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT.as_raw(),
+    ];
     unsafe {
         crate::ffi::chain_each(next, |structure_type| {
-            if structure_type
-                == vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw()
-            {
-                shading_rate = true;
-            } else if structure_type
-                == vk::StructureType::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT.as_raw()
-            {
-                density_map = true;
-            } else {
+            if !modeled.contains(&structure_type) {
                 state::warning_now(format!(
                     "a dynamic render pass carries a pNext structure of type {structure_type}, which lampas does not model, so the captured frame does not include it"
                 ));
             }
         });
-    }
-    if shading_rate {
-        state::warning_now(
-            "a dynamic render pass carries a fragment shading rate attachment, which lampas does not model, so the captured frame does not include it"
-                .to_owned(),
-        );
-    }
-    if density_map {
-        state::warning_now(
-            "a dynamic render pass carries a fragment density map attachment, which lampas does not model, so the captured frame does not include it"
-                .to_owned(),
-        );
     }
 }
 
@@ -5343,6 +5422,49 @@ pub unsafe extern "system" fn set_sample_locations(
             locations,
         },
     );
+}
+
+pub unsafe extern "system" fn set_fragment_shading_rate(
+    command_buffer: vk::CommandBuffer,
+    fragment_size: *const vk::Extent2D,
+    combiner_ops: *const [vk::FragmentShadingRateCombinerOpKHR; 2],
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_fragment_shading_rate else {
+        return;
+    };
+    unsafe { set(command_buffer, fragment_size, combiner_ops) };
+    if fragment_size.is_null() || combiner_ops.is_null() {
+        return;
+    }
+    let fragment_size = unsafe { &*fragment_size };
+    let combiner_ops = unsafe { &*combiner_ops };
+    record_dynamic(
+        command_buffer,
+        lampas_model::vulkan::DynamicState::FragmentShadingRate {
+            extent: [fragment_size.width, fragment_size.height],
+            combiner_ops: [
+                combiner_ops[0].as_raw() as u32,
+                combiner_ops[1].as_raw() as u32,
+            ],
+        },
+    );
+}
+
+pub unsafe extern "system" fn set_device_mask(command_buffer: vk::CommandBuffer, mask: u32) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = next.cmd_set_device_mask else {
+        return;
+    };
+    unsafe { set(command_buffer, mask) };
+    if !state::tables().capturing() {
+        return;
+    }
+    crate::frame::record_command(command_buffer, Command::SetDeviceMask { mask });
 }
 
 pub unsafe extern "system" fn set_rendering_attachment_locations(

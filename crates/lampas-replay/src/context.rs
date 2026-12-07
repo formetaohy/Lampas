@@ -58,6 +58,7 @@ pub struct OptionalCommands {
     pub set_extra_primitive_overestimation_size: Option<FnCmdSetExtraPrimitiveOverestimationSize>,
     pub set_sample_locations_enable: Option<FnCmdSetBool>,
     pub set_color_blend_advanced: Option<FnCmdSetColorBlendAdvanced>,
+    pub set_fragment_shading_rate: Option<FnCmdSetFragmentShadingRate>,
     pub draw_mesh_tasks: Option<FnCmdDrawMeshTasks>,
     pub draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
     pub draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
@@ -171,6 +172,11 @@ pub type FnCmdSetExtraPrimitiveOverestimationSize =
     unsafe extern "system" fn(vk::CommandBuffer, f32);
 pub type FnCmdSetColorBlendAdvanced =
     unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorBlendAdvancedEXT);
+pub type FnCmdSetFragmentShadingRate = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::Extent2D,
+    *const [vk::FragmentShadingRateCombinerOpKHR; 2],
+);
 
 pub struct Context {
     entry: ash::Entry,
@@ -467,6 +473,7 @@ impl Context {
             set_extra_primitive_overestimation_size: None,
             set_sample_locations_enable: None,
             set_color_blend_advanced: None,
+            set_fragment_shading_rate: None,
             draw_mesh_tasks: None,
             draw_mesh_tasks_indirect: None,
             draw_mesh_tasks_indirect_count: None,
@@ -556,6 +563,7 @@ impl Context {
             c"vkCmdSetSampleLocationsEnableEXT"
         );
         extended!(set_color_blend_advanced, c"vkCmdSetColorBlendAdvancedEXT");
+        extended!(set_fragment_shading_rate, c"vkCmdSetFragmentShadingRateKHR");
         optional.set_viewport_with_count =
             command_pointer(&instance, handle, c"vkCmdSetViewportWithCount")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdSetViewportWithCountEXT"))

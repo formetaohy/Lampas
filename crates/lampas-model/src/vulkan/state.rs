@@ -128,6 +128,7 @@ pub enum DynamicKind {
     ExtraPrimitiveOverestimationSize,
     SampleLocationsEnable,
     ColorBlendAdvanced,
+    FragmentShadingRate,
 }
 
 impl DynamicKind {
@@ -182,6 +183,7 @@ impl DynamicKind {
             Self::ExtraPrimitiveOverestimationSize => 46,
             Self::SampleLocationsEnable => 47,
             Self::ColorBlendAdvanced => 48,
+            Self::FragmentShadingRate => 49,
         }
     }
 
@@ -234,6 +236,7 @@ impl DynamicKind {
             Self::ExtraPrimitiveOverestimationSize => Some(1_000_455_015),
             Self::SampleLocationsEnable => Some(1_000_455_017),
             Self::ColorBlendAdvanced => Some(1_000_455_018),
+            Self::FragmentShadingRate => Some(1_000_226_000),
         }
     }
 
@@ -288,6 +291,7 @@ impl DynamicKind {
             Self::ExtraPrimitiveOverestimationSize => "extra primitive overestimation size",
             Self::SampleLocationsEnable => "sample locations enable",
             Self::ColorBlendAdvanced => "color blend advanced",
+            Self::FragmentShadingRate => "fragment shading rate",
         }
     }
 }
@@ -402,6 +406,10 @@ pub enum DynamicState {
         first: u32,
         states: Vec<ColorBlendAdvanced>,
     },
+    FragmentShadingRate {
+        extent: [u32; 2],
+        combiner_ops: [u32; 2],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -485,6 +493,7 @@ impl DynamicState {
             }
             Self::SampleLocationsEnable(_) => DynamicKind::SampleLocationsEnable,
             Self::ColorBlendAdvanced { .. } => DynamicKind::ColorBlendAdvanced,
+            Self::FragmentShadingRate { .. } => DynamicKind::FragmentShadingRate,
         }
     }
 
@@ -718,6 +727,16 @@ impl DynamicState {
                     writer.bool(state.clamp_results);
                 }
             }
+            Self::FragmentShadingRate {
+                extent,
+                combiner_ops,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(extent[0]);
+                writer.u32(extent[1]);
+                writer.u32(combiner_ops[0]);
+                writer.u32(combiner_ops[1]);
+            }
         }
         Ok(())
     }
@@ -927,6 +946,10 @@ impl DynamicState {
                 color_attachment_range(first, states.len())?;
                 Self::ColorBlendAdvanced { first, states }
             }
+            49 => Self::FragmentShadingRate {
+                extent: [reader.u32()?, reader.u32()?],
+                combiner_ops: [reader.u32()?, reader.u32()?],
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",

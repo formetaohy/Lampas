@@ -524,6 +524,7 @@ impl Replayer {
                 subpass_contents,
                 clear_values,
                 attachments,
+                sample_locations,
             } => {
                 if !passes.is_empty() {
                     return Err(Error::UnsupportedCommand("nested render pass"));
@@ -585,6 +586,54 @@ impl Replayer {
                     vk::RenderPassAttachmentBeginInfo::default().attachments(&attachment_handles);
                 if imageless {
                     info = info.push_next(&mut begin_attachments);
+                }
+                let mut location_tables: Vec<Vec<vk::SampleLocationEXT>> = sample_locations
+                    .iter()
+                    .map(|locations| {
+                        locations
+                            .locations
+                            .iter()
+                            .map(|location| vk::SampleLocationEXT {
+                                x: location.x,
+                                y: location.y,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let location_infos: Vec<vk::SampleLocationsInfoEXT> = sample_locations
+                    .iter()
+                    .zip(location_tables.iter_mut())
+                    .map(|(locations, table)| {
+                        vk::SampleLocationsInfoEXT::default()
+                            .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
+                                locations.samples,
+                            ))
+                            .sample_location_grid_size(vk::Extent2D {
+                                width: locations.grid[0],
+                                height: locations.grid[1],
+                            })
+                            .sample_locations(table)
+                    })
+                    .collect();
+                let subpass_locations: Vec<vk::SubpassSampleLocationsEXT> = sample_locations
+                    .iter()
+                    .zip(location_infos.iter())
+                    .map(|(locations, info)| {
+                        vk::SubpassSampleLocationsEXT::default()
+                            .subpass_index(locations.subpass)
+                            .sample_locations_info(*info)
+                    })
+                    .collect();
+                let mut begin_locations = if sample_locations.is_empty() {
+                    None
+                } else {
+                    Some(
+                        vk::RenderPassSampleLocationsBeginInfoEXT::default()
+                            .post_subpass_sample_locations(&subpass_locations),
+                    )
+                };
+                if let Some(locations) = begin_locations.as_mut() {
+                    info = info.push_next(locations);
                 }
                 unsafe {
                     self.context.device.cmd_begin_render_pass(
@@ -649,9 +698,21 @@ impl Replayer {
                 colors,
                 depth,
                 stencil,
+                shading_rate,
+                density_map,
             } => {
                 for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
                     self.ensure_rendering_attachment(buffer, attachment)?;
+                }
+                let rate_layouts: Vec<(ObjectId, u32)> = shading_rate
+                    .iter()
+                    .map(|rate| (rate.view, rate.layout))
+                    .chain(density_map.iter().map(|rate| (rate.view, rate.layout)))
+                    .collect();
+                for (view, layout) in rate_layouts {
+                    if let Some((image, range)) = self.view_layout(view) {
+                        self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
+                    }
                 }
                 self.active_attachments.clear();
                 for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
@@ -676,6 +737,38 @@ impl Replayer {
                     .as_ref()
                     .map(|attachment| self.rendering_attachment(attachment))
                     .transpose()?;
+                let mut shading_rate_info = shading_rate
+                    .map(|rate| {
+                        let view = *self
+                            .scene
+                            .views
+                            .get(&rate.view)
+                            .ok_or(Error::MissingObject(rate.view.raw()))?;
+                        Ok::<_, Error>(
+                            vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
+                                .image_view(view)
+                                .image_layout(image_layout(rate.layout))
+                                .shading_rate_attachment_texel_size(vk::Extent2D {
+                                    width: rate.texel_size[0],
+                                    height: rate.texel_size[1],
+                                }),
+                        )
+                    })
+                    .transpose()?;
+                let mut density_map_info = density_map
+                    .map(|rate| {
+                        let view = *self
+                            .scene
+                            .views
+                            .get(&rate.view)
+                            .ok_or(Error::MissingObject(rate.view.raw()))?;
+                        Ok::<_, Error>(
+                            vk::RenderingFragmentDensityMapAttachmentInfoEXT::default()
+                                .image_view(view)
+                                .image_layout(image_layout(rate.layout)),
+                        )
+                    })
+                    .transpose()?;
                 let mut info = vk::RenderingInfo::default()
                     .flags(vk::RenderingFlags::from_raw(*flags))
                     .render_area(rect(area))
@@ -687,6 +780,12 @@ impl Replayer {
                 }
                 if let Some(stencil) = stencil.as_ref() {
                     info = info.stencil_attachment(stencil);
+                }
+                if let Some(rate) = shading_rate_info.as_mut() {
+                    info = info.push_next(rate);
+                }
+                if let Some(density) = density_map_info.as_mut() {
+                    info = info.push_next(density);
                 }
                 unsafe { self.context.device.cmd_begin_rendering(buffer, &info) };
                 passes.push(self.dynamic_pass_state(*flags, *view_mask, command));
@@ -932,6 +1031,9 @@ impl Replayer {
                     unsafe { self.context.device.cmd_set_scissor(buffer, *first, &values) };
                 }
             }
+            Command::SetDeviceMask { mask } => unsafe {
+                self.context.device.cmd_set_device_mask(buffer, *mask);
+            },
             Command::Draw {
                 vertex_count,
                 instance_count,
@@ -2518,6 +2620,25 @@ impl Replayer {
                         })
                         .collect();
                     set(buffer, first, values.len() as u32, values.as_ptr());
+                }
+                DynamicState::FragmentShadingRate {
+                    extent,
+                    combiner_ops,
+                } => {
+                    let Some(set) = self.context.optional.set_fragment_shading_rate else {
+                        return Err(Error::MissingExtension(
+                            "VK_KHR_fragment_shading_rate, which the capture sets a fragment shading rate with",
+                        ));
+                    };
+                    let size = vk::Extent2D {
+                        width: extent[0],
+                        height: extent[1],
+                    };
+                    let ops = [
+                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[0] as i32),
+                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[1] as i32),
+                    ];
+                    set(buffer, &size, &ops);
                 }
             }
         }

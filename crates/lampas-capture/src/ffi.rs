@@ -956,6 +956,12 @@ pub type FnCmdSetExtraPrimitiveOverestimationSize =
     unsafe extern "system" fn(vk::CommandBuffer, f32);
 pub type FnCmdSetColorBlendAdvanced =
     unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const vk::ColorBlendAdvancedEXT);
+pub type FnCmdSetFragmentShadingRate = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::Extent2D,
+    *const [vk::FragmentShadingRateCombinerOpKHR; 2],
+);
+pub type FnCmdSetDeviceMask = unsafe extern "system" fn(vk::CommandBuffer, u32);
 pub type FnEnumerateDeviceExtensionProperties = for<'a> unsafe extern "system" fn(
     vk::PhysicalDevice,
     *const c_char,
@@ -1511,6 +1517,8 @@ pub struct DeviceNext {
         Option<FnCmdSetExtraPrimitiveOverestimationSize>,
     pub cmd_set_sample_locations_enable: Option<FnCmdSetBool>,
     pub cmd_set_color_blend_advanced: Option<FnCmdSetColorBlendAdvanced>,
+    pub cmd_set_fragment_shading_rate: Option<FnCmdSetFragmentShadingRate>,
+    pub cmd_set_device_mask: Option<FnCmdSetDeviceMask>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -1931,6 +1939,8 @@ impl DeviceNext {
                     c"vkCmdSetSampleLocationsEnableEXT"
                 ),
                 cmd_set_color_blend_advanced: load_optional!(c"vkCmdSetColorBlendAdvancedEXT"),
+                cmd_set_fragment_shading_rate: load_optional!(c"vkCmdSetFragmentShadingRateKHR"),
+                cmd_set_device_mask: load_alias!(c"vkCmdSetDeviceMask", c"vkCmdSetDeviceMaskKHR"),
                 get_calibrated_timestamps: load_alias!(
                     c"vkGetCalibratedTimestampsKHR",
                     c"vkGetCalibratedTimestampsEXT"

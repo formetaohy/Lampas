@@ -1292,13 +1292,11 @@ impl<'a> Walker<'a> {
                 self.clear_pass();
             }
             Command::BeginRendering {
-                flags: _,
-                layer_count: _,
                 area,
-                view_mask: _,
                 colors,
                 depth,
                 stencil,
+                ..
             } => {
                 self.current_render_pass = None;
                 self.current_framebuffer = None;
@@ -2114,6 +2112,9 @@ impl<'a> Walker<'a> {
             }
             Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
             Command::BindDescriptorBuffers { .. } => {}
+            Command::SetDeviceMask { mask } => {
+                self.push_leaf(EventKind::Label, format!("SetDeviceMask({mask:#x})"));
+            }
         }
         Ok(())
     }

@@ -425,6 +425,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         | b"vkCmdSetRenderingInputAttachmentIndices" => {
             entry(crate::command::set_rendering_input_attachment_indices as *const ())
         }
+        b"vkCmdSetFragmentShadingRateKHR" => {
+            entry(crate::command::set_fragment_shading_rate as *const ())
+        }
+        b"vkCmdSetDeviceMask" | b"vkCmdSetDeviceMaskKHR" => {
+            entry(crate::command::set_device_mask as *const ())
+        }
         b"vkCmdBeginConditionalRenderingEXT" => {
             entry(crate::command::begin_conditional_rendering as *const ())
         }

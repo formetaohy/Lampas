@@ -763,6 +763,14 @@ pub struct FragmentShadingRate {
 }
 
 #[derive(Clone, Debug)]
+pub struct PipelineSampleLocations {
+    pub enable: bool,
+    pub samples: u32,
+    pub grid: [u32; 2],
+    pub locations: Vec<crate::vulkan::state::SampleLocation>,
+}
+
+#[derive(Clone, Debug)]
 pub struct GraphicsPipeline {
     pub layout: ObjectId,
     pub stages: Vec<PipelineStage>,
@@ -818,6 +826,7 @@ pub struct GraphicsPipeline {
     pub depth_clip_enable: Option<bool>,
     pub conservative: Option<ConservativeRasterization>,
     pub fragment_shading_rate: Option<FragmentShadingRate>,
+    pub sample_locations: Option<PipelineSampleLocations>,
 }
 
 pub mod pipeline_state {
@@ -985,6 +994,21 @@ impl GraphicsPipeline {
             }
             None => writer.bool(false),
         }
+        match &self.sample_locations {
+            Some(sample_locations) => {
+                writer.bool(true);
+                writer.bool(sample_locations.enable);
+                writer.u32(sample_locations.samples);
+                writer.u32(sample_locations.grid[0]);
+                writer.u32(sample_locations.grid[1]);
+                put_vec(writer, &sample_locations.locations, |writer, location| {
+                    writer.f32(location.x);
+                    writer.f32(location.y);
+                    Ok(())
+                })?;
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -1086,6 +1110,25 @@ impl GraphicsPipeline {
         } else {
             None
         };
+        let sample_locations = if reader.bool()? {
+            let enable = reader.bool()?;
+            let samples = reader.u32()?;
+            let grid = [reader.u32()?, reader.u32()?];
+            let locations = get_vec(reader, |reader| {
+                Ok(crate::vulkan::state::SampleLocation {
+                    x: reader.f32()?,
+                    y: reader.f32()?,
+                })
+            })?;
+            Some(PipelineSampleLocations {
+                enable,
+                samples,
+                grid,
+                locations,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             layout,
             stages,
@@ -1141,6 +1184,7 @@ impl GraphicsPipeline {
             depth_clip_enable,
             conservative,
             fragment_shading_rate,
+            sample_locations,
         })
     }
 }
@@ -1307,6 +1351,13 @@ pub struct RenderPassSubpass {
     pub depth_stencil_resolve: Option<DepthStencilResolve>,
     pub resolves: Vec<AttachmentReference>,
     pub preserve: Vec<u32>,
+    pub shading_rate: Option<ShadingRateReference>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShadingRateReference {
+    pub reference: AttachmentReference,
+    pub texel_size: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1328,6 +1379,7 @@ pub struct RenderPass {
     pub subpasses: Vec<RenderPassSubpass>,
     pub dependencies: Vec<SubpassDependency>,
     pub correlation_masks: Vec<u32>,
+    pub density_map: Option<AttachmentReference>,
 }
 
 impl RenderPass {
@@ -1357,7 +1409,17 @@ impl RenderPass {
             put_vec(writer, &subpass.preserve, |writer, value| {
                 writer.u32(*value);
                 Ok(())
-            })
+            })?;
+            match subpass.shading_rate {
+                Some(rate) => {
+                    writer.bool(true);
+                    put_reference(writer, &rate.reference);
+                    writer.u32(rate.texel_size[0]);
+                    writer.u32(rate.texel_size[1]);
+                }
+                None => writer.bool(false),
+            }
+            Ok(())
         })?;
         put_vec(writer, &self.dependencies, |writer, dependency| {
             writer.u32(dependency.source_subpass);
@@ -1373,7 +1435,9 @@ impl RenderPass {
         put_vec(writer, &self.correlation_masks, |writer, value| {
             writer.u32(*value);
             Ok(())
-        })
+        })?;
+        put_optional_reference(writer, self.density_map);
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -1403,6 +1467,14 @@ impl RenderPass {
                     depth_stencil_resolve: get_optional_resolve(reader)?,
                     resolves: get_references(reader)?,
                     preserve: get_vec(reader, |reader| Ok(reader.u32()?))?,
+                    shading_rate: if reader.bool()? {
+                        Some(ShadingRateReference {
+                            reference: get_reference(reader)?,
+                            texel_size: [reader.u32()?, reader.u32()?],
+                        })
+                    } else {
+                        None
+                    },
                 })
             })?,
             dependencies: get_vec(reader, |reader| {
@@ -1418,6 +1490,7 @@ impl RenderPass {
                 })
             })?,
             correlation_masks: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            density_map: get_optional_reference(reader)?,
         })
     }
 }

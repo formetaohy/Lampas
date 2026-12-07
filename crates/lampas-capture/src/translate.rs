@@ -10,8 +10,8 @@ use lampas_model::vulkan::{
     GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, Object, PipelineLayout,
     PipelineStage, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass, RenderPassAttachment,
     RenderPassSubpass, Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Shader,
-    ShaderGroup, Specialization, SpecializationConstant, StencilOpState, SubpassDependency,
-    Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
+    ShaderGroup, ShadingRateReference, Specialization, SpecializationConstant, StencilOpState,
+    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
 use crate::state::Layer;
@@ -541,6 +541,7 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
                     subpass.p_preserve_attachments,
                     subpass.preserve_attachment_count,
                 ),
+                shading_rate: None,
             })
             .collect()
     };
@@ -575,6 +576,7 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
         subpasses,
         dependencies,
         correlation_masks,
+        density_map: density_map_reference(info.p_next),
     }
 }
 
@@ -612,6 +614,7 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
                     subpass.p_preserve_attachments,
                     subpass.preserve_attachment_count,
                 ),
+                shading_rate: shading_rate_reference(subpass.p_next),
             })
             .collect()
     };
@@ -641,7 +644,40 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
             info.p_correlated_view_masks,
             info.correlated_view_mask_count,
         ),
+        density_map: density_map_reference(info.p_next),
     }
+}
+
+fn shading_rate_reference(p_next: *const std::ffi::c_void) -> Option<ShadingRateReference> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::FragmentShadingRateAttachmentInfoKHR<'_>>(
+            p_next,
+            vk::StructureType::FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw(),
+        )
+    }?;
+    let rate = unsafe { &*pointer };
+    Some(ShadingRateReference {
+        reference: optional_attachment_reference2(rate.p_fragment_shading_rate_attachment)?,
+        texel_size: [
+            rate.shading_rate_attachment_texel_size.width,
+            rate.shading_rate_attachment_texel_size.height,
+        ],
+    })
+}
+
+fn density_map_reference(p_next: *const std::ffi::c_void) -> Option<AttachmentReference> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::RenderPassFragmentDensityMapCreateInfoEXT<'_>>(
+            p_next,
+            vk::StructureType::RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT.as_raw(),
+        )
+    }?;
+    let density = unsafe { &*pointer };
+    Some(AttachmentReference {
+        attachment: density.fragment_density_map_attachment.attachment,
+        layout: density.fragment_density_map_attachment.layout.as_raw() as u32,
+        aspect: 0,
+    })
 }
 
 fn render_pass_attachment(attachment: &vk::AttachmentDescription) -> RenderPassAttachment {
@@ -1020,6 +1056,7 @@ pub fn graphics_pipeline(
             vk::StructureType::GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT.as_raw(),
             vk::StructureType::PIPELINE_LIBRARY_CREATE_INFO_KHR.as_raw(),
             vk::StructureType::PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR.as_raw(),
+            vk::StructureType::PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT.as_raw(),
             vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw(),
         ],
     );
@@ -1074,6 +1111,64 @@ pub fn graphics_pipeline(
             ],
         }
     });
+    let sample_locations = {
+        let multisample_next = unsafe { info.p_multisample_state.as_ref() }
+            .map(|state| state.p_next)
+            .unwrap_or(std::ptr::null());
+        let pointer = unsafe {
+            crate::ffi::chain_find::<vk::PipelineSampleLocationsStateCreateInfoEXT<'_>>(
+                info.p_next,
+                vk::StructureType::PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT.as_raw(),
+            )
+        }
+        .or_else(|| unsafe {
+            crate::ffi::chain_find::<vk::PipelineSampleLocationsStateCreateInfoEXT<'_>>(
+                multisample_next,
+                vk::StructureType::PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT.as_raw(),
+            )
+        });
+        pointer.map(|pointer| {
+            let state_info = unsafe { &*pointer };
+            let locations = if state_info
+                .sample_locations_info
+                .p_sample_locations
+                .is_null()
+            {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        state_info.sample_locations_info.p_sample_locations,
+                        state_info.sample_locations_info.sample_locations_count as usize,
+                    )
+                }
+                .iter()
+                .map(|location| lampas_model::vulkan::SampleLocation {
+                    x: location.x,
+                    y: location.y,
+                })
+                .collect()
+            };
+            lampas_model::vulkan::PipelineSampleLocations {
+                enable: state_info.sample_locations_enable != 0,
+                samples: state_info
+                    .sample_locations_info
+                    .sample_locations_per_pixel
+                    .as_raw(),
+                grid: [
+                    state_info
+                        .sample_locations_info
+                        .sample_location_grid_size
+                        .width,
+                    state_info
+                        .sample_locations_info
+                        .sample_location_grid_size
+                        .height,
+                ],
+                locations,
+            }
+        })
+    };
     GraphicsPipeline {
         layout: layer.object_id(ObjectKind::PipelineLayout, info.layout.as_raw() as usize),
         stages,
@@ -1129,6 +1224,7 @@ pub fn graphics_pipeline(
         depth_clip_enable: rasterization.depth_clip_enable,
         conservative: rasterization.conservative,
         fragment_shading_rate,
+        sample_locations,
     }
 }
 

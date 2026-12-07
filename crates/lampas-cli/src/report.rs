@@ -222,6 +222,13 @@ fn state_name(state: DynamicState) -> (&'static str, String) {
         DynamicState::ColorBlendAdvanced { first, states } => {
             ("blendAdvanced", format!("{first}:{}", states.len()))
         }
+        DynamicState::FragmentShadingRate {
+            extent,
+            combiner_ops,
+        } => (
+            "shadingRate",
+            format!("{}x{}/{}", extent[0], extent[1], combiner_ops[0]),
+        ),
     }
 }
 

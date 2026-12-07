@@ -1662,10 +1662,21 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
             colors,
             depth,
             stencil,
+            shading_rate,
+            density_map,
             ..
         } => {
             for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
                 collect_attachment_resources_shared(attachment, used);
+            }
+            for rate in shading_rate
+                .iter()
+                .map(|rate| rate.view)
+                .chain(density_map.iter().map(|rate| rate.view))
+            {
+                if let Some(image) = image_of_view_shared(rate) {
+                    used.insert(image);
+                }
             }
         }
         Command::BindDescriptorSets { sets, .. } => {
@@ -1857,6 +1868,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
         | Command::PushConstants { .. }
         | Command::SetViewport { .. }
         | Command::SetScissor { .. }
+        | Command::SetDeviceMask { .. }
         | Command::Draw { .. }
         | Command::DrawIndexed { .. }
         | Command::Dispatch { .. }
