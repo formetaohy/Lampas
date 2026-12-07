@@ -6,7 +6,7 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_format::ChunkSpool;
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{
-    REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT, aspect_flag,
+    ASPECT_STENCIL, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT, aspect_flag,
 };
 use lampas_model::vulkan::{
     Command, ContentStage, HostEvent, ImageLayout, Object, Present, Recording, RecordingBegin,
@@ -15,7 +15,8 @@ use lampas_model::vulkan::{
 
 use crate::readback::{BufferRequest, CaptureJob, ImageRequest, Snapshot};
 use crate::state::{
-    ColorState, CommandBufferData, Layer, RecordingBuffer, RecordingUpdate, ResourceEntry, tables,
+    AttachmentLayouts, ColorState, CommandBufferData, Layer, RecordingBuffer, RecordingUpdate,
+    ResourceEntry, tables,
 };
 
 pub enum PresentOutcome {
@@ -540,9 +541,8 @@ impl Layer {
         let Some(entry) = entry else {
             return;
         };
-        let buffer = crate::state::lock_recording(&entry);
-        let mut children = Vec::new();
-        for update in &buffer.updates {
+        let updates_of_recording = crate::state::lock_recording(&entry).updates.clone();
+        for update in &updates_of_recording {
             match update {
                 RecordingUpdate::Layout {
                     image,
@@ -563,13 +563,9 @@ impl Layer {
                     });
                 }
                 RecordingUpdate::Execute { recording: child } => {
-                    children.push(*child);
+                    self.collect_recording_updates(*child, visited, updates, transfers);
                 }
             }
-        }
-        drop(buffer);
-        for child in children {
-            self.collect_recording_updates(child, visited, updates, transfers);
         }
     }
 
@@ -1550,8 +1546,11 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
                     Some(Object::RenderPass(pass)) => pass
                         .attachments
                         .iter()
-                        .map(|attachment| attachment.initial_layout)
-                        .collect::<Vec<u32>>(),
+                        .map(|attachment| AttachmentLayouts {
+                            color: attachment.initial_layout,
+                            stencil: attachment.stencil_initial_layout,
+                        })
+                        .collect::<Vec<AttachmentLayouts>>(),
                     _ => Vec::new(),
                 }
             };
@@ -1563,8 +1562,15 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
                     updates.push(RecordingUpdate::Layout {
                         image,
                         range,
-                        layout: initial,
+                        layout: initial.color,
                     });
+                    if let Some(stencil) = initial.stencil {
+                        updates.push(RecordingUpdate::Layout {
+                            image,
+                            range: stencil_range(&range),
+                            layout: stencil,
+                        });
+                    }
                 }
             }
             buffer
@@ -1598,8 +1604,15 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
                         updates.push(RecordingUpdate::Layout {
                             image: *image,
                             range: *range,
-                            layout: *layout,
+                            layout: layout.color,
                         });
+                        if let Some(stencil) = layout.stencil {
+                            updates.push(RecordingUpdate::Layout {
+                                image: *image,
+                                range: stencil_range(range),
+                                layout: stencil,
+                            });
+                        }
                     }
                 }
             }
@@ -1672,6 +1685,13 @@ fn aggregate_resources(buffer: &mut RecordingBuffer, command: &Command) {
     let mut used = BTreeSet::new();
     collect_command_resources(command, &mut used);
     buffer.resources.extend(used);
+}
+
+fn stencil_range(range: &SubresourceRange) -> SubresourceRange {
+    SubresourceRange {
+        aspect: ASPECT_STENCIL,
+        ..*range
+    }
 }
 
 pub fn view_range_shared(view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
@@ -1820,6 +1840,7 @@ pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
         data.recording = 0;
         data.descriptor_buffers.clear();
     }
+    crate::state::layer().retain_recordings();
 }
 
 pub fn free_command_buffer_shared(command_buffer: vk::CommandBuffer) {

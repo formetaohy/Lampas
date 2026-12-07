@@ -6,7 +6,7 @@ use lampas_model::vulkan::{
     QueryKind, Semaphore,
 };
 
-use crate::state::{self, Layer, ResourceEntry, tables};
+use crate::state::{self, AttachmentLayouts, Layer, ResourceEntry, tables};
 use crate::translate;
 
 const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
@@ -496,7 +496,10 @@ fn register_render_pass(layer: &mut Layer, render_pass: vk::RenderPass, object: 
         Object::RenderPass(pass) => pass
             .attachments
             .iter()
-            .map(|attachment| attachment.final_layout)
+            .map(|attachment| AttachmentLayouts {
+                color: attachment.final_layout,
+                stencil: attachment.stencil_final_layout,
+            })
             .collect(),
         _ => Vec::new(),
     };

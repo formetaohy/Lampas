@@ -245,6 +245,12 @@ impl PhysicalDeviceData {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct AttachmentLayouts {
+    pub color: u32,
+    pub stencil: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct SwapchainTemplate {
     pub format: u32,
     pub extent: [u32; 2],
@@ -451,6 +457,7 @@ pub struct PendingObject {
     pub written: bool,
 }
 
+#[derive(Clone)]
 pub enum RecordingUpdate {
     Layout {
         image: ObjectId,
@@ -680,7 +687,7 @@ pub struct Tables {
     pub descriptor_sets: RwLock<BTreeMap<ObjectId, DescriptorSetState>>,
     pub descriptor_writes: RwLock<DescriptorWriteTable>,
     pub framebuffer_images: RwLock<HashMap<ObjectId, Vec<ObjectId>>>,
-    pub render_pass_final_layouts: RwLock<HashMap<ObjectId, Vec<u32>>>,
+    pub render_pass_final_layouts: RwLock<HashMap<ObjectId, Vec<AttachmentLayouts>>>,
     pub command_buffers: RwLock<HashMap<usize, CommandBufferData>>,
     pub recordings: RwLock<BTreeMap<u32, Arc<Mutex<RecordingBuffer>>>>,
     pub addresses: RwLock<AddressTable>,

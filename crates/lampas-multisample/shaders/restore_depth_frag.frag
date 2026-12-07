@@ -1,6 +1,6 @@
 #version 450
 
-layout(binding = 0, std430) buffer input_block {
+layout(binding = 0, std430) readonly buffer input_block {
     uint lanes[];
 };
 

@@ -305,6 +305,20 @@ fn execution_barrier(source_stage: u64, destination_stage: u64) -> MemoryBarrier
     }
 }
 
+unsafe fn viewport_slice<'a>(viewports: *const vk::Viewport, count: u32) -> &'a [vk::Viewport] {
+    if count == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(viewports, count as usize) }
+}
+
+unsafe fn scissor_slice<'a>(scissors: *const vk::Rect2D, count: u32) -> &'a [vk::Rect2D] {
+    if count == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(scissors, count as usize) }
+}
+
 fn attachment(info: &vk::RenderingAttachmentInfo<'_>, depth_stencil: bool) -> Attachment {
     warn_unmodeled_chain("a rendering attachment", info.p_next);
     let resolve_view = if info.resolve_image_view.is_null() {
@@ -1533,11 +1547,13 @@ pub unsafe extern "system" fn set_viewport(
         return;
     };
     unsafe { (next.cmd_set_viewport)(command_buffer, first_viewport, viewport_count, viewports) };
-    if viewports.is_null() || viewport_count == 0 {
+    if !state::tables().capturing() {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(viewports, viewport_count as usize) };
-    let values: Vec<Viewport> = slice
+    if viewports.is_null() && viewport_count != 0 {
+        return;
+    }
+    let values: Vec<Viewport> = unsafe { viewport_slice(viewports, viewport_count) }
         .iter()
         .map(|viewport| Viewport {
             x: viewport.x,
@@ -1548,9 +1564,6 @@ pub unsafe extern "system" fn set_viewport(
             max_depth: viewport.max_depth,
         })
         .collect();
-    if !state::tables().capturing() {
-        return;
-    }
     crate::frame::record_command(
         command_buffer,
         Command::SetViewport {
@@ -1587,11 +1600,10 @@ pub fn record_scissor(
     scissors: *const vk::Rect2D,
     counted: bool,
 ) {
-    if scissors.is_null() || scissor_count == 0 {
+    if scissors.is_null() && scissor_count != 0 {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(scissors, scissor_count as usize) };
-    let values: Vec<Rect> = slice
+    let values: Vec<Rect> = unsafe { scissor_slice(scissors, scissor_count) }
         .iter()
         .map(|scissor| {
             rect(
@@ -1625,11 +1637,13 @@ pub unsafe extern "system" fn set_viewport_with_count(
         return;
     };
     unsafe { next_set(command_buffer, viewport_count, viewports) };
-    if viewports.is_null() || viewport_count == 0 {
+    if !state::tables().capturing() {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(viewports, viewport_count as usize) };
-    let values: Vec<Viewport> = slice
+    if viewports.is_null() && viewport_count != 0 {
+        return;
+    }
+    let values: Vec<Viewport> = unsafe { viewport_slice(viewports, viewport_count) }
         .iter()
         .map(|viewport| Viewport {
             x: viewport.x,
@@ -1640,9 +1654,6 @@ pub unsafe extern "system" fn set_viewport_with_count(
             max_depth: viewport.max_depth,
         })
         .collect();
-    if !state::tables().capturing() {
-        return;
-    }
     crate::frame::record_command(
         command_buffer,
         Command::SetViewport {
