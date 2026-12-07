@@ -8,8 +8,9 @@ use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, Command, Content, ContentSnapshot,
     ContentStage, DescriptorBinding, DescriptorBindingContent, DescriptorContent,
-    DescriptorSetLayout, DeviceInfo, HostEvent, InstanceInfo, LayoutRange, MemoryBinding, Object,
-    PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
+    DescriptorSetContent, DescriptorSetLayout, DeviceInfo, HostEvent, InstanceInfo, LayoutRange,
+    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin,
+    Submission,
 };
 use thiserror::Error;
 
@@ -219,8 +220,7 @@ pub struct Capture {
     pub objects: ObjectTable,
     pub recordings: BTreeMap<u32, RecordingInfo>,
     pub descriptor_snapshots: BTreeMap<(ObjectId, u64), Vec<DescriptorBindingContent>>,
-    pub descriptor_buffer_sets:
-        BTreeMap<(ObjectId, u64, ObjectId, u64), Vec<DescriptorBindingContent>>,
+    pub descriptor_buffer_sets: BTreeMap<(ObjectId, u64, ObjectId, u64), DescriptorSetContent>,
     pub descriptor_sequences: BTreeMap<u64, u64>,
     pub commands: BTreeMap<u32, Arc<[Command]>>,
     pub contents: BTreeMap<ObjectId, ResourceContent>,
@@ -442,11 +442,11 @@ impl Capture {
                     offset,
                     layout,
                     sequence,
-                    bindings,
+                    set,
                 } => {
                     capture
                         .descriptor_buffer_sets
-                        .insert((buffer, offset, layout, sequence), bindings);
+                        .insert((buffer, offset, layout, sequence), set);
                 }
                 Record::ImageLayout(layout) => {
                     capture.image_layouts.insert(layout.image, layout.ranges);
@@ -868,11 +868,11 @@ impl Capture {
         offset: u64,
         layout: ObjectId,
         sequence: u64,
-    ) -> Option<&[DescriptorBindingContent]> {
+    ) -> Option<&DescriptorSetContent> {
         self.descriptor_buffer_sets
             .range((buffer, offset, layout, 0)..=(buffer, offset, layout, sequence))
             .next_back()
-            .map(|(_, bindings)| bindings.as_slice())
+            .map(|(_, set)| set)
     }
 
     pub fn descriptor_sequence(&self, submission: u64) -> u64 {

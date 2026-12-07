@@ -1,5 +1,5 @@
 use ash::vk::{self, Handle};
-use lampas_core::ObjectKind;
+use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::vulkan::{
     CommandPool, DedicatedMemory, DescriptorBindingContent, DescriptorBufferLayout,
     DescriptorContent, DescriptorKind, DescriptorSet, DescriptorSetLayout, Memory, Object,
@@ -1142,21 +1142,20 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
     let counts = crate::translate::variable_descriptor_counts(info);
     for (index, (layout, set)) in layouts.iter().zip(created.iter()).enumerate() {
         let layout_id = layer.object_id(ObjectKind::DescriptorSetLayout, handle_of(*layout));
-        let variable_counts = if layer.layout_variable_binding_count(layout_id) == 0 {
-            Vec::new()
-        } else {
-            counts
-                .get(index)
-                .copied()
-                .map(|count| vec![count])
-                .unwrap_or_default()
+        let Some(binding_counts) =
+            layer.layout_binding_counts(layout_id, counts.get(index).copied())
+        else {
+            layer.blocker(format!(
+                "descriptor set from layout #{layout_id} is allocated from a layout the capture no longer holds, so its descriptor counts are unknown"
+            ));
+            continue;
         };
         let id = layer.register_object(
             ObjectKind::DescriptorSet,
             handle_of(*set),
             Object::DescriptorSet(DescriptorSet {
                 layout: layout_id,
-                variable_counts,
+                counts: binding_counts,
             }),
             ResourceEntry::Other,
         );
@@ -1522,11 +1521,94 @@ pub(crate) fn descriptor_writes(
     layer: &mut Layer,
     write: &vk::WriteDescriptorSet<'_>,
 ) -> Vec<DescriptorBindingContent> {
+    let contents = descriptor_contents(layer, write);
+    if contents.is_empty() {
+        return Vec::new();
+    }
+    let set = layer.object_id(ObjectKind::DescriptorSet, handle_of(write.dst_set));
+    let Some(targets) = layer.descriptor_write_targets(
+        set,
+        write.dst_binding,
+        write.dst_array_element,
+        contents.len(),
+    ) else {
+        layer.warning(format!(
+            "descriptor write targets set #{set}, which the capture does not hold"
+        ));
+        return Vec::new();
+    };
+    if targets.len() != contents.len() {
+        layer.warning(format!(
+            "descriptor write to set #{set} binding {} updates {} descriptors, but the set holds only {} array elements from that element on",
+            write.dst_binding,
+            contents.len(),
+            targets.len()
+        ));
+        return Vec::new();
+    }
+    assemble(targets, contents)
+}
+
+pub(crate) fn push_descriptor_writes(
+    layer: &mut Layer,
+    layout: ObjectId,
+    set: u32,
+    write: &vk::WriteDescriptorSet<'_>,
+) -> Vec<DescriptorBindingContent> {
+    let contents = descriptor_contents(layer, write);
+    if contents.is_empty() {
+        return Vec::new();
+    }
+    let Some(targets) = layer.push_descriptor_targets(
+        layout,
+        set,
+        write.dst_binding,
+        write.dst_array_element,
+        contents.len(),
+    ) else {
+        layer.warning(format!(
+            "push descriptor write targets set {set} of layout #{layout}, which the capture does not hold"
+        ));
+        return Vec::new();
+    };
+    if targets.len() != contents.len() {
+        layer.warning(format!(
+            "push descriptor write to set {set} binding {} updates {} descriptors, but the set layout holds only {} array elements from that element on",
+            write.dst_binding,
+            contents.len(),
+            targets.len()
+        ));
+        return Vec::new();
+    }
+    assemble(targets, contents)
+}
+
+fn assemble(
+    targets: Vec<(u32, u32)>,
+    contents: Vec<(DescriptorKind, DescriptorContent)>,
+) -> Vec<DescriptorBindingContent> {
+    targets
+        .into_iter()
+        .zip(contents)
+        .map(
+            |((binding, array_index), (descriptor_type, content))| DescriptorBindingContent {
+                binding,
+                array_index,
+                descriptor_type,
+                content,
+            },
+        )
+        .collect()
+}
+
+fn descriptor_contents(
+    layer: &mut Layer,
+    write: &vk::WriteDescriptorSet<'_>,
+) -> Vec<(DescriptorKind, DescriptorContent)> {
     let descriptor_type = write.descriptor_type.as_raw() as u32;
-    let mut bindings = Vec::new();
     let Some(kind) = DescriptorKind::from_vulkan(descriptor_type) else {
         layer.warning(format!("descriptor type {descriptor_type} is not captured"));
-        return bindings;
+        return Vec::new();
     };
     match write.descriptor_type {
         vk::DescriptorType::SAMPLER
@@ -1535,57 +1617,59 @@ pub(crate) fn descriptor_writes(
         | vk::DescriptorType::STORAGE_IMAGE
         | vk::DescriptorType::INPUT_ATTACHMENT => {
             if write.p_image_info.is_null() {
-                return bindings;
+                return Vec::new();
             }
             let images = unsafe {
                 std::slice::from_raw_parts(write.p_image_info, write.descriptor_count as usize)
             };
-            for (index, image) in images.iter().enumerate() {
-                let view = layer.object_id(ObjectKind::ImageView, handle_of(image.image_view));
-                let sampler = if image.sampler.is_null() {
-                    None
-                } else {
-                    Some(layer.object_id(ObjectKind::Sampler, handle_of(image.sampler)))
-                };
-                bindings.push(DescriptorBindingContent {
-                    binding: write.dst_binding,
-                    array_index: write.dst_array_element + index as u32,
-                    descriptor_type: kind,
-                    content: DescriptorContent::Image {
-                        view,
-                        sampler,
-                        layout: image.image_layout.as_raw() as u32,
-                    },
-                });
-            }
+            images
+                .iter()
+                .map(|image| {
+                    let view = layer.object_id(ObjectKind::ImageView, handle_of(image.image_view));
+                    let sampler = if image.sampler.is_null() {
+                        None
+                    } else {
+                        Some(layer.object_id(ObjectKind::Sampler, handle_of(image.sampler)))
+                    };
+                    (
+                        kind,
+                        DescriptorContent::Image {
+                            view,
+                            sampler,
+                            layout: image.image_layout.as_raw() as u32,
+                        },
+                    )
+                })
+                .collect()
         }
         vk::DescriptorType::UNIFORM_BUFFER
         | vk::DescriptorType::STORAGE_BUFFER
         | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
         | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => {
             if write.p_buffer_info.is_null() {
-                return bindings;
+                return Vec::new();
             }
             let buffers = unsafe {
                 std::slice::from_raw_parts(write.p_buffer_info, write.descriptor_count as usize)
             };
-            for (index, buffer) in buffers.iter().enumerate() {
-                let buffer_id = layer.object_id(ObjectKind::Buffer, handle_of(buffer.buffer));
-                bindings.push(DescriptorBindingContent {
-                    binding: write.dst_binding,
-                    array_index: write.dst_array_element + index as u32,
-                    descriptor_type: kind,
-                    content: DescriptorContent::Buffer {
-                        buffer: buffer_id,
-                        offset: buffer.offset,
-                        size: buffer.range,
-                    },
-                });
-            }
+            buffers
+                .iter()
+                .map(|buffer| {
+                    let buffer_id = layer.object_id(ObjectKind::Buffer, handle_of(buffer.buffer));
+                    (
+                        kind,
+                        DescriptorContent::Buffer {
+                            buffer: buffer_id,
+                            offset: buffer.offset,
+                            size: buffer.range,
+                        },
+                    )
+                })
+                .collect()
         }
         vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
             if write.p_texel_buffer_view.is_null() {
-                return bindings;
+                return Vec::new();
             }
             let views = unsafe {
                 std::slice::from_raw_parts(
@@ -1593,16 +1677,17 @@ pub(crate) fn descriptor_writes(
                     write.descriptor_count as usize,
                 )
             };
-            for (index, view) in views.iter().enumerate() {
-                bindings.push(DescriptorBindingContent {
-                    binding: write.dst_binding,
-                    array_index: write.dst_array_element + index as u32,
-                    descriptor_type: kind,
-                    content: DescriptorContent::TexelBuffer {
-                        view: layer.object_id(ObjectKind::BufferView, handle_of(*view)),
-                    },
-                });
-            }
+            views
+                .iter()
+                .map(|view| {
+                    (
+                        kind,
+                        DescriptorContent::TexelBuffer {
+                            view: layer.object_id(ObjectKind::BufferView, handle_of(*view)),
+                        },
+                    )
+                })
+                .collect()
         }
         vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
             let Some(pointer) = (unsafe {
@@ -1611,11 +1696,11 @@ pub(crate) fn descriptor_writes(
                     vk::StructureType::WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR.as_raw(),
                 )
             }) else {
-                return bindings;
+                return Vec::new();
             };
             let info = unsafe { &*pointer };
             if info.p_acceleration_structures.is_null() {
-                return bindings;
+                return Vec::new();
             }
             let structures = unsafe {
                 std::slice::from_raw_parts(
@@ -1623,17 +1708,20 @@ pub(crate) fn descriptor_writes(
                     info.acceleration_structure_count as usize,
                 )
             };
-            for (index, structure) in structures.iter().enumerate() {
-                bindings.push(DescriptorBindingContent {
-                    binding: write.dst_binding,
-                    array_index: write.dst_array_element + index as u32,
-                    descriptor_type: kind,
-                    content: DescriptorContent::AccelerationStructure {
-                        acceleration_structure: layer
-                            .object_id(ObjectKind::AccelerationStructure, handle_of(*structure)),
-                    },
-                });
-            }
+            structures
+                .iter()
+                .map(|structure| {
+                    (
+                        kind,
+                        DescriptorContent::AccelerationStructure {
+                            acceleration_structure: layer.object_id(
+                                ObjectKind::AccelerationStructure,
+                                handle_of(*structure),
+                            ),
+                        },
+                    )
+                })
+                .collect()
         }
         vk::DescriptorType::INLINE_UNIFORM_BLOCK => {
             let Some(pointer) = (unsafe {
@@ -1642,7 +1730,7 @@ pub(crate) fn descriptor_writes(
                     vk::StructureType::WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK.as_raw(),
                 )
             }) else {
-                return bindings;
+                return Vec::new();
             };
             let info = unsafe { &*pointer };
             let bytes = if info.p_data.is_null() || info.data_size == 0 {
@@ -1653,18 +1741,13 @@ pub(crate) fn descriptor_writes(
                 }
                 .to_vec()
             };
-            bindings.push(DescriptorBindingContent {
-                binding: write.dst_binding,
-                array_index: write.dst_array_element,
-                descriptor_type: kind,
-                content: DescriptorContent::InlineUniform { bytes },
-            });
+            vec![(kind, DescriptorContent::InlineUniform { bytes })]
         }
         _ => {
             layer.warning(format!("descriptor type {descriptor_type} is not captured"));
+            Vec::new()
         }
     }
-    bindings
 }
 
 pub unsafe extern "system" fn create_swapchain(

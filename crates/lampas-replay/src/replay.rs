@@ -779,13 +779,13 @@ impl Replayer {
                         set.layout,
                         self.descriptor_sequence,
                     )?;
-                    if let Some(bindings) = capture.descriptor_buffer_bindings(
+                    if let Some(set_content) = capture.descriptor_buffer_bindings(
                         set.buffer,
                         set.offset,
                         set.layout,
                         self.descriptor_sequence,
                     ) {
-                        self.ensure_binding_layouts(buffer, bindings)?;
+                        self.ensure_binding_layouts(buffer, &set_content.bindings)?;
                     }
                     unsafe {
                         self.context.device.cmd_bind_descriptor_sets(

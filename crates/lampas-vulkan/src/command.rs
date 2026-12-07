@@ -1164,7 +1164,9 @@ fn record_push_descriptor_set(
     if !writes.is_null() && write_count > 0 {
         let writes = unsafe { std::slice::from_raw_parts(writes, write_count as usize) };
         for write in writes {
-            bindings.extend(crate::object::descriptor_writes(&mut layer, write));
+            bindings.extend(crate::object::push_descriptor_writes(
+                &mut layer, layout, set, write,
+            ));
         }
     }
     for bind_point in bind_points {

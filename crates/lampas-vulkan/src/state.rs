@@ -8,10 +8,10 @@ use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, DescriptorBindingContent, DescriptorContent,
-    DescriptorKind, DeviceInfo, InstanceInfo, LayoutRange, LinearImageMemory, MemoryBinding,
-    MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin,
-    QueryResult, QueueFamilyInfo, QueueInfo, Recording, RecordingBegin, SubresourceLayouts,
-    SubresourceMemory, SubresourceRange,
+    DescriptorCounts, DescriptorKind, DeviceInfo, InstanceInfo, LayoutRange, LinearImageMemory,
+    MemoryBinding, MemoryHeap, MemoryType, Object, PhysicalDeviceInfo, QueryCalibration,
+    QueryClock, QueryOrigin, QueryResult, QueueFamilyInfo, QueueInfo, Recording, RecordingBegin,
+    SubresourceLayouts, SubresourceMemory, SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -119,7 +119,53 @@ pub struct DescriptorWrite {
 
 pub struct DescriptorBufferSetResolve {
     pub bindings: Vec<DescriptorBindingContent>,
+    pub counts: DescriptorCounts,
     pub missing: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct BindingCapacity {
+    pub binding: u32,
+    pub count: u32,
+    pub inline: bool,
+}
+
+fn consecutive_targets(
+    capacity: &[BindingCapacity],
+    binding: u32,
+    array_element: u32,
+    count: usize,
+) -> Vec<(u32, u32)> {
+    let Some(position) = capacity.iter().position(|entry| entry.binding == binding) else {
+        return Vec::new();
+    };
+    let inline = capacity[position].inline;
+    let mut remaining = count as u64;
+    let mut targets = Vec::with_capacity(count);
+    let mut start = u64::from(array_element);
+    for entry in &capacity[position..] {
+        if remaining == 0 {
+            break;
+        }
+        let available = u64::from(entry.count);
+        if start >= available {
+            start = 0;
+            if inline {
+                return Vec::new();
+            }
+            continue;
+        }
+        let take = remaining.min(available - start);
+        for offset in 0..take {
+            targets.push((
+                entry.binding,
+                u32::try_from(start + offset).unwrap_or(u32::MAX),
+            ));
+        }
+        remaining -= take;
+        start = 0;
+    }
+    targets
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2141,19 +2187,102 @@ impl Layer {
             .map(|state| state.bindings.as_slice())
     }
 
-    pub fn layout_variable_binding_count(&self, layout: ObjectId) -> usize {
-        let Some(Object::DescriptorSetLayout(layout)) =
-            self.pending.get(&layout).map(|entry| &entry.object)
+    pub fn layout_binding_counts(
+        &self,
+        layout: ObjectId,
+        variable: Option<u32>,
+    ) -> Option<DescriptorCounts> {
+        let Object::DescriptorSetLayout(layout) =
+            self.pending.get(&layout).map(|entry| &entry.object)?
         else {
-            return 0;
+            return None;
         };
-        layout
+        let mut entries = Vec::with_capacity(layout.bindings.len());
+        for binding in &layout.bindings {
+            let is_variable =
+                binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
+            let count = if is_variable {
+                variable.unwrap_or(0)
+            } else {
+                binding.count
+            };
+            entries.push(lampas_model::vulkan::DescriptorCount {
+                binding: binding.binding,
+                count,
+            });
+        }
+        Some(DescriptorCounts::new(entries))
+    }
+    pub fn layout_binding_capacities(
+        &self,
+        layout: ObjectId,
+        counts: Option<&DescriptorCounts>,
+    ) -> Option<Vec<BindingCapacity>> {
+        let Object::DescriptorSetLayout(layout) =
+            self.pending.get(&layout).map(|entry| &entry.object)?
+        else {
+            return None;
+        };
+        const INLINE_UNIFORM: u32 = 1_000_138_000;
+        let mut capacity: Vec<BindingCapacity> = layout
             .bindings
             .iter()
-            .filter(|binding| {
-                binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0
+            .filter(|binding| binding.count > 0)
+            .map(|binding| BindingCapacity {
+                binding: binding.binding,
+                count: counts
+                    .and_then(|counts| counts.get(binding.binding))
+                    .unwrap_or(binding.count),
+                inline: binding.descriptor_type == INLINE_UNIFORM,
             })
-            .count()
+            .collect();
+        capacity.sort_by_key(|entry| entry.binding);
+        Some(capacity)
+    }
+
+    pub fn descriptor_write_targets(
+        &self,
+        set: ObjectId,
+        binding: u32,
+        array_element: u32,
+        count: usize,
+    ) -> Option<Vec<(u32, u32)>> {
+        let Object::DescriptorSet(descriptor_set) =
+            self.pending.get(&set).map(|entry| &entry.object)?
+        else {
+            return None;
+        };
+        let capacity =
+            self.layout_binding_capacities(descriptor_set.layout, Some(&descriptor_set.counts))?;
+        Some(consecutive_targets(
+            &capacity,
+            binding,
+            array_element,
+            count,
+        ))
+    }
+
+    pub fn push_descriptor_targets(
+        &self,
+        layout: ObjectId,
+        set: u32,
+        binding: u32,
+        array_element: u32,
+        count: usize,
+    ) -> Option<Vec<(u32, u32)>> {
+        let Object::PipelineLayout(pipeline_layout) =
+            self.pending.get(&layout).map(|entry| &entry.object)?
+        else {
+            return None;
+        };
+        let set_layout = pipeline_layout.set_layouts.get(set as usize).copied()?;
+        let capacity = self.layout_binding_capacities(set_layout, None)?;
+        Some(consecutive_targets(
+            &capacity,
+            binding,
+            array_element,
+            count,
+        ))
     }
 
     pub fn snapshot_descriptor_sets(&mut self, sets: &BTreeSet<ObjectId>) -> u64 {
@@ -2314,6 +2443,7 @@ impl Layer {
             .collect();
         slots.sort_unstable();
         let mut bindings = Vec::new();
+        let mut counts = Vec::with_capacity(layout_object.bindings.len());
         let mut missing = 0usize;
         let mut unsupported = None;
         for (position, (start, index)) in slots.iter().enumerate() {
@@ -2330,20 +2460,47 @@ impl Layer {
                 unsupported = Some(binding.descriptor_type);
                 continue;
             }
-            let count = binding.count.max(1);
             let lower = base.saturating_add(*start);
             let upper = base.saturating_add(end).max(lower);
+            let stride = self
+                .descriptor_writes
+                .range((memory, lower)..(memory, upper))
+                .map(|(_, write)| write.size)
+                .max()
+                .unwrap_or(0);
+            let variable =
+                binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
+            let count = if variable {
+                if stride == 0 {
+                    return Err(format!(
+                        "set layout #{layout} declares variable binding {} in a descriptor buffer, but no descriptor of it was written, so its allocated count is unknown",
+                        binding.binding
+                    ));
+                }
+                let span = end.saturating_sub(*start);
+                let count = u32::try_from(span / stride).unwrap_or(u32::MAX);
+                if count == 0 {
+                    return Err(format!(
+                        "set layout #{layout} variable binding {} spans {span} bytes, less than one {stride} byte descriptor",
+                        binding.binding
+                    ));
+                }
+                count
+            } else {
+                binding.count
+            };
+            counts.push(lampas_model::vulkan::DescriptorCount {
+                binding: binding.binding,
+                count,
+            });
             let mut written = 0u32;
-            let mut stride = 0u64;
             for (key, write) in self
                 .descriptor_writes
                 .range((memory, lower)..(memory, upper))
             {
-                if stride == 0 {
-                    stride = write.size.max(1);
-                }
+                let descriptor_size = write.size.max(1);
                 let relative = key.1.saturating_sub(lower);
-                let array_index = u32::try_from(relative / stride).unwrap_or(u32::MAX);
+                let array_index = u32::try_from(relative / descriptor_size).unwrap_or(u32::MAX);
                 if array_index >= count || write.kind != declared {
                     continue;
                 }
@@ -2364,7 +2521,11 @@ impl Layer {
         }
         bindings.sort_by_key(|binding| (binding.binding, binding.array_index));
         bindings.dedup_by_key(|binding| (binding.binding, binding.array_index));
-        Ok(DescriptorBufferSetResolve { bindings, missing })
+        Ok(DescriptorBufferSetResolve {
+            bindings,
+            counts: DescriptorCounts::new(counts),
+            missing,
+        })
     }
 
     pub fn referenced_descriptor_buffers(
@@ -2427,7 +2588,10 @@ impl Layer {
                 offset,
                 layout,
                 sequence,
-                bindings: resolved.bindings,
+                set: lampas_model::vulkan::DescriptorSetContent::new(
+                    resolved.counts,
+                    resolved.bindings,
+                ),
             });
         }
         self.descriptor_sequence

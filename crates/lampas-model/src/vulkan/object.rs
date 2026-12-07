@@ -1930,29 +1930,116 @@ impl DescriptorBindingContent {
 #[derive(Clone, Debug)]
 pub struct DescriptorSet {
     pub layout: ObjectId,
-    pub variable_counts: Vec<u32>,
+    pub counts: DescriptorCounts,
 }
 
-impl DescriptorSet {
+#[derive(Clone, Debug, Default)]
+pub struct DescriptorCounts {
+    entries: Vec<DescriptorCount>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorCount {
+    pub binding: u32,
+    pub count: u32,
+}
+
+impl DescriptorCounts {
+    pub fn new(mut entries: Vec<DescriptorCount>) -> Self {
+        entries.sort_by_key(|entry| entry.binding);
+        Self { entries }
+    }
+
+    pub fn of(counts: &[(u32, u32)]) -> Self {
+        Self::new(
+            counts
+                .iter()
+                .map(|(binding, count)| DescriptorCount {
+                    binding: *binding,
+                    count: *count,
+                })
+                .collect(),
+        )
+    }
+
+    pub fn get(&self, binding: u32) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|entry| entry.binding == binding)
+            .map(|entry| entry.count)
+    }
+
+    pub fn entries(&self) -> &[DescriptorCount] {
+        &self.entries
+    }
+
+    pub fn total(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|entry| u64::from(entry.count))
+            .sum()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DescriptorSetContent {
+    pub counts: DescriptorCounts,
+    pub bindings: Vec<DescriptorBindingContent>,
+}
+
+impl DescriptorSetContent {
+    pub fn new(counts: DescriptorCounts, bindings: Vec<DescriptorBindingContent>) -> Self {
+        Self { counts, bindings }
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.counts.encode(writer)?;
+        put_vec(writer, &self.bindings, |writer, binding| {
+            binding.encode(writer)
+        })
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            counts: DescriptorCounts::decode(reader)?,
+            bindings: get_vec(reader, DescriptorBindingContent::decode)?,
+        })
+    }
+}
+
+impl DescriptorCounts {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
-        writer.u32(self.layout.raw());
-        writer.count(self.variable_counts.len())?;
-        for count in &self.variable_counts {
-            writer.u32(*count);
+        writer.count(self.entries.len())?;
+        for entry in &self.entries {
+            writer.u32(entry.binding);
+            writer.u32(entry.count);
         }
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        let layout = ObjectId::from_raw(reader.u32()?);
         let count = reader.count()?;
-        let mut variable_counts = Vec::with_capacity(count.min(1 << 8));
+        let mut entries = Vec::with_capacity(count.min(1 << 10));
         for _ in 0..count {
-            variable_counts.push(reader.u32()?);
+            entries.push(DescriptorCount {
+                binding: reader.u32()?,
+                count: reader.u32()?,
+            });
         }
+        Ok(Self::new(entries))
+    }
+}
+
+impl DescriptorSet {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.layout.raw());
+        self.counts.encode(writer)
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            layout,
-            variable_counts,
+            layout: ObjectId::from_raw(reader.u32()?),
+            counts: DescriptorCounts::decode(reader)?,
         })
     }
 }

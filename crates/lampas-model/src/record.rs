@@ -9,8 +9,9 @@ use crate::error::Result;
 use crate::vulkan::content::{ContentSamples, ContentSnapshot, ContentStage};
 use crate::vulkan::layout::ImageLayout;
 use crate::vulkan::{
-    Acquire, CaptureInfo, Command, DescriptorBindingContent, DeviceInfo, HostEvent, InstanceInfo,
-    MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo, RecordingBegin, Submission,
+    Acquire, CaptureInfo, Command, DescriptorBindingContent, DescriptorSetContent, DeviceInfo,
+    HostEvent, InstanceInfo, MemoryBinding, Object, PhysicalDeviceInfo, Present, QueueInfo,
+    RecordingBegin, Submission,
 };
 
 #[derive(Clone, Debug)]
@@ -44,7 +45,7 @@ pub enum Record {
         offset: u64,
         layout: ObjectId,
         sequence: u64,
-        bindings: Vec<DescriptorBindingContent>,
+        set: DescriptorSetContent,
     },
     ImageLayout(ImageLayout),
     LinearImageMemory(crate::vulkan::layout::LinearImageMemory),
@@ -176,15 +177,13 @@ impl Record {
                 offset,
                 layout,
                 sequence,
-                bindings,
+                set,
             } => {
                 writer.u32(buffer.raw());
                 writer.u64(*offset);
                 writer.u32(layout.raw());
                 writer.u64(*sequence);
-                put_vec(&mut writer, bindings, |writer, binding| {
-                    binding.encode(writer)
-                })?;
+                set.encode(&mut writer)?;
             }
             Self::ImageLayout(layout) => layout.encode(&mut writer)?,
             Self::LinearImageMemory(memory) => memory.encode(&mut writer)?,
@@ -293,7 +292,7 @@ impl Record {
                 offset: reader.u64()?,
                 layout: ObjectId::from_raw(reader.u32()?),
                 sequence: reader.u64()?,
-                bindings: get_vec(&mut reader, DescriptorBindingContent::decode)?,
+                set: DescriptorSetContent::decode(&mut reader)?,
             }
         } else if id == ids::IMAGE_STATE {
             Self::ImageLayout(ImageLayout::decode(&mut reader)?)

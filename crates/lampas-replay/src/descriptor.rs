@@ -4,8 +4,8 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
-    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorKind,
-    DescriptorSetLayout, Object,
+    DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorCounts,
+    DescriptorKind, DescriptorSetLayout, Object,
 };
 
 use crate::context::{Context, image_layout};
@@ -56,25 +56,10 @@ fn binding_of(layout: &DescriptorSetLayout, binding: u32) -> Result<&DescriptorB
         .ok_or(Error::MissingObject(binding))
 }
 
-pub fn binding_count(
-    layout: &DescriptorSetLayout,
-    binding: &DescriptorBinding,
-    variable_counts: &[u32],
-) -> u32 {
-    if binding.flags & VARIABLE_COUNT == 0 {
-        return binding.count.max(1);
-    }
-    let mut variable: Vec<&DescriptorBinding> = layout
-        .bindings
-        .iter()
-        .filter(|candidate| candidate.flags & VARIABLE_COUNT != 0)
-        .collect();
-    variable.sort_by_key(|candidate| candidate.binding);
-    let index = variable
-        .iter()
-        .position(|candidate| candidate.binding == binding.binding)
-        .unwrap_or(0);
-    variable_counts.get(index).copied().unwrap_or(binding.count)
+pub fn binding_count(counts: &DescriptorCounts, binding: &DescriptorBinding) -> Result<u32, Error> {
+    counts
+        .get(binding.binding)
+        .ok_or(Error::MissingDescriptorCount(binding.binding))
 }
 
 enum SnapshotSource {
@@ -85,7 +70,7 @@ enum SnapshotSource {
 struct Snapshot {
     source: SnapshotSource,
     layout: ObjectId,
-    variable_counts: Vec<u32>,
+    counts: DescriptorCounts,
     bindings: Vec<DescriptorBindingContent>,
     update_after_bind: bool,
 }
@@ -106,17 +91,17 @@ pub fn create_descriptors(
             capture,
             SnapshotSource::Set(*set, *sequence),
             descriptor_set.layout,
-            descriptor_set.variable_counts.clone(),
+            descriptor_set.counts.clone(),
             bindings.clone(),
         )?);
     }
-    for ((buffer, offset, layout, sequence), bindings) in &capture.descriptor_buffer_sets {
+    for ((buffer, offset, layout, sequence), set) in &capture.descriptor_buffer_sets {
         snapshots.push(snapshot(
             capture,
             SnapshotSource::Buffer(*buffer, *offset, *layout, *sequence),
             *layout,
-            Vec::new(),
-            bindings.clone(),
+            set.counts.clone(),
+            set.bindings.clone(),
         )?);
     }
     if snapshots.is_empty() {
@@ -135,7 +120,7 @@ pub fn create_descriptors(
         let mut inline_bindings = 0u32;
         for snapshot in &selected {
             let layout = descriptor_layout(capture, snapshot.layout)?;
-            count_sizes(&mut sizes, layout, &snapshot.variable_counts);
+            count_sizes(&mut sizes, layout, &snapshot.counts)?;
             inline_bindings += layout
                 .bindings
                 .iter()
@@ -172,11 +157,12 @@ pub fn create_descriptors(
         let pool = pools[usize::from(snapshot.update_after_bind)]
             .ok_or(Error::MissingObject(snapshot.layout.raw()))?;
         let handle = allocate_set(
-            context,
             scene,
+            context,
+            capture,
             pool,
             snapshot.layout,
-            &snapshot.variable_counts,
+            &snapshot.counts,
         )?;
         match snapshot.source {
             SnapshotSource::Set(set, sequence) => {
@@ -199,7 +185,7 @@ pub fn create_descriptors(
             capture,
             handle,
             snapshot.layout,
-            &snapshot.variable_counts,
+            &snapshot.counts,
             &snapshot.bindings,
         )?;
     }
@@ -271,7 +257,7 @@ fn snapshot(
     capture: &Capture,
     source: SnapshotSource,
     layout: ObjectId,
-    variable_counts: Vec<u32>,
+    counts: DescriptorCounts,
     bindings: Vec<DescriptorBindingContent>,
 ) -> Result<Snapshot, Error> {
     let layout_object = descriptor_layout(capture, layout)?;
@@ -283,31 +269,39 @@ fn snapshot(
     Ok(Snapshot {
         source,
         layout,
-        variable_counts,
+        counts,
         bindings,
         update_after_bind,
     })
 }
 
 fn allocate_set(
-    context: &Context,
     scene: &Scene,
+    context: &Context,
+    capture: &Capture,
     pool: vk::DescriptorPool,
     layout_id: ObjectId,
-    variable_counts: &[u32],
+    counts: &DescriptorCounts,
 ) -> Result<vk::DescriptorSet, Error> {
     let layout = scene
         .set_layouts
         .get(&layout_id)
         .copied()
         .ok_or(Error::MissingObject(layout_id.raw()))?;
+    let variable = descriptor_layout(capture, layout_id)?
+        .bindings
+        .iter()
+        .find(|binding| binding.flags & VARIABLE_COUNT != 0)
+        .map(|binding| binding_count(counts, binding))
+        .transpose()?;
     let mut allocate = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(pool)
         .set_layouts(std::slice::from_ref(&layout));
-    let mut counts = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
-        .descriptor_counts(variable_counts);
-    if !variable_counts.is_empty() {
-        allocate = allocate.push_next(&mut counts);
+    let mut variable_counts = variable.map(|count| [count]);
+    let mut variable_info = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default();
+    if let Some(counts) = variable_counts.as_mut() {
+        variable_info = variable_info.descriptor_counts(counts);
+        allocate = allocate.push_next(&mut variable_info);
     }
     let allocated = check("vkAllocateDescriptorSets", unsafe {
         context.device.allocate_descriptor_sets(&allocate)
@@ -318,12 +312,12 @@ fn allocate_set(
 fn count_sizes(
     sizes: &mut BTreeMap<u32, u32>,
     layout: &DescriptorSetLayout,
-    variable_counts: &[u32],
-) {
+    counts: &DescriptorCounts,
+) -> Result<(), Error> {
     for binding in &layout.bindings {
-        *sizes.entry(binding.descriptor_type).or_default() +=
-            binding_count(layout, binding, variable_counts);
+        *sizes.entry(binding.descriptor_type).or_default() += binding_count(counts, binding)?;
     }
+    Ok(())
 }
 
 pub fn push_descriptors(
@@ -385,7 +379,7 @@ fn write_set(
     capture: &Capture,
     set: vk::DescriptorSet,
     layout_id: ObjectId,
-    variable_counts: &[u32],
+    counts: &DescriptorCounts,
     bindings: &[DescriptorBindingContent],
 ) -> Result<(), Error> {
     let layout = descriptor_layout(capture, layout_id)?;
@@ -398,14 +392,7 @@ fn write_set(
         unsafe { context.device.update_descriptor_sets(&writes, &[]) };
     }
     write_extension_descriptors(context, set, &written.extension)?;
-    fill_unwritten(
-        context,
-        scene,
-        layout,
-        set,
-        variable_counts,
-        &written.produced,
-    )?;
+    fill_unwritten(context, scene, layout, set, counts, &written.produced)?;
     Ok(())
 }
 
@@ -698,7 +685,7 @@ fn fill_unwritten(
     scene: &Scene,
     layout: &DescriptorSetLayout,
     set: vk::DescriptorSet,
-    variable_counts: &[u32],
+    counts: &DescriptorCounts,
     produced: &[(u32, u32)],
 ) -> Result<(), Error> {
     for descriptor in &layout.bindings {
@@ -708,7 +695,7 @@ fn fill_unwritten(
         if !descriptor.immutable_samplers.is_empty() && layout_type == vk::DescriptorType::SAMPLER {
             continue;
         }
-        let count = binding_count(layout, descriptor, variable_counts);
+        let count = binding_count(counts, descriptor)?;
         let resolved_type = if layout_type == vk::DescriptorType::MUTABLE_EXT {
             let Some(first) = descriptor.mutable_types.first() else {
                 continue;
@@ -727,7 +714,7 @@ fn fill_unwritten(
             {
                 continue;
             }
-            let bytes = vec![0u8; descriptor.count.max(1) as usize];
+            let bytes = vec![0u8; count as usize];
             let mut inline = vk::WriteDescriptorSetInlineUniformBlock::default().data(&bytes);
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(set)

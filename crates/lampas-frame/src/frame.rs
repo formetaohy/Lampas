@@ -196,7 +196,9 @@ impl DescriptorSlotState {
                 buffer,
                 offset,
                 layout,
-            } => capture.descriptor_buffer_bindings(buffer, offset, layout, sequence),
+            } => capture
+                .descriptor_buffer_bindings(buffer, offset, layout, sequence)
+                .map(|set| set.bindings.as_slice()),
         };
         if let Some(bound) = bound {
             entries.extend(bound.iter().filter(|entry| {

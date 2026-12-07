@@ -95,6 +95,8 @@ pub enum Error {
         "an acceleration structure build needs {needed} scratch bytes but replay reserved only {available}"
     )]
     ScratchTooSmall { needed: u64, available: u64 },
+    #[error("the capture records no descriptor count for binding {0}")]
+    MissingDescriptorCount(u32),
     #[error("descriptor type {0} is not supported by replay")]
     UnsupportedDescriptorType(u32),
     #[error("no compatible memory type for a replay resource")]
