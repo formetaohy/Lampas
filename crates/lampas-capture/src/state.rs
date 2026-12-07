@@ -1387,21 +1387,17 @@ pub fn resolve_descriptor_buffer_set_shared(
         let variable =
             binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
         let count = if variable {
-            if stride == 0 {
-                return Err(format!(
-                    "set layout #{layout} declares variable binding {} in a descriptor buffer, but no descriptor of it was written, so its allocated count is unknown",
-                    binding.binding
-                ));
-            }
             let span = end.saturating_sub(*start);
-            let count = u32::try_from(span / stride).unwrap_or(u32::MAX);
-            if count == 0 {
-                return Err(format!(
-                    "set layout #{layout} variable binding {} spans {span} bytes, less than one {stride} byte descriptor",
-                    binding.binding
-                ));
+            match span.checked_div(stride) {
+                None => binding.count,
+                Some(0) => {
+                    return Err(format!(
+                        "set layout #{layout} variable binding {} spans {span} bytes, less than one {stride} byte descriptor",
+                        binding.binding
+                    ));
+                }
+                Some(quotient) => u32::try_from(quotient).unwrap_or(u32::MAX),
             }
-            count
         } else {
             binding.count
         };
