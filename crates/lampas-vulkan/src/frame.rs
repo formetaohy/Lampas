@@ -697,6 +697,8 @@ impl Layer {
                     layouts,
                     swapchain,
                     readable,
+                    sampled,
+                    mutable,
                     ..
                 }) => {
                     if swapchain && stage == ContentStage::Start {
@@ -774,6 +776,8 @@ impl Layer {
                             mip_levels,
                             array_layers,
                             samples,
+                            sampled,
+                            mutable,
                             device: ranges,
                             host,
                             memory: host_memory,

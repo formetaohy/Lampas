@@ -30,6 +30,7 @@ pub struct ExportedSet {
 pub struct Selection {
     pub mip_level: u32,
     pub array_layer: u32,
+    pub sample: u32,
     pub aspect: Option<AspectChoice>,
     pub depth_slice: Option<u32>,
 }
@@ -95,6 +96,7 @@ pub fn export_presented(
         Selection {
             mip_level: 0,
             array_layer: 0,
+            sample: 0,
             aspect: Some(AspectChoice::Aspect(ImageAspect::Color)),
             depth_slice: None,
         },
@@ -318,7 +320,7 @@ impl<'a> Recombined<'a> {
         array_layer: u32,
     ) -> Result<Self, Error> {
         let luma = content
-            .layer_with_aspect(mip_level, array_layer, ImageAspect::Plane0)
+            .layer_with_aspect(mip_level, array_layer, 0, ImageAspect::Plane0)
             .ok_or(Error::MissingSubresourceAspect {
                 id: id.raw(),
                 mip: mip_level,
@@ -326,7 +328,7 @@ impl<'a> Recombined<'a> {
                 aspect: "plane 0",
             })?;
         let blue = content
-            .layer_with_aspect(mip_level, array_layer, ImageAspect::Plane1)
+            .layer_with_aspect(mip_level, array_layer, 0, ImageAspect::Plane1)
             .ok_or(Error::MissingSubresourceAspect {
                 id: id.raw(),
                 mip: mip_level,
@@ -334,7 +336,7 @@ impl<'a> Recombined<'a> {
                 aspect: "plane 1",
             })?;
         let extent = format.aspect_extent(mip_extent(extent, mip_level), ImageAspect::Plane0);
-        let red = match content.layer_with_aspect(mip_level, array_layer, ImageAspect::Plane2) {
+        let red = match content.layer_with_aspect(mip_level, array_layer, 0, ImageAspect::Plane2) {
             Some(red) => red,
             None if format.plane_count() == Some(3) => {
                 return Err(Error::MissingSubresourceAspect {
@@ -467,6 +469,7 @@ impl Selection {
         Self {
             mip_level: 0,
             array_layer: 0,
+            sample: 0,
             aspect: None,
             depth_slice: None,
         }
@@ -568,7 +571,12 @@ impl<'a> Subresource<'a> {
                 .unwrap_or(ImageAspect::Color),
         };
         let layer = content
-            .layer_with_aspect(selection.mip_level, selection.array_layer, aspect)
+            .layer_with_aspect(
+                selection.mip_level,
+                selection.array_layer,
+                selection.sample,
+                aspect,
+            )
             .ok_or_else(|| {
                 if aspects.is_empty() {
                     Error::MissingSubresource {
@@ -593,13 +601,24 @@ impl<'a> Subresource<'a> {
     }
 
     fn stem(&self) -> String {
-        format!(
-            "{}-mip{}-layer{}-{}",
-            self.id.raw(),
-            self.layer.mip_level,
-            self.layer.array_layer,
-            self.aspect.name()
-        )
+        if self.layer.sample > 0 {
+            format!(
+                "{}-mip{}-layer{}-sample{}-{}",
+                self.id.raw(),
+                self.layer.mip_level,
+                self.layer.array_layer,
+                self.layer.sample,
+                self.aspect.name()
+            )
+        } else {
+            format!(
+                "{}-mip{}-layer{}-{}",
+                self.id.raw(),
+                self.layer.mip_level,
+                self.layer.array_layer,
+                self.aspect.name()
+            )
+        }
     }
 
     fn volume(&self) -> Result<Volume<'a>, Error> {

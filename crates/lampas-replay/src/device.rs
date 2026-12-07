@@ -15,6 +15,9 @@ const SYNCHRONIZATION_2_TYPE: u32 =
 const VULKAN_1_3_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES.as_raw() as u32;
 const VULKAN_1_3_SYNCHRONIZATION_2_FIELD: usize =
     (std::mem::offset_of!(vk::PhysicalDeviceVulkan13Features, synchronization2) - HEADER_BYTES) / 4;
+const VULKAN_1_3_DYNAMIC_RENDERING_FIELD: usize =
+    (std::mem::offset_of!(vk::PhysicalDeviceVulkan13Features, dynamic_rendering) - HEADER_BYTES)
+        / 4;
 const SEPARATE_DEPTH_STENCIL_LAYOUTS_TYPE: u32 =
     vk::StructureType::PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES.as_raw() as u32;
 const VULKAN_1_2_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
@@ -23,6 +26,9 @@ const VULKAN_1_2_SEPARATE_DEPTH_STENCIL_LAYOUTS_FIELD: usize = (std::mem::offset
     separate_depth_stencil_layouts
 ) - HEADER_BYTES)
     / 4;
+pub(crate) const CORE_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_FEATURES_2.as_raw() as u32;
+const CORE_SAMPLE_RATE_SHADING_FIELD: usize =
+    std::mem::offset_of!(vk::PhysicalDeviceFeatures, sample_rate_shading) / 4;
 
 pub struct Profile {
     pub api_version: u32,
@@ -40,6 +46,12 @@ impl Profile {
             .as_ref()
             .map(|instance| instance.api_version)
             .unwrap_or(REPLAY_API_VERSION);
+        let multisampled = capture.objects.iter().any(|entry| match &entry.object {
+            lampas_model::vulkan::Object::Image(image) => {
+                image.samples != vk::SampleCountFlags::TYPE_1.as_raw()
+            }
+            _ => false,
+        });
         Ok(Self {
             api_version: captured_api_version.max(REPLAY_API_VERSION),
             captured_api_version,
@@ -49,7 +61,7 @@ impl Profile {
                 .as_ref()
                 .map(|instance| instance.enabled_extensions.clone())
                 .unwrap_or_default(),
-            blocks: harness(core_first(device)),
+            blocks: harness(core_first(device), multisampled),
         })
     }
 
@@ -139,14 +151,54 @@ fn core_first(device: &DeviceInfo) -> Vec<FeatureBlock> {
     }
 }
 
-fn harness(mut blocks: Vec<FeatureBlock>) -> Vec<FeatureBlock> {
+fn harness(mut blocks: Vec<FeatureBlock>, multisampled: bool) -> Vec<FeatureBlock> {
+    if multisampled {
+        if !blocks.iter().any(|block| block.structure_type == CORE_TYPE) {
+            blocks.insert(
+                0,
+                FeatureBlock::of(
+                    CORE_TYPE,
+                    "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2",
+                    vec![0; size_of::<vk::PhysicalDeviceFeatures>() / 4],
+                ),
+            );
+        }
+        if let Some(core) = blocks
+            .iter_mut()
+            .find(|block| block.structure_type == CORE_TYPE)
+            && let Some(value) = core.values.get_mut(CORE_SAMPLE_RATE_SHADING_FIELD)
+        {
+            *value = vk::TRUE;
+        }
+    }
     let synchronization_2 = blocks
         .iter_mut()
         .find(|block| block.structure_type == SYNCHRONIZATION_2_TYPE);
-    if let Some(block) = synchronization_2 {
-        if let Some(value) = block.values.first_mut() {
+    if let Some(block) = synchronization_2
+        && let Some(value) = block.values.first_mut()
+    {
+        *value = vk::TRUE;
+    }
+    let has_synchronization_2 = blocks
+        .iter()
+        .any(|block| block.structure_type == SYNCHRONIZATION_2_TYPE);
+    let has_aggregate = blocks
+        .iter()
+        .any(|block| block.structure_type == VULKAN_1_3_TYPE);
+    if !has_aggregate && (multisampled || !has_synchronization_2) {
+        let mut values =
+            vec![0; (size_of::<vk::PhysicalDeviceVulkan13Features>() - HEADER_BYTES) / 4];
+        if let Some(value) = values.get_mut(VULKAN_1_3_SYNCHRONIZATION_2_FIELD) {
             *value = vk::TRUE;
         }
+        if multisampled && let Some(value) = values.get_mut(VULKAN_1_3_DYNAMIC_RENDERING_FIELD) {
+            *value = vk::TRUE;
+        }
+        blocks.push(FeatureBlock::of(
+            VULKAN_1_3_TYPE,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES",
+            values,
+        ));
         return blocks;
     }
     let aggregate = blocks
@@ -156,13 +208,12 @@ fn harness(mut blocks: Vec<FeatureBlock>) -> Vec<FeatureBlock> {
         if let Some(value) = block.values.get_mut(VULKAN_1_3_SYNCHRONIZATION_2_FIELD) {
             *value = vk::TRUE;
         }
-        return blocks;
+        if multisampled
+            && let Some(value) = block.values.get_mut(VULKAN_1_3_DYNAMIC_RENDERING_FIELD)
+        {
+            *value = vk::TRUE;
+        }
     }
-    blocks.push(FeatureBlock::of(
-        SYNCHRONIZATION_2_TYPE,
-        "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES",
-        vec![vk::TRUE],
-    ));
     blocks
 }
 
@@ -222,6 +273,16 @@ impl FeatureChain {
             }
         }
         missing
+    }
+
+    pub fn enabled(&self, structure_type: u32, field: usize, blocks: &[FeatureBlock]) -> bool {
+        for (index, block) in blocks.iter().enumerate() {
+            if block.structure_type != structure_type {
+                continue;
+            }
+            return self.values(index).get(field).copied().unwrap_or(0) != 0;
+        }
+        false
     }
 
     fn values(&self, index: usize) -> &[u32] {

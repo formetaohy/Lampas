@@ -12,7 +12,7 @@ use lampas_model::vulkan::layout::{
     LayoutRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT,
 };
 use lampas_model::vulkan::{
-    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, LayerData, ResolveMode,
+    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, LayerData,
     SubresourceRange,
 };
 
@@ -58,6 +58,8 @@ pub struct ImageRequest {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub samples: u32,
+    pub sampled: bool,
+    pub mutable: bool,
     pub device: Vec<LayoutRange>,
     pub host: Vec<LayoutRange>,
     pub memory: Option<HostMemory>,
@@ -112,6 +114,7 @@ struct Placement<T> {
     route: Route,
     mip_level: u32,
     array_layer: u32,
+    sample: u32,
     offset: u64,
     size: u64,
     block: usize,
@@ -169,11 +172,13 @@ struct CommandSlot {
     pool: vk::CommandPool,
     buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    descriptors: vk::DescriptorPool,
 }
 
 struct Slot {
     stagings: Vec<Staging>,
     commands: Option<CommandSlot>,
+    pending_views: Vec<vk::ImageView>,
     busy: bool,
     poisoned: bool,
 }
@@ -194,9 +199,17 @@ impl Slot {
 #[derive(Default)]
 pub struct Pool {
     slots: Vec<Slot>,
+    extractor: Option<Result<lampas_multisample::Extractor, ()>>,
 }
 
 impl Pool {
+    fn extractor(&mut self, device: &ash::Device) -> Option<&lampas_multisample::Extractor> {
+        self.extractor
+            .get_or_insert_with(|| lampas_multisample::Extractor::create(device).map_err(|_| ()))
+            .as_ref()
+            .ok()
+    }
+
     pub fn release(&mut self, index: usize) {
         if let Some(slot) = self.slots.get_mut(index) {
             slot.busy = false;
@@ -248,6 +261,7 @@ impl Pool {
                 Slot {
                     stagings: Vec::new(),
                     commands: None,
+                    pending_views: Vec::new(),
                     busy: false,
                     poisoned: false,
                 },
@@ -268,6 +282,9 @@ impl Pool {
     }
 
     pub fn destroy(self, device: &ash::Device) {
+        if let Some(Ok(extractor)) = &self.extractor {
+            extractor.destroy(device);
+        }
         for slot in self.slots {
             if slot.poisoned {
                 continue;
@@ -278,21 +295,18 @@ impl Pool {
                     device.free_memory(staging.memory, None);
                 }
             }
+            for view in slot.pending_views {
+                unsafe { device.destroy_image_view(view, None) };
+            }
             if let Some(commands) = slot.commands {
                 unsafe {
                     device.destroy_fence(commands.fence, None);
+                    device.destroy_descriptor_pool(commands.descriptors, None);
                     device.destroy_command_pool(commands.pool, None);
                 }
             }
         }
     }
-}
-
-struct ResolveTarget {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    views: BTreeMap<(u32, u32), (vk::ImageView, vk::ImageView)>,
-    depth: bool,
 }
 
 struct Item {
@@ -359,7 +373,6 @@ pub struct DeviceRead {
     blocks: Vec<BlockView>,
     items: Vec<usize>,
     slot: SlotId,
-    retained: Vec<Retained>,
 }
 
 struct MappedBlock {
@@ -371,7 +384,6 @@ struct MappedBlock {
 struct PreparedRead {
     ash: Arc<ash::Device>,
     blocks: Vec<MappedBlock>,
-    retained: Vec<Retained>,
 }
 
 impl PreparedRead {
@@ -412,7 +424,6 @@ struct Failure {
     message: String,
     abandoned: bool,
     slot: SlotId,
-    retained: Vec<Retained>,
     items: Vec<usize>,
 }
 
@@ -466,25 +477,6 @@ impl LayerData for ItemData<'_> {
     }
 }
 
-pub struct Retained {
-    ash: Arc<ash::Device>,
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    views: Vec<vk::ImageView>,
-}
-
-impl Retained {
-    pub fn destroy(self) {
-        unsafe {
-            for view in self.views {
-                self.ash.destroy_image_view(view, None);
-            }
-            self.ash.destroy_image(self.image, None);
-            self.ash.free_memory(self.memory, None);
-        }
-    }
-}
-
 pub struct Resolved {
     pub stage: ContentStage,
     pub sequence: u64,
@@ -492,7 +484,6 @@ pub struct Resolved {
     pub warnings: Vec<String>,
     pub slots: Vec<SlotId>,
     pub poisoned: Vec<SlotId>,
-    pub retained: Vec<Retained>,
     pub resources: BTreeSet<ObjectId>,
     pub bytes: u64,
 }
@@ -503,7 +494,6 @@ impl Pending {
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut slots = Vec::with_capacity(self.reads.len());
         let mut poisoned = Vec::new();
-        let mut retained = Vec::new();
         let mut reads: Vec<Option<PreparedRead>> = Vec::with_capacity(self.reads.len());
         for read in std::mem::take(&mut self.reads) {
             slots.push(read.slot);
@@ -514,12 +504,9 @@ impl Pending {
                     if failure.abandoned {
                         poisoned.push(failure.slot);
                         warnings.push(format!(
-                            "content snapshot on vk device 0x{:x} was abandoned, so {} resolve target(s) stay allocated instead of racing the driver",
-                            failure.slot.device,
-                            failure.retained.len()
+                            "content snapshot on vk device 0x{:x} was abandoned, so its staging memory stays allocated instead of racing the driver",
+                            failure.slot.device
                         ));
-                    } else {
-                        retained.extend(failure.retained);
                     }
                     for item in failure.items {
                         self.items[item] = None;
@@ -561,9 +548,6 @@ impl Pending {
             .expect("lampas content encoding must succeed");
             record.finish();
         }
-        for read in reads.into_iter().flatten() {
-            retained.extend(read.into_retained());
-        }
         Resolved {
             stage,
             sequence: self.sequence,
@@ -571,7 +555,6 @@ impl Pending {
             warnings,
             slots,
             poisoned,
-            retained,
             resources: std::mem::take(&mut self.resources),
             bytes,
         }
@@ -585,12 +568,6 @@ fn push_record(stream: &mut ChunkSpool, record: Record) {
     stream
         .push(record.chunk_id(), record.category(), &payload)
         .expect("lampas content stream append must succeed");
-}
-
-impl PreparedRead {
-    fn into_retained(mut self) -> Vec<Retained> {
-        std::mem::take(&mut self.retained)
-    }
 }
 
 impl DeviceRead {
@@ -619,7 +596,6 @@ impl DeviceRead {
                         ),
                         abandoned: true,
                         slot: self.slot,
-                        retained: self.retained,
                         items: self.items,
                     });
                 }
@@ -639,7 +615,6 @@ impl DeviceRead {
                         message: format!("content snapshot staging map failed: {error}"),
                         abandoned: false,
                         slot: self.slot,
-                        retained: self.retained,
                         items: self.items,
                     });
                 }
@@ -664,7 +639,6 @@ impl DeviceRead {
         Ok(PreparedRead {
             ash: Arc::clone(&self.ash),
             blocks,
-            retained: self.retained,
         })
     }
 }
@@ -727,29 +701,39 @@ impl Snapshot {
             },
         };
         let groups = group_images(&images);
-        let mut targets = BTreeMap::new();
-        let mut graphics_reported = false;
+        let mut extractable: BTreeMap<ObjectId, bool> = BTreeMap::new();
         for (id, group) in &groups {
             if group.request.samples <= 1 || !group.has_device() {
                 continue;
             }
-            if !self.graphics {
-                if !graphics_reported {
-                    graphics_reported = true;
+            let packing_ok = group.placements.iter().all(|placement| {
+                lampas_multisample::SamplePacking::of(
+                    placement.request.format,
+                    placement.request.aspect,
+                )
+                .is_some()
+            });
+            let color_placements = group
+                .placements
+                .iter()
+                .any(|placement| placement.request.aspect == ImageAspect::Color);
+            let usage_ok = group.request.sampled && (!color_placements || group.request.mutable);
+            let supported = packing_ok && usage_ok;
+            extractable.insert(*id, supported);
+            if !supported {
+                if !packing_ok {
                     warnings.push(format!(
-                        "queue family {} cannot resolve multisampled images, so lampas did not resolve the multisampled content on vk device 0x{:x}",
-                        self.family, self.device.as_raw()
+                        "image #{id} is multisampled with {samples} samples and its format is not extractable sample by sample, so its content was not captured",
+                        samples = group.request.samples
                     ));
-                }
-                continue;
-            }
-            match self.create_resolve_target(device, group, warnings) {
-                Some(target) => {
-                    targets.insert(*id, target);
-                }
-                None => {
+                } else if !group.request.sampled {
                     warnings.push(format!(
-                        "image #{id} is multisampled with {samples} samples and lampas could not create a resolve target for it",
+                        "image #{id} is multisampled with {samples} samples and was created before capture without sampled usage, so its content was not captured",
+                        samples = group.request.samples
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "image #{id} is multisampled with {samples} samples and was created before capture without mutable format, so its color content was not captured",
                         samples = group.request.samples
                     ));
                 }
@@ -765,19 +749,13 @@ impl Snapshot {
                 layers.push(ContentLayer {
                     mip_level: placement.mip_level,
                     array_layer: placement.array_layer,
+                    sample: placement.sample,
                     aspect: placement.request.aspect,
                     row_pitch: metrics.row_bytes,
                     data: Vec::new(),
                 });
             }
-            let samples = if targets.contains_key(id) {
-                ContentSamples::Resolved(resolve_mode_for(
-                    group.request.format,
-                    group.request.aspect,
-                    group.request.samples,
-                    ResolveModes::of(self.features, &group.aspects),
-                ))
-            } else if group.request.samples <= 1 {
+            let samples = if group.request.samples <= 1 {
                 ContentSamples::Single
             } else {
                 ContentSamples::Sampled {
@@ -803,39 +781,48 @@ impl Snapshot {
             }));
             group_items.insert(*id, (first, group));
         }
-        for (id, group) in &groups {
-            if group.request.samples > 1 && group.has_device() && !targets.contains_key(id) {
-                warnings.push(format!(
-                    "image #{id} is multisampled and its content was not captured because lampas could not build a resolve target for it"
-                ));
-            }
+        let needs_extraction = group_items.values().any(|(_, group)| {
+            group.request.samples > 1
+                && group.has_device()
+                && extractable.get(&group.request.id).copied().unwrap_or(false)
+        });
+        let extractor_created = if needs_extraction {
+            pool.extractor(device).is_some()
+        } else {
+            false
+        };
+        if needs_extraction && !extractor_created {
+            warnings.push(format!(
+                "multisample extraction pipelines could not be created on vk device 0x{:x}, so multisampled content was not captured",
+                self.device.as_raw()
+            ));
         }
-        let recorded = self.record_device(
-            device,
-            &mut pool.slots[index],
-            &buffers,
-            &group_items,
-            &targets,
-            warnings,
-        );
+        let recorded = if needs_extraction {
+            let extractor = pool
+                .extractor
+                .as_ref()
+                .and_then(|entry| entry.as_ref().ok());
+            self.record_device(
+                device,
+                extractor,
+                &mut pool.slots[index],
+                &buffers,
+                &group_items,
+                &extractable,
+                warnings,
+            )
+        } else {
+            self.record_device(
+                device,
+                None,
+                &mut pool.slots[index],
+                &buffers,
+                &group_items,
+                &extractable,
+                warnings,
+            )
+        };
         let mut reads = Vec::new();
-        let mut retained = Vec::new();
-        for target in std::mem::take(&mut targets).into_values() {
-            if recorded.is_some() {
-                retained.push(Retained {
-                    ash: Arc::clone(&self.ash),
-                    image: target.image,
-                    memory: target.memory,
-                    views: target
-                        .views
-                        .into_values()
-                        .flat_map(|(source, resolved)| [source, resolved])
-                        .collect(),
-                });
-            } else {
-                self.destroy_resolve_target(device, target);
-            }
-        }
         if let Some(recorded) = &recorded {
             for (position, placement) in buffers.iter().enumerate() {
                 if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
@@ -901,7 +888,6 @@ impl Snapshot {
                     .collect(),
                 items: items_by_read,
                 slot,
-                retained: std::mem::take(&mut retained),
             });
         } else {
             for item in &buffer_items {
@@ -947,9 +933,13 @@ impl Snapshot {
                 self.ash.free_memory(staging.memory, None);
             }
         }
+        for view in slot.pending_views {
+            unsafe { self.ash.destroy_image_view(view, None) };
+        }
         if let Some(commands) = slot.commands {
             unsafe {
                 self.ash.destroy_fence(commands.fence, None);
+                self.ash.destroy_descriptor_pool(commands.descriptors, None);
                 self.ash.destroy_command_pool(commands.pool, None);
             }
         }
@@ -993,6 +983,7 @@ impl Snapshot {
         pool.slots.push(Slot {
             stagings,
             commands: Some(commands),
+            pending_views: Vec::new(),
             busy: true,
             poisoned: false,
         });
@@ -1037,10 +1028,36 @@ impl Snapshot {
                 return None;
             }
         };
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 256,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 256,
+            },
+        ];
+        let descriptor_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(128)
+            .pool_sizes(&pool_sizes);
+        let descriptors = match unsafe { device.create_descriptor_pool(&descriptor_info, None) } {
+            Ok(descriptors) => descriptors,
+            Err(error) => {
+                warnings.push(format!("content snapshot descriptor pool failed: {error}"));
+                unsafe {
+                    device.destroy_fence(fence, None);
+                    device.free_command_buffers(pool, &buffers);
+                    device.destroy_command_pool(pool, None);
+                }
+                return None;
+            }
+        };
         Some(CommandSlot {
             pool,
             buffer: buffers[0],
             fence,
+            descriptors,
         })
     }
 
@@ -1060,6 +1077,7 @@ impl Snapshot {
                 route: Route::Device,
                 mip_level: 0,
                 array_layer: 0,
+                sample: 0,
                 offset,
                 size,
                 block: 0,
@@ -1073,6 +1091,11 @@ impl Snapshot {
                 (Route::Device, request.device.as_slice()),
                 (Route::Host, request.host.as_slice()),
             ];
+            let samples = if request.samples > 1 {
+                request.samples
+            } else {
+                1
+            };
             for (route, layouts) in routes {
                 for layout in layouts {
                     let mip_end = resolve_count(
@@ -1088,23 +1111,33 @@ impl Snapshot {
                         REMAINING_ARRAY_LAYERS,
                     );
                     for mip_level in layout.range.base_mip_level..mip_end {
-                        let size = request.layout.size_of_extent(
-                            mip_extent(request.extent, mip_level),
-                            1,
-                            1,
-                        );
+                        let extent = mip_extent(request.extent, mip_level);
+                        let size = if request.samples > 1 {
+                            match lampas_multisample::SamplePacking::of(
+                                request.format,
+                                request.aspect,
+                            ) {
+                                Some(packing) => packing.padded_plane_bytes(extent[0], extent[1]),
+                                None => request.layout.size_of_extent(extent, 1, 1),
+                            }
+                        } else {
+                            request.layout.size_of_extent(extent, 1, 1)
+                        };
                         for array_layer in layout.range.base_array_layer..layer_end {
-                            images.push(Placement {
-                                request: request.clone(),
-                                route,
-                                mip_level,
-                                array_layer,
-                                offset,
-                                size,
-                                block: 0,
-                                block_offset: 0,
-                            });
-                            offset = align(offset + size);
+                            for sample in 0..samples {
+                                images.push(Placement {
+                                    request: request.clone(),
+                                    route,
+                                    mip_level,
+                                    array_layer,
+                                    sample,
+                                    offset,
+                                    size,
+                                    block: 0,
+                                    block_offset: 0,
+                                });
+                                offset = align(offset + size);
+                            }
                         }
                     }
                 }
@@ -1116,10 +1149,11 @@ impl Snapshot {
     fn record_device(
         &self,
         device: &ash::Device,
+        extractor: Option<&lampas_multisample::Extractor>,
         slot: &mut Slot,
         buffers: &[Placement<BufferRequest>],
         groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
-        targets: &BTreeMap<ObjectId, ResolveTarget>,
+        extractable: &BTreeMap<ObjectId, bool>,
         warnings: &mut Vec<String>,
     ) -> Option<BTreeMap<ObjectId, BTreeSet<usize>>> {
         let commands = slot
@@ -1129,9 +1163,21 @@ impl Snapshot {
         let pool = commands.pool;
         let command_buffer = commands.buffer;
         let fence = commands.fence;
+        let descriptors = commands.descriptors;
         if unsafe { device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()) }.is_err() {
             warnings.push("content snapshot command pool could not be reset".to_owned());
             return None;
+        }
+        if unsafe {
+            device.reset_descriptor_pool(descriptors, vk::DescriptorPoolResetFlags::empty())
+        }
+        .is_err()
+        {
+            warnings.push("content snapshot descriptor pool could not be reset".to_owned());
+            return None;
+        }
+        for view in std::mem::take(&mut slot.pending_views) {
+            unsafe { device.destroy_image_view(view, None) };
         }
         if !self.adopt_dispatch(command_buffer, warnings) {
             return None;
@@ -1166,8 +1212,12 @@ impl Snapshot {
             let positions = if group.request.samples <= 1 {
                 self.record_single_sample(device, command_buffer, slot, group);
                 Self::device_positions(group).collect()
-            } else if let Some(target) = targets.get(id) {
-                self.record_resolve(device, command_buffer, slot, group, target, warnings)
+            } else if extractable.get(id).copied().unwrap_or(false) {
+                if let Some(extractor) = extractor {
+                    self.record_extraction(device, extractor, command_buffer, slot, group, warnings)
+                } else {
+                    BTreeSet::new()
+                }
             } else {
                 BTreeSet::new()
             };
@@ -1249,199 +1299,141 @@ impl Snapshot {
             false,
         );
     }
-    fn record_resolve(
+    fn record_extraction(
         &self,
         device: &ash::Device,
+        extractor: &lampas_multisample::Extractor,
         command_buffer: vk::CommandBuffer,
-        slot: &Slot,
+        slot: &mut Slot,
         group: &ImageGroup<'_>,
-        target: &ResolveTarget,
         warnings: &mut Vec<String>,
     ) -> BTreeSet<usize> {
         let request = group.request;
-        let source_layout = if target.depth {
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        let depth_or_stencil = group
+            .aspects
+            .iter()
+            .any(|aspect| *aspect != ImageAspect::Color);
+        let read_layout = if depth_or_stencil {
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
         } else {
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-        };
-        let source_access = if target.depth {
-            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-        } else {
-            vk::AccessFlags::TRANSFER_READ
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         };
         self.record_group_layouts(
             device,
             command_buffer,
             group,
-            source_layout,
-            source_access,
+            read_layout,
+            vk::AccessFlags::SHADER_READ,
             true,
         );
-        let target_layout = if target.depth {
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-        } else {
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL
-        };
-        barrier(
-            device,
-            command_buffer,
-            target.image,
-            vk::ImageLayout::UNDEFINED,
-            target_layout,
-            full_range(
-                aspect_bits(&group.aspects),
-                request.mip_levels,
-                request.array_layers,
-            ),
-            vk::AccessFlags::empty(),
-            vk::AccessFlags::MEMORY_WRITE,
-        );
         let mut recorded = BTreeSet::new();
-        if target.depth {
-            for position in Self::device_positions(group) {
-                let placement = group.placements[position];
-                if self.record_depth_resolve(command_buffer, group, target, placement, warnings) {
-                    recorded.insert(position);
+        for position in Self::device_positions(group) {
+            let placement = group.placements[position];
+            let Some(packing) = lampas_multisample::SamplePacking::of(
+                placement.request.format,
+                placement.request.aspect,
+            ) else {
+                warnings.push(format!(
+                    "image #{} sample {} layer {} has no multisample packing for its aspect, so it was not extracted",
+                    request.id, placement.sample, placement.array_layer
+                ));
+                continue;
+            };
+            let aspect = aspect_flags(placement.request.aspect);
+            let view_format = match packing {
+                lampas_multisample::SamplePacking::Color { texel_bytes } => {
+                    let Some(bits) = lampas_multisample::color_view_format(texel_bytes) else {
+                        warnings.push(format!(
+                            "image #{} color texels of {texel_bytes} bytes have no bitcast view format, so sample {} layer {} was not extracted",
+                            request.id, placement.sample, placement.array_layer
+                        ));
+                        continue;
+                    };
+                    vk::Format::from_raw(bits as i32)
                 }
-            }
-        } else {
-            for placement in group.route(Route::Device) {
-                let extent = mip_extent(request.extent, placement.mip_level);
-                let region = vk::ImageResolve::default()
-                    .src_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .mip_level(placement.mip_level)
-                            .base_array_layer(placement.array_layer)
-                            .layer_count(1),
-                    )
-                    .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                    .dst_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .mip_level(placement.mip_level)
-                            .base_array_layer(placement.array_layer)
-                            .layer_count(1),
-                    )
-                    .dst_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                    .extent(vk::Extent3D {
-                        width: extent[0],
-                        height: extent[1],
-                        depth: extent[2],
-                    });
-                unsafe {
-                    device.cmd_resolve_image(
-                        command_buffer,
-                        request.image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        target.image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[region],
-                    );
+                _ => request.vk_format,
+            };
+            let extent = mip_extent(request.extent, placement.mip_level);
+            let view = unsafe {
+                device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(request.image)
+                        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                        .format(view_format)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(aspect)
+                                .base_mip_level(placement.mip_level)
+                                .level_count(1)
+                                .base_array_layer(placement.array_layer)
+                                .layer_count(1),
+                        ),
+                    None,
+                )
+            };
+            let view = match view {
+                Ok(view) => view,
+                Err(error) => {
+                    warnings.push(format!(
+                        "image #{} extraction view failed: {error}, so sample {} layer {} was not captured",
+                        request.id, placement.sample, placement.array_layer
+                    ));
+                    continue;
                 }
-            }
-            recorded.extend(Self::device_positions(group));
-        }
-        barrier(
-            device,
-            command_buffer,
-            target.image,
-            target_layout,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            full_range(
-                aspect_bits(&group.aspects),
-                request.mip_levels,
-                request.array_layers,
-            ),
-            vk::AccessFlags::MEMORY_WRITE,
-            vk::AccessFlags::TRANSFER_READ,
-        );
-        for position in &recorded {
-            let mut resolved = (*group.placements[*position]).clone();
-            resolved.request.image = target.image;
-            self.record_image_copy(device, command_buffer, slot, &resolved);
+            };
+            let set_layouts = [extractor.set_layout()];
+            let allocate = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(
+                    slot.commands
+                        .as_ref()
+                        .map_or(vk::DescriptorPool::null(), |commands| commands.descriptors),
+                )
+                .set_layouts(&set_layouts);
+            let sets = match unsafe { device.allocate_descriptor_sets(&allocate) } {
+                Ok(sets) => sets,
+                Err(error) => {
+                    warnings.push(format!(
+                        "content snapshot descriptor allocation failed: {error}, so sample {} layer {} of image #{} was not captured",
+                        placement.sample, placement.array_layer, request.id
+                    ));
+                    unsafe { device.destroy_image_view(view, None) };
+                    break;
+                }
+            };
+            let set = sets[0];
+            let mut image_info = vk::DescriptorImageInfo::default();
+            let mut buffer_info = vk::DescriptorBufferInfo::default();
+            let writes = lampas_multisample::extract_descriptor_writes(
+                set,
+                view,
+                read_layout,
+                slot.stagings[placement.block].buffer,
+                &mut image_info,
+                &mut buffer_info,
+            );
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+            extractor.record(
+                device,
+                command_buffer,
+                set,
+                packing,
+                extent[0],
+                extent[1],
+                placement.sample,
+                placement.block_offset,
+            );
+            slot.pending_views.push(view);
+            recorded.insert(position);
         }
         self.record_group_layouts(
             device,
             command_buffer,
             group,
-            source_layout,
-            source_access,
+            read_layout,
+            vk::AccessFlags::SHADER_READ,
             false,
         );
         recorded
-    }
-
-    fn record_depth_resolve(
-        &self,
-        command_buffer: vk::CommandBuffer,
-        group: &ImageGroup<'_>,
-        target: &ResolveTarget,
-        placement: &Placement<ImageRequest>,
-        warnings: &mut Vec<String>,
-    ) -> bool {
-        let (Some(begin_rendering), Some(end_rendering)) =
-            (self.next.cmd_begin_rendering, self.next.cmd_end_rendering)
-        else {
-            warnings.push(
-                "depth stencil resolve needs vkCmdBeginRendering, which this device does not provide"
-                    .to_owned(),
-            );
-            return false;
-        };
-        let needs_depth = group.aspects.contains(&ImageAspect::Depth);
-        let needs_stencil = group.aspects.contains(&ImageAspect::Stencil);
-        let Some(resolve_mode) = common_resolve_mode(
-            target_modes(self, &group.aspects),
-            needs_depth,
-            needs_stencil,
-        ) else {
-            warnings.push(format!(
-                "image #{} has depth or stencil resolve modes that do not overlap, so mip {} layer {} was not resolved",
-                group.request.id, placement.mip_level, placement.array_layer
-            ));
-            return false;
-        };
-        let request = group.request;
-        let extent = aspect_mip_extent(request, placement.mip_level, placement.request.aspect);
-        let Some((source_view, target_view)) = target
-            .views
-            .get(&(placement.mip_level, placement.array_layer))
-        else {
-            warnings.push(format!(
-                "image #{} has no resolve views for mip {} layer {}, so it was not resolved",
-                request.id, placement.mip_level, placement.array_layer
-            ));
-            return false;
-        };
-        let attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(*source_view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .resolve_image_view(*target_view)
-            .resolve_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .resolve_mode(vk::ResolveModeFlags::from_raw(resolve_mode.code().into()))
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE);
-        let mut info = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: extent[0],
-                    height: extent[1],
-                },
-            })
-            .layer_count(1);
-        if needs_depth {
-            info = info.depth_attachment(&attachment);
-        }
-        if needs_stencil {
-            info = info.stencil_attachment(&attachment);
-        }
-        unsafe {
-            begin_rendering(command_buffer, &info);
-            end_rendering(command_buffer);
-        }
-        true
     }
 
     fn record_group_layouts(
@@ -1525,190 +1517,6 @@ impl Snapshot {
                 &[region],
             )
         };
-    }
-
-    fn create_resolve_target(
-        &self,
-        device: &ash::Device,
-        group: &ImageGroup<'_>,
-        warnings: &mut Vec<String>,
-    ) -> Option<ResolveTarget> {
-        let request = group.request;
-        let depth = group
-            .aspects
-            .iter()
-            .any(|aspect| *aspect != ImageAspect::Color);
-        if depth {
-            if !self.features.supports_depth_resolve() {
-                warnings.push(format!(
-                    "image #{} is a multisampled depth or stencil attachment and the device reports no depth stencil resolve support",
-                    request.id
-                ));
-                return None;
-            }
-            let needs_depth = group.aspects.contains(&ImageAspect::Depth);
-            let needs_stencil = group.aspects.contains(&ImageAspect::Stencil);
-            if common_resolve_mode(
-                target_modes(self, &group.aspects),
-                needs_depth,
-                needs_stencil,
-            )
-            .is_none()
-            {
-                warnings.push(format!(
-                    "image #{} is a multisampled depth or stencil attachment and the device reports no resolve mode that both aspects support",
-                    request.id
-                ));
-                return None;
-            }
-            if self.next.cmd_begin_rendering.is_none() || self.next.cmd_end_rendering.is_none() {
-                warnings.push(format!(
-                    "image #{} is a multisampled depth or stencil attachment and this device provides no dynamic rendering, so it cannot be resolved",
-                    request.id
-                ));
-                return None;
-            }
-        }
-        let usage = if depth {
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
-        } else {
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC
-        };
-        let create = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(request.vk_format)
-            .extent(vk::Extent3D {
-                width: request.extent[0],
-                height: request.extent[1],
-                depth: request.extent[2],
-            })
-            .mip_levels(request.mip_levels)
-            .array_layers(request.array_layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        let image = match unsafe { device.create_image(&create, None) } {
-            Ok(image) => image,
-            Err(error) => {
-                warnings.push(format!(
-                    "image #{} resolve target creation failed: {error}",
-                    request.id
-                ));
-                return None;
-            }
-        };
-        let requirements = unsafe { device.get_image_memory_requirements(image) };
-        let properties = self.memory_properties();
-        let memory_type = properties.memory_types[..properties.memory_type_count as usize]
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| requirements.memory_type_bits & (1 << index) != 0)
-            .find(|(_, memory_type)| {
-                memory_type
-                    .property_flags
-                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .map(|(index, _)| index as u32);
-        let Some(memory_type) = memory_type else {
-            warnings.push(format!(
-                "image #{} resolve target found no device local memory",
-                request.id
-            ));
-            unsafe { device.destroy_image(image, None) };
-            return None;
-        };
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size.max(1))
-            .memory_type_index(memory_type);
-        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
-            Ok(memory) => memory,
-            Err(error) => {
-                warnings.push(format!(
-                    "image #{} resolve target memory failed: {error}",
-                    request.id
-                ));
-                unsafe { device.destroy_image(image, None) };
-                return None;
-            }
-        };
-        if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-            warnings.push(format!(
-                "image #{} resolve target bind failed: {error}",
-                request.id
-            ));
-            unsafe {
-                device.free_memory(memory, None);
-                device.destroy_image(image, None);
-            }
-            return None;
-        }
-        let mut views = BTreeMap::new();
-        if depth {
-            let aspect_mask = vk::ImageAspectFlags::from_raw(aspect_bits(&group.aspects));
-            for placement in &group.placements {
-                let key = (placement.mip_level, placement.array_layer);
-                if views.contains_key(&key) {
-                    continue;
-                }
-                let source = create_view(
-                    device,
-                    request.image,
-                    request.vk_format,
-                    aspect_mask,
-                    placement.mip_level,
-                    placement.array_layer,
-                );
-                let target = create_view(
-                    device,
-                    image,
-                    request.vk_format,
-                    aspect_mask,
-                    placement.mip_level,
-                    placement.array_layer,
-                );
-                match (source, target) {
-                    (Ok(source), Ok(target)) => {
-                        views.insert(key, (source, target));
-                    }
-                    _ => {
-                        warnings.push(format!(
-                            "image #{} resolve views could not be created",
-                            request.id
-                        ));
-                        for (source, target) in views.into_values() {
-                            unsafe {
-                                device.destroy_image_view(source, None);
-                                device.destroy_image_view(target, None);
-                            }
-                        }
-                        unsafe {
-                            device.free_memory(memory, None);
-                            device.destroy_image(image, None);
-                        }
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(ResolveTarget {
-            image,
-            memory,
-            views,
-            depth,
-        })
-    }
-
-    fn destroy_resolve_target(&self, device: &ash::Device, target: ResolveTarget) {
-        unsafe {
-            for (source, resolved) in target.views.into_values() {
-                device.destroy_image_view(source, None);
-                device.destroy_image_view(resolved, None);
-            }
-            device.destroy_image(target.image, None);
-            device.free_memory(target.memory, None);
-        }
     }
 
     fn record_ownership_acquires(
@@ -2044,33 +1852,6 @@ impl Packer {
     }
 }
 
-fn create_view(
-    device: &ash::Device,
-    image: vk::Image,
-    format: vk::Format,
-    aspects: vk::ImageAspectFlags,
-    mip_level: u32,
-    array_layer: u32,
-) -> Result<vk::ImageView, vk::Result> {
-    unsafe {
-        device.create_image_view(
-            &vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(format)
-                .subresource_range(
-                    vk::ImageSubresourceRange::default()
-                        .aspect_mask(aspects)
-                        .base_mip_level(mip_level)
-                        .level_count(1)
-                        .base_array_layer(array_layer)
-                        .layer_count(1),
-                ),
-            None,
-        )
-    }
-}
-
 impl Staging {
     fn create(
         device: &ash::Device,
@@ -2081,7 +1862,7 @@ impl Staging {
         let size = size.max(1);
         let buffer_info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = match unsafe { device.create_buffer(&buffer_info, None) } {
             Ok(buffer) => buffer,
@@ -2211,79 +1992,6 @@ fn aspect_mip_extent(request: &ImageRequest, mip_level: u32, aspect: ImageAspect
     };
     mip_extent(layout.extent(request.extent), mip_level)
 }
-fn target_modes(snapshot: &Snapshot, aspects: &[ImageAspect]) -> ResolveModes {
-    ResolveModes::of(snapshot.features, aspects)
-}
-
-struct ResolveModes {
-    depth: Option<u32>,
-    stencil: Option<u32>,
-}
-
-impl ResolveModes {
-    fn of(features: DeviceFeatures, aspects: &[ImageAspect]) -> Self {
-        Self {
-            depth: aspects
-                .contains(&ImageAspect::Depth)
-                .then_some(features.depth_resolve_modes),
-            stencil: aspects
-                .contains(&ImageAspect::Stencil)
-                .then_some(features.stencil_resolve_modes),
-        }
-    }
-}
-
-fn resolve_mode_for(
-    format: PixelFormat,
-    aspect: ImageAspect,
-    samples: u32,
-    modes: ResolveModes,
-) -> ResolveMode {
-    match aspect {
-        ImageAspect::Color => {
-            if samples > 1 && format.is_integer() {
-                ResolveMode::AnySample
-            } else if samples > 1 {
-                ResolveMode::Average
-            } else {
-                ResolveMode::SampleZero
-            }
-        }
-        ImageAspect::Depth => {
-            common_resolve_mode(modes, true, false).unwrap_or(ResolveMode::SampleZero)
-        }
-        ImageAspect::Stencil => {
-            common_resolve_mode(modes, false, true).unwrap_or(ResolveMode::SampleZero)
-        }
-        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => ResolveMode::Average,
-    }
-}
-
-fn common_resolve_mode(
-    modes: ResolveModes,
-    needs_depth: bool,
-    needs_stencil: bool,
-) -> Option<ResolveMode> {
-    let mut available = u32::MAX;
-    if needs_depth {
-        available &= modes.depth.unwrap_or(0);
-    }
-    if needs_stencil {
-        available &= modes.stencil.unwrap_or(0);
-    }
-    for (flag, mode) in [
-        (vk::ResolveModeFlags::MIN, ResolveMode::Minimum),
-        (vk::ResolveModeFlags::MAX, ResolveMode::Maximum),
-        (vk::ResolveModeFlags::SAMPLE_ZERO, ResolveMode::SampleZero),
-        (vk::ResolveModeFlags::AVERAGE, ResolveMode::Average),
-    ] {
-        if available & flag.as_raw() != 0 {
-            return Some(mode);
-        }
-    }
-    None
-}
-
 fn resolve_count(base: u32, count: u32, limit: u32, remaining: u32) -> u32 {
     if count == remaining {
         limit
@@ -2321,15 +2029,6 @@ fn image_layout(layout: u32) -> vk::ImageLayout {
     } else {
         vk::ImageLayout::from_raw(layout as i32)
     }
-}
-
-fn full_range(aspects: u32, mip_levels: u32, array_layers: u32) -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::from_raw(aspects))
-        .base_mip_level(0)
-        .level_count(mip_levels)
-        .base_array_layer(0)
-        .layer_count(array_layers)
 }
 
 fn concrete_range(

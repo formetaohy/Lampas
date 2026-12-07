@@ -39,12 +39,20 @@ fn safe_image_usage<'a>(
     if transient_attachment(patched.usage) {
         return patched;
     }
-    let wanted = patched.usage | IMAGE_TRANSFER_USAGE;
+    let mut wanted = patched.usage | IMAGE_TRANSFER_USAGE;
+    if patched.samples != vk::SampleCountFlags::TYPE_1 {
+        wanted |= vk::ImageUsageFlags::SAMPLED;
+    }
     patched.usage = if layer.image_format_supports(device, info, wanted) {
         wanted
     } else {
         patched.usage
     };
+    if patched.samples != vk::SampleCountFlags::TYPE_1
+        && patched.usage.contains(vk::ImageUsageFlags::SAMPLED)
+    {
+        patched.flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+    }
     patched
 }
 
@@ -186,6 +194,8 @@ pub unsafe extern "system" fn create_image(
         ),
         swapchain: false,
         readable,
+        sampled: used.usage.contains(vk::ImageUsageFlags::SAMPLED),
+        mutable: used.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
         owner: crate::state::Ownership::of(used.sharing_mode),
     };
     layer.register_object(
@@ -2109,6 +2119,8 @@ pub unsafe extern "system" fn get_swapchain_images(
             ),
             swapchain: true,
             readable: template.readable,
+            sampled: true,
+            mutable: false,
             owner: crate::state::Ownership::Unused,
         };
         let id = layer.register_object(ObjectKind::Image, handle, object, entry);

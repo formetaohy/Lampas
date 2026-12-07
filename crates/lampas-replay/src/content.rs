@@ -67,6 +67,7 @@ pub fn upload(
     patcher: &Patcher,
 ) -> Result<(), Error> {
     let contents = std::mem::take(&mut scene.start_contents);
+    crate::multisample::restore_multisampled(scene, context, queue, family, &contents, warnings)?;
     let mut plan = Plan::build(scene, &contents, warnings)?;
     if plan.chunks.is_empty() {
         scene.start_contents = contents;
@@ -162,15 +163,10 @@ impl Plan {
                     format,
                     extent,
                     source_samples,
-                    samples,
                     layers,
                     ..
                 } => {
                     if *source_samples > 1 {
-                        warnings.push(format!(
-                            "image #{id} is multisampled and its captured content holds {} instead of the original {source_samples} samples",
-                            samples.describe(*source_samples)
-                        ));
                         continue;
                     }
                     if layers.is_empty() {
@@ -216,15 +212,15 @@ impl Plan {
     }
 }
 
-struct Staging {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+pub(crate) struct Staging {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) memory: vk::DeviceMemory,
 }
 
-fn create_staging(context: &Context, size: u64) -> Result<Staging, Error> {
+pub(crate) fn create_staging(context: &Context, size: u64) -> Result<Staging, Error> {
     let info = vk::BufferCreateInfo::default()
         .size(size)
-        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+        .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer = check("vkCreateBuffer", unsafe {
         context.device.create_buffer(&info, None)
@@ -437,7 +433,7 @@ fn record_chunk(
     Ok(())
 }
 
-fn full_range(aspect: ImageAspect) -> SubresourceRange {
+pub(crate) fn full_range(aspect: ImageAspect) -> SubresourceRange {
     SubresourceRange {
         aspect: aspect_flag(aspect),
         base_mip_level: 0,

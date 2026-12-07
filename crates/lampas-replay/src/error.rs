@@ -111,6 +111,8 @@ pub enum Error {
     },
     #[error("image {0} is multisampled and replay cannot read it back")]
     MultisampledReadback(ObjectId),
+    #[error("multisample restore: {0}")]
+    MultisampleRestore(String),
     #[error(
         "image {image} is a render pass attachment and replay cannot transition it to layout {layout} while the pass records"
     )]

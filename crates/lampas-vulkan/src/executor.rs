@@ -51,7 +51,6 @@ fn abandoned(sequence: u64, stage: ContentStage, spool: &SpoolTarget) -> Resolve
         )],
         slots: Vec::new(),
         poisoned: Vec::new(),
-        retained: Vec::new(),
         resources: std::collections::BTreeSet::new(),
         bytes: 0,
     }

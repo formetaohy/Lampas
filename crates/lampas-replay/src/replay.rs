@@ -3275,18 +3275,18 @@ impl Replayer {
         else {
             return Err(Error::MissingContent(image));
         };
-        let resolved = *samples != lampas_model::vulkan::ContentSamples::Single;
-        if resolved && *source_samples <= samples.stored_samples() {
-            return Err(Error::MultisampledReadback(image));
-        }
         let replayed_samples = self
             .scene
             .image_samples
             .get(&image)
             .copied()
             .unwrap_or(vk::SampleCountFlags::TYPE_1);
-        if replayed_samples != vk::SampleCountFlags::TYPE_1 {
-            return Err(Error::MultisampledReadback(image));
+        let multisampled = replayed_samples != vk::SampleCountFlags::TYPE_1 || *source_samples > 1;
+        if multisampled {
+            if *source_samples > samples.stored_samples() {
+                return Err(Error::MultisampledReadback(image));
+            }
+            return self.readback_multisample(capture, compare, image, format, extent, layers);
         }
         let comparison_enabled = compare && self.remaining.is_none();
         let mut offsets = Vec::with_capacity(layers.len());
@@ -3437,6 +3437,285 @@ impl Replayer {
             comparison,
         })
     }
+
+    fn readback_multisample(
+        &mut self,
+        capture: &Capture,
+        compare: bool,
+        image: ObjectId,
+        format: &PixelFormat,
+        extent: &[u32; 3],
+        layers: &[lampas_model::vulkan::ContentLayer],
+    ) -> Result<Readback, Error> {
+        let comparison_enabled = compare && self.remaining.is_none();
+        let width = extent[0].max(1);
+        let height = extent[1].max(1);
+        let mut offsets = Vec::with_capacity(layers.len());
+        let mut total = 0u64;
+        let mut expected_total = 0u64;
+        for layer in layers {
+            offsets.push(total);
+            total = align(total + layer.data.len() as u64);
+            expected_total += layer.data.len() as u64;
+        }
+        let buffer = create_extraction_buffer(&self.context, total.max(1))?;
+        let handle = self.scene.image(image)?;
+        let extractor = lampas_multisample::Extractor::create(&self.context.device)
+            .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 512,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 512,
+            },
+        ];
+        let create_pool = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(512)
+            .pool_sizes(&pool_sizes);
+        let pool = check("vkCreateDescriptorPool", unsafe {
+            self.context
+                .device
+                .create_descriptor_pool(&create_pool, None)
+        })?;
+        let mut views: Vec<vk::ImageView> = Vec::new();
+        let mut sets: Vec<vk::DescriptorSet> = Vec::new();
+        let mut recordable = Vec::new();
+        for (index, layer) in layers.iter().enumerate() {
+            let Some(packing) = lampas_multisample::SamplePacking::of(*format, layer.aspect) else {
+                continue;
+            };
+            let aspect_flags = vk::ImageAspectFlags::from_raw(aspect_flag(layer.aspect));
+            let view_format = match packing {
+                lampas_multisample::SamplePacking::Color { texel_bytes } => {
+                    match lampas_multisample::color_view_format(texel_bytes) {
+                        Some(bits) => vk::Format::from_raw(bits as i32),
+                        None => continue,
+                    }
+                }
+                _ => vk::Format::from_raw(format.vulkan_code() as i32),
+            };
+            let view = check("vkCreateImageView", unsafe {
+                self.context.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(handle)
+                        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                        .format(view_format)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(aspect_flags)
+                                .base_mip_level(0)
+                                .level_count(1)
+                                .base_array_layer(layer.array_layer)
+                                .layer_count(1),
+                        ),
+                    None,
+                )
+            })?;
+            views.push(view);
+            let layouts = [extractor.set_layout()];
+            let allocate = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts);
+            let set = check("vkAllocateDescriptorSets", unsafe {
+                self.context.device.allocate_descriptor_sets(&allocate)
+            })?[0];
+            sets.push(set);
+            recordable.push((index, layer, packing, view, set));
+        }
+        let mut transitions = Vec::new();
+        for layer in layers {
+            let scope = SubresourceRange {
+                aspect: aspect_flag(layer.aspect),
+                base_mip_level: layer.mip_level,
+                level_count: 1,
+                base_array_layer: layer.array_layer,
+                layer_count: 1,
+            };
+            transitions.extend(self.scene.transitions(
+                image,
+                &scope,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )?);
+        }
+        let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
+        for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
+            let entry = (transition.range, image_layout(transition.from));
+            if merged.contains(&entry) {
+                continue;
+            }
+            merged.push(entry);
+        }
+        let transitions = merged;
+        let (queue, family) = self.context.upload_queue(capture)?;
+        let device = &self.context.device;
+        let recorded = unsafe {
+            self.context.one_shot(queue, family, |command_buffer| {
+                for (range, current) in &transitions {
+                    let target = if range.aspect == vk::ImageAspectFlags::COLOR.as_raw() {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    };
+                    barrier(
+                        device,
+                        command_buffer,
+                        handle,
+                        *current,
+                        target,
+                        subresource_range(range),
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                }
+                for (index, layer, packing, view, set) in &recordable {
+                    let mut image_info = vk::DescriptorImageInfo::default();
+                    let mut buffer_info = vk::DescriptorBufferInfo::default();
+                    let writes = lampas_multisample::extract_descriptor_writes(
+                        *set,
+                        *view,
+                        if layer.aspect == lampas_image::ImageAspect::Color {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        },
+                        buffer.buffer,
+                        &mut image_info,
+                        &mut buffer_info,
+                    );
+                    device.update_descriptor_sets(&writes, &[]);
+                    extractor.record(
+                        device,
+                        command_buffer,
+                        *set,
+                        *packing,
+                        width,
+                        height,
+                        layer.sample,
+                        offsets[*index],
+                    );
+                    let write_barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_READ,
+                        );
+                    device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[write_barrier],
+                        &[],
+                        &[],
+                    );
+                }
+                for (range, current) in transitions.iter().rev() {
+                    if *current == vk::ImageLayout::UNDEFINED {
+                        continue;
+                    }
+                    let source = if range.aspect == vk::ImageAspectFlags::COLOR.as_raw() {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    };
+                    barrier(
+                        device,
+                        command_buffer,
+                        handle,
+                        source,
+                        *current,
+                        subresource_range(range),
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                    );
+                }
+                Ok::<(), Error>(())
+            })?
+        };
+        for view in views {
+            unsafe { device.destroy_image_view(view, None) };
+        }
+        unsafe { device.destroy_descriptor_pool(pool, None) };
+        extractor.destroy(device);
+        recorded?;
+        let pointer = check("vkMapMemory", unsafe {
+            device.map_memory(buffer.memory, 0, total.max(1), vk::MemoryMapFlags::empty())
+        })?;
+        let data =
+            unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize).to_vec() };
+        unsafe {
+            device.unmap_memory(buffer.memory);
+            device.destroy_buffer(buffer.buffer, None);
+            device.free_memory(buffer.memory, None);
+        }
+        let mut comparison = None;
+        if comparison_enabled {
+            let mut differing = 0u64;
+            let mut max_difference = 0u8;
+            let mut first_difference = None;
+            for (cursor, layer) in layers.iter().enumerate() {
+                let expected = &layer.data;
+                let actual =
+                    &data[offsets[cursor] as usize..offsets[cursor] as usize + expected.len()];
+                for (index, (left, right)) in expected.iter().zip(actual.iter()).enumerate() {
+                    if left != right {
+                        differing += 1;
+                        max_difference = max_difference.max(left.abs_diff(*right));
+                        if first_difference.is_none() {
+                            first_difference = Some(offsets[cursor] + index as u64);
+                        }
+                    }
+                }
+            }
+            comparison = Some(Comparison {
+                identical: differing == 0,
+                total_bytes: expected_total,
+                differing_bytes: differing,
+                max_difference,
+                first_difference,
+            });
+        }
+        let first = layers.first().ok_or(Error::MissingContent(image))?;
+        Ok(Readback {
+            image,
+            width,
+            height,
+            format: *format,
+            aspect: first.aspect,
+            pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
+            comparison,
+        })
+    }
+}
+
+fn create_extraction_buffer(context: &Context, size: u64) -> Result<ReadbackBuffer, Error> {
+    let info = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer = check("vkCreateBuffer", unsafe {
+        context.device.create_buffer(&info, None)
+    })?;
+    let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+    let memory_type = context
+        .find_memory_type(
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::empty(),
+        )
+        .ok_or(Error::MemoryType)?;
+    let allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size.max(1))
+        .memory_type_index(memory_type);
+    let memory = check("vkAllocateMemory", unsafe {
+        context.device.allocate_memory(&allocate, None)
+    })?;
+    check("vkBindBufferMemory", unsafe {
+        context.device.bind_buffer_memory(buffer, memory, 0)
+    })?;
+    Ok(ReadbackBuffer { buffer, memory })
 }
 
 struct Recorded<'a> {

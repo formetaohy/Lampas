@@ -233,6 +233,13 @@ enum Command {
         layer: u32,
         #[arg(
             long,
+            default_value_t = 0,
+            help = "Sample index of a multisampled image to export",
+            conflicts_with = "dir"
+        )]
+        sample: u32,
+        #[arg(
+            long,
             value_enum,
             help = "Image aspect to export; defaults to the first captured aspect"
         )]
@@ -425,6 +432,7 @@ pub fn run() -> Result<(), Error> {
             stage,
             mip,
             layer,
+            sample,
             aspect,
             dir,
             slice,
@@ -467,6 +475,7 @@ pub fn run() -> Result<(), Error> {
                     content::Selection {
                         mip_level: mip,
                         array_layer: layer,
+                        sample,
                         aspect: aspect.map(Into::into),
                         depth_slice: slice,
                     },

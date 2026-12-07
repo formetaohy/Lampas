@@ -1,0 +1,62 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) uniform texture2DMSArray depth_source;
+layout(binding = 1, std430) buffer output_block {
+    uint lanes[];
+};
+
+layout(push_constant) uniform parameters {
+    uint width;
+    uint texels;
+    uint slice;
+    uint sample_index;
+    uint kind;
+    uint output_offset;
+} push;
+
+const uint DEPTH16 = 0;
+const uint DEPTH24 = 1;
+const uint DEPTH32F = 2;
+
+uint unorm16(float depth) {
+    return uint(round(clamp(depth, 0.0, 1.0) * 65535.0));
+}
+
+uint unorm24(float depth) {
+    return uint(round(clamp(depth, 0.0, 1.0) * 16777215.0));
+}
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    uint index = lane;
+    if (push.kind == DEPTH16) {
+        index = lane * 2;
+    }
+    if (index >= push.texels) {
+        return;
+    }
+    if (push.kind == DEPTH16) {
+        uint packed_value = 0;
+        for (uint part = 0; part < 2; part++) {
+            uint texel = index + part;
+            if (texel >= push.texels) {
+                break;
+            }
+            ivec3 position = ivec3(int(texel % push.width), int(texel / push.width), int(push.slice));
+            float depth = texelFetch(depth_source, position, int(push.sample_index)).x;
+            packed_value |= unorm16(depth) << (part * 16);
+        }
+        lanes[push.output_offset + lane] = packed_value;
+    } else if (push.kind == DEPTH24) {
+        ivec3 position = ivec3(int(index % push.width), int(index / push.width), int(push.slice));
+        float depth = texelFetch(depth_source, position, int(push.sample_index)).x;
+        lanes[push.output_offset + lane] = unorm24(depth);
+    } else if (push.kind == DEPTH32F) {
+        ivec3 position = ivec3(int(index % push.width), int(index / push.width), int(push.slice));
+        float depth = texelFetch(depth_source, position, int(push.sample_index)).x;
+        lanes[push.output_offset + lane] = floatBitsToUint(depth);
+    }
+}

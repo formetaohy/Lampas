@@ -348,6 +348,8 @@ pub enum ResourceEntry {
         layouts: SubresourceLayouts,
         swapchain: bool,
         readable: bool,
+        sampled: bool,
+        mutable: bool,
         owner: Ownership,
     },
     View {
@@ -1703,7 +1705,6 @@ impl Layer {
             warnings,
             slots,
             poisoned,
-            retained,
             bytes,
             ..
         } = resolved;
@@ -1716,9 +1717,6 @@ impl Layer {
             if let Some(pool) = self.readback.get_mut(&(slot.device, slot.family)) {
                 pool.poison(slot.index);
             }
-        }
-        for entry in retained {
-            entry.destroy();
         }
         let discarded = self.discarded.remove(&sequence);
         for message in warnings {

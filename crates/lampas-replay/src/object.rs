@@ -1207,6 +1207,22 @@ impl Scene {
         image: &lampas_model::vulkan::Image,
     ) -> Result<(), Error> {
         let (sharing, families) = self.sharing(image.sharing_mode, &image.queue_families);
+        let multisampled = image.samples != vk::SampleCountFlags::TYPE_1.as_raw();
+        let mut flags = vk::ImageCreateFlags::from_raw(image.flags);
+        let mut usage = vk::ImageUsageFlags::from_raw(image.usage);
+        let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
+        if multisampled && !transient {
+            let pixel = lampas_image::PixelFormat::from_vulkan_raw(image.format);
+            let depth_or_stencil = pixel
+                .is_some_and(|format| aspect_mask(format) != vk::ImageAspectFlags::COLOR.as_raw());
+            usage |= vk::ImageUsageFlags::SAMPLED;
+            if depth_or_stencil {
+                usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+            } else {
+                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+                flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+            }
+        }
         let create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::from_raw(image.image_type as i32))
             .format(vk::Format::from_raw(image.format as i32))
@@ -1218,9 +1234,9 @@ impl Scene {
             .mip_levels(image.mip_levels)
             .array_layers(image.array_layers)
             .samples(vk::SampleCountFlags::from_raw(image.samples))
-            .flags(vk::ImageCreateFlags::from_raw(image.flags))
+            .flags(flags)
             .tiling(vk::ImageTiling::from_raw(image.tiling as i32))
-            .usage(vk::ImageUsageFlags::from_raw(image.usage))
+            .usage(usage)
             .sharing_mode(sharing)
             .queue_family_indices(&families)
             .initial_layout(vk::ImageLayout::UNDEFINED);

@@ -12,6 +12,7 @@ lampas-core = { workspace = true }
 lampas-frame = { workspace = true }
 lampas-image = { workspace = true }
 lampas-model = { workspace = true }
+lampas-multisample = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

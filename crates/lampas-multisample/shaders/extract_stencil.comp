@@ -1,0 +1,37 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) uniform utexture2DMSArray stencil_source;
+layout(binding = 1, std430) buffer output_block {
+    uint lanes[];
+};
+
+layout(push_constant) uniform parameters {
+    uint width;
+    uint texels;
+    uint slice;
+    uint sample_index;
+    uint kind;
+    uint output_offset;
+} push;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    uint index = lane * 4;
+    if (index >= push.texels) {
+        return;
+    }
+    uint packed_value = 0;
+    for (uint part = 0; part < 4; part++) {
+        uint texel = index + part;
+        if (texel >= push.texels) {
+            break;
+        }
+        ivec3 position = ivec3(int(texel % push.width), int(texel / push.width), int(push.slice));
+        uint stencil = texelFetch(stencil_source, position, int(push.sample_index)).x;
+        packed_value |= (stencil & 0xFFu) << (part * 8);
+    }
+    lanes[push.output_offset + lane] = packed_value;
+}

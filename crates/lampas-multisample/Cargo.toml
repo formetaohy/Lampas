@@ -1,0 +1,17 @@
+[package]
+name = "lampas-multisample"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash = { workspace = true }
+lampas-image = { workspace = true }
+
+[build-dependencies]
+naga = { version = "31", default-features = false, features = ["glsl-in", "spv-out"] }
+
+[lints]
+workspace = true

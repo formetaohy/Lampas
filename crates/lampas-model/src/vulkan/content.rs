@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+﻿use lampas_core::ObjectId;
 use lampas_core::binary::{PayloadSink, Reader, Writer};
 use lampas_image::{ImageAspect, PixelFormat};
 
@@ -10,6 +10,7 @@ use crate::vulkan::layout::LayoutRange;
 pub struct ContentLayer {
     pub mip_level: u32,
     pub array_layer: u32,
+    pub sample: u32,
     pub aspect: ImageAspect,
     pub row_pitch: u32,
     pub data: Vec<u8>,
@@ -19,6 +20,7 @@ impl ContentLayer {
     fn encode_header(&self, writer: &mut Writer, data_len: u32) {
         writer.u32(self.mip_level);
         writer.u32(self.array_layer);
+        writer.u32(self.sample);
         writer.u8(self.aspect.code());
         writer.u32(self.row_pitch);
         writer.u32(data_len);
@@ -27,6 +29,7 @@ impl ContentLayer {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let mip_level = reader.u32()?;
         let array_layer = reader.u32()?;
+        let sample = reader.u32()?;
         let code = reader.u8()?;
         let aspect = ImageAspect::from_code(code).ok_or(Error::UnknownTag {
             kind: "image aspect",
@@ -35,6 +38,7 @@ impl ContentLayer {
         Ok(Self {
             mip_level,
             array_layer,
+            sample,
             aspect,
             row_pitch: reader.u32()?,
             data: get_bytes(reader)?,
@@ -93,69 +97,14 @@ impl std::fmt::Display for ContentStage {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum ContentSamples {
     Single,
-    Resolved(ResolveMode),
     Sampled { samples: u32 },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-pub enum ResolveMode {
-    SampleZero,
-    Average,
-    Minimum,
-    Maximum,
-    External,
-    AnySample,
-}
-
-impl ResolveMode {
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::SampleZero => 1,
-            Self::Average => 2,
-            Self::Minimum => 4,
-            Self::Maximum => 8,
-            Self::External => 16,
-            Self::AnySample => 32,
-        }
-    }
-
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::SampleZero),
-            2 => Some(Self::Average),
-            4 => Some(Self::Minimum),
-            8 => Some(Self::Maximum),
-            16 => Some(Self::External),
-            32 => Some(Self::AnySample),
-            _ => None,
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::SampleZero => "sample zero",
-            Self::Average => "average",
-            Self::Minimum => "minimum",
-            Self::Maximum => "maximum",
-            Self::External => "external",
-            Self::AnySample => "an implementation chosen sample",
-        }
-    }
 }
 
 impl ContentSamples {
     pub const fn stored_samples(self) -> u32 {
         match self {
             Self::Single => 1,
-            Self::Resolved(_) => 1,
             Self::Sampled { samples } => samples,
-        }
-    }
-
-    pub const fn resolve_mode(self) -> Option<ResolveMode> {
-        match self {
-            Self::Resolved(mode) => Some(mode),
-            Self::Single | Self::Sampled { .. } => None,
         }
     }
 
@@ -165,10 +114,6 @@ impl ContentSamples {
             Self::Sampled { samples } => {
                 writer.u8(1);
                 writer.u32(samples);
-            }
-            Self::Resolved(mode) => {
-                writer.u8(2);
-                writer.u8(mode.code());
             }
         }
     }
@@ -188,14 +133,6 @@ impl ContentSamples {
                 }
                 Self::Sampled { samples }
             }
-            2 => {
-                let code = reader.u8()?;
-                let mode = ResolveMode::from_code(code).ok_or(Error::UnknownTag {
-                    kind: "resolve mode",
-                    value: u32::from(code),
-                })?;
-                Self::Resolved(mode)
-            }
             value => {
                 return Err(Error::UnknownTag {
                     kind: "content samples",
@@ -209,10 +146,6 @@ impl ContentSamples {
     pub fn describe(self, source_samples: u32) -> String {
         match self {
             Self::Single => format!("{source_samples} sample image"),
-            Self::Resolved(mode) => format!(
-                "{source_samples} samples resolved with {} into one sample",
-                mode.name()
-            ),
             Self::Sampled { samples } => format!("{samples} of {source_samples} samples"),
         }
     }
@@ -364,10 +297,10 @@ enum VerifyPhase {
     SourceSamples,
     SampleKind,
     SampleCount,
-    ResolveMode,
     LayerCount,
     LayerMip,
     LayerArray,
+    LayerSample,
     LayerAspect,
     LayerPitch,
     LayerLength,
@@ -386,11 +319,13 @@ impl VerifyPhase {
             Self::ImageId | Self::Format => "the captured image header",
             Self::Extent => "the image extent",
             Self::SourceSamples => "the image sample count",
-            Self::SampleKind | Self::SampleCount | Self::ResolveMode => "the stored sample layout",
+            Self::SampleKind | Self::SampleCount => "the stored sample layout",
             Self::LayerCount => "the captured layer count",
-            Self::LayerMip | Self::LayerArray | Self::LayerAspect | Self::LayerPitch => {
-                "a captured layer header"
-            }
+            Self::LayerMip
+            | Self::LayerArray
+            | Self::LayerSample
+            | Self::LayerAspect
+            | Self::LayerPitch => "a captured layer header",
             Self::LayerLength => "a captured layer length",
             Self::Done => "the content payload",
         }
@@ -645,7 +580,6 @@ impl ContentVerifier {
                         VerifyPhase::LayerCount
                     }
                     1 => VerifyPhase::SampleCount,
-                    2 => VerifyPhase::ResolveMode,
                     value => {
                         return Err(Error::UnknownTag {
                             kind: "content samples",
@@ -668,17 +602,6 @@ impl ContentVerifier {
                 self.samples = Some(ContentSamples::Sampled { samples });
                 self.phase = VerifyPhase::LayerCount;
             }
-            VerifyPhase::ResolveMode => {
-                let Some(code) = self.u8() else {
-                    return Ok(false);
-                };
-                let mode = ResolveMode::from_code(code).ok_or(Error::UnknownTag {
-                    kind: "resolve mode",
-                    value: u32::from(code),
-                })?;
-                self.samples = Some(ContentSamples::Resolved(mode));
-                self.phase = VerifyPhase::LayerCount;
-            }
             VerifyPhase::LayerCount => {
                 let Some(count) = self.u32() else {
                     return Ok(false);
@@ -699,6 +622,23 @@ impl ContentVerifier {
             VerifyPhase::LayerArray => {
                 if self.u32().is_none() {
                     return Ok(false);
+                }
+                self.phase = VerifyPhase::LayerSample;
+            }
+            VerifyPhase::LayerSample => {
+                let Some(sample) = self.u32() else {
+                    return Ok(false);
+                };
+                let stored = self
+                    .samples
+                    .unwrap_or(ContentSamples::Single)
+                    .stored_samples();
+                if sample >= stored.max(1) {
+                    return Err(Error::OutOfRange {
+                        kind: "stored sample index",
+                        value: u64::from(sample),
+                        limit: u64::from(stored.max(1)),
+                    });
                 }
                 self.phase = VerifyPhase::LayerAspect;
             }
@@ -798,9 +738,11 @@ impl Content {
     pub fn layer(&self, mip_level: u32, array_layer: u32) -> Option<&ContentLayer> {
         match self {
             Self::Buffer { .. } => None,
-            Self::Image { layers, .. } => layers
-                .iter()
-                .find(|layer| layer.mip_level == mip_level && layer.array_layer == array_layer),
+            Self::Image { layers, .. } => layers.iter().find(|layer| {
+                layer.mip_level == mip_level
+                    && layer.array_layer == array_layer
+                    && layer.sample == 0
+            }),
         }
     }
 
@@ -808,6 +750,7 @@ impl Content {
         &self,
         mip_level: u32,
         array_layer: u32,
+        sample: u32,
         aspect: ImageAspect,
     ) -> Option<&ContentLayer> {
         match self {
@@ -815,6 +758,7 @@ impl Content {
             Self::Image { layers, .. } => layers.iter().find(|layer| {
                 layer.mip_level == mip_level
                     && layer.array_layer == array_layer
+                    && layer.sample == sample
                     && layer.aspect == aspect
             }),
         }
@@ -825,7 +769,11 @@ impl Content {
             Self::Buffer { .. } => Vec::new(),
             Self::Image { layers, .. } => layers
                 .iter()
-                .filter(|layer| layer.mip_level == mip_level && layer.array_layer == array_layer)
+                .filter(|layer| {
+                    layer.mip_level == mip_level
+                        && layer.array_layer == array_layer
+                        && layer.sample == 0
+                })
                 .map(|layer| layer.aspect)
                 .collect(),
         }
