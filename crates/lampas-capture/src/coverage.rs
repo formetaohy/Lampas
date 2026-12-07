@@ -1,5 +1,3 @@
-use crate::state::Layer;
-
 struct Unmodeled {
     extension: &'static str,
     consequence: &'static str,
@@ -20,7 +18,7 @@ const UNMODELED: [Unmodeled; 3] = [
     },
 ];
 
-pub fn warn_unmodeled(layer: &mut Layer, extensions: &[String]) {
+pub fn warn_unmodeled(extensions: &[String]) {
     for extension in extensions {
         let Some(entry) = UNMODELED
             .iter()
@@ -28,7 +26,7 @@ pub fn warn_unmodeled(layer: &mut Layer, extensions: &[String]) {
         else {
             continue;
         };
-        layer.warning(format!(
+        crate::state::warning_now(format!(
             "{} is enabled but lampas does not model {}, so the capture may miss it",
             entry.extension, entry.consequence
         ));

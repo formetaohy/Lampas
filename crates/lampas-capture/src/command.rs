@@ -363,7 +363,6 @@ pub unsafe extern "system" fn allocate_command_buffers(
     if result != vk::Result::SUCCESS || command_buffers.is_null() || allocate_info.is_null() {
         return result;
     }
-    let mut layer = state::layer();
     let capturing = state::tables().capturing();
     let info = unsafe { &*allocate_info };
     let count = info.command_buffer_count as usize;
@@ -372,7 +371,7 @@ pub unsafe extern "system" fn allocate_command_buffers(
     let created = unsafe { std::slice::from_raw_parts(command_buffers, count) };
     for command_buffer in created {
         let id = if capturing {
-            layer.register_object(
+            state::register_object_shared(
                 ObjectKind::CommandBuffer,
                 handle_of(*command_buffer),
                 lampas_model::vulkan::Object::CommandBuffer(lampas_model::vulkan::CommandBuffer {
@@ -383,7 +382,7 @@ pub unsafe extern "system" fn allocate_command_buffers(
         } else {
             lampas_core::ObjectId::NONE
         };
-        layer.register_command_buffer(
+        crate::frame::register_command_buffer_shared(
             *command_buffer,
             id,
             level,
@@ -408,10 +407,9 @@ pub unsafe extern "system" fn free_command_buffers(
         return;
     }
     let freed = unsafe { std::slice::from_raw_parts(command_buffers, count as usize) };
-    let mut layer = state::layer();
     for command_buffer in freed {
         crate::frame::free_command_buffer_shared(*command_buffer);
-        layer.destroy_object(ObjectKind::CommandBuffer, handle_of(*command_buffer));
+        state::destroy_object_shared(ObjectKind::CommandBuffer, handle_of(*command_buffer));
     }
 }
 

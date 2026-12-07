@@ -156,6 +156,30 @@ impl SubmitPlan {
     }
 }
 
+pub fn register_command_buffer_shared(
+    command_buffer: vk::CommandBuffer,
+    id: ObjectId,
+    level: u32,
+    pool: usize,
+    next: Arc<crate::ffi::DeviceNext>,
+) {
+    crate::state::attach_command_buffer(command_buffer, next);
+    tables()
+        .command_buffers
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            command_buffer.as_raw() as usize,
+            CommandBufferData {
+                id,
+                recording: 0,
+                level,
+                pool,
+                descriptor_buffers: Vec::new(),
+            },
+        );
+}
+
 impl Layer {
     pub fn register_command_buffer(
         &mut self,
@@ -384,8 +408,9 @@ impl Layer {
         self.snapshot_descriptors_for(&recordings);
         let descriptor_sequence = self.snapshot_descriptor_buffers_for(&recordings);
         let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        let queue_data = crate::state::queue_data_of(queue);
         if captures_frame
-            && let Some(device) = self.queue_data(queue).map(|data| data.device)
+            && let Some(device) = queue_data.as_ref().map(|data| data.device)
             && self.clock_devices.insert(device)
         {
             self.record_query_clock(vk::Device::from_raw(device as u64));
@@ -394,7 +419,7 @@ impl Layer {
         for _ in submits {
             sequences.push(self.next_sequence());
         }
-        let family = self.queue_data(queue).map(|data| data.info.family);
+        let family = queue_data.as_ref().map(|data| data.info.family);
         let job = snapshot_targets
             .filter(|targets| !targets.is_empty())
             .map(|targets| {
@@ -902,7 +927,12 @@ impl Layer {
                             device: ranges,
                             host,
                             memory: host_memory,
-                            subresources: self.linear_memory.get(&id).cloned(),
+                            subresources: tables()
+                                .linear_memory
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .get(&id)
+                                .cloned(),
                             acquire_from: released_from,
                         });
                     }
@@ -1002,22 +1032,37 @@ impl Layer {
                 });
                 continue;
             };
-            let Some(device_data) = self.devices.get(&device_handle) else {
+            let snapshot_parts = {
+                let registry = tables().registry_read();
+                registry.devices.get(&device_handle).map(|device_data| {
+                    (
+                        Arc::clone(&device_data.next),
+                        device_data.instance,
+                        device_data.physical_device,
+                        device_data.set_device_loader_data,
+                        device_data.features,
+                        Arc::clone(&device_data.ash),
+                    )
+                })
+            };
+            let Some((next, instance, physical_device, set_device_loader_data, features, ash)) =
+                snapshot_parts
+            else {
                 continue;
             };
             let graphics = self.family_graphics(device_handle, family);
             snapshots.push(Snapshot {
                 spool: self.spool.clone(),
                 device: vk::Device::from_raw(device_handle as u64),
-                next: Arc::clone(&device_data.next),
-                instance: device_data.instance,
-                physical_device: device_data.physical_device,
+                next,
+                instance,
+                physical_device,
                 queue,
                 family,
                 graphics,
-                set_device_loader_data: device_data.set_device_loader_data,
-                features: device_data.features,
-                ash: Arc::clone(&device_data.ash),
+                set_device_loader_data,
+                features,
+                ash,
                 buffers,
                 images,
                 memories: memory_requests,
@@ -1057,14 +1102,17 @@ impl Layer {
         let Some(owner) = owner else {
             return self.queue_for_device(device, trigger);
         };
+        let registry = tables().registry_read();
         let handle = preferred
             .filter(|handle| {
-                self.queues
+                registry
+                    .queues
                     .get(handle)
                     .is_some_and(|data| data.device == device && data.info.family == owner)
             })
             .or_else(|| {
-                self.queues
+                registry
+                    .queues
                     .iter()
                     .find(|(_, data)| data.device == device && data.info.family == owner)
                     .map(|(handle, _)| *handle)
@@ -1078,21 +1126,32 @@ impl Layer {
         trigger: Option<vk::Queue>,
     ) -> Option<(vk::Queue, u32)> {
         if let Some(queue) = trigger
-            && let Some(data) = self.queue_data(queue)
+            && let Some(data) = crate::state::queue_data_of(queue)
             && data.device == device
         {
             return Some((queue, data.info.family));
         }
-        self.queues
+        let candidates: Vec<(usize, u32)> = {
+            let registry = tables().registry_read();
+            registry
+                .queues
+                .iter()
+                .filter(|(_, data)| data.device == device)
+                .map(|(handle, data)| (*handle, data.info.family))
+                .collect()
+        };
+        candidates
             .iter()
-            .filter(|(_, data)| data.device == device)
-            .max_by_key(|(_, data)| u8::from(self.family_graphics(device, data.info.family)))
-            .map(|(handle, data)| (vk::Queue::from_raw(*handle as u64), data.info.family))
+            .max_by_key(|(_, family)| u8::from(self.family_graphics(device, *family)))
+            .map(|(handle, family)| (vk::Queue::from_raw(*handle as u64), *family))
     }
 
     fn family_flags(&self, device: usize, family: u32) -> Option<u32> {
-        let physical = self.devices.get(&device)?.physical_device;
-        self.physical_device_data(physical)?
+        let registry = tables().registry_read();
+        let physical = registry.devices.get(&device)?.physical_device;
+        registry
+            .physical_devices
+            .get(&(physical.as_raw() as usize))?
             .queue_families
             .iter()
             .find(|candidate| candidate.index == family)
@@ -1112,7 +1171,8 @@ impl Layer {
         usage: u32,
         format: lampas_image::PixelFormat,
     ) -> Option<crate::sparse::SparseImageShape> {
-        let device_data = self.devices.get(&device)?;
+        let registry = tables().registry_read();
+        let device_data = registry.devices.get(&device)?;
         crate::sparse::sparse_image_shape(
             device_data.instance,
             device_data.physical_device,
@@ -1174,7 +1234,11 @@ impl Layer {
         self.frame_index = self.present_count + 1;
         self.frame_used.clear();
         self.clock_devices.clear();
-        self.descriptor_snapshot_sequences.clear();
+        tables()
+            .descriptor_sequences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
     }
@@ -1326,7 +1390,6 @@ impl Layer {
     }
 
     pub fn release_capture_state(&mut self) {
-        self.objects = self.objects.fork();
         self.contents = self.contents.fork();
         self.frames = self.frames.fork();
         self.last_frames = self.last_frames.fork();
@@ -1351,7 +1414,11 @@ impl Layer {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.descriptor_snapshot_sequences.clear();
+        tables()
+            .descriptor_sequences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.descriptor_buffer_sequences.clear();
         tables()
             .framebuffer_images
@@ -1363,7 +1430,16 @@ impl Layer {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.swapchains.clear();
+        tables()
+            .swapchains
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        tables()
+            .linear_memory
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.presented_image = None;
         self.discarded.clear();
         self.dirty_queues.clear();

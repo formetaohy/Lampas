@@ -261,17 +261,12 @@ pub unsafe extern "system" fn submit2(
     submits: *const vk::SubmitInfo2<'_>,
     fence: vk::Fence,
 ) -> vk::Result {
-    let layer = state::layer();
-    let Some(next) = layer
-        .queue_data(queue)
-        .map(|data| std::sync::Arc::clone(&data.next))
-    else {
+    let Some(next) = state::queue_next(queue) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let Some(next_submit) = next.queue_submit2 else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    drop(layer);
     let prepared = {
         let mut layer = state::layer();
         if submits.is_null() || submit_count == 0 {

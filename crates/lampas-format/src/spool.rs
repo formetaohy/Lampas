@@ -96,7 +96,7 @@ struct Piece<'a> {
     payload: &'a [u8],
 }
 
-struct Encoded {
+pub struct Encoded {
     bytes: Vec<u8>,
     category: Category,
     raw: u64,
@@ -148,7 +148,7 @@ impl ChunkSpool {
         sealed + self.open.len() as u64
     }
 
-    pub fn push(&mut self, id: ChunkId, category: Category, payload: &[u8]) -> Result<(), Error> {
+    pub fn encode(id: ChunkId, category: Category, payload: &[u8]) -> Result<Vec<Encoded>, Error> {
         if payload.len() as u64 > MAX_RECORD_BYTES {
             return Err(Error::RecordTooLarge {
                 id,
@@ -165,8 +165,9 @@ impl ChunkSpool {
                 fragmented: false,
                 payload,
             }];
-            return self.push_pieces(&pieces);
+            return encode_pieces(&pieces);
         }
+        let mut encoded = Vec::new();
         let mut start = 0usize;
         let mut part = 0u16;
         while start < payload.len() {
@@ -180,7 +181,7 @@ impl ChunkSpool {
                 fragmented: true,
                 payload: &payload[start..end],
             }];
-            self.push_pieces(&pieces)?;
+            encoded.extend(encode_pieces(&pieces)?);
             start = end;
             part = part.checked_add(1).ok_or(Error::RecordTooLarge {
                 id,
@@ -188,6 +189,28 @@ impl ChunkSpool {
                 limit: MAX_RECORD_BYTES,
             })?;
         }
+        Ok(encoded)
+    }
+
+    pub fn push(&mut self, id: ChunkId, category: Category, payload: &[u8]) -> Result<(), Error> {
+        for encoded in Self::encode(id, category, payload)? {
+            self.append_encoded(encoded)?;
+        }
+        Ok(())
+    }
+
+    pub fn append_encoded(&mut self, encoded: Encoded) -> Result<(), Error> {
+        self.append(&encoded.bytes)?;
+        self.chunks = self
+            .chunks
+            .checked_add(1)
+            .ok_or(Error::TooManyChunks(self.chunks))?;
+        self.stats.account(
+            encoded.category,
+            encoded.raw,
+            encoded.stored,
+            encoded.compressed,
+        );
         Ok(())
     }
 
@@ -344,21 +367,6 @@ impl ChunkSpool {
             u64::from(raw_len),
             u64::from(stored_len),
             compressed,
-        );
-        Ok(())
-    }
-
-    fn append_encoded(&mut self, encoded: Encoded) -> Result<(), Error> {
-        self.append(&encoded.bytes)?;
-        self.chunks = self
-            .chunks
-            .checked_add(1)
-            .ok_or(Error::TooManyChunks(self.chunks))?;
-        self.stats.account(
-            encoded.category,
-            encoded.raw,
-            encoded.stored,
-            encoded.compressed,
         );
         Ok(())
     }

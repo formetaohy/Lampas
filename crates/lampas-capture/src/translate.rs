@@ -14,8 +14,6 @@ use lampas_model::vulkan::{
     SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
-use crate::state::Layer;
-
 pub fn c_string(pointer: *const std::ffi::c_char) -> String {
     if pointer.is_null() {
         return String::new();
@@ -252,7 +250,7 @@ pub fn buffer_view(info: &vk::BufferViewCreateInfo<'_>, buffer: ObjectId) -> Buf
     }
 }
 
-pub fn image_view(layer: &mut Layer, info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
+pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
     let usage = unsafe {
         crate::ffi::chain_find::<vk::ImageViewUsageCreateInfo<'_>>(
             info.p_next,
@@ -281,13 +279,12 @@ pub fn image_view(layer: &mut Layer, info: &vk::ImageViewCreateInfo<'_>) -> Imag
         )
     }
     .map(|pointer| {
-        layer.object_id(ObjectKind::SamplerYcbcrConversion, unsafe {
+        crate::state::object_id_of(ObjectKind::SamplerYcbcrConversion, unsafe {
             (*pointer).conversion.as_raw() as usize
         })
     })
     .filter(|id| !id.is_none());
     unmodeled_chain(
-        layer,
         "vkCreateImageView",
         info.p_next,
         &[
@@ -298,7 +295,7 @@ pub fn image_view(layer: &mut Layer, info: &vk::ImageViewCreateInfo<'_>) -> Imag
         ],
     );
     ImageView {
-        image: layer.object_id(ObjectKind::Image, info.image.as_raw() as usize),
+        image: crate::state::object_id_of(ObjectKind::Image, info.image.as_raw() as usize),
         format: info.format.as_raw() as u32,
         view_type: info.view_type.as_raw() as u32,
         aspects: info.subresource_range.aspect_mask.as_raw(),
@@ -320,7 +317,7 @@ pub fn image_view(layer: &mut Layer, info: &vk::ImageViewCreateInfo<'_>) -> Imag
     }
 }
 
-pub fn sampler(layer: &mut Layer, info: &vk::SamplerCreateInfo<'_>) -> Sampler {
+pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
     let custom_border_color = unsafe {
         crate::ffi::chain_find::<vk::SamplerCustomBorderColorCreateInfoEXT<'_>>(
             info.p_next,
@@ -350,13 +347,12 @@ pub fn sampler(layer: &mut Layer, info: &vk::SamplerCreateInfo<'_>) -> Sampler {
         )
     }
     .map(|pointer| {
-        layer.object_id(ObjectKind::SamplerYcbcrConversion, unsafe {
+        crate::state::object_id_of(ObjectKind::SamplerYcbcrConversion, unsafe {
             (*pointer).conversion.as_raw() as usize
         })
     })
     .filter(|id| !id.is_none());
     unmodeled_chain(
-        layer,
         "vkCreateSampler",
         info.p_next,
         &[
@@ -415,12 +411,7 @@ pub fn sampler_ycbcr_conversion(
         external_format,
     }
 }
-fn unmodeled_chain(
-    layer: &mut Layer,
-    subject: &str,
-    next: *const std::ffi::c_void,
-    modeled: &[i32],
-) {
+fn unmodeled_chain(subject: &str, next: *const std::ffi::c_void, modeled: &[i32]) {
     if next.is_null() {
         return;
     }
@@ -433,7 +424,7 @@ fn unmodeled_chain(
         })
     };
     if !unknown.is_empty() {
-        layer.warning(format!(
+        crate::state::warning_now(format!(
             "{subject} carries pNext structures {unknown:?}, which lampas does not model, so the replay ignores them"
         ));
     }
@@ -814,7 +805,6 @@ fn i32_list(values: *const i32, count: u32) -> Vec<i32> {
 }
 
 pub fn framebuffer(
-    layer: &mut Layer,
     info: &vk::FramebufferCreateInfo<'_>,
     patched_usages: Option<&[u32]>,
 ) -> Framebuffer {
@@ -823,7 +813,7 @@ pub fn framebuffer(
     } else {
         unsafe { std::slice::from_raw_parts(info.p_attachments, info.attachment_count as usize) }
             .iter()
-            .map(|view| layer.object_id(ObjectKind::ImageView, view.as_raw() as usize))
+            .map(|view| crate::state::object_id_of(ObjectKind::ImageView, view.as_raw() as usize))
             .collect()
     };
     let attachment_images = unsafe {
@@ -875,7 +865,10 @@ pub fn framebuffer(
     .unwrap_or_default();
     Framebuffer {
         flags: info.flags.as_raw(),
-        render_pass: layer.object_id(ObjectKind::RenderPass, info.render_pass.as_raw() as usize),
+        render_pass: crate::state::object_id_of(
+            ObjectKind::RenderPass,
+            info.render_pass.as_raw() as usize,
+        ),
         attachments,
         attachment_images,
         extent: [info.width, info.height],
@@ -883,10 +876,7 @@ pub fn framebuffer(
     }
 }
 
-pub fn descriptor_set_layout(
-    layer: &mut Layer,
-    info: &vk::DescriptorSetLayoutCreateInfo<'_>,
-) -> DescriptorSetLayout {
+pub fn descriptor_set_layout(info: &vk::DescriptorSetLayoutCreateInfo<'_>) -> DescriptorSetLayout {
     let binding_flags: Vec<u32> = unsafe {
         crate::ffi::chain_find::<vk::DescriptorSetLayoutBindingFlagsCreateInfo<'_>>(
             info.p_next,
@@ -956,7 +946,7 @@ pub fn descriptor_set_layout(
                 count: binding.descriptor_count,
                 stages: binding.stage_flags.as_raw(),
                 flags: binding_flags.get(index).copied().unwrap_or(0),
-                immutable_samplers: immutable_samplers(layer, binding),
+                immutable_samplers: immutable_samplers(binding),
                 mutable_types: mutable_types.get(index).cloned().unwrap_or_default(),
             })
             .collect()
@@ -968,10 +958,7 @@ pub fn descriptor_set_layout(
     }
 }
 
-fn immutable_samplers(
-    layer: &mut Layer,
-    binding: &vk::DescriptorSetLayoutBinding<'_>,
-) -> Vec<ObjectId> {
+fn immutable_samplers(binding: &vk::DescriptorSetLayoutBinding<'_>) -> Vec<ObjectId> {
     if binding.p_immutable_samplers.is_null() || binding.descriptor_count == 0 {
         return Vec::new();
     }
@@ -986,23 +973,23 @@ fn immutable_samplers(
         if sampler.is_null() {
             ObjectId::NONE
         } else {
-            layer.object_id(ObjectKind::Sampler, sampler.as_raw() as usize)
+            crate::state::object_id_of(ObjectKind::Sampler, sampler.as_raw() as usize)
         }
     })
     .collect()
 }
 
-pub fn pipeline_layout(
-    layer: &mut Layer,
-    info: &vk::PipelineLayoutCreateInfo<'_>,
-) -> PipelineLayout {
+pub fn pipeline_layout(info: &vk::PipelineLayoutCreateInfo<'_>) -> PipelineLayout {
     let set_layouts = if info.p_set_layouts.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(info.p_set_layouts, info.set_layout_count as usize) }
             .iter()
             .map(|layout| {
-                layer.object_id(ObjectKind::DescriptorSetLayout, layout.as_raw() as usize)
+                crate::state::object_id_of(
+                    ObjectKind::DescriptorSetLayout,
+                    layout.as_raw() as usize,
+                )
             })
             .collect()
     };
@@ -1029,10 +1016,7 @@ pub fn pipeline_layout(
     }
 }
 
-pub fn graphics_pipeline(
-    layer: &mut Layer,
-    info: &vk::GraphicsPipelineCreateInfo<'_>,
-) -> GraphicsPipeline {
+pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()
     } else {
@@ -1040,7 +1024,10 @@ pub fn graphics_pipeline(
             .iter()
             .map(|stage| PipelineStage {
                 stage: stage.stage.as_raw(),
-                module: layer.object_id(ObjectKind::Shader, stage.module.as_raw() as usize),
+                module: crate::state::object_id_of(
+                    ObjectKind::Shader,
+                    stage.module.as_raw() as usize,
+                ),
                 entry_point: c_string(stage.p_name),
                 specialization: specialization(stage.p_specialization_info),
             })
@@ -1049,7 +1036,6 @@ pub fn graphics_pipeline(
     let (vertex_bindings, vertex_attributes) = vertex_input(info);
     let (topology, primitive_restart) = input_assembly(info);
     unmodeled_chain(
-        layer,
         "vkCreateGraphicsPipelines",
         info.p_next,
         &[
@@ -1063,7 +1049,6 @@ pub fn graphics_pipeline(
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
         unmodeled_chain(
-            layer,
             "VkPipelineRasterizationStateCreateInfo",
             rasterization.p_next,
             &[
@@ -1083,8 +1068,8 @@ pub fn graphics_pipeline(
     let multisample = multisample_state(info);
     let depth_stencil = depth_stencil_state(info);
     let color_blend = color_blend_state(info);
-    let libraries = pipeline_libraries(layer, info);
-    let dynamic_states = effective_dynamic_states(layer, dynamic_states(info), &libraries);
+    let libraries = pipeline_libraries(info);
+    let dynamic_states = effective_dynamic_states(dynamic_states(info), &libraries);
     let (
         rendering_color_formats,
         rendering_depth_format,
@@ -1094,7 +1079,10 @@ pub fn graphics_pipeline(
     let render_pass = if info.render_pass.as_raw() == 0 {
         None
     } else {
-        Some(layer.object_id(ObjectKind::RenderPass, info.render_pass.as_raw() as usize))
+        Some(crate::state::object_id_of(
+            ObjectKind::RenderPass,
+            info.render_pass.as_raw() as usize,
+        ))
     };
     let fragment_shading_rate = unsafe {
         crate::ffi::chain_find::<vk::PipelineFragmentShadingRateStateCreateInfoKHR<'_>>(
@@ -1171,7 +1159,10 @@ pub fn graphics_pipeline(
         })
     };
     GraphicsPipeline {
-        layout: layer.object_id(ObjectKind::PipelineLayout, info.layout.as_raw() as usize),
+        layout: crate::state::object_id_of(
+            ObjectKind::PipelineLayout,
+            info.layout.as_raw() as usize,
+        ),
         stages,
         render_pass,
         subpass: info.subpass,
@@ -1240,10 +1231,7 @@ fn library_flags(info: &vk::GraphicsPipelineCreateInfo<'_>) -> u32 {
     .unwrap_or(0)
 }
 
-fn pipeline_libraries(
-    layer: &mut Layer,
-    info: &vk::GraphicsPipelineCreateInfo<'_>,
-) -> Vec<ObjectId> {
+fn pipeline_libraries(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Vec<ObjectId> {
     let Some(library) = (unsafe {
         crate::ffi::chain_find::<vk::PipelineLibraryCreateInfoKHR<'_>>(
             info.p_next,
@@ -1258,11 +1246,13 @@ fn pipeline_libraries(
     }
     unsafe { std::slice::from_raw_parts(library.p_libraries, library.library_count as usize) }
         .iter()
-        .map(|handle| layer.object_id(ObjectKind::GraphicsPipeline, handle.as_raw() as usize))
+        .map(|handle| {
+            crate::state::object_id_of(ObjectKind::GraphicsPipeline, handle.as_raw() as usize)
+        })
         .collect()
 }
 
-fn effective_dynamic_states(_layer: &Layer, own: Vec<u32>, libraries: &[ObjectId]) -> Vec<u32> {
+fn effective_dynamic_states(own: Vec<u32>, libraries: &[ObjectId]) -> Vec<u32> {
     let mut states = own;
     for library in libraries {
         let Some(Object::GraphicsPipeline(library)) = crate::state::tables()
@@ -1742,10 +1732,7 @@ pub fn acceleration_structure(
     }
 }
 
-pub fn ray_tracing_pipeline(
-    layer: &mut Layer,
-    info: &vk::RayTracingPipelineCreateInfoKHR<'_>,
-) -> RayTracingPipeline {
+pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> RayTracingPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()
     } else {
@@ -1753,7 +1740,10 @@ pub fn ray_tracing_pipeline(
             .iter()
             .map(|stage| PipelineStage {
                 stage: stage.stage.as_raw(),
-                module: layer.object_id(ObjectKind::Shader, stage.module.as_raw() as usize),
+                module: crate::state::object_id_of(
+                    ObjectKind::Shader,
+                    stage.module.as_raw() as usize,
+                ),
                 entry_point: c_string(stage.p_name),
                 specialization: specialization(stage.p_specialization_info),
             })
@@ -1774,7 +1764,6 @@ pub fn ray_tracing_pipeline(
             .collect()
     };
     unmodeled_chain(
-        layer,
         "vkCreateRayTracingPipelinesKHR",
         info.p_next,
         &[
@@ -1812,12 +1801,17 @@ pub fn ray_tracing_pipeline(
                 std::slice::from_raw_parts(library.p_libraries, library.library_count as usize)
             }
             .iter()
-            .map(|handle| layer.object_id(ObjectKind::RayTracingPipeline, handle.as_raw() as usize))
+            .map(|handle| {
+                crate::state::object_id_of(ObjectKind::RayTracingPipeline, handle.as_raw() as usize)
+            })
             .collect()
         })
         .unwrap_or_default();
     RayTracingPipeline {
-        layout: layer.object_id(ObjectKind::PipelineLayout, info.layout.as_raw() as usize),
+        layout: crate::state::object_id_of(
+            ObjectKind::PipelineLayout,
+            info.layout.as_raw() as usize,
+        ),
         stages,
         groups,
         flags: info.flags.as_raw(),
@@ -1827,15 +1821,18 @@ pub fn ray_tracing_pipeline(
     }
 }
 
-pub fn compute_pipeline(
-    layer: &mut Layer,
-    info: &vk::ComputePipelineCreateInfo<'_>,
-) -> ComputePipeline {
+pub fn compute_pipeline(info: &vk::ComputePipelineCreateInfo<'_>) -> ComputePipeline {
     ComputePipeline {
-        layout: layer.object_id(ObjectKind::PipelineLayout, info.layout.as_raw() as usize),
+        layout: crate::state::object_id_of(
+            ObjectKind::PipelineLayout,
+            info.layout.as_raw() as usize,
+        ),
         stage: PipelineStage {
             stage: info.stage.stage.as_raw(),
-            module: layer.object_id(ObjectKind::Shader, info.stage.module.as_raw() as usize),
+            module: crate::state::object_id_of(
+                ObjectKind::Shader,
+                info.stage.module.as_raw() as usize,
+            ),
             entry_point: c_string(info.stage.p_name),
             specialization: specialization(info.stage.p_specialization_info),
         },

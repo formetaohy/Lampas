@@ -1,6 +1,7 @@
 use std::ffi::{CStr, c_char, c_void};
 
 use ash::vk::{self, Handle};
+use lampas_model::Record;
 use lampas_model::vulkan::{CaptureInfo, DeviceInfo, InstanceInfo};
 
 use crate::ffi::{
@@ -176,15 +177,13 @@ pub unsafe extern "system" fn create_instance(
             api,
         )
     };
-    let mut layer = state::layer();
-    layer.register_instance(created, next, api.properties2);
-    layer.record_instance_info(InstanceInfo {
+    state::register_instance_shared(created, next, api.properties2);
+    state::tables().push_meta_record(Record::Instance(InstanceInfo {
         api_version: application_api_version(info),
         enabled_layers: crate::translate::instance_layers(info),
         enabled_extensions: crate::translate::instance_extensions(info),
-    });
-    layer.record_capture_info(capture_info(info));
-    drop(layer);
+    }));
+    state::tables().push_meta_record(Record::CaptureInfo(capture_info(info)));
     result
 }
 
@@ -260,8 +259,7 @@ pub unsafe extern "system" fn destroy_instance(
     if let Some(next) = next {
         unsafe { (next.destroy_instance)(instance, allocator) };
     }
-    let mut layer = state::layer();
-    layer.unregister_instance(instance);
+    state::unregister_instance_shared(instance);
 }
 
 pub unsafe extern "system" fn enumerate_physical_devices(
@@ -275,8 +273,7 @@ pub unsafe extern "system" fn enumerate_physical_devices(
     let result = unsafe { (next.enumerate_physical_devices)(instance, count, devices) };
     if result == vk::Result::SUCCESS && !count.is_null() && !devices.is_null() {
         let slice = unsafe { std::slice::from_raw_parts(devices, *count as usize) };
-        let mut layer = state::layer();
-        layer.register_physical_devices(instance, slice.iter().copied());
+        state::register_physical_devices_shared(instance, slice.iter().copied());
     }
     result
 }
@@ -292,8 +289,7 @@ fn record_properties(
     let device_type = properties.device_type.as_raw() as u32;
     let api_version = properties.api_version;
     let limits = properties.limits;
-    let mut layer = state::layer();
-    layer.update_physical_device(physical_device, |data| {
+    state::update_physical_device_shared(physical_device, |data| {
         let changed = data.name != name
             || data.vendor_id != vendor_id
             || data.device_id != device_id
@@ -318,8 +314,7 @@ fn record_memory_properties(
 ) {
     let heaps = crate::translate::memory_heaps(properties);
     let types = crate::translate::memory_types(properties);
-    let mut layer = state::layer();
-    layer.update_physical_device(physical_device, |data| {
+    state::update_physical_device_shared(physical_device, |data| {
         let changed =
             data.memory_heaps.len() != heaps.len() || data.memory_types.len() != types.len();
         data.memory_heaps = heaps;
@@ -338,8 +333,7 @@ fn record_queue_families(
         .map(|family| family.timestamp_valid_bits)
         .max()
         .unwrap_or(0);
-    let mut layer = state::layer();
-    layer.update_physical_device(physical_device, |data| {
+    state::update_physical_device_shared(physical_device, |data| {
         let changed =
             data.queue_families.len() != translated.len() || data.query_valid_bits != valid_bits;
         data.queue_families = translated;
@@ -399,8 +393,7 @@ fn record_resolve_modes(physical_device: vk::PhysicalDevice, chain: *mut c_void)
     let properties = unsafe { &*pointer };
     let depth = properties.supported_depth_resolve_modes.as_raw();
     let stencil = properties.supported_stencil_resolve_modes.as_raw();
-    let mut layer = state::layer();
-    layer.update_physical_device(physical_device, |data| {
+    state::update_physical_device_shared(physical_device, |data| {
         let changed = data.depth_resolve_modes != depth
             || data.stencil_resolve_modes != stencil
             || !data.resolve_modes_known;
@@ -420,8 +413,7 @@ fn probe_resolve_modes(physical_device: vk::PhysicalDevice, next: &crate::ffi::I
     unsafe { get_properties2(physical_device, (&raw mut properties).cast()) };
     let depth = resolve.supported_depth_resolve_modes.as_raw();
     let stencil = resolve.supported_stencil_resolve_modes.as_raw();
-    let mut layer = state::layer();
-    layer.update_physical_device(physical_device, |data| {
+    state::update_physical_device_shared(physical_device, |data| {
         let changed = data.depth_resolve_modes != depth
             || data.stencil_resolve_modes != stencil
             || !data.resolve_modes_known;
@@ -555,19 +547,17 @@ pub unsafe extern "system" fn create_device(
             c"vkCreateDevice",
         )
     };
-    let mut layer = state::layer();
     let families = crate::translate::queue_families(
         unsafe { &*create_info },
-        layer.physical_device_data(physical_device),
+        state::physical_device_data(physical_device).as_ref(),
     );
-    let instance = layer
-        .instance_for_physical_device(physical_device)
-        .and_then(|instance| layer.instance_next(instance));
+    let instance =
+        state::instance_for_physical_device_shared(physical_device).and_then(state::instance_next);
     let Some(instance) = instance else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    layer.register_physical_devices(instance.instance, std::iter::once(physical_device));
-    let patch = if layer.capturing() {
+    state::register_physical_devices_shared(instance.instance, std::iter::once(physical_device));
+    let patch = if state::tables().capturing() {
         unsafe {
             crate::translate::with_calibrated_timestamps(
                 instance.get_instance_proc_addr,
@@ -584,18 +574,19 @@ pub unsafe extern "system" fn create_device(
         Some(patched) => patched.as_info(),
         None => create_info,
     };
-    let physical_device_index = layer.physical_device_index(physical_device);
+    let physical_device_index = state::physical_device_index_shared(physical_device);
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*original_info });
-    if layer.capturing() {
-        crate::coverage::warn_unmodeled(&mut layer, &extensions);
+    if state::tables().capturing() {
+        crate::coverage::warn_unmodeled(&extensions);
     }
     let features_chain = crate::feature::FeatureChain::read(unsafe { &*original_info });
-    let known = layer.physical_device_data(physical_device);
-    let needs_properties = known.is_none_or(|data| data.name.is_empty());
-    let needs_families = known.is_none_or(|data| data.queue_families.is_empty());
-    drop(layer);
+    let known = state::physical_device_data(physical_device);
+    let needs_properties = known.as_ref().is_none_or(|data| data.name.is_empty());
+    let needs_families = known
+        .as_ref()
+        .is_none_or(|data| data.queue_families.is_empty());
     if needs_properties {
         let mut properties = vk::PhysicalDeviceProperties::default();
         unsafe { (instance.get_physical_device_properties)(physical_device, &mut properties) };
@@ -623,22 +614,17 @@ pub unsafe extern "system" fn create_device(
         }
     }
     let needs_resolve_modes = {
-        let layer = state::layer();
-        layer
-            .physical_device_data(physical_device)
+        state::physical_device_data(physical_device)
             .is_none_or(|data| !data.resolve_modes_known && data.api_version >= vk::API_VERSION_1_2)
     };
     if needs_resolve_modes {
         probe_resolve_modes(physical_device, &instance);
     }
-    let layer = state::layer();
     let mut features = crate::translate::device_features(unsafe { &*original_info });
-    if let Some(data) = layer.physical_device_data(physical_device) {
+    if let Some(data) = state::physical_device_data(physical_device) {
         features.depth_resolve_modes = data.depth_resolve_modes;
         features.stencil_resolve_modes = data.stencil_resolve_modes;
     }
-
-    drop(layer);
     unsafe { advance_device_link(next_pointer) };
     let result = unsafe { next_create(physical_device, create_info, allocator, device) };
     if result != vk::Result::SUCCESS {
@@ -646,7 +632,6 @@ pub unsafe extern "system" fn create_device(
     }
     let created = unsafe { *device };
     let next = unsafe { crate::ffi::DeviceNext::load(next_get_device_proc_addr, created) };
-    let mut layer = state::layer();
     let next = std::sync::Arc::new(next);
     let ash = std::sync::Arc::new(unsafe {
         ash::Device::load_with(
@@ -659,7 +644,7 @@ pub unsafe extern "system" fn create_device(
             created,
         )
     });
-    layer.register_device(
+    state::register_device_shared(
         created,
         DeviceData {
             next,
@@ -670,13 +655,12 @@ pub unsafe extern "system" fn create_device(
             ash,
         },
     );
-    layer.record_device_info(DeviceInfo {
+    state::tables().push_meta_record(Record::Device(DeviceInfo {
         physical_device: physical_device_index,
         enabled_extensions: extensions,
         enabled_features: features_chain.blocks,
         queue_families: families,
-    });
-    drop(layer);
+    }));
     result
 }
 
@@ -706,8 +690,7 @@ pub unsafe extern "system" fn destroy_device(
         state::complete_capture();
     }
     unsafe { (next.destroy_device)(device, allocator) };
-    let mut layer = state::layer();
-    layer.unregister_device(device);
+    state::unregister_device_shared(device);
 }
 
 #[unsafe(export_name = "vkEnumerateInstanceExtensionProperties")]
