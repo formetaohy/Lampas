@@ -212,6 +212,7 @@ pub enum FrameOp {
     Acquire(Acquire),
     Present(Present),
     HostEvent(HostEvent),
+    SparseBind(lampas_model::vulkan::SparseBind),
 }
 
 impl FrameOp {
@@ -221,6 +222,7 @@ impl FrameOp {
             Self::Acquire(acquire) => acquire.sequence,
             Self::Present(present) => present.sequence,
             Self::HostEvent(event) => event.sequence,
+            Self::SparseBind(bind) => bind.sequence,
         }
     }
 }
@@ -523,6 +525,9 @@ impl Capture {
                 Record::HostEvent(event) => {
                     capture.frame_ops.push(FrameOp::HostEvent(event));
                 }
+                Record::SparseBind(bind) => {
+                    capture.frame_ops.push(FrameOp::SparseBind(bind));
+                }
                 Record::QueryResult(result) => capture.query_results.push(result),
                 Record::QueryClock(clock) => capture.query_clocks.push(clock),
                 Record::ShaderGroupHandles {
@@ -596,7 +601,10 @@ impl Capture {
                             waited.contains(&semaphore) && !current.contains(&semaphore)
                         })
                 }
-                FrameOp::Submit(_) | FrameOp::Present(_) | FrameOp::HostEvent(_) => true,
+                FrameOp::Submit(_)
+                | FrameOp::Present(_)
+                | FrameOp::HostEvent(_)
+                | FrameOp::SparseBind(_) => true,
             });
         }
         capture.frame_ops.sort_by_key(FrameOp::sequence);
@@ -657,7 +665,10 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Submit(submission) => Some(submission),
-                FrameOp::Acquire(_) | FrameOp::Present(_) | FrameOp::HostEvent(_) => None,
+                FrameOp::Acquire(_)
+                | FrameOp::Present(_)
+                | FrameOp::HostEvent(_)
+                | FrameOp::SparseBind(_) => None,
             })
     }
     pub fn acquires(&self) -> impl Iterator<Item = &Acquire> {
@@ -665,7 +676,10 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Acquire(acquire) => Some(acquire),
-                FrameOp::Submit(_) | FrameOp::Present(_) | FrameOp::HostEvent(_) => None,
+                FrameOp::Submit(_)
+                | FrameOp::Present(_)
+                | FrameOp::HostEvent(_)
+                | FrameOp::SparseBind(_) => None,
             })
     }
 
@@ -674,7 +688,10 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::HostEvent(event) => Some(event),
-                FrameOp::Submit(_) | FrameOp::Acquire(_) | FrameOp::Present(_) => None,
+                FrameOp::Submit(_)
+                | FrameOp::Acquire(_)
+                | FrameOp::Present(_)
+                | FrameOp::SparseBind(_) => None,
             })
     }
 
@@ -683,7 +700,10 @@ impl Capture {
             .iter()
             .filter_map(|operation| match operation {
                 FrameOp::Present(present) => Some(present),
-                FrameOp::Submit(_) | FrameOp::Acquire(_) | FrameOp::HostEvent(_) => None,
+                FrameOp::Submit(_)
+                | FrameOp::Acquire(_)
+                | FrameOp::HostEvent(_)
+                | FrameOp::SparseBind(_) => None,
             })
     }
 

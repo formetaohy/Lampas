@@ -284,6 +284,7 @@ pub struct Scene {
     pub families: Vec<u32>,
     pub concurrent_resources: HashSet<ObjectId>,
     memories: HashMap<ObjectId, CapturedMemory>,
+    timelines: HashSet<ObjectId>,
     requirements: HashMap<ObjectId, ResourceRequirement>,
     memory_resources: HashMap<ObjectId, Vec<ObjectId>>,
     capture_device: Option<lampas_model::vulkan::PhysicalDeviceInfo>,
@@ -360,6 +361,7 @@ impl Scene {
             families,
             concurrent_resources: HashSet::new(),
             memories: HashMap::new(),
+            timelines: HashSet::new(),
             requirements: HashMap::new(),
             memory_resources: HashMap::new(),
             capture_device: capture.physical_devices.first().cloned(),
@@ -893,6 +895,7 @@ impl Scene {
     ) -> Result<(), Error> {
         let (sharing, families) = self.sharing(buffer.sharing_mode, &buffer.queue_families);
         let info = vk::BufferCreateInfo::default()
+            .flags(vk::BufferCreateFlags::from_raw(buffer.flags))
             .size(buffer.size)
             .usage(vk::BufferUsageFlags::from_raw(buffer.usage))
             .sharing_mode(sharing)
@@ -915,6 +918,9 @@ impl Scene {
         buffer: &lampas_model::vulkan::Buffer,
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
+        if buffer.sparse() {
+            return Ok(());
+        }
         let handle = self.buffer(id)?;
         let (requirements, requires_dedicated) = buffer_requirements(context, handle);
         let device_address = vk::BufferUsageFlags::from_raw(buffer.usage)
@@ -1159,6 +1165,9 @@ impl Scene {
         image: &lampas_model::vulkan::Image,
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
+        if image.sparse() {
+            return Ok(());
+        }
         let handle = self.image(id)?;
         let (requirements, requires_dedicated) = image_requirements(context, handle);
         let (memory, offset) = self.memory_for(
@@ -1490,6 +1499,9 @@ impl Scene {
                 context.device.create_semaphore(&info, None)
             })?
         };
+        if semaphore.timeline {
+            self.timelines.insert(id);
+        }
         self.semaphores.insert(id, handle);
         Ok(())
     }
@@ -1938,6 +1950,24 @@ impl Scene {
             .get(&id)
             .copied()
             .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn memory(&self, id: ObjectId) -> Result<vk::DeviceMemory, Error> {
+        self.memories
+            .get(&id)
+            .map(|memory| memory.handle)
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn memory_size(&self, id: ObjectId) -> Result<u64, Error> {
+        self.memories
+            .get(&id)
+            .map(|memory| memory.size)
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn timeline(&self, id: ObjectId) -> bool {
+        self.timelines.contains(&id)
     }
 
     pub fn image_of_view(&self, view: ObjectId) -> Option<ObjectId> {

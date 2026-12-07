@@ -454,6 +454,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "lampas-core",
+ "lampas-format",
  "lampas-frame",
  "lampas-image",
  "lampas-model",

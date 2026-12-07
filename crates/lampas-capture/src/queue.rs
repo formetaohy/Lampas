@@ -303,6 +303,197 @@ pub unsafe extern "system" fn submit2(
     result
 }
 
+fn sparse_memory_binds(
+    layer: &mut state::Layer,
+    count: u32,
+    binds: *const vk::SparseMemoryBind,
+) -> Vec<lampas_model::vulkan::SparseMemoryBind> {
+    if binds.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(binds, count as usize) }
+        .iter()
+        .map(|bind| lampas_model::vulkan::SparseMemoryBind {
+            resource_offset: bind.resource_offset,
+            size: bind.size,
+            memory: if bind.memory.is_null() {
+                None
+            } else {
+                Some(layer.object_id(ObjectKind::Memory, bind.memory.as_raw() as usize))
+            },
+            memory_offset: bind.memory_offset,
+        })
+        .collect()
+}
+
+fn sparse_batch(
+    layer: &mut state::Layer,
+    kind: ObjectKind,
+    binds: *const vk::SparseBufferMemoryBindInfo<'_>,
+    count: u32,
+) -> Vec<lampas_model::vulkan::SparseBindBatch> {
+    if binds.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(binds, count as usize) }
+        .iter()
+        .map(|batch| lampas_model::vulkan::SparseBindBatch {
+            resource: layer.object_id(kind, batch.buffer.as_raw() as usize),
+            binds: sparse_memory_binds(layer, batch.bind_count, batch.p_binds),
+        })
+        .collect()
+}
+
+fn sparse_opaque_batch(
+    layer: &mut state::Layer,
+    binds: *const vk::SparseImageOpaqueMemoryBindInfo<'_>,
+    count: u32,
+) -> Vec<lampas_model::vulkan::SparseBindBatch> {
+    if binds.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(binds, count as usize) }
+        .iter()
+        .map(|batch| lampas_model::vulkan::SparseBindBatch {
+            resource: layer.object_id(ObjectKind::Image, batch.image.as_raw() as usize),
+            binds: sparse_memory_binds(layer, batch.bind_count, batch.p_binds),
+        })
+        .collect()
+}
+
+fn sparse_image_batch(
+    layer: &mut state::Layer,
+    binds: *const vk::SparseImageMemoryBindInfo<'_>,
+    count: u32,
+) -> Vec<lampas_model::vulkan::SparseImageBatch> {
+    if binds.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(binds, count as usize) }
+        .iter()
+        .map(|batch| {
+            let binds = if batch.p_binds.is_null() {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(batch.p_binds, batch.bind_count as usize) }
+                    .iter()
+                    .map(|bind| lampas_model::vulkan::SparseImageBind {
+                        aspect: bind.subresource.aspect_mask.as_raw(),
+                        mip_level: bind.subresource.mip_level,
+                        array_layer: bind.subresource.array_layer,
+                        offset: [bind.offset.x, bind.offset.y, bind.offset.z],
+                        extent: [bind.extent.width, bind.extent.height, bind.extent.depth],
+                        memory: if bind.memory.is_null() {
+                            None
+                        } else {
+                            Some(layer.object_id(ObjectKind::Memory, bind.memory.as_raw() as usize))
+                        },
+                        memory_offset: bind.memory_offset,
+                        metadata: bind.flags.contains(vk::SparseMemoryBindFlags::METADATA),
+                    })
+                    .collect()
+            };
+            lampas_model::vulkan::SparseImageBatch {
+                resource: layer.object_id(ObjectKind::Image, batch.image.as_raw() as usize),
+                binds,
+            }
+        })
+        .collect()
+}
+
+pub unsafe extern "system" fn bind_sparse(
+    queue: vk::Queue,
+    bind_count: u32,
+    bind_info: *const vk::BindSparseInfo<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let Some(next) = state::queue_next(queue) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let records = {
+        let mut layer = state::layer();
+        if !layer.capturing() || bind_info.is_null() || bind_count == 0 {
+            None
+        } else {
+            let infos = unsafe { std::slice::from_raw_parts(bind_info, bind_count as usize) };
+            let mut batch_records = Vec::with_capacity(infos.len());
+            for info in infos {
+                let timeline = sparse_timeline_values(info);
+                let buffers = sparse_batch(
+                    &mut layer,
+                    ObjectKind::Buffer,
+                    info.p_buffer_binds,
+                    info.buffer_bind_count,
+                );
+                let opaque_images = sparse_opaque_batch(
+                    &mut layer,
+                    info.p_image_opaque_binds,
+                    info.image_opaque_bind_count,
+                );
+                let images =
+                    sparse_image_batch(&mut layer, info.p_image_binds, info.image_bind_count);
+                let waits = binary_signals(
+                    &mut layer,
+                    info.wait_semaphore_count,
+                    info.p_wait_semaphores,
+                    &timeline.waits,
+                    &[],
+                );
+                let signals = binary_signals(
+                    &mut layer,
+                    info.signal_semaphore_count,
+                    info.p_signal_semaphores,
+                    &timeline.signals,
+                    &[],
+                );
+                batch_records.push((buffers, opaque_images, images, waits, signals));
+            }
+            Some(batch_records)
+        }
+    };
+    let result = unsafe {
+        let _call = crate::gate::driver().enter();
+        (next.queue_bind_sparse)(queue, bind_count, bind_info, fence)
+    };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let Some(records) = records else {
+        return result;
+    };
+    let mut layer = state::layer();
+    for (buffers, opaque_images, images, waits, signals) in records {
+        layer.record_sparse_bind(queue, buffers, opaque_images, images, waits, signals);
+    }
+    result
+}
+
+fn sparse_timeline_values(info: &vk::BindSparseInfo<'_>) -> TimelineValues {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::TimelineSemaphoreSubmitInfo<'_>>(
+            info.p_next,
+            vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO.as_raw(),
+        )
+    };
+    let Some(pointer) = pointer else {
+        return TimelineValues {
+            waits: Vec::new(),
+            signals: Vec::new(),
+        };
+    };
+    let timeline = unsafe { &*pointer };
+    TimelineValues {
+        waits: collect_u64(
+            timeline.p_wait_semaphore_values,
+            timeline.wait_semaphore_value_count,
+        ),
+        signals: collect_u64(
+            timeline.p_signal_semaphore_values,
+            timeline.signal_semaphore_value_count,
+        ),
+    }
+}
+
 fn semaphore_submits(
     layer: &mut state::Layer,
     count: u32,

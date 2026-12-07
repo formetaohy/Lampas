@@ -171,6 +171,9 @@ impl LayerData for Content {
             Self::Image { layers, .. } => {
                 layers.get(layer).map(|layer| layer.data.len()).unwrap_or(0)
             }
+            Self::Memory { ranges, .. } => {
+                ranges.get(layer).map(|range| range.data.len()).unwrap_or(0)
+            }
         }
     }
 
@@ -180,6 +183,11 @@ impl LayerData for Content {
             Self::Image { layers, .. } => {
                 if let Some(layer) = layers.get(layer) {
                     sink.bytes(&layer.data);
+                }
+            }
+            Self::Memory { ranges, .. } => {
+                if let Some(range) = ranges.get(layer) {
+                    sink.bytes(&range.data);
                 }
             }
         }
@@ -265,6 +273,20 @@ impl ContentSnapshot {
                     data.layer_bytes(index, sink);
                 }
             }
+            Content::Memory { memory, ranges } => {
+                let mut header = Writer::new();
+                header.u8(2);
+                header.u32(memory.raw());
+                header.count(ranges.len())?;
+                sink.bytes(&header.finish());
+                for (index, range) in ranges.iter().enumerate() {
+                    let mut header = Writer::new();
+                    header.u64(range.offset);
+                    header.u32(layer_len(data, index)?);
+                    sink.bytes(&header.finish());
+                    data.layer_bytes(index, sink);
+                }
+            }
         }
         Ok(())
     }
@@ -304,6 +326,10 @@ enum VerifyPhase {
     LayerAspect,
     LayerPitch,
     LayerLength,
+    MemoryId,
+    MemoryRangeCount,
+    MemoryRangeOffset,
+    MemoryRangeLength,
     Done,
 }
 
@@ -327,6 +353,8 @@ impl VerifyPhase {
             | Self::LayerAspect
             | Self::LayerPitch => "a captured layer header",
             Self::LayerLength => "a captured layer length",
+            Self::MemoryId | Self::MemoryRangeCount => "the captured memory header",
+            Self::MemoryRangeOffset | Self::MemoryRangeLength => "a captured memory range header",
             Self::Done => "the content payload",
         }
     }
@@ -344,6 +372,7 @@ pub struct ContentVerifier {
     source_samples: u32,
     samples: Option<ContentSamples>,
     layers_left: u32,
+    ranges_left: u32,
     failure: Option<Error>,
 }
 
@@ -367,6 +396,7 @@ impl ContentVerifier {
             source_samples: 1,
             samples: None,
             layers_left: 0,
+            ranges_left: 0,
             failure: None,
         }
     }
@@ -422,6 +452,14 @@ impl ContentVerifier {
     fn u32(&mut self) -> Option<u32> {
         self.take(4)
             .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8).map(|bytes| {
+            u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+        })
     }
 
     fn advance(&mut self) -> Result<()> {
@@ -507,12 +545,49 @@ impl ContentVerifier {
                 self.phase = match tag {
                     0 => VerifyPhase::BufferId,
                     1 => VerifyPhase::ImageId,
+                    2 => VerifyPhase::MemoryId,
                     value => {
                         return Err(Error::UnknownTag {
                             kind: "content",
                             value: u32::from(value),
                         });
                     }
+                };
+            }
+            VerifyPhase::MemoryId => {
+                let Some(id) = self.u32() else {
+                    return Ok(false);
+                };
+                self.resource = ObjectId::from_raw(id);
+                self.phase = VerifyPhase::MemoryRangeCount;
+            }
+            VerifyPhase::MemoryRangeCount => {
+                let Some(count) = self.u32() else {
+                    return Ok(false);
+                };
+                self.ranges_left = count;
+                self.phase = if count == 0 {
+                    VerifyPhase::Done
+                } else {
+                    VerifyPhase::MemoryRangeOffset
+                };
+            }
+            VerifyPhase::MemoryRangeOffset => {
+                if self.u64().is_none() {
+                    return Ok(false);
+                }
+                self.phase = VerifyPhase::MemoryRangeLength;
+            }
+            VerifyPhase::MemoryRangeLength => {
+                let Some(length) = self.u32() else {
+                    return Ok(false);
+                };
+                self.skip = u64::from(length);
+                self.ranges_left -= 1;
+                self.phase = if self.ranges_left == 0 {
+                    VerifyPhase::Done
+                } else {
+                    VerifyPhase::MemoryRangeOffset
                 };
             }
             VerifyPhase::BufferId => {
@@ -678,6 +753,12 @@ impl ContentVerifier {
 }
 
 #[derive(Clone, Debug)]
+pub struct MemoryContentRange {
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub enum Content {
     Buffer {
         buffer: ObjectId,
@@ -690,6 +771,10 @@ pub enum Content {
         source_samples: u32,
         samples: ContentSamples,
         layers: Vec<ContentLayer>,
+    },
+    Memory {
+        memory: ObjectId,
+        ranges: Vec<MemoryContentRange>,
     },
 }
 
@@ -707,19 +792,20 @@ impl Content {
         match self {
             Self::Buffer { buffer, .. } => *buffer,
             Self::Image { image, .. } => *image,
+            Self::Memory { memory, .. } => *memory,
         }
     }
 
     pub fn source_samples(&self) -> u32 {
         match self {
-            Self::Buffer { .. } => 1,
+            Self::Buffer { .. } | Self::Memory { .. } => 1,
             Self::Image { source_samples, .. } => *source_samples,
         }
     }
 
     pub fn samples(&self) -> ContentSamples {
         match self {
-            Self::Buffer { .. } => ContentSamples::Single,
+            Self::Buffer { .. } | Self::Memory { .. } => ContentSamples::Single,
             Self::Image { samples, .. } => *samples,
         }
     }
@@ -732,12 +818,13 @@ impl Content {
         match self {
             Self::Buffer { data, .. } => data.len() as u64,
             Self::Image { layers, .. } => layers.iter().map(|layer| layer.data.len() as u64).sum(),
+            Self::Memory { ranges, .. } => ranges.iter().map(|range| range.data.len() as u64).sum(),
         }
     }
 
     pub fn layer(&self, mip_level: u32, array_layer: u32) -> Option<&ContentLayer> {
         match self {
-            Self::Buffer { .. } => None,
+            Self::Buffer { .. } | Self::Memory { .. } => None,
             Self::Image { layers, .. } => layers.iter().find(|layer| {
                 layer.mip_level == mip_level
                     && layer.array_layer == array_layer
@@ -754,7 +841,7 @@ impl Content {
         aspect: ImageAspect,
     ) -> Option<&ContentLayer> {
         match self {
-            Self::Buffer { .. } => None,
+            Self::Buffer { .. } | Self::Memory { .. } => None,
             Self::Image { layers, .. } => layers.iter().find(|layer| {
                 layer.mip_level == mip_level
                     && layer.array_layer == array_layer
@@ -766,7 +853,7 @@ impl Content {
 
     pub fn aspects(&self, mip_level: u32, array_layer: u32) -> Vec<ImageAspect> {
         match self {
-            Self::Buffer { .. } => Vec::new(),
+            Self::Buffer { .. } | Self::Memory { .. } => Vec::new(),
             Self::Image { layers, .. } => layers
                 .iter()
                 .filter(|layer| {
@@ -803,6 +890,16 @@ impl Content {
                     layers,
                 }
             }
+            2 => {
+                let memory = ObjectId::from_raw(reader.u32()?);
+                let ranges = get_vec(reader, |reader| {
+                    Ok(MemoryContentRange {
+                        offset: reader.u64()?,
+                        data: get_bytes(reader)?,
+                    })
+                })?;
+                Self::Memory { memory, ranges }
+            }
             value => {
                 return Err(Error::UnknownTag {
                     kind: "content",
@@ -816,7 +913,7 @@ impl Content {
 impl Content {
     pub const fn category(&self) -> lampas_format::Category {
         match self {
-            Self::Buffer { .. } => lampas_format::Category::Geometry,
+            Self::Buffer { .. } | Self::Memory { .. } => lampas_format::Category::Geometry,
             Self::Image { .. } => lampas_format::Category::Texture,
         }
     }

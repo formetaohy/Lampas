@@ -1628,6 +1628,27 @@ pub fn submissions(capture: &Capture) -> String {
                 ));
                 rows += 1;
             }
+            FrameOp::SparseBind(bind) => {
+                let mut detail = format!(
+                    "buffers={} opaque={} images={}",
+                    bind.buffers.len(),
+                    bind.opaque_images.len(),
+                    bind.images.len()
+                );
+                if !bind.waits.is_empty() {
+                    detail.push_str(&format!(" wait={}", signals_summary(&bind.waits)));
+                }
+                if !bind.signals.is_empty() {
+                    detail.push_str(&format!(" signal={}", signals_summary(&bind.signals)));
+                }
+                out.push_str(&format!(
+                    "{} sparse {} {} {detail}\n",
+                    bind.sequence,
+                    queue_text(capture, bind.queue),
+                    queue_family(capture, bind.queue)
+                ));
+                rows += 1;
+            }
         }
     }
     if rows == 0 {

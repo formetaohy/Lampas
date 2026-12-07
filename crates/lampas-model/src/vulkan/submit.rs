@@ -145,6 +145,163 @@ impl Recording {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct SparseMemoryBind {
+    pub resource_offset: u64,
+    pub size: u64,
+    pub memory: Option<ObjectId>,
+    pub memory_offset: u64,
+}
+
+impl SparseMemoryBind {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.resource_offset);
+        writer.u64(self.size);
+        put_option_object(writer, self.memory);
+        writer.u64(self.memory_offset);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource_offset: reader.u64()?,
+            size: reader.u64()?,
+            memory: get_option_object(reader)?,
+            memory_offset: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SparseImageBind {
+    pub aspect: u32,
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub offset: [i32; 3],
+    pub extent: [u32; 3],
+    pub memory: Option<ObjectId>,
+    pub memory_offset: u64,
+    pub metadata: bool,
+}
+
+impl SparseImageBind {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.aspect);
+        writer.u32(self.mip_level);
+        writer.u32(self.array_layer);
+        for value in self.offset {
+            writer.i32(value);
+        }
+        for value in self.extent {
+            writer.u32(value);
+        }
+        put_option_object(writer, self.memory);
+        writer.u64(self.memory_offset);
+        writer.bool(self.metadata);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            aspect: reader.u32()?,
+            mip_level: reader.u32()?,
+            array_layer: reader.u32()?,
+            offset: [reader.i32()?, reader.i32()?, reader.i32()?],
+            extent: [reader.u32()?, reader.u32()?, reader.u32()?],
+            memory: get_option_object(reader)?,
+            memory_offset: reader.u64()?,
+            metadata: reader.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SparseBindBatch {
+    pub resource: ObjectId,
+    pub binds: Vec<SparseMemoryBind>,
+}
+
+impl SparseBindBatch {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.resource.raw());
+        put_vec(writer, &self.binds, |writer, bind| {
+            bind.encode(writer);
+            Ok(())
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource: ObjectId::from_raw(reader.u32()?),
+            binds: get_vec(reader, SparseMemoryBind::decode)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SparseImageBatch {
+    pub resource: ObjectId,
+    pub binds: Vec<SparseImageBind>,
+}
+
+impl SparseImageBatch {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.resource.raw());
+        put_vec(writer, &self.binds, |writer, bind| {
+            bind.encode(writer);
+            Ok(())
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource: ObjectId::from_raw(reader.u32()?),
+            binds: get_vec(reader, SparseImageBind::decode)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SparseBind {
+    pub sequence: u64,
+    pub queue: u32,
+    pub buffers: Vec<SparseBindBatch>,
+    pub opaque_images: Vec<SparseBindBatch>,
+    pub images: Vec<SparseImageBatch>,
+    pub waits: Vec<SemaphoreSignal>,
+    pub signals: Vec<SemaphoreSignal>,
+}
+
+impl SparseBind {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.sequence);
+        writer.u32(self.queue);
+        put_vec(writer, &self.buffers, |writer, batch| batch.encode(writer))?;
+        put_vec(writer, &self.opaque_images, |writer, batch| {
+            batch.encode(writer)
+        })?;
+        put_vec(writer, &self.images, |writer, batch| batch.encode(writer))?;
+        put_vec(writer, &self.waits, |writer, wait| {
+            wait.encode(writer);
+            Ok(())
+        })?;
+        put_vec(writer, &self.signals, |writer, signal| {
+            signal.encode(writer);
+            Ok(())
+        })
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sequence: reader.u64()?,
+            queue: reader.u32()?,
+            buffers: get_vec(reader, SparseBindBatch::decode)?,
+            opaque_images: get_vec(reader, SparseBindBatch::decode)?,
+            images: get_vec(reader, SparseImageBatch::decode)?,
+            waits: get_vec(reader, SemaphoreSignal::decode)?,
+            signals: get_vec(reader, SemaphoreSignal::decode)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct SemaphoreSignal {
     pub semaphore: ObjectId,
     pub value: u64,

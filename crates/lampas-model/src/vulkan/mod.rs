@@ -19,7 +19,7 @@ pub use command::{
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,
-    LayerData,
+    LayerData, MemoryContentRange,
 };
 pub use layout::{
     ImageLayout, LayoutRange, LayoutTransition, LinearImageMemory, SubresourceLayouts,
@@ -53,5 +53,6 @@ pub use state::{
 pub use stats::CaptureOverhead;
 pub use submit::{
     Acquire, HostEvent, Present, PresentSwapchain, Recording, RecordingBegin, RecordingInheritance,
-    RenderingInheritance, SemaphoreSignal, Submission,
+    RenderingInheritance, SemaphoreSignal, SparseBind, SparseBindBatch, SparseImageBatch,
+    SparseImageBind, SparseMemoryBind, Submission,
 };

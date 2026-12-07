@@ -41,6 +41,7 @@ pub enum EventKind {
     Label,
     Acquire,
     Present,
+    SparseBind,
 }
 
 impl EventKind {
@@ -62,6 +63,7 @@ impl EventKind {
             Self::Label => "label",
             Self::Acquire => "acquire",
             Self::Present => "present",
+            Self::SparseBind => "sparse bind",
         }
     }
 
@@ -777,6 +779,7 @@ impl Frame {
                 FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
                 FrameOp::Present(present) => (present.queue, present.sequence),
                 FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
+                FrameOp::SparseBind(bind) => (bind.queue, bind.sequence),
             };
             walker.command_ordinal = None;
             walker.enter_queue(queue, submission);
@@ -827,6 +830,12 @@ impl Frame {
                     let label =
                         format!("{action} {} on the host", capture.object_label(event.event));
                     walker.push_leaf_with(EventKind::Event, label, Vec::new());
+                }
+                FrameOp::SparseBind(bind) => {
+                    walker.begin_command_buffer();
+                    let count = bind.buffers.len() + bind.opaque_images.len() + bind.images.len();
+                    let label = format!("Bind sparse memory for {count} resources");
+                    walker.push_leaf_with(EventKind::SparseBind, label, Vec::new());
                 }
             }
         }
@@ -884,7 +893,8 @@ impl Frame {
                 | EventKind::Label
                 | EventKind::Subpass
                 | EventKind::Acquire
-                | EventKind::Present => {}
+                | EventKind::Present
+                | EventKind::SparseBind => {}
             }
         }
         stats

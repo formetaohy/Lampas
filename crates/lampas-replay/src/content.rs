@@ -26,6 +26,12 @@ enum Job {
         extent: [u32; 3],
         layer: ContentLayer,
     },
+    Memory {
+        memory: ObjectId,
+        range: usize,
+        memory_offset: u64,
+        size: u64,
+    },
 }
 
 struct Chunk {
@@ -82,6 +88,7 @@ pub fn upload(
         })?;
         write_chunk(pointer, &chunk, &contents, patcher)?;
         unsafe { context.device.unmap_memory(staging.memory) };
+        let mut aliases: Vec<vk::Buffer> = Vec::new();
         let recorded = context.one_shot(queue, family, |command_buffer| {
             record_chunk(
                 &context.device,
@@ -91,8 +98,12 @@ pub fn upload(
                 scene,
                 &mut plan,
                 &contents,
+                &mut aliases,
             )
         })?;
+        for alias in aliases {
+            unsafe { context.device.destroy_buffer(alias, None) };
+        }
         unsafe {
             context.device.destroy_buffer(staging.buffer, None);
             context.device.free_memory(staging.memory, None);
@@ -196,6 +207,48 @@ impl Plan {
                         }
                     }
                 }
+                Content::Memory { ranges, .. } => {
+                    let allocation = scene.memory_size(*id)?;
+                    for (index, range) in ranges.iter().enumerate() {
+                        if range.data.is_empty() {
+                            continue;
+                        }
+                        let end = range.offset.checked_add(range.data.len() as u64).ok_or(
+                            Error::MemoryContentOverflow {
+                                memory: id.raw(),
+                                end: u64::MAX,
+                                allocation,
+                            },
+                        )?;
+                        if end > allocation {
+                            return Err(Error::MemoryContentOverflow {
+                                memory: id.raw(),
+                                end,
+                                allocation,
+                            });
+                        }
+                        let mut written = 0u64;
+                        while written < range.data.len() as u64 {
+                            let size = (range.data.len() as u64 - written).min(STAGING_CHUNK_BYTES);
+                            if chunk.bytes != 0 && chunk.bytes + size > STAGING_CHUNK_BYTES {
+                                plan.seal(&mut chunk);
+                            }
+                            chunk.push(
+                                Job::Memory {
+                                    memory: *id,
+                                    range: index,
+                                    memory_offset: range.offset + written,
+                                    size,
+                                },
+                                size,
+                            );
+                            written += size;
+                            if chunk.bytes >= STAGING_CHUNK_BYTES {
+                                plan.seal(&mut chunk);
+                            }
+                        }
+                    }
+                }
             }
         }
         if !chunk.is_empty() {
@@ -283,6 +336,26 @@ fn write_chunk(
                 (&data[start..start + length], length)
             }
             Job::Image { layer, .. } => (layer.data.as_slice(), layer.data.len()),
+            Job::Memory {
+                memory,
+                range,
+                memory_offset,
+                size,
+            } => {
+                let snapshot = contents
+                    .get(memory)
+                    .ok_or(Error::MissingObject(memory.raw()))?;
+                let Content::Memory { ranges, .. } = &snapshot.content else {
+                    return Err(Error::MissingContent(*memory));
+                };
+                let range = ranges.get(*range).ok_or(Error::MissingContent(*memory))?;
+                let start = memory_offset
+                    .checked_sub(range.offset)
+                    .ok_or(Error::MissingContent(*memory))? as usize;
+                let left = range.data.len().saturating_sub(start);
+                let length = left.min(*size as usize);
+                (&range.data[start..start + length], length)
+            }
         };
         if length != 0 {
             unsafe {
@@ -311,6 +384,7 @@ fn record_chunk(
     scene: &mut Scene,
     plan: &mut Plan,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
+    aliases: &mut Vec<vk::Buffer>,
 ) -> Result<(), Error> {
     let mut prepared: Vec<ObjectId> = Vec::new();
     for (job, _) in &chunk.jobs {
@@ -361,6 +435,25 @@ fn record_chunk(
                     .size(*size);
                 unsafe {
                     device.cmd_copy_buffer(command_buffer, staging, handle, &[region]);
+                }
+            }
+            Job::Memory {
+                memory,
+                memory_offset,
+                size,
+                ..
+            } => {
+                let handle = scene.memory(*memory)?;
+                let allocation = scene.memory_size(*memory)?;
+                let (alias, pad) =
+                    bind_alias(device, *memory, handle, *memory_offset, *size, allocation)?;
+                aliases.push(alias);
+                let region = vk::BufferCopy::default()
+                    .src_offset(*offset)
+                    .dst_offset(pad)
+                    .size(*size);
+                unsafe {
+                    device.cmd_copy_buffer(command_buffer, staging, alias, &[region]);
                 }
             }
             Job::Image {
@@ -431,6 +524,56 @@ fn record_chunk(
         }
     }
     Ok(())
+}
+
+fn bind_alias(
+    device: &ash::Device,
+    memory: ObjectId,
+    handle: vk::DeviceMemory,
+    memory_offset: u64,
+    size: u64,
+    allocation: u64,
+) -> Result<(vk::Buffer, u64), Error> {
+    let mut pad = 0u64;
+    for _ in 0..4 {
+        let extent = size + pad;
+        let info = vk::BufferCreateInfo::default()
+            .size(extent.max(1))
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = check("vkCreateBuffer", unsafe {
+            device.create_buffer(&info, None)
+        })?;
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let alignment = requirements.alignment.max(1);
+        let bind_offset = memory_offset - memory_offset % alignment;
+        let bind_end =
+            bind_offset
+                .checked_add(requirements.size)
+                .ok_or(Error::UnaliasableMemoryRange {
+                    memory: memory.raw(),
+                    offset: memory_offset,
+                })?;
+        if memory_offset - bind_offset == pad {
+            if bind_end > allocation {
+                unsafe { device.destroy_buffer(buffer, None) };
+                return Err(Error::UnaliasableMemoryRange {
+                    memory: memory.raw(),
+                    offset: memory_offset,
+                });
+            }
+            check("vkBindBufferMemory", unsafe {
+                device.bind_buffer_memory(buffer, handle, bind_offset)
+            })?;
+            return Ok((buffer, pad));
+        }
+        pad = memory_offset - bind_offset;
+        unsafe { device.destroy_buffer(buffer, None) };
+    }
+    Err(Error::UnaliasableMemoryRange {
+        memory: memory.raw(),
+        offset: memory_offset,
+    })
 }
 
 pub(crate) fn full_range(aspect: ImageAspect) -> SubresourceRange {

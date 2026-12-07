@@ -243,6 +243,16 @@ pub type FnGetPhysicalDeviceMemoryProperties2 =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut c_void);
 pub type FnGetPhysicalDeviceQueueFamilyProperties2 =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut c_void);
+pub type FnGetPhysicalDeviceSparseImageFormatProperties = unsafe extern "system" fn(
+    vk::PhysicalDevice,
+    vk::Format,
+    vk::ImageType,
+    vk::SampleCountFlags,
+    vk::ImageUsageFlags,
+    vk::ImageTiling,
+    *mut u32,
+    *mut vk::SparseImageFormatProperties,
+);
 
 #[derive(Clone, Copy)]
 pub struct InstanceNext {
@@ -257,6 +267,8 @@ pub struct InstanceNext {
     pub get_physical_device_queue_family_properties2:
         Option<FnGetPhysicalDeviceQueueFamilyProperties2>,
     pub get_physical_device_format_properties: FnGetPhysicalDeviceFormatProperties,
+    pub get_physical_device_sparse_image_format_properties:
+        FnGetPhysicalDeviceSparseImageFormatProperties,
     pub get_physical_device_image_format_properties2:
         Option<FnGetPhysicalDeviceImageFormatProperties2>,
     pub get_physical_device_surface_capabilities: Option<FnGetPhysicalDeviceSurfaceCapabilities>,
@@ -344,6 +356,11 @@ impl InstanceNext {
                     get_instance_proc_addr,
                     instance,
                     c"vkGetPhysicalDeviceFormatProperties",
+                ),
+                get_physical_device_sparse_image_format_properties: instance_function(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceSparseImageFormatProperties",
                 ),
                 get_physical_device_image_format_properties2: load_promoted!(
                     c"vkGetPhysicalDeviceImageFormatProperties2",
@@ -1010,6 +1027,12 @@ pub type FnQueueSubmit = for<'a> unsafe extern "system" fn(
     *const vk::SubmitInfo<'a>,
     vk::Fence,
 ) -> vk::Result;
+pub type FnQueueBindSparse = for<'a> unsafe extern "system" fn(
+    vk::Queue,
+    u32,
+    *const vk::BindSparseInfo<'a>,
+    vk::Fence,
+) -> vk::Result;
 pub type FnQueueSubmit2 = for<'a> unsafe extern "system" fn(
     vk::Queue,
     u32,
@@ -1392,6 +1415,7 @@ pub struct DeviceNext {
     pub cmd_debug_marker_insert: Option<FnCmdDebugMarkerInsert>,
     pub cmd_execute_commands: FnCmdExecuteCommands,
     pub queue_submit: FnQueueSubmit,
+    pub queue_bind_sparse: FnQueueBindSparse,
     pub queue_submit2: Option<FnQueueSubmit2>,
     pub queue_wait_idle: Option<FnQueueWaitIdle>,
     pub queue_present: Option<FnQueuePresent>,
@@ -1698,6 +1722,7 @@ impl DeviceNext {
                 cmd_debug_marker_insert: load_optional!(c"vkCmdDebugMarkerInsertEXT"),
                 cmd_execute_commands: load!(c"vkCmdExecuteCommands"),
                 queue_submit: load!(c"vkQueueSubmit"),
+                queue_bind_sparse: load!(c"vkQueueBindSparse"),
                 queue_submit2: load_alias!(c"vkQueueSubmit2", c"vkQueueSubmit2KHR"),
                 queue_wait_idle: load_optional!(c"vkQueueWaitIdle"),
                 queue_present: load_optional!(c"vkQueuePresentKHR"),

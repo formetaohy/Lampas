@@ -245,6 +245,27 @@ fn write_content(
                 format: "buffer",
             })
         }
+        Content::Memory { ranges, .. } => {
+            if selection.depth_slice.is_some() {
+                return Err(slice::Error::NotImage.into());
+            }
+            if extension != Extension::Raw {
+                return Err(Error::UnsupportedExtension {
+                    path: out.to_path_buf(),
+                    extension: extension.name().to_owned(),
+                });
+            }
+            let bytes: u64 = ranges.iter().map(|range| range.data.len() as u64).sum();
+            let mut flattened = Vec::with_capacity(bytes as usize);
+            for range in ranges {
+                flattened.extend_from_slice(&range.data);
+            }
+            write_file(out, &flattened, force)?;
+            Ok(Exported {
+                bytes,
+                format: "memory",
+            })
+        }
         Content::Image {
             image,
             format,

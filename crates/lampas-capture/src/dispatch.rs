@@ -451,6 +451,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::command::set_descriptor_buffer_offsets as *const ())
         }
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
+        b"vkQueueBindSparse" => entry(crate::queue::bind_sparse as *const ()),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),
         b"vkSetDebugUtilsObjectNameEXT" => {

@@ -40,6 +40,28 @@ pub struct BufferRequest {
     pub acquire_from: Option<u32>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MemoryRequest {
+    pub id: ObjectId,
+    pub memory: vk::DeviceMemory,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct MemoryChunk {
+    id: ObjectId,
+    memory: vk::DeviceMemory,
+    range_offset: u64,
+    index: usize,
+}
+
+struct Plan {
+    buffers: Vec<Placement<BufferRequest>>,
+    images: Vec<Placement<ImageRequest>>,
+    memories: Vec<Placement<MemoryChunk>>,
+    total: u64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
     Device,
@@ -87,6 +109,7 @@ pub struct Snapshot {
     pub features: DeviceFeatures,
     pub buffers: Vec<BufferRequest>,
     pub images: Vec<ImageRequest>,
+    pub memories: Vec<MemoryRequest>,
 }
 
 pub struct Captured {
@@ -179,6 +202,7 @@ struct Slot {
     stagings: Vec<Staging>,
     commands: Option<CommandSlot>,
     pending_views: Vec<vk::ImageView>,
+    pending_buffers: Vec<vk::Buffer>,
     busy: bool,
     poisoned: bool,
 }
@@ -262,6 +286,7 @@ impl Pool {
                     stagings: Vec::new(),
                     commands: None,
                     pending_views: Vec::new(),
+                    pending_buffers: Vec::new(),
                     busy: false,
                     poisoned: false,
                 },
@@ -298,6 +323,9 @@ impl Pool {
             for view in slot.pending_views {
                 unsafe { device.destroy_image_view(view, None) };
             }
+            for buffer in slot.pending_buffers {
+                unsafe { device.destroy_buffer(buffer, None) };
+            }
             if let Some(commands) = slot.commands {
                 unsafe {
                     device.destroy_fence(commands.fence, None);
@@ -330,6 +358,7 @@ impl Item {
                         None => false,
                     })
             }
+            Content::Memory { .. } => self.layers.iter().all(Option::is_some),
         }
     }
 
@@ -342,6 +371,15 @@ impl Item {
                 .map(|(layer, feed)| match feed {
                     Some(LayerFeed::Device(feed)) => feed.size,
                     Some(LayerFeed::Host { .. }) | None => layer.data.len() as u64,
+                })
+                .sum(),
+            Content::Memory { ranges, .. } => self
+                .layers
+                .iter()
+                .zip(ranges)
+                .map(|(feed, range)| match feed {
+                    Some(LayerFeed::Device(feed)) => feed.size,
+                    Some(LayerFeed::Host { .. }) | None => range.data.len() as u64,
                 })
                 .sum(),
         }
@@ -436,13 +474,16 @@ impl ItemData<'_> {
     fn feed(&self, layer: usize) -> Option<LayerFeed> {
         match &self.item.captured.content {
             Content::Buffer { .. } => self.item.buffer.map(LayerFeed::Device),
-            Content::Image { .. } => self.item.layers.get(layer).copied().flatten(),
+            Content::Image { .. } | Content::Memory { .. } => {
+                self.item.layers.get(layer).copied().flatten()
+            }
         }
     }
 
     fn host_layer(&self, layer: usize) -> Option<&[u8]> {
         match &self.item.captured.content {
             Content::Image { layers, .. } => layers.get(layer).map(|layer| layer.data.as_slice()),
+            Content::Memory { ranges, .. } => ranges.get(layer).map(|range| range.data.as_slice()),
             Content::Buffer { data, .. } => Some(data.as_slice()),
         }
     }
@@ -652,11 +693,17 @@ impl Snapshot {
         warnings: &mut Vec<String>,
         busy: u64,
     ) -> Staged {
-        let (mut buffers, mut images, total) = self.plan();
+        let Plan {
+            mut buffers,
+            mut images,
+            mut memories,
+            total,
+        } = self.plan();
         if total == 0 {
             return Staged::Ready(Pending::new(stage, &self.spool));
         }
-        let mut items: Vec<Option<Item>> = Vec::with_capacity(buffers.len() + images.len());
+        let mut items: Vec<Option<Item>> =
+            Vec::with_capacity(buffers.len() + images.len() + memories.len());
         let mut buffer_items = Vec::with_capacity(buffers.len());
         for placement in &buffers {
             buffer_items.push(items.len());
@@ -674,9 +721,37 @@ impl Snapshot {
                 buffer: None,
             }));
         }
+        let mut memory_items: Vec<(ObjectId, usize)> = Vec::new();
+        for request in &self.memories {
+            let first = items.len();
+            items.push(Some(Item {
+                read: 0,
+                captured: Captured {
+                    complete: false,
+                    content: Content::Memory {
+                        memory: request.id,
+                        ranges: request
+                            .ranges
+                            .iter()
+                            .map(
+                                |&(range_offset, _)| lampas_model::vulkan::MemoryContentRange {
+                                    offset: range_offset,
+                                    data: Vec::new(),
+                                },
+                            )
+                            .collect(),
+                    },
+                    layouts: Vec::new(),
+                },
+                layers: vec![None; request.ranges.len()],
+                buffer: None,
+            }));
+            memory_items.push((request.id, first));
+        }
         let device = &*self.ash;
         let mut packer = Packer::default();
         packer.assign(buffers.iter_mut());
+        packer.assign(memories.iter_mut());
         packer.assign(
             images
                 .iter_mut()
@@ -807,6 +882,7 @@ impl Snapshot {
                 extractor,
                 &mut pool.slots[index],
                 &buffers,
+                &memories,
                 &group_items,
                 &extractable,
                 warnings,
@@ -817,6 +893,7 @@ impl Snapshot {
                 None,
                 &mut pool.slots[index],
                 &buffers,
+                &memories,
                 &group_items,
                 &extractable,
                 warnings,
@@ -831,6 +908,24 @@ impl Snapshot {
                         offset: placement.block_offset,
                         size: placement.size,
                     });
+                }
+            }
+            for placement in &memories {
+                let Some((_, first)) = memory_items
+                    .iter()
+                    .find(|(id, _)| *id == placement.request.id)
+                else {
+                    continue;
+                };
+                let Some(Some(item)) = items.get_mut(*first) else {
+                    continue;
+                };
+                if let Some(feed) = item.layers.get_mut(placement.request.index) {
+                    *feed = Some(LayerFeed::Device(Feed {
+                        block: placement.block,
+                        offset: placement.block_offset,
+                        size: placement.size,
+                    }));
                 }
             }
             for (id, (first, group)) in &group_items {
@@ -873,6 +968,7 @@ impl Snapshot {
                 .values()
                 .map(|(first, _)| *first)
                 .chain(buffer_items.iter().copied())
+                .chain(memory_items.iter().map(|(_, first)| *first))
                 .collect();
             reads.push(DeviceRead {
                 ash: Arc::clone(&self.ash),
@@ -893,6 +989,9 @@ impl Snapshot {
             for item in &buffer_items {
                 items[*item] = None;
             }
+            for (_, first) in &memory_items {
+                items[*first] = None;
+            }
             for (first, _) in group_items.values() {
                 items[*first] = None;
             }
@@ -902,6 +1001,7 @@ impl Snapshot {
         let mut resources: BTreeSet<ObjectId> =
             buffers.iter().map(|buffer| buffer.request.id).collect();
         resources.extend(group_items.keys().copied());
+        resources.extend(memory_items.iter().map(|(id, _)| *id));
         Staged::Ready(Pending {
             sequence: 0,
             stage,
@@ -935,6 +1035,9 @@ impl Snapshot {
         }
         for view in slot.pending_views {
             unsafe { self.ash.destroy_image_view(view, None) };
+        }
+        for buffer in slot.pending_buffers {
+            unsafe { self.ash.destroy_buffer(buffer, None) };
         }
         if let Some(commands) = slot.commands {
             unsafe {
@@ -984,6 +1087,7 @@ impl Snapshot {
             stagings,
             commands: Some(commands),
             pending_views: Vec::new(),
+            pending_buffers: Vec::new(),
             busy: true,
             poisoned: false,
         });
@@ -1061,13 +1165,7 @@ impl Snapshot {
         })
     }
 
-    fn plan(
-        &self,
-    ) -> (
-        Vec<Placement<BufferRequest>>,
-        Vec<Placement<ImageRequest>>,
-        u64,
-    ) {
+    fn plan(&self) -> Plan {
         let mut offset = 0u64;
         let mut buffers = Vec::with_capacity(self.buffers.len());
         for request in &self.buffers {
@@ -1084,6 +1182,28 @@ impl Snapshot {
                 block_offset: 0,
             });
             offset = align(offset + size);
+        }
+        let mut memories = Vec::new();
+        for request in &self.memories {
+            for (index, &(range_offset, size)) in request.ranges.iter().enumerate() {
+                memories.push(Placement {
+                    request: MemoryChunk {
+                        id: request.id,
+                        memory: request.memory,
+                        range_offset,
+                        index,
+                    },
+                    route: Route::Device,
+                    mip_level: 0,
+                    array_layer: 0,
+                    sample: 0,
+                    offset,
+                    size,
+                    block: 0,
+                    block_offset: 0,
+                });
+                offset = align(offset + size);
+            }
         }
         let mut images = Vec::new();
         for request in &self.images {
@@ -1143,7 +1263,12 @@ impl Snapshot {
                 }
             }
         }
-        (buffers, images, offset)
+        Plan {
+            buffers,
+            images,
+            memories,
+            total: offset,
+        }
     }
 
     fn record_device(
@@ -1152,6 +1277,7 @@ impl Snapshot {
         extractor: Option<&lampas_multisample::Extractor>,
         slot: &mut Slot,
         buffers: &[Placement<BufferRequest>],
+        memories: &[Placement<MemoryChunk>],
         groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
         extractable: &BTreeMap<ObjectId, bool>,
         warnings: &mut Vec<String>,
@@ -1179,6 +1305,9 @@ impl Snapshot {
         for view in std::mem::take(&mut slot.pending_views) {
             unsafe { device.destroy_image_view(view, None) };
         }
+        for buffer in std::mem::take(&mut slot.pending_buffers) {
+            unsafe { device.destroy_buffer(buffer, None) };
+        }
         if !self.adopt_dispatch(command_buffer, warnings) {
             return None;
         }
@@ -1199,6 +1328,32 @@ impl Snapshot {
                 device.cmd_copy_buffer(
                     command_buffer,
                     placement.request.buffer,
+                    slot.stagings[placement.block].buffer,
+                    &[region],
+                )
+            };
+        }
+        for placement in memories {
+            let Some(alias) = self.alias_buffer(
+                device,
+                placement.request.memory,
+                placement.request.range_offset,
+                placement.size,
+                slot,
+                warnings,
+            ) else {
+                continue;
+            };
+            let requirements = unsafe { device.get_buffer_memory_requirements(alias) };
+            let head = placement.request.range_offset % requirements.alignment.max(1);
+            let region = vk::BufferCopy::default()
+                .src_offset(head)
+                .dst_offset(placement.block_offset)
+                .size(placement.size);
+            unsafe {
+                device.cmd_copy_buffer(
+                    command_buffer,
+                    alias,
                     slot.stagings[placement.block].buffer,
                     &[region],
                 )
@@ -1244,6 +1399,89 @@ impl Snapshot {
             return None;
         }
         Some(recorded)
+    }
+
+    fn alias_buffer(
+        &self,
+        device: &ash::Device,
+        memory: vk::DeviceMemory,
+        range_offset: u64,
+        size: u64,
+        slot: &mut Slot,
+        warnings: &mut Vec<String>,
+    ) -> Option<vk::Buffer> {
+        let object = {
+            let ids = crate::state::tables().ids_read();
+            let id = ids
+                .object_ids
+                .get(&(lampas_core::ObjectKind::Memory, memory.as_raw() as usize))
+                .copied();
+            drop(ids);
+            id.and_then(|id| {
+                crate::state::tables()
+                    .memory_objects
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&id)
+                    .copied()
+            })
+        };
+        let Some(object) = object else {
+            warnings.push(
+                "a sparse memory range names a device memory allocation that no longer exists"
+                    .to_owned(),
+            );
+            return None;
+        };
+        if range_offset >= object.size {
+            warnings.push(
+                "a sparse memory range starts past the end of its allocation and was skipped"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let create_size = size;
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(create_size)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = match unsafe { device.create_buffer(&buffer_info, None) } {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                warnings.push(format!("sparse memory readback buffer failed: {error}"));
+                return None;
+            }
+        };
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        if requirements.memory_type_bits & (1 << object.memory_type_index) == 0 {
+            warnings.push(
+                "sparse memory readback cannot alias memory whose type the transfer buffer rejects"
+                    .to_owned(),
+            );
+            unsafe { device.destroy_buffer(buffer, None) };
+            return None;
+        }
+        let alignment = requirements.alignment.max(1);
+        let bind_offset = range_offset - range_offset % alignment;
+        if bind_offset + requirements.size > object.size {
+            warnings.push(
+                "a sparse memory range cannot be read because its aligned alias exceeds the allocation"
+                    .to_owned(),
+            );
+            unsafe { device.destroy_buffer(buffer, None) };
+            return None;
+        }
+        match unsafe { device.bind_buffer_memory(buffer, memory, bind_offset) } {
+            Ok(()) => {
+                slot.pending_buffers.push(buffer);
+                Some(buffer)
+            }
+            Err(error) => {
+                warnings.push(format!("sparse memory readback bind failed: {error}"));
+                unsafe { device.destroy_buffer(buffer, None) };
+                None
+            }
+        }
     }
 
     fn record_host_read_barrier(device: &ash::Device, command_buffer: vk::CommandBuffer) {

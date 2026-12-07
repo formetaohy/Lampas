@@ -333,6 +333,7 @@ pub enum ResourceEntry {
     Buffer {
         device: usize,
         size: u64,
+        sparse: bool,
         readable: bool,
         owner: Ownership,
     },
@@ -344,7 +345,9 @@ pub enum ResourceEntry {
         mip_levels: u32,
         array_layers: u32,
         samples: u32,
+        usage: u32,
         linear: bool,
+        sparse: bool,
         layouts: SubresourceLayouts,
         swapchain: bool,
         readable: bool,
@@ -366,6 +369,78 @@ impl ResourceEntry {
         match self {
             Self::Buffer { device, .. } | Self::Image { device, .. } => Some(*device),
             Self::View { .. } | Self::BufferView { .. } | Self::Other => None,
+        }
+    }
+
+    pub fn sparse(&self) -> bool {
+        match self {
+            Self::Buffer { sparse, .. } | Self::Image { sparse, .. } => *sparse,
+            Self::View { .. } | Self::BufferView { .. } | Self::Other => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryObject {
+    pub handle: usize,
+    pub device: usize,
+    pub size: u64,
+    pub memory_type_index: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SparseBindEntry {
+    pub memory: Option<ObjectId>,
+    pub memory_offset: u64,
+    pub resource_offset: u64,
+    pub size: u64,
+    pub texel: Option<SparseTexelBind>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SparseTexelBind {
+    pub aspect: u32,
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub offset: [i32; 3],
+    pub extent: [u32; 3],
+    pub metadata: bool,
+}
+
+impl SparseBindEntry {
+    pub fn memory(
+        memory: Option<ObjectId>,
+        memory_offset: u64,
+        resource_offset: u64,
+        size: u64,
+    ) -> Self {
+        Self {
+            memory,
+            memory_offset,
+            resource_offset,
+            size,
+            texel: None,
+        }
+    }
+
+    pub fn texel(
+        memory: Option<ObjectId>,
+        memory_offset: u64,
+        bind: lampas_model::vulkan::SparseImageBind,
+    ) -> Self {
+        Self {
+            memory,
+            memory_offset,
+            resource_offset: 0,
+            size: 0,
+            texel: Some(SparseTexelBind {
+                aspect: bind.aspect,
+                mip_level: bind.mip_level,
+                array_layer: bind.array_layer,
+                offset: bind.offset,
+                extent: bind.extent,
+                metadata: bind.metadata,
+            }),
         }
     }
 }
@@ -610,6 +685,9 @@ pub struct Tables {
     pub recordings: RwLock<BTreeMap<u32, Arc<Mutex<RecordingBuffer>>>>,
     pub addresses: RwLock<AddressTable>,
     pub memory_maps: RwLock<MemoryMapTable>,
+    pub sparse_binds: RwLock<BTreeMap<ObjectId, Vec<SparseBindEntry>>>,
+    pub sparse_shapes: RwLock<HashMap<ObjectId, crate::sparse::SparseImageShape>>,
+    pub memory_objects: RwLock<HashMap<ObjectId, MemoryObject>>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
@@ -644,6 +722,9 @@ impl Tables {
             recordings: RwLock::new(BTreeMap::new()),
             addresses: RwLock::new(AddressTable::default()),
             memory_maps: RwLock::new(MemoryMapTable::default()),
+            sparse_binds: RwLock::new(BTreeMap::new()),
+            sparse_shapes: RwLock::new(HashMap::new()),
+            memory_objects: RwLock::new(HashMap::new()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
             update_templates: RwLock::new(HashMap::new()),
             warnings: Mutex::new((HashSet::new(), Vec::new())),
@@ -1406,6 +1487,7 @@ pub struct Layer {
     pub content_sequence: u64,
     pub discarded: BTreeSet<u64>,
     pub dirty_queues: BTreeSet<usize>,
+    pub sparse_seed_done: bool,
 }
 
 impl Layer {
@@ -1464,6 +1546,7 @@ impl Layer {
             content_sequence: 0,
             discarded: BTreeSet::new(),
             dirty_queues: BTreeSet::new(),
+            sparse_seed_done: false,
         }
     }
 

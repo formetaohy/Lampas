@@ -2,9 +2,37 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_model::vulkan::{Object, SemaphoreSignal, Submission};
+use lampas_model::vulkan::{Object, SemaphoreSignal, SparseBind, Submission};
 
 use crate::error::Error;
+
+pub enum Operation<'a> {
+    Submit(&'a Submission),
+    SparseBind(&'a SparseBind),
+}
+
+impl Operation<'_> {
+    pub fn sequence(&self) -> u64 {
+        match self {
+            Self::Submit(submission) => submission.sequence,
+            Self::SparseBind(bind) => bind.sequence,
+        }
+    }
+
+    fn waits(&self) -> &[SemaphoreSignal] {
+        match self {
+            Self::Submit(submission) => &submission.waits,
+            Self::SparseBind(bind) => &bind.waits,
+        }
+    }
+
+    fn signals(&self) -> &[SemaphoreSignal] {
+        match self {
+            Self::Submit(submission) => &submission.signals,
+            Self::SparseBind(bind) => &bind.signals,
+        }
+    }
+}
 
 pub struct Plan {
     pub order: Vec<usize>,
@@ -13,11 +41,11 @@ pub struct Plan {
 }
 
 struct Producer {
-    submission: usize,
+    operation: usize,
     value: u64,
 }
 
-pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Error> {
+pub fn plan(capture: &Capture, operations: &[Operation<'_>]) -> Result<Plan, Error> {
     let mut timeline: BTreeSet<ObjectId> = BTreeSet::new();
     for entry in capture.objects.iter() {
         if let Object::Semaphore(semaphore) = &entry.object
@@ -28,42 +56,42 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
     }
 
     let mut producers: BTreeMap<ObjectId, Vec<Producer>> = BTreeMap::new();
-    for (index, submission) in submissions.iter().enumerate() {
-        for signal in &submission.signals {
+    for (index, operation) in operations.iter().enumerate() {
+        for signal in operation.signals() {
             producers
                 .entry(signal.semaphore)
                 .or_default()
                 .push(Producer {
-                    submission: index,
+                    operation: index,
                     value: signal.value,
                 });
         }
     }
 
-    let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); submissions.len()];
-    let mut waits: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); submissions.len()];
-    let mut external: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); submissions.len()];
+    let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); operations.len()];
+    let mut waits: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); operations.len()];
+    let mut external: Vec<Vec<SemaphoreSignal>> = vec![Vec::new(); operations.len()];
     let mut consumed: BTreeMap<ObjectId, BTreeSet<usize>> = BTreeMap::new();
-    for (index, submission) in submissions.iter().enumerate() {
-        for wait in &submission.waits {
+    for (index, operation) in operations.iter().enumerate() {
+        for wait in operation.waits() {
             let producer = producers.get(&wait.semaphore).and_then(|candidates| {
                 if timeline.contains(&wait.semaphore) {
                     candidates
                         .iter()
                         .filter(|candidate| {
-                            candidate.submission != index && candidate.value >= wait.value
+                            candidate.operation != index && candidate.value >= wait.value
                         })
-                        .min_by_key(|candidate| (candidate.value, candidate.submission))
+                        .min_by_key(|candidate| (candidate.value, candidate.operation))
                 } else {
                     candidates
                         .iter()
-                        .filter(|candidate| candidate.submission < index)
+                        .filter(|candidate| candidate.operation < index)
                         .filter(|candidate| {
                             !consumed
                                 .get(&wait.semaphore)
-                                .is_some_and(|used| used.contains(&candidate.submission))
+                                .is_some_and(|used| used.contains(&candidate.operation))
                         })
-                        .max_by_key(|candidate| candidate.submission)
+                        .max_by_key(|candidate| candidate.operation)
                 }
             });
             match producer {
@@ -72,11 +100,11 @@ pub fn plan(capture: &Capture, submissions: &[&Submission]) -> Result<Plan, Erro
                         consumed
                             .entry(wait.semaphore)
                             .or_default()
-                            .insert(producer.submission);
+                            .insert(producer.operation);
                     }
                     waits[index].push(*wait);
-                    if !dependencies[index].contains(&producer.submission) {
-                        dependencies[index].push(producer.submission);
+                    if !dependencies[index].contains(&producer.operation) {
+                        dependencies[index].push(producer.operation);
                     }
                 }
                 None => external[index].push(*wait),

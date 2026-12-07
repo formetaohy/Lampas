@@ -200,6 +200,7 @@ pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
     Buffer {
         size: info.size,
         usage: info.usage.as_raw(),
+        flags: info.flags.as_raw(),
         sharing_mode: info.sharing_mode.as_raw() as u32,
         queue_families: sharing_queue_families(
             info.sharing_mode,

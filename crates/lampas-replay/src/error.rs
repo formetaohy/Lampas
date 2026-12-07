@@ -71,6 +71,18 @@ pub enum Error {
         captured: u64,
         available: u64,
     },
+    #[error(
+        "memory {memory} content reaches byte {end} but its allocation only holds {allocation}"
+    )]
+    MemoryContentOverflow {
+        memory: u32,
+        end: u64,
+        allocation: u64,
+    },
+    #[error(
+        "memory {memory} content at offset {offset} cannot be uploaded because no dense transfer buffer can alias that range"
+    )]
+    UnaliasableMemoryRange { memory: u32, offset: u64 },
     #[error("pipeline {0} has no shader stages")]
     MissingShaderStages(ObjectId),
     #[error("shader {0} has no SPIR-V code")]
@@ -125,6 +137,8 @@ pub enum Error {
     SubmissionCycle,
     #[error("frame analysis failure: {0}")]
     Frame(#[from] lampas_frame::Error),
+    #[error("capture format failure: {0}")]
+    Format(#[from] lampas_format::Error),
     #[error("capture model failure: {0}")]
     Model(#[from] lampas_model::Error),
     #[error("io failure: {0}")]

@@ -73,10 +73,11 @@ pub mod ids {
     pub const ACCELERATION_STRUCTURE_BUILDS: ChunkId = chunk_id(b"ABLD");
     pub const REPLAY_BLOCKER: ChunkId = chunk_id(b"BLKR");
     pub const COMMAND_INDEX: ChunkId = chunk_id(b"RIDX");
+    pub const SPARSE_BIND: ChunkId = chunk_id(b"SPRS");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 34] = [
+    pub const KNOWN: [ChunkId; 35] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -109,6 +110,7 @@ pub mod ids {
         ACCELERATION_STRUCTURE_BUILDS,
         REPLAY_BLOCKER,
         COMMAND_INDEX,
+        SPARSE_BIND,
         SECTION_DIRECTORY,
         END,
     ];

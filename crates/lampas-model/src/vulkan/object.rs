@@ -14,6 +14,8 @@ use crate::vulkan::state::{ColorBlendAttachment, StencilOpState};
 pub const MAX_SUBRESOURCES: u64 = 1 << 16;
 pub const MAX_IMAGE_SUBRESOURCES: u64 = 1 << 20;
 
+pub const SPARSE_BINDING_FLAG: u32 = 1;
+
 fn dimension(value: u32, kind: &'static str) -> Result<u32> {
     if value == 0 {
         return Err(Error::MissingDimension { kind });
@@ -259,15 +261,21 @@ impl Object {
 pub struct Buffer {
     pub size: u64,
     pub usage: u32,
+    pub flags: u32,
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
     pub memory: MemoryBinding,
 }
 
 impl Buffer {
+    pub fn sparse(&self) -> bool {
+        self.flags & SPARSE_BINDING_FLAG != 0
+    }
+
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.size);
         writer.u32(self.usage);
+        writer.u32(self.flags);
         writer.u32(self.sharing_mode);
         put_vec(writer, &self.queue_families, |writer, value| {
             writer.u32(*value);
@@ -281,6 +289,7 @@ impl Buffer {
         Ok(Self {
             size: reader.u64()?,
             usage: reader.u32()?,
+            flags: reader.u32()?,
             sharing_mode: reader.u32()?,
             queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
             memory: MemoryBinding::decode(reader)?,
@@ -305,6 +314,10 @@ pub struct Image {
 }
 
 impl Image {
+    pub fn sparse(&self) -> bool {
+        self.flags & SPARSE_BINDING_FLAG != 0
+    }
+
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         for value in self.extent {
             writer.u32(value);

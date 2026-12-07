@@ -15,6 +15,7 @@ mod memory;
 mod object;
 mod queue;
 mod readback;
+mod sparse;
 mod state;
 mod translate;
 

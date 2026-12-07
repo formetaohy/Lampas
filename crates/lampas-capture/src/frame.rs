@@ -28,6 +28,7 @@ pub enum PresentOutcome {
 struct SnapshotGroup {
     buffers: Vec<BufferRequest>,
     images: Vec<ImageRequest>,
+    sparse: BTreeSet<ObjectId>,
     resources: BTreeSet<ObjectId>,
     preferred_queue: Option<usize>,
 }
@@ -38,6 +39,19 @@ impl SnapshotGroup {
             self.preferred_queue = Some(queue);
         }
     }
+}
+
+fn group_sparse(
+    grouped: &mut BTreeMap<(usize, Option<u32>), SnapshotGroup>,
+    device: usize,
+    family: Option<u32>,
+    owner: crate::state::Ownership,
+    id: ObjectId,
+) {
+    let group = grouped.entry((device, family)).or_default();
+    group.note_owner(owner);
+    group.resources.insert(id);
+    group.sparse.insert(id);
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +310,7 @@ impl Layer {
             return PresentOutcome::Ignored;
         }
         self.ensure_frame_open();
+        self.seed_sparse_binds(queue);
         for entry in &present.swapchains {
             tables().referenced.insert(entry.image);
         }
@@ -347,6 +362,7 @@ impl Layer {
             .flat_map(|submit| submit.recordings.iter().copied())
             .collect();
         self.ensure_frame_open();
+        self.seed_sparse_binds(queue);
         let captures_frame = self.frame_index == self.target_frame();
         for recording in &recordings {
             for reachable in self.reachable_recordings(recording.recording) {
@@ -391,6 +407,77 @@ impl Layer {
             descriptor_sequence,
             job,
         }
+    }
+
+    pub fn record_sparse_bind(
+        &mut self,
+        queue: vk::Queue,
+        buffers: Vec<lampas_model::vulkan::SparseBindBatch>,
+        opaque_images: Vec<lampas_model::vulkan::SparseBindBatch>,
+        images: Vec<lampas_model::vulkan::SparseImageBatch>,
+        waits: Vec<SemaphoreSignal>,
+        signals: Vec<SemaphoreSignal>,
+    ) {
+        if !self.capturing() || self.boundary_taken {
+            return;
+        }
+        self.dirty_queues.insert(queue.as_raw() as usize);
+        self.ensure_frame_open();
+        self.seed_sparse_binds(queue);
+        let sequence = self.next_sequence();
+        let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        {
+            let mut table = tables()
+                .sparse_binds
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for batch in buffers.iter().chain(opaque_images.iter()) {
+                let entries = table.entry(batch.resource).or_default();
+                for bind in &batch.binds {
+                    entries.push(crate::state::SparseBindEntry::memory(
+                        bind.memory,
+                        bind.memory_offset,
+                        bind.resource_offset,
+                        bind.size,
+                    ));
+                }
+            }
+            for batch in &images {
+                let entries = table.entry(batch.resource).or_default();
+                for bind in &batch.binds {
+                    entries.push(crate::state::SparseBindEntry::texel(
+                        bind.memory,
+                        bind.memory_offset,
+                        *bind,
+                    ));
+                }
+            }
+        }
+        for batch in buffers.iter().chain(opaque_images.iter()) {
+            tables().referenced.insert(batch.resource);
+            for bind in &batch.binds {
+                if let Some(memory) = bind.memory {
+                    tables().referenced.insert(memory);
+                }
+            }
+        }
+        for batch in &images {
+            tables().referenced.insert(batch.resource);
+            for bind in &batch.binds {
+                if let Some(memory) = bind.memory {
+                    tables().referenced.insert(memory);
+                }
+            }
+        }
+        self.extend_frame_stream(Record::SparseBind(lampas_model::vulkan::SparseBind {
+            sequence,
+            queue: queue_id,
+            buffers,
+            opaque_images,
+            images,
+            waits,
+            signals,
+        }));
     }
 
     pub fn record_submit(&mut self, plan: &mut SubmitPlan, submits: Vec<SubmitCapture>) {
@@ -570,6 +657,7 @@ impl Layer {
         self.last_frame_recordings = std::mem::take(&mut self.frame_recordings);
         self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
         self.frame_open = false;
+        self.sparse_seed_done = false;
         self.prune_recordings();
     }
 
@@ -653,6 +741,8 @@ impl Layer {
     ) -> CaptureJob {
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
         let mut skipped_presented = false;
+        let mut sparse_resources: BTreeMap<ObjectId, crate::sparse::SparseResourceKind> =
+            BTreeMap::new();
         for id in targets {
             let owner = self.ownership(id);
             let family = owner.family();
@@ -661,9 +751,15 @@ impl Layer {
                 Some(ResourceEntry::Buffer {
                     device,
                     size,
+                    sparse,
                     readable,
                     ..
                 }) => {
+                    if sparse {
+                        sparse_resources.insert(id, crate::sparse::SparseResourceKind::Buffer);
+                        group_sparse(&mut grouped, device, family, owner, id);
+                        continue;
+                    }
                     if size == 0 || !self.buffer_is_bound(id) {
                         continue;
                     }
@@ -694,13 +790,42 @@ impl Layer {
                     mip_levels,
                     array_layers,
                     samples,
+                    usage,
                     layouts,
+                    sparse,
                     swapchain,
                     readable,
                     sampled,
                     mutable,
                     ..
                 }) => {
+                    if sparse {
+                        sparse_resources
+                            .insert(id, crate::sparse::SparseResourceKind::Image { extent });
+                        let cached = tables()
+                            .sparse_shapes
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .contains_key(&id);
+                        if !cached {
+                            let shape = pixel_format.and_then(|format| {
+                                self.sparse_shape(device, vk_format, samples, usage, format)
+                            });
+                            if let Some(shape) = shape {
+                                tables()
+                                    .sparse_shapes
+                                    .write()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .insert(id, shape);
+                            } else {
+                                warnings.push(format!(
+                                    "image #{id} is sparse but its texel block shape is not available, so only its opaque bindings were captured"
+                                ));
+                            }
+                        }
+                        group_sparse(&mut grouped, device, family, owner, id);
+                        continue;
+                    }
                     if swapchain && stage == ContentStage::Start {
                         skipped_presented = true;
                         continue;
@@ -792,11 +917,79 @@ impl Layer {
                 | None => {}
             }
         }
+        const MEMORY_RANGE_CHUNK: u64 = 1 << 30;
+        let mut folded = BTreeMap::new();
+        if !sparse_resources.is_empty() {
+            let table = tables()
+                .sparse_binds
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let has_metadata = table.values().flatten().any(|entry| {
+                entry
+                    .texel
+                    .is_some_and(|texel| texel.metadata && entry.memory.is_some())
+            });
+            if has_metadata {
+                warnings.push(
+                    "sparse metadata bindings are not captured because their layout is implementation defined"
+                        .to_owned(),
+                );
+            }
+            let shapes = tables()
+                .sparse_shapes
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let memories = tables()
+                .memory_objects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            folded = crate::sparse::resident_ranges(&table, &sparse_resources, &shapes, &memories);
+        }
+        let mut claimed_devices = std::collections::BTreeSet::new();
         let mut snapshots = Vec::new();
         for ((device_handle, owner), group) in grouped {
             let buffers = group.buffers;
             let images = group.images;
-            if buffers.is_empty() && images.is_empty() {
+            let mut memory_requests = Vec::new();
+            if !group.sparse.is_empty() && claimed_devices.insert(device_handle) {
+                for (memory, ranges) in folded.get(&device_handle).cloned().unwrap_or_default() {
+                    let Some(object) = tables()
+                        .memory_objects
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&memory)
+                        .copied()
+                    else {
+                        continue;
+                    };
+                    let mut chunks = Vec::new();
+                    for (offset, size) in ranges {
+                        if offset >= object.size {
+                            continue;
+                        }
+                        let mut position = offset;
+                        let mut remaining = size.min(object.size - offset);
+                        while remaining > 0 {
+                            let chunk = remaining.min(MEMORY_RANGE_CHUNK);
+                            chunks.push((position, chunk));
+                            position += chunk;
+                            remaining -= chunk;
+                        }
+                    }
+                    if chunks.is_empty() {
+                        continue;
+                    }
+                    memory_requests.push(crate::readback::MemoryRequest {
+                        id: memory,
+                        memory: vk::DeviceMemory::from_raw(object.handle as u64),
+                        ranges: chunks,
+                    });
+                }
+            }
+            if buffers.is_empty() && images.is_empty() && memory_requests.is_empty() {
                 continue;
             }
             let Some((queue, family)) =
@@ -831,6 +1024,7 @@ impl Layer {
                 ash: Arc::clone(&device_data.ash),
                 buffers,
                 images,
+                memories: memory_requests,
             });
         }
         if snapshots.is_empty() {
@@ -914,6 +1108,25 @@ impl Layer {
             .is_some_and(|flags| flags & vk::QueueFlags::GRAPHICS.as_raw() != 0)
     }
 
+    fn sparse_shape(
+        &self,
+        device: usize,
+        vk_format: u32,
+        samples: u32,
+        usage: u32,
+        format: lampas_image::PixelFormat,
+    ) -> Option<crate::sparse::SparseImageShape> {
+        let device_data = self.devices.get(&device)?;
+        crate::sparse::sparse_image_shape(
+            device_data.instance,
+            device_data.physical_device,
+            vk::Format::from_raw(vk_format as i32),
+            vk::SampleCountFlags::from_raw(samples),
+            vk::ImageUsageFlags::from_raw(usage),
+            format,
+        )
+    }
+
     fn buffer_is_bound(&self, id: ObjectId) -> bool {
         matches!(
             tables().pending_read().get(&id).map(|entry| &entry.object),
@@ -968,6 +1181,90 @@ impl Layer {
         self.descriptor_snapshot_sequences.clear();
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
+    }
+
+    fn seed_sparse_binds(&mut self, queue: vk::Queue) {
+        if self.sparse_seed_done || self.frame_index != self.target_frame() {
+            return;
+        }
+        self.sparse_seed_done = true;
+        let table = tables()
+            .sparse_binds
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if table.is_empty() {
+            return;
+        }
+        let resources = tables().resources_read();
+        let mut buffers = Vec::new();
+        let mut opaque_images = Vec::new();
+        let mut images = Vec::new();
+        for (resource, entries) in table.iter() {
+            if !resources.contains_key(resource) {
+                continue;
+            }
+            let image = matches!(resources.get(resource), Some(ResourceEntry::Image { .. }));
+            let mut memory_binds = Vec::new();
+            let mut texel_binds = Vec::new();
+            for entry in entries {
+                if let Some(memory) = entry.memory
+                    && !resources.contains_key(&memory)
+                {
+                    continue;
+                }
+                match entry.texel {
+                    Some(texel) => texel_binds.push(lampas_model::vulkan::SparseImageBind {
+                        aspect: texel.aspect,
+                        mip_level: texel.mip_level,
+                        array_layer: texel.array_layer,
+                        offset: texel.offset,
+                        extent: texel.extent,
+                        memory: entry.memory,
+                        memory_offset: entry.memory_offset,
+                        metadata: texel.metadata,
+                    }),
+                    None => memory_binds.push(lampas_model::vulkan::SparseMemoryBind {
+                        resource_offset: entry.resource_offset,
+                        size: entry.size,
+                        memory: entry.memory,
+                        memory_offset: entry.memory_offset,
+                    }),
+                }
+            }
+            if !memory_binds.is_empty() {
+                let batch = lampas_model::vulkan::SparseBindBatch {
+                    resource: *resource,
+                    binds: memory_binds,
+                };
+                if image {
+                    opaque_images.push(batch);
+                } else {
+                    buffers.push(batch);
+                }
+            }
+            if !texel_binds.is_empty() {
+                images.push(lampas_model::vulkan::SparseImageBatch {
+                    resource: *resource,
+                    binds: texel_binds,
+                });
+            }
+        }
+        drop(resources);
+        drop(table);
+        if buffers.is_empty() && opaque_images.is_empty() && images.is_empty() {
+            return;
+        }
+        let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        let sequence = self.next_sequence();
+        self.extend_frame_stream(Record::SparseBind(lampas_model::vulkan::SparseBind {
+            sequence,
+            queue: queue_id,
+            buffers,
+            opaque_images,
+            images,
+            waits: Vec::new(),
+            signals: Vec::new(),
+        }));
     }
 
     fn drain_warnings(&mut self) {

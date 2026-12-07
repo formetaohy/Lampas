@@ -132,8 +132,10 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     };
     trace("acceleration prestate");
     replayer.execute_prestate(capture, &prestate)?;
+    trace("load sparse binds");
+    let sparse_binds = sparse_binds(capture);
     trace("execute");
-    replayer.execute(capture)?;
+    replayer.execute(capture, &sparse_binds)?;
     trace("queries");
     let queries = replayer.verify_queries(capture)?;
     trace("readback");
@@ -158,6 +160,17 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         boundary: options.boundary.map(|boundary| boundary.event),
     };
     Ok(report)
+}
+
+fn sparse_binds(capture: &Capture) -> Vec<lampas_model::vulkan::SparseBind> {
+    capture
+        .frame_ops
+        .iter()
+        .filter_map(|operation| match operation {
+            lampas_frame::FrameOp::SparseBind(bind) => Some(bind.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn locate(capture: &Capture, boundary: Boundary) -> Result<Remaining, Error> {
@@ -3130,20 +3143,38 @@ impl Replayer {
         Ok(())
     }
 
-    fn execute(&mut self, capture: &Capture) -> Result<(), Error> {
+    fn execute(
+        &mut self,
+        capture: &Capture,
+        sparse_binds: &[lampas_model::vulkan::SparseBind],
+    ) -> Result<(), Error> {
         let submissions: Vec<&Submission> = capture.submissions().collect();
-        let plan = crate::schedule::plan(capture, &submissions)?;
+        let mut operations: Vec<crate::schedule::Operation<'_>> = submissions
+            .iter()
+            .map(|submission| crate::schedule::Operation::Submit(submission))
+            .collect();
+        operations.extend(
+            sparse_binds
+                .iter()
+                .map(crate::schedule::Operation::SparseBind),
+        );
+        operations.sort_by_key(crate::schedule::Operation::sequence);
+        let plan = crate::schedule::plan(capture, &operations)?;
         for (index, waits) in plan.external.iter().enumerate() {
             for wait in waits {
                 self.warnings.push(format!(
                     "submission {} waits on semaphore #{}, which no submission in this capture signals in a way that satisfies the wait; replay treats it as already satisfied and does not recreate the wait",
-                    submissions[index].sequence,
+                    operations[index].sequence(),
                     wait.semaphore.raw()
                 ));
             }
         }
-        let mut recorded = Vec::with_capacity(submissions.len());
-        for (index, submission) in submissions.iter().enumerate() {
+        let mut recorded: Vec<Option<Recorded<'_>>> = Vec::with_capacity(operations.len());
+        for operation in &operations {
+            let crate::schedule::Operation::Submit(submission) = operation else {
+                recorded.push(None);
+                continue;
+            };
             let count = submission.command_buffers.len() as u32;
             let family = self.family_of(capture, submission.queue)?;
             let pool = self.context.pool(family)?;
@@ -3164,14 +3195,11 @@ impl Replayer {
             for (buffer, recording) in buffers.iter().zip(submission.command_buffers.iter()) {
                 self.record_primary(capture, *buffer, recording.recording, family)?;
             }
-            recorded.push((
-                Recorded {
-                    submission,
-                    pool,
-                    buffers,
-                },
-                index,
-            ));
+            recorded.push(Some(Recorded {
+                submission,
+                pool,
+                buffers,
+            }));
             trace(&format!("recorded {count} command buffers"));
         }
         let mut host_events: Vec<lampas_model::vulkan::HostEvent> =
@@ -3179,15 +3207,24 @@ impl Replayer {
         host_events.sort_by_key(|event| event.sequence);
         let mut pending_host_events = host_events.as_slice();
         for index in &plan.order {
-            let sequence = submissions[*index].sequence;
+            let sequence = operations[*index].sequence();
             while let Some((event, rest)) = pending_host_events.split_first()
                 && event.sequence < sequence
             {
                 self.apply_host_event(event)?;
                 pending_host_events = rest;
             }
-            let (item, _) = &recorded[*index];
-            self.submit(item, &plan.waits[*index])?;
+            match operations[*index] {
+                crate::schedule::Operation::Submit(_) => {
+                    let item = recorded[*index]
+                        .as_ref()
+                        .expect("lampas recorded operation matches its submission");
+                    self.submit(item, &plan.waits[*index])?;
+                }
+                crate::schedule::Operation::SparseBind(bind) => {
+                    self.bind_sparse(bind, &plan.waits[*index])?;
+                }
+            }
         }
         for event in pending_host_events {
             self.apply_host_event(event)?;
@@ -3195,7 +3232,7 @@ impl Replayer {
         check("vkDeviceWaitIdle", unsafe {
             self.context.device.device_wait_idle()
         })?;
-        for (item, _) in recorded {
+        for item in recorded.into_iter().flatten() {
             if !item.buffers.is_empty() {
                 unsafe {
                     self.context
@@ -3212,6 +3249,178 @@ impl Replayer {
         }
         trace("submissions complete");
         Ok(())
+    }
+
+    fn bind_sparse(
+        &self,
+        bind: &lampas_model::vulkan::SparseBind,
+        waits: &[SemaphoreSignal],
+    ) -> Result<(), Error> {
+        let queue = self.context.queue(bind.queue)?;
+        let buffer_binds: Vec<Vec<vk::SparseMemoryBind>> = bind
+            .buffers
+            .iter()
+            .map(|batch| {
+                batch
+                    .binds
+                    .iter()
+                    .map(|entry| self.sparse_memory_bind(entry))
+                    .collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, Error>>()?;
+        let opaque_binds: Vec<Vec<vk::SparseMemoryBind>> = bind
+            .opaque_images
+            .iter()
+            .map(|batch| {
+                batch
+                    .binds
+                    .iter()
+                    .map(|entry| self.sparse_memory_bind(entry))
+                    .collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, Error>>()?;
+        let image_binds: Vec<Vec<vk::SparseImageMemoryBind>> = bind
+            .images
+            .iter()
+            .map(|batch| {
+                batch
+                    .binds
+                    .iter()
+                    .map(|entry| self.sparse_image_bind(entry))
+                    .collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, Error>>()?;
+        let buffer_infos: Vec<vk::SparseBufferMemoryBindInfo<'_>> = bind
+            .buffers
+            .iter()
+            .zip(buffer_binds.iter())
+            .map(|(batch, entries)| {
+                Ok::<_, Error>(
+                    vk::SparseBufferMemoryBindInfo::default()
+                        .buffer(self.scene.buffer(batch.resource)?)
+                        .binds(entries),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let opaque_infos: Vec<vk::SparseImageOpaqueMemoryBindInfo<'_>> = bind
+            .opaque_images
+            .iter()
+            .zip(opaque_binds.iter())
+            .map(|(batch, entries)| {
+                Ok::<_, Error>(
+                    vk::SparseImageOpaqueMemoryBindInfo::default()
+                        .image(self.scene.image(batch.resource)?)
+                        .binds(entries),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let image_infos: Vec<vk::SparseImageMemoryBindInfo<'_>> = bind
+            .images
+            .iter()
+            .zip(image_binds.iter())
+            .map(|(batch, entries)| {
+                Ok::<_, Error>(
+                    vk::SparseImageMemoryBindInfo::default()
+                        .image(self.scene.image(batch.resource)?)
+                        .binds(entries),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let wait_semaphores: Vec<vk::Semaphore> = waits
+            .iter()
+            .map(|wait| self.sparse_semaphore(wait))
+            .collect::<Result<_, _>>()?;
+        let signal_semaphores: Vec<vk::Semaphore> = bind
+            .signals
+            .iter()
+            .map(|signal| self.sparse_semaphore(signal))
+            .collect::<Result<_, _>>()?;
+        let mut info = vk::BindSparseInfo::default()
+            .wait_semaphores(&wait_semaphores)
+            .buffer_binds(&buffer_infos)
+            .image_opaque_binds(&opaque_infos)
+            .image_binds(&image_infos)
+            .signal_semaphores(&signal_semaphores);
+        let wait_values: Vec<u64> = waits.iter().map(|wait| wait.value).collect();
+        let signal_values: Vec<u64> = bind.signals.iter().map(|signal| signal.value).collect();
+        let timeline = waits
+            .iter()
+            .chain(bind.signals.iter())
+            .any(|signal| self.scene.timeline(signal.semaphore));
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&signal_values);
+        if timeline {
+            info = info.push_next(&mut timeline_info);
+        }
+        check("vkQueueBindSparse", unsafe {
+            self.context.device.queue_bind_sparse(
+                queue,
+                std::slice::from_ref(&info),
+                vk::Fence::null(),
+            )
+        })?;
+        trace(&format!(
+            "bound sparse memory for sequence {}",
+            bind.sequence
+        ));
+        Ok(())
+    }
+
+    fn sparse_memory_bind(
+        &self,
+        entry: &lampas_model::vulkan::SparseMemoryBind,
+    ) -> Result<vk::SparseMemoryBind, Error> {
+        Ok(vk::SparseMemoryBind::default()
+            .resource_offset(entry.resource_offset)
+            .size(entry.size)
+            .memory(self.sparse_memory(entry.memory)?)
+            .memory_offset(entry.memory_offset))
+    }
+
+    fn sparse_image_bind(
+        &self,
+        entry: &lampas_model::vulkan::SparseImageBind,
+    ) -> Result<vk::SparseImageMemoryBind, Error> {
+        let subresource = vk::ImageSubresource::default()
+            .aspect_mask(vk::ImageAspectFlags::from_raw(entry.aspect))
+            .mip_level(entry.mip_level)
+            .array_layer(entry.array_layer);
+        let flags = if entry.metadata {
+            vk::SparseMemoryBindFlags::METADATA
+        } else {
+            vk::SparseMemoryBindFlags::empty()
+        };
+        Ok(vk::SparseImageMemoryBind::default()
+            .subresource(subresource)
+            .offset(vk::Offset3D {
+                x: entry.offset[0],
+                y: entry.offset[1],
+                z: entry.offset[2],
+            })
+            .extent(vk::Extent3D {
+                width: entry.extent[0],
+                height: entry.extent[1],
+                depth: entry.extent[2],
+            })
+            .memory(self.sparse_memory(entry.memory)?)
+            .memory_offset(entry.memory_offset)
+            .flags(flags))
+    }
+
+    fn sparse_memory(&self, id: Option<ObjectId>) -> Result<vk::DeviceMemory, Error> {
+        match id {
+            Some(id) => self.scene.memory(id),
+            None => Ok(vk::DeviceMemory::null()),
+        }
+    }
+
+    fn sparse_semaphore(&self, signal: &SemaphoreSignal) -> Result<vk::Semaphore, Error> {
+        self.scene
+            .semaphores
+            .get(&signal.semaphore)
+            .copied()
+            .ok_or(Error::MissingObject(signal.semaphore.raw()))
     }
 
     fn verify_queries(&mut self, capture: &Capture) -> Result<QueryComparison, Error> {
@@ -3409,6 +3618,11 @@ impl Replayer {
             }
             return self.readback_multisample(capture, compare, image, format, extent, layers);
         }
+        let memory_comparison = if compare && self.remaining.is_none() {
+            self.verify_memories(capture)?
+        } else {
+            None
+        };
         let comparison_enabled = compare && self.remaining.is_none();
         let mut offsets = Vec::with_capacity(layers.len());
         let mut total = 0u64;
@@ -3539,9 +3753,18 @@ impl Replayer {
                     }
                 }
             }
+            let mut total_bytes = expected_total;
+            if let Some(memory) = memory_comparison {
+                differing += memory.differing_bytes;
+                total_bytes += memory.total_bytes;
+                max_difference = max_difference.max(memory.max_difference);
+                if first_difference.is_none() {
+                    first_difference = memory.first_difference;
+                }
+            }
             comparison = Some(Comparison {
                 identical: differing == 0,
-                total_bytes: expected_total,
+                total_bytes,
                 differing_bytes: differing,
                 max_difference,
                 first_difference,
@@ -3557,6 +3780,135 @@ impl Replayer {
             pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
             comparison,
         })
+    }
+
+    fn verify_memories(&mut self, capture: &Capture) -> Result<Option<Comparison>, Error> {
+        let mut differing = 0u64;
+        let mut total_bytes = 0u64;
+        let mut max_difference = 0u8;
+        let mut first_difference = None;
+        let mut verified = false;
+        let ids: Vec<ObjectId> = capture.contents.keys().copied().collect();
+        for id in ids {
+            let Some(content) = capture.resource_content(id) else {
+                continue;
+            };
+            let Some(snapshot) = &content.end else {
+                continue;
+            };
+            if !snapshot.complete {
+                continue;
+            }
+            let Content::Memory { ranges, .. } = &snapshot.content else {
+                continue;
+            };
+            let Some(memory) = self.scene.memory(id).ok() else {
+                continue;
+            };
+            if memory == vk::DeviceMemory::null() {
+                continue;
+            }
+            verified = true;
+            for range in ranges {
+                let actual =
+                    self.read_memory_range(capture, memory, range.offset, range.data.len() as u64)?;
+                for (index, (left, right)) in range.data.iter().zip(actual.iter()).enumerate() {
+                    total_bytes += 1;
+                    if left != right {
+                        differing += 1;
+                        max_difference = max_difference.max(left.abs_diff(*right));
+                        if first_difference.is_none() {
+                            first_difference = Some(range.offset + index as u64);
+                        }
+                    }
+                }
+                if actual.len() < range.data.len() {
+                    let missing = (range.data.len() - actual.len()) as u64;
+                    total_bytes += missing;
+                    differing += missing;
+                }
+            }
+        }
+        if !verified {
+            return Ok(None);
+        }
+        Ok(Some(Comparison {
+            identical: differing == 0,
+            total_bytes,
+            differing_bytes: differing,
+            max_difference,
+            first_difference,
+        }))
+    }
+
+    fn read_memory_range(
+        &mut self,
+        capture: &Capture,
+        memory: vk::DeviceMemory,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, Error> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let create_size = size + 4096;
+        let info = vk::BufferCreateInfo::default()
+            .size(create_size)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let alias = check("vkCreateBuffer", unsafe {
+            self.context.device.create_buffer(&info, None)
+        })?;
+        let result = (|| {
+            let requirements = unsafe { self.context.device.get_buffer_memory_requirements(alias) };
+            let alignment = requirements.alignment.max(1);
+            let bind_offset = offset - offset % alignment;
+            check("vkBindBufferMemory", unsafe {
+                self.context
+                    .device
+                    .bind_buffer_memory(alias, memory, bind_offset)
+            })?;
+            let head = offset - bind_offset;
+            let staging = create_readback_buffer(&self.context, size)?;
+            let staged = (|| {
+                let (queue, family) = self.context.upload_queue(capture)?;
+                unsafe {
+                    self.context.one_shot(queue, family, |command_buffer| {
+                        let region = vk::BufferCopy::default()
+                            .src_offset(head)
+                            .dst_offset(0)
+                            .size(size);
+                        self.context.device.cmd_copy_buffer(
+                            command_buffer,
+                            alias,
+                            staging.buffer,
+                            &[region],
+                        );
+                        Ok::<(), Error>(())
+                    })??;
+                }
+                let pointer = check("vkMapMemory", unsafe {
+                    self.context.device.map_memory(
+                        staging.memory,
+                        0,
+                        size,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                })?;
+                let data =
+                    unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }
+                        .to_vec();
+                unsafe { self.context.device.unmap_memory(staging.memory) };
+                Ok::<Vec<u8>, Error>(data)
+            })();
+            unsafe {
+                self.context.device.destroy_buffer(staging.buffer, None);
+                self.context.device.free_memory(staging.memory, None);
+            }
+            staged
+        })();
+        unsafe { self.context.device.destroy_buffer(alias, None) };
+        result
     }
 
     fn readback_multisample(

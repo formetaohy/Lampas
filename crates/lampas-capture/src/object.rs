@@ -6,7 +6,7 @@ use lampas_model::vulkan::{
     QueryKind, Semaphore,
 };
 
-use crate::state::{self, Layer, ResourceEntry};
+use crate::state::{self, Layer, ResourceEntry, tables};
 use crate::translate;
 
 const TRANSFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
@@ -95,6 +95,7 @@ pub unsafe extern "system" fn create_buffer(
     let entry = ResourceEntry::Buffer {
         device: device.as_raw() as usize,
         size: used.size,
+        sparse: used.flags.contains(vk::BufferCreateFlags::SPARSE_BINDING),
         readable,
         owner: crate::state::Ownership::of(used.sharing_mode),
     };
@@ -184,7 +185,9 @@ pub unsafe extern "system" fn create_image(
         mip_levels: used.mip_levels,
         array_layers: used.array_layers,
         samples: used.samples.as_raw(),
+        usage: used.usage.as_raw(),
         linear: used.tiling == vk::ImageTiling::LINEAR,
+        sparse: used.flags.contains(vk::ImageCreateFlags::SPARSE_BINDING),
         layouts: lampas_model::vulkan::SubresourceLayouts::new(
             used.mip_levels,
             used.array_layers,
@@ -2109,7 +2112,9 @@ pub unsafe extern "system" fn get_swapchain_images(
             mip_levels: 1,
             array_layers: template.array_layers,
             samples: 1,
+            usage: 0,
             linear: false,
+            sparse: false,
             layouts: lampas_model::vulkan::SubresourceLayouts::new(
                 1,
                 template.array_layers,
@@ -2240,6 +2245,19 @@ pub unsafe extern "system" fn allocate_memory(
         object,
         ResourceEntry::Other,
     );
+    tables()
+        .memory_objects
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            layer.object_id(ObjectKind::Memory, handle_of(created)),
+            crate::state::MemoryObject {
+                handle: created.as_raw() as usize,
+                device: device.as_raw() as usize,
+                size: info.allocation_size,
+                memory_type_index: info.memory_type_index,
+            },
+        );
     result
 }
 
@@ -2283,6 +2301,11 @@ pub unsafe extern "system" fn free_memory(
     if layer.object_known(ObjectKind::Memory, handle_of(memory)) {
         let id = layer.object_id(ObjectKind::Memory, handle_of(memory));
         layer.forget_memory_writes(id);
+        tables()
+            .memory_objects
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
     }
     layer.destroy_object(ObjectKind::Memory, handle_of(memory));
 }

@@ -215,6 +215,7 @@ pub enum Record {
         structure: ObjectId,
         builds: Vec<crate::vulkan::AccelerationStructureBuild>,
     },
+    SparseBind(crate::vulkan::SparseBind),
     ReplayBlocker(String),
     CaptureOverhead(crate::vulkan::CaptureOverhead),
     Warning(String),
@@ -251,6 +252,7 @@ impl Record {
             Self::QueryClock(_) => ids::QUERY_CLOCK,
             Self::ShaderGroupHandles { .. } => ids::SHADER_GROUP_HANDLES,
             Self::AccelerationStructureBuilds { .. } => ids::ACCELERATION_STRUCTURE_BUILDS,
+            Self::SparseBind(_) => ids::SPARSE_BIND,
             Self::ReplayBlocker(_) => ids::REPLAY_BLOCKER,
             Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
@@ -371,6 +373,7 @@ impl Record {
                 writer.u32(structure.raw());
                 put_vec(&mut writer, builds, crate::vulkan::command::put_build)?;
             }
+            Self::SparseBind(bind) => bind.encode(&mut writer)?,
             Self::ReplayBlocker(reason) => writer.string(reason)?,
             Self::CaptureOverhead(overhead) => overhead.encode(&mut writer),
             Self::Warning(message) => writer.string(message)?,
@@ -486,6 +489,8 @@ impl Record {
                 structure: ObjectId::from_raw(reader.u32()?),
                 builds: get_vec(&mut reader, crate::vulkan::command::get_build)?,
             }
+        } else if id == ids::SPARSE_BIND {
+            Self::SparseBind(crate::vulkan::SparseBind::decode(&mut reader)?)
         } else if id == ids::REPLAY_BLOCKER {
             Self::ReplayBlocker(reader.string()?)
         } else if id == ids::CAPTURE_OVERHEAD {
