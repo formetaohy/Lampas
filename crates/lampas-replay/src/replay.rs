@@ -988,11 +988,15 @@ impl Replayer {
                 let shaders: Vec<vk::ShaderEXT> = shaders
                     .iter()
                     .map(|id| {
-                        self.scene
-                            .shader_objects
-                            .get(id)
-                            .copied()
-                            .ok_or(Error::MissingObject(id.raw()))
+                        if id.is_none() {
+                            Ok(vk::ShaderEXT::null())
+                        } else {
+                            self.scene
+                                .shader_objects
+                                .get(id)
+                                .copied()
+                                .ok_or(Error::MissingObject(id.raw()))
+                        }
                     })
                     .collect::<Result<_, _>>()?;
                 unsafe {

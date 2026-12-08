@@ -2799,7 +2799,13 @@ impl std::fmt::Display for Command {
                 stages
                     .iter()
                     .zip(shaders.iter())
-                    .map(|(stage, shader)| format!("{stage:#x}=#{}", shader.raw()))
+                    .map(|(stage, shader)| {
+                        if shader.is_none() {
+                            format!("{stage:#x}:-")
+                        } else {
+                            format!("{stage:#x}=#{}", shader.raw())
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),

@@ -2162,14 +2162,24 @@ impl<'a> Walker<'a> {
             Command::BindDescriptorBuffers { .. } => {}
             Command::BindShaders { stages, shaders } => {
                 for (stage, shader) in stages.iter().zip(shaders.iter()) {
-                    self.state.shader_objects.insert(*stage, *shader);
+                    if shader.is_none() {
+                        self.state.shader_objects.remove(stage);
+                    } else {
+                        self.state.shader_objects.insert(*stage, *shader);
+                    }
                 }
                 let label = format!(
                     "BindShaders({})",
                     stages
                         .iter()
                         .zip(shaders.iter())
-                        .map(|(stage, shader)| { format!("{stage:#x}=#{}", shader.raw()) })
+                        .map(|(stage, shader)| {
+                            if shader.is_none() {
+                                format!("{stage:#x}:-")
+                            } else {
+                                format!("{stage:#x}=#{}", shader.raw())
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join(", ")
                 );

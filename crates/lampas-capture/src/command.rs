@@ -1,5 +1,5 @@
 use ash::vk::{self, Handle};
-use lampas_core::ObjectKind;
+use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
@@ -5560,14 +5560,12 @@ pub unsafe extern "system" fn bind_shaders(
     let mut recorded_stages = Vec::with_capacity(stage_count as usize);
     let mut recorded_shaders = Vec::with_capacity(stage_count as usize);
     for (stage, shader) in stages.iter().zip(shaders.iter()) {
-        if shader.as_raw() == 0 {
-            continue;
-        }
         recorded_stages.push(stage.as_raw());
-        recorded_shaders.push(state::object_id_of(
-            ObjectKind::ShaderObject,
-            handle_of(*shader),
-        ));
+        recorded_shaders.push(if shader.as_raw() == 0 {
+            ObjectId::NONE
+        } else {
+            state::object_id_of(ObjectKind::ShaderObject, handle_of(*shader))
+        });
     }
     crate::frame::record_command(
         command_buffer,
