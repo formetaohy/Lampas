@@ -145,7 +145,67 @@ feature_structs! {
     PHYSICAL_DEVICE_RELAXED_LINE_RASTERIZATION_FEATURES_IMG => vk::PhysicalDeviceRelaxedLineRasterizationFeaturesIMG,
     PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT => vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT,
     PHYSICAL_DEVICE_EXTERNAL_FORMAT_RESOLVE_FEATURES_ANDROID => vk::PhysicalDeviceExternalFormatResolveFeaturesANDROID,
+    PHYSICAL_DEVICE_CLUSTER_CULLING_SHADER_FEATURES_HUAWEI => vk::PhysicalDeviceClusterCullingShaderFeaturesHUAWEI,
+    PHYSICAL_DEVICE_CLUSTER_CULLING_SHADER_VRS_FEATURES_HUAWEI => vk::PhysicalDeviceClusterCullingShaderVrsFeaturesHUAWEI,
+    PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD => vk::PhysicalDeviceCoherentMemoryFeaturesAMD,
+    PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV => vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV,
+    PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV => vk::PhysicalDeviceCooperativeMatrixFeaturesNV,
+    PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_NV => vk::PhysicalDeviceCopyMemoryIndirectFeaturesNV,
+    PHYSICAL_DEVICE_CORNER_SAMPLED_IMAGE_FEATURES_NV => vk::PhysicalDeviceCornerSampledImageFeaturesNV,
+    PHYSICAL_DEVICE_CUBIC_CLAMP_FEATURES_QCOM => vk::PhysicalDeviceCubicClampFeaturesQCOM,
+    PHYSICAL_DEVICE_CUBIC_WEIGHTS_FEATURES_QCOM => vk::PhysicalDeviceCubicWeightsFeaturesQCOM,
+    PHYSICAL_DEVICE_CUDA_KERNEL_LAUNCH_FEATURES_NV => vk::PhysicalDeviceCudaKernelLaunchFeaturesNV,
+    PHYSICAL_DEVICE_DEDICATED_ALLOCATION_IMAGE_ALIASING_FEATURES_NV => vk::PhysicalDeviceDedicatedAllocationImageAliasingFeaturesNV,
+    PHYSICAL_DEVICE_DESCRIPTOR_POOL_OVERALLOCATION_FEATURES_NV => vk::PhysicalDeviceDescriptorPoolOverallocationFeaturesNV,
+    PHYSICAL_DEVICE_DESCRIPTOR_SET_HOST_MAPPING_FEATURES_VALVE => vk::PhysicalDeviceDescriptorSetHostMappingFeaturesVALVE,
+    PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_COMPUTE_FEATURES_NV => vk::PhysicalDeviceDeviceGeneratedCommandsComputeFeaturesNV,
+    PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_NV => vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesNV,
+    PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV => vk::PhysicalDeviceDiagnosticsConfigFeaturesNV,
+    PHYSICAL_DEVICE_DISPLACEMENT_MICROMAP_FEATURES_NV => vk::PhysicalDeviceDisplacementMicromapFeaturesNV,
+    PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT => vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
+    PHYSICAL_DEVICE_EXTENDED_SPARSE_ADDRESS_SPACE_FEATURES_NV => vk::PhysicalDeviceExtendedSparseAddressSpaceFeaturesNV,
+    PHYSICAL_DEVICE_EXTERNAL_MEMORY_RDMA_FEATURES_NV => vk::PhysicalDeviceExternalMemoryRDMAFeaturesNV,
+    PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_OFFSET_FEATURES_QCOM => vk::PhysicalDeviceFragmentDensityMapOffsetFeaturesQCOM,
+    PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_ENUMS_FEATURES_NV => vk::PhysicalDeviceFragmentShadingRateEnumsFeaturesNV,
+    PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT => vk::PhysicalDeviceImageCompressionControlSwapchainFeaturesEXT,
+    PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM => vk::PhysicalDeviceImageProcessing2FeaturesQCOM,
+    PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM => vk::PhysicalDeviceImageProcessingFeaturesQCOM,
+    PHYSICAL_DEVICE_INHERITED_VIEWPORT_SCISSOR_FEATURES_NV => vk::PhysicalDeviceInheritedViewportScissorFeaturesNV,
+    PHYSICAL_DEVICE_INVOCATION_MASK_FEATURES_HUAWEI => vk::PhysicalDeviceInvocationMaskFeaturesHUAWEI,
+    PHYSICAL_DEVICE_LINEAR_COLOR_ATTACHMENT_FEATURES_NV => vk::PhysicalDeviceLinearColorAttachmentFeaturesNV,
+    PHYSICAL_DEVICE_MEMORY_DECOMPRESSION_FEATURES_NV => vk::PhysicalDeviceMemoryDecompressionFeaturesNV,
+    PHYSICAL_DEVICE_MULTIVIEW_PER_VIEW_RENDER_AREAS_FEATURES_QCOM => vk::PhysicalDeviceMultiviewPerViewRenderAreasFeaturesQCOM,
+    PHYSICAL_DEVICE_MULTIVIEW_PER_VIEW_VIEWPORTS_FEATURES_QCOM => vk::PhysicalDeviceMultiviewPerViewViewportsFeaturesQCOM,
+    PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV => vk::PhysicalDeviceOpticalFlowFeaturesNV,
+    PHYSICAL_DEVICE_PER_STAGE_DESCRIPTOR_SET_FEATURES_NV => vk::PhysicalDevicePerStageDescriptorSetFeaturesNV,
+    PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR => vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
+    PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT => vk::PhysicalDevicePipelinePropertiesFeaturesEXT,
+    PHYSICAL_DEVICE_PRESENT_BARRIER_FEATURES_NV => vk::PhysicalDevicePresentBarrierFeaturesNV,
+    PHYSICAL_DEVICE_RAW_ACCESS_CHAINS_FEATURES_NV => vk::PhysicalDeviceRawAccessChainsFeaturesNV,
+    PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV => vk::PhysicalDeviceRayTracingInvocationReorderFeaturesNV,
+    PHYSICAL_DEVICE_RAY_TRACING_MOTION_BLUR_FEATURES_NV => vk::PhysicalDeviceRayTracingMotionBlurFeaturesNV,
+    PHYSICAL_DEVICE_RAY_TRACING_VALIDATION_FEATURES_NV => vk::PhysicalDeviceRayTracingValidationFeaturesNV,
+    PHYSICAL_DEVICE_RENDER_PASS_STRIPED_FEATURES_ARM => vk::PhysicalDeviceRenderPassStripedFeaturesARM,
+    PHYSICAL_DEVICE_REPRESENTATIVE_FRAGMENT_TEST_FEATURES_NV => vk::PhysicalDeviceRepresentativeFragmentTestFeaturesNV,
+    PHYSICAL_DEVICE_SCHEDULING_CONTROLS_FEATURES_ARM => vk::PhysicalDeviceSchedulingControlsFeaturesARM,
+    PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT16_VECTOR_FEATURES_NV => vk::PhysicalDeviceShaderAtomicFloat16VectorFeaturesNV,
+    PHYSICAL_DEVICE_SHADER_CORE_BUILTINS_FEATURES_ARM => vk::PhysicalDeviceShaderCoreBuiltinsFeaturesARM,
+    PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_AMD => vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD,
+    PHYSICAL_DEVICE_SHADER_IMAGE_FOOTPRINT_FEATURES_NV => vk::PhysicalDeviceShaderImageFootprintFeaturesNV,
+    PHYSICAL_DEVICE_SHADER_SM_BUILTINS_FEATURES_NV => vk::PhysicalDeviceShaderSMBuiltinsFeaturesNV,
+    PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT => vk::PhysicalDeviceShaderTileImageFeaturesEXT,
+    PHYSICAL_DEVICE_SHADING_RATE_IMAGE_FEATURES_NV => vk::PhysicalDeviceShadingRateImageFeaturesNV,
+    PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT => vk::PhysicalDeviceSubpassMergeFeedbackFeaturesEXT,
+    PHYSICAL_DEVICE_SUBPASS_SHADING_FEATURES_HUAWEI => vk::PhysicalDeviceSubpassShadingFeaturesHUAWEI,
+    PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM => vk::PhysicalDeviceTilePropertiesFeaturesQCOM,
+    PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR => vk::PhysicalDeviceVideoMaintenance1FeaturesKHR,
+    PHYSICAL_DEVICE_YCBCR_DEGAMMA_FEATURES_QCOM => vk::PhysicalDeviceYcbcrDegammaFeaturesQCOM,
+    PHYSICAL_DEVICE_YCBCR_IMAGE_ARRAYS_FEATURES_EXT => vk::PhysicalDeviceYcbcrImageArraysFeaturesEXT,
 }
+
+const VULKAN_1_4_FEATURES_TYPE: i32 = 55;
+const VULKAN_1_4_FEATURES_BYTES: usize = 100;
+const VULKAN_1_4_FEATURES_NAME: &str = "PHYSICAL_DEVICE_VULKAN_1_4_FEATURES";
 
 pub struct FeatureChain {
     pub blocks: Vec<FeatureBlock>,
@@ -167,13 +227,18 @@ impl FeatureChain {
             if std::env::var_os("LAMPAS_TRACE_FEATURES").is_some() {
                 eprintln!("trace feature {structure_type}");
             }
-            if let Some((name, size)) = feature_size(structure_type) {
-                let values = read_values(header, size);
-                chain.blocks.push(FeatureBlock::of(
-                    structure_type as u32,
-                    format!("VK_STRUCTURE_TYPE_{name}"),
-                    values,
-                ));
+            match feature_size(structure_type) {
+                Some((name, size)) => {
+                    let values = read_values(header, size);
+                    chain.blocks.push(FeatureBlock::of(
+                        structure_type as u32,
+                        format!("VK_STRUCTURE_TYPE_{name}"),
+                        values,
+                    ));
+                }
+                None => crate::state::warning_now(format!(
+                    "the device creation chain carries structure type {structure_type}, which lampas does not recognize, so replay cannot verify its features"
+                )),
             }
         }
         if info.p_enabled_features.is_null() {
@@ -206,6 +271,9 @@ struct Header {
 }
 
 fn feature_size(structure_type: i32) -> Option<(&'static str, usize)> {
+    if structure_type == VULKAN_1_4_FEATURES_TYPE {
+        return Some((VULKAN_1_4_FEATURES_NAME, VULKAN_1_4_FEATURES_BYTES));
+    }
     FEATURE_STRUCTS
         .iter()
         .find(|(candidate, _, _)| *candidate == structure_type)
