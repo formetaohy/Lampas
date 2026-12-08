@@ -11,11 +11,21 @@ layout(binding = 1, std430) buffer output_block {
 layout(push_constant) uniform parameters {
     uint width;
     uint texels;
+    uint origin_x;
+    uint origin_y;
     uint slice;
     uint sample_index;
     uint kind;
     uint output_offset;
 } push;
+
+ivec3 region_position(uint texel) {
+    return ivec3(
+        int(push.origin_x + texel % push.width),
+        int(push.origin_y + texel / push.width),
+        int(push.slice)
+    );
+}
 
 void main() {
     uint lane = gl_GlobalInvocationID.x;
@@ -29,7 +39,7 @@ void main() {
         if (texel >= push.texels) {
             break;
         }
-        ivec3 position = ivec3(int(texel % push.width), int(texel / push.width), int(push.slice));
+        ivec3 position = region_position(texel);
         uint stencil = texelFetch(stencil_source, position, int(push.sample_index)).x;
         packed_value |= (stencil & 0xFFu) << (part * 8);
     }

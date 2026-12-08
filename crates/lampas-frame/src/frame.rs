@@ -962,7 +962,62 @@ pub struct Frame {
     pub unordered: Vec<ObjectId>,
 }
 
+fn mark(
+    discarded: &mut std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    image: ObjectId,
+    aspect: lampas_image::ImageAspect,
+    store_op: u32,
+) {
+    if store_op == ATTACHMENT_STORE_DONT_CARE {
+        discarded.insert((image, aspect));
+    } else {
+        discarded.remove(&(image, aspect));
+    }
+}
+
 impl Frame {
+    pub fn discarded_aspects(
+        &self,
+    ) -> std::collections::BTreeSet<(lampas_core::ObjectId, lampas_image::ImageAspect)> {
+        use lampas_image::ImageAspect;
+        let mut discarded = std::collections::BTreeSet::new();
+        for event in &self.events {
+            if let EventKind::Pass = event.kind {
+                for attachment in &event.attachments {
+                    if attachment.image.is_none() {
+                        continue;
+                    }
+                    if attachment.usage.contains(AttachmentUsage::COLOR) {
+                        mark(
+                            &mut discarded,
+                            attachment.image,
+                            ImageAspect::Color,
+                            attachment.store_op,
+                        );
+                    }
+                    if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
+                        mark(
+                            &mut discarded,
+                            attachment.image,
+                            ImageAspect::Depth,
+                            attachment.store_op,
+                        );
+                        mark(
+                            &mut discarded,
+                            attachment.image,
+                            ImageAspect::Stencil,
+                            attachment.stencil_store_op,
+                        );
+                    }
+                    if let Some(resolve) = attachment.resolve {
+                        discarded.remove(&(resolve, ImageAspect::Color));
+                    }
+                }
+            }
+        }
+        discarded
+    }
+
     pub fn build(capture: &Capture, frame: u32) -> Result<Self, crate::Error> {
         let mut walker = Walker::new(capture);
         walker.capture_frame = frame;

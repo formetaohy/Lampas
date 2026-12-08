@@ -11,11 +11,21 @@ layout(binding = 1, std430) buffer output_block {
 layout(push_constant) uniform parameters {
     uint width;
     uint texels;
+    uint origin_x;
+    uint origin_y;
     uint slice;
     uint sample_index;
     uint texel_bytes;
     uint output_offset;
 } push;
+
+ivec3 region_position(uint texel) {
+    return ivec3(
+        int(push.origin_x + texel % push.width),
+        int(push.origin_y + texel / push.width),
+        int(push.slice)
+    );
+}
 
 void main() {
     uint lane = gl_GlobalInvocationID.x;
@@ -35,7 +45,7 @@ void main() {
             if (texel >= push.texels) {
                 break;
             }
-            ivec3 position = ivec3(int(texel % push.width), int(texel / push.width), int(push.slice));
+            ivec3 position = region_position(texel);
             uint value = texelFetch(source, position, int(push.sample_index)).x;
             packed_value |= (value & 0xFFu) << (part * 8);
         }
@@ -47,21 +57,21 @@ void main() {
             if (texel >= push.texels) {
                 break;
             }
-            ivec3 position = ivec3(int(texel % push.width), int(texel / push.width), int(push.slice));
+            ivec3 position = region_position(texel);
             uint value = texelFetch(source, position, int(push.sample_index)).x;
             packed_value |= (value & 0xFFFFu) << (part * 16);
         }
         lanes[push.output_offset + lane] = packed_value;
     } else if (push.texel_bytes == 4) {
-        ivec3 position = ivec3(int(index % push.width), int(index / push.width), int(push.slice));
+        ivec3 position = region_position(index);
         lanes[push.output_offset + lane] = texelFetch(source, position, int(push.sample_index)).x;
     } else if (push.texel_bytes == 8) {
-        ivec3 position = ivec3(int(index % push.width), int(index / push.width), int(push.slice));
+        ivec3 position = region_position(index);
         uvec2 value = texelFetch(source, position, int(push.sample_index)).xy;
         lanes[push.output_offset + lane * 2] = value.x;
         lanes[push.output_offset + lane * 2 + 1] = value.y;
     } else if (push.texel_bytes == 16) {
-        ivec3 position = ivec3(int(index % push.width), int(index / push.width), int(push.slice));
+        ivec3 position = region_position(index);
         uvec4 value = texelFetch(source, position, int(push.sample_index));
         lanes[push.output_offset + lane * 4] = value.x;
         lanes[push.output_offset + lane * 4 + 1] = value.y;

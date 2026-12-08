@@ -2323,6 +2323,16 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
                     comparison.unreadable_bytes
                 ));
             }
+            if comparison.discarded_bytes > 0 {
+                out.push_str(&format!(
+                    "compare discarded={}\n",
+                    comparison.discarded_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} byte(s) belong to attachments stored with VK_ATTACHMENT_STORE_OP_DONT_CARE, whose content Vulkan leaves undefined, so replay reported them without comparing them\n",
+                    comparison.discarded_bytes
+                ));
+            }
             if let Some(first) = comparison.first_difference {
                 out.push_str(&format!("compare firstDifference={first}\n"));
             }
@@ -2496,6 +2506,37 @@ fn history_snapshot(
     history_value(snapshot.value.as_ref(), aspect)
 }
 
+fn history_mask(
+    before: &[lampas_frame::history::Reading],
+    after: &[lampas_frame::history::Reading],
+) -> Option<u64> {
+    if before.is_empty() || after.is_empty() {
+        return None;
+    }
+    let mut mask = 0u64;
+    for (index, (left, right)) in before.iter().zip(after.iter()).enumerate() {
+        if index >= 64 {
+            break;
+        }
+        if left.bytes() != right.bytes() {
+            mask |= 1u64 << index;
+        }
+    }
+    Some(mask)
+}
+
+fn history_samples(
+    snapshot: &lampas_frame::history::Snapshot,
+    aspect: lampas_image::ImageAspect,
+) -> String {
+    snapshot
+        .samples
+        .iter()
+        .map(|sample| history_value(Some(sample), aspect))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn history_tests(tests: &lampas_frame::history::Tests) -> String {
     let compare = lampas_model::vulkan::names::compare_op(tests.depth_compare).unwrap_or("?");
     let cull = lampas_model::vulkan::names::cull_mode(tests.cull_mode);
@@ -2524,6 +2565,27 @@ fn history_tests(tests: &lampas_frame::history::Tests) -> String {
     text
 }
 
+fn history_outcome(entry: &lampas_frame::history::Entry) -> &'static str {
+    if !entry.probed {
+        return "unprobed";
+    }
+    if entry.changed {
+        return "wrote";
+    }
+    let depth = entry.depth_changed();
+    let stencil = entry.stencil_changed();
+    if depth == Some(true) {
+        return "depthWritten";
+    }
+    if stencil == Some(true) {
+        return "stencilWritten";
+    }
+    if depth == Some(false) || stencil == Some(false) {
+        return "untouched";
+    }
+    "sameValue"
+}
+
 pub fn history(history: &lampas_frame::history::History) -> String {
     let plan = &history.plan;
     let aspect = plan.aspect;
@@ -2537,10 +2599,11 @@ pub fn history(history: &lampas_frame::history::History) -> String {
         plan.y
     );
     out.push_str(&format!(
-        "mip={} layer={} aspect={} writers={}\n",
+        "mip={} layer={} aspect={} samples={} writers={}\n",
         plan.mip_level,
         plan.array_layer,
         aspect.name(),
+        plan.samples,
         plan.writers.len()
     ));
     out.push_str(&format!(
@@ -2555,7 +2618,12 @@ pub fn history(history: &lampas_frame::history::History) -> String {
             quote(&entry.writer.label)
         ));
         if entry.writer.kind.carries_value() {
-            if entry.changed {
+            if !entry.probed {
+                out.push_str(&format!(
+                    " {} changed=-",
+                    history_snapshot(&entry.after, aspect)
+                ));
+            } else if entry.changed {
                 out.push_str(&format!(
                     " {}>{} changed=1",
                     history_snapshot(&entry.before, aspect),
@@ -2573,6 +2641,27 @@ pub fn history(history: &lampas_frame::history::History) -> String {
                 entry.writer.resolution
             ));
         }
+        if plan.samples > 1
+            && let Some(mask) =
+                history_mask(entry.before.sample_values(), entry.after.sample_values())
+        {
+            out.push_str(&format!(" sampleChangedMask={mask:#x}"));
+        }
+        if !entry.after.samples.is_empty() {
+            out.push_str(&format!(
+                " samples={}",
+                history_samples(&entry.after, aspect)
+            ));
+        }
+        if let Some(mask) = history_mask(&entry.before.depth, &entry.after.depth) {
+            out.push_str(&format!(" depthChangedMask={mask:#x}"));
+        }
+        if let Some(mask) = history_mask(&entry.before.stencil, &entry.after.stencil) {
+            out.push_str(&format!(" stencilChangedMask={mask:#x}"));
+        }
+        if entry.writer.kind.carries_value() {
+            out.push_str(&format!(" outcome={}", history_outcome(entry)));
+        }
         if let Some(clear) = entry.writer.clear
             && entry.changed
         {
@@ -2580,6 +2669,7 @@ pub fn history(history: &lampas_frame::history::History) -> String {
         }
         if let Some(tests) = &entry.writer.tests
             && !entry.changed
+            && entry.probed
         {
             out.push_str(&format!(" tests=({})", history_tests(tests)));
         }

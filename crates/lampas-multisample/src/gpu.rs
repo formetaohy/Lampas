@@ -103,7 +103,7 @@ impl Extractor {
         let push = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
-            .size(24);
+            .size(32);
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(std::slice::from_ref(&set_layout))
             .push_constant_ranges(std::slice::from_ref(&push));
@@ -169,6 +169,7 @@ impl Extractor {
         command_buffer: vk::CommandBuffer,
         descriptor: vk::DescriptorSet,
         packing: SamplePacking,
+        origin: [u32; 2],
         width: u32,
         height: u32,
         sample: u32,
@@ -184,7 +185,16 @@ impl Extractor {
             SamplePacking::Stencil8 => (self.stencil_pipeline, 0),
             depth => (self.depth_pipeline, depth_kind(depth)),
         };
-        let push: [u32; 6] = [width, texels, 0, sample, kind, output_lanes];
+        let push: [u32; 8] = [
+            width,
+            texels,
+            origin[0],
+            origin[1],
+            0,
+            sample,
+            kind,
+            output_lanes,
+        ];
         unsafe {
             device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::COMPUTE, pipeline);
             device.cmd_bind_descriptor_sets(
@@ -207,8 +217,8 @@ impl Extractor {
     }
 }
 
-fn bytemuck_push(push: &[u32; 6]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 24) }
+fn bytemuck_push(push: &[u32; 8]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 32) }
 }
 
 pub fn extract_descriptor_writes<'a>(

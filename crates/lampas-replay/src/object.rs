@@ -12,6 +12,75 @@ use lampas_model::vulkan::{
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RenderPassOps {
+    Recorded,
+    Load,
+    Store,
+}
+
+impl RenderPassOps {
+    fn load(self, recorded: u32) -> vk::AttachmentLoadOp {
+        match self {
+            Self::Load => vk::AttachmentLoadOp::LOAD,
+            Self::Recorded | Self::Store => vk::AttachmentLoadOp::from_raw(recorded as i32),
+        }
+    }
+
+    fn store(self, recorded: u32) -> vk::AttachmentStoreOp {
+        match self {
+            Self::Store => vk::AttachmentStoreOp::STORE,
+            Self::Recorded | Self::Load => vk::AttachmentStoreOp::from_raw(recorded as i32),
+        }
+    }
+}
+
+fn initial_layout(
+    loads: RenderPassOps,
+    render_pass: &lampas_model::vulkan::RenderPass,
+    index: usize,
+    recorded: u32,
+) -> u32 {
+    match loads {
+        RenderPassOps::Load => {
+            let undefined = recorded == vk::ImageLayout::UNDEFINED.as_raw() as u32
+                || recorded == vk::ImageLayout::PREINITIALIZED.as_raw() as u32;
+            if undefined {
+                probe_initial_layout(render_pass, index)
+            } else {
+                recorded
+            }
+        }
+        _ => recorded,
+    }
+}
+
+pub fn probe_initial_layout(render_pass: &lampas_model::vulkan::RenderPass, index: usize) -> u32 {
+    let Some(attachment) = render_pass.attachments.get(index) else {
+        return 0;
+    };
+    let undefined = |layout: u32| {
+        layout == vk::ImageLayout::UNDEFINED.as_raw() as u32
+            || layout == vk::ImageLayout::PREINITIALIZED.as_raw() as u32
+    };
+    if !undefined(attachment.initial_layout) {
+        return attachment.initial_layout;
+    }
+    if let Some(subpass) = render_pass.subpasses.first() {
+        let reference = subpass
+            .input
+            .iter()
+            .chain(subpass.colors.iter())
+            .chain(subpass.depth_stencil.iter())
+            .chain(subpass.resolves.iter())
+            .find(|reference| reference.attachment == index as u32);
+        if let Some(reference) = reference {
+            return reference.layout;
+        }
+    }
+    attachment.final_layout
+}
+
 const ARENA_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 const ARENA_ALIGNMENT: u64 = 256;
 const PORTABLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
@@ -266,6 +335,8 @@ pub struct Scene {
     pub ycbcr_conversions: HashMap<ObjectId, vk::SamplerYcbcrConversion>,
     pub shaders: HashMap<ObjectId, vk::ShaderModule>,
     pub render_passes: HashMap<ObjectId, vk::RenderPass>,
+    probe_begin_passes: HashMap<ObjectId, vk::RenderPass>,
+    probe_resume_passes: HashMap<ObjectId, vk::RenderPass>,
     pub framebuffers: HashMap<ObjectId, vk::Framebuffer>,
     pub set_layouts: HashMap<ObjectId, vk::DescriptorSetLayout>,
     pub pipeline_layouts: HashMap<ObjectId, vk::PipelineLayout>,
@@ -315,6 +386,7 @@ impl Scene {
         capture: &Capture,
         frame: u32,
         warnings: &mut Vec<String>,
+        probe_images: &std::collections::BTreeSet<ObjectId>,
     ) -> Result<Self, Error> {
         let mut families: Vec<u32> = capture
             .queues
@@ -346,6 +418,8 @@ impl Scene {
             ycbcr_conversions: HashMap::new(),
             shaders: HashMap::new(),
             render_passes: HashMap::new(),
+            probe_begin_passes: HashMap::new(),
+            probe_resume_passes: HashMap::new(),
             framebuffers: HashMap::new(),
             set_layouts: HashMap::new(),
             pipeline_layouts: HashMap::new(),
@@ -385,7 +459,12 @@ impl Scene {
                     scene.create_buffer(context, entry.id, buffer)?;
                 }
                 Object::Image(image) => {
-                    scene.create_image(context, entry.id, image)?;
+                    scene.create_image(
+                        context,
+                        entry.id,
+                        image,
+                        probe_images.contains(&entry.id),
+                    )?;
                 }
                 _ => {}
             }
@@ -481,7 +560,29 @@ impl Scene {
         }
         for entry in capture.objects.iter() {
             if let Object::RenderPass(render_pass) = &entry.object {
-                scene.create_render_pass(context, entry.id, render_pass)?;
+                let handle = scene.create_render_pass(
+                    context,
+                    render_pass,
+                    RenderPassOps::Recorded,
+                    RenderPassOps::Recorded,
+                )?;
+                scene.render_passes.insert(entry.id, handle);
+                if !probe_images.is_empty() {
+                    let begin = scene.create_render_pass(
+                        context,
+                        render_pass,
+                        RenderPassOps::Recorded,
+                        RenderPassOps::Store,
+                    )?;
+                    let resume = scene.create_render_pass(
+                        context,
+                        render_pass,
+                        RenderPassOps::Load,
+                        RenderPassOps::Store,
+                    )?;
+                    scene.probe_begin_passes.insert(entry.id, begin);
+                    scene.probe_resume_passes.insert(entry.id, resume);
+                }
             }
         }
         for entry in capture.objects.iter() {
@@ -1225,11 +1326,15 @@ impl Scene {
         context: &Context,
         id: ObjectId,
         image: &lampas_model::vulkan::Image,
+        probe: bool,
     ) -> Result<(), Error> {
         let (sharing, families) = self.sharing(image.sharing_mode, &image.queue_families);
         let multisampled = image.samples != vk::SampleCountFlags::TYPE_1.as_raw();
         let mut flags = vk::ImageCreateFlags::from_raw(image.flags);
         let mut usage = vk::ImageUsageFlags::from_raw(image.usage);
+        if probe && !multisampled {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
         let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
         if multisampled && !transient {
             let pixel = lampas_image::PixelFormat::from_vulkan_raw(image.format);
@@ -1660,17 +1765,24 @@ impl Scene {
     fn create_render_pass(
         &mut self,
         context: &Context,
-        id: ObjectId,
         render_pass: &lampas_model::vulkan::RenderPass,
-    ) -> Result<(), Error> {
+        loads: RenderPassOps,
+        stores: RenderPassOps,
+    ) -> Result<vk::RenderPass, Error> {
         let mut stencil_layouts: Vec<Option<vk::AttachmentDescriptionStencilLayout<'_>>> =
             render_pass
                 .attachments
                 .iter()
-                .map(|attachment| {
+                .enumerate()
+                .map(|(index, attachment)| {
                     attachment.stencil_initial_layout.map(|initial| {
                         vk::AttachmentDescriptionStencilLayout::default()
-                            .stencil_initial_layout(image_layout(initial))
+                            .stencil_initial_layout(image_layout(initial_layout(
+                                loads,
+                                render_pass,
+                                index,
+                                initial,
+                            )))
                             .stencil_final_layout(image_layout(
                                 attachment
                                     .stencil_final_layout
@@ -1682,21 +1794,23 @@ impl Scene {
         let attachments: Vec<vk::AttachmentDescription2<'_>> = render_pass
             .attachments
             .iter()
+            .enumerate()
             .zip(stencil_layouts.iter_mut())
-            .map(|(attachment, stencil)| {
+            .map(|((index, attachment), stencil)| {
                 let description = vk::AttachmentDescription2::default()
                     .flags(vk::AttachmentDescriptionFlags::from_raw(attachment.flags))
                     .format(vk::Format::from_raw(attachment.format as i32))
                     .samples(vk::SampleCountFlags::from_raw(attachment.samples))
-                    .load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
-                    .store_op(vk::AttachmentStoreOp::from_raw(attachment.store_op as i32))
-                    .stencil_load_op(vk::AttachmentLoadOp::from_raw(
-                        attachment.stencil_load_op as i32,
-                    ))
-                    .stencil_store_op(vk::AttachmentStoreOp::from_raw(
-                        attachment.stencil_store_op as i32,
-                    ))
-                    .initial_layout(image_layout(attachment.initial_layout))
+                    .load_op(loads.load(attachment.load_op))
+                    .store_op(stores.store(attachment.store_op))
+                    .stencil_load_op(loads.load(attachment.stencil_load_op))
+                    .stencil_store_op(stores.store(attachment.stencil_store_op))
+                    .initial_layout(image_layout(initial_layout(
+                        loads,
+                        render_pass,
+                        index,
+                        attachment.initial_layout,
+                    )))
                     .final_layout(image_layout(attachment.final_layout));
                 match stencil {
                     Some(stencil) => description.push_next(stencil),
@@ -1881,8 +1995,7 @@ impl Scene {
         let handle = check("vkCreateRenderPass2", unsafe {
             context.device.create_render_pass2(&info, None)
         })?;
-        self.render_passes.insert(id, handle);
-        Ok(())
+        Ok(handle)
     }
 
     fn create_framebuffer(
@@ -1951,6 +2064,25 @@ impl Scene {
         })?;
         self.framebuffers.insert(id, handle);
         Ok(())
+    }
+
+    pub fn render_pass(&self, id: ObjectId) -> Result<vk::RenderPass, Error> {
+        self.render_passes
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn probe_render_pass(&self, id: ObjectId, resume: bool) -> Result<vk::RenderPass, Error> {
+        let table = if resume {
+            &self.probe_resume_passes
+        } else {
+            &self.probe_begin_passes
+        };
+        table
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
     }
 
     pub fn image(&self, id: ObjectId) -> Result<vk::Image, Error> {
@@ -2301,7 +2433,11 @@ impl Scene {
             for framebuffer in std::mem::take(&mut self.framebuffers).into_values() {
                 device.destroy_framebuffer(framebuffer, None);
             }
-            for render_pass in std::mem::take(&mut self.render_passes).into_values() {
+            for render_pass in std::mem::take(&mut self.render_passes)
+                .into_values()
+                .chain(std::mem::take(&mut self.probe_begin_passes).into_values())
+                .chain(std::mem::take(&mut self.probe_resume_passes).into_values())
+            {
                 device.destroy_render_pass(render_pass, None);
             }
             for layout in std::mem::take(&mut self.set_layouts).into_values() {

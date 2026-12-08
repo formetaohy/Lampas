@@ -23,10 +23,6 @@ pub enum Error {
     #[error("image {image} uses format {format}, which pixel history cannot read")]
     UnreadableFormat { image: ObjectId, format: u32 },
     #[error(
-        "image {image} is multisampled with {samples} samples, so Vulkan cannot copy one texel out of it"
-    )]
-    Multisampled { image: ObjectId, samples: u32 },
-    #[error(
         "image {image} has extent {extent:?} at mip {mip_level}, which leaves no pixel {x},{y}"
     )]
     PixelOutside {
@@ -76,6 +72,7 @@ pub enum WriterKind {
     Dispatch,
     Copy,
     Clear,
+    Resolve,
     StoreDiscard,
 }
 
@@ -88,12 +85,17 @@ impl WriterKind {
             Self::Dispatch => "dispatch",
             Self::Copy => "copy",
             Self::Clear => "clear",
+            Self::Resolve => "resolve",
             Self::StoreDiscard => "discard",
         }
     }
 
     pub const fn carries_value(self) -> bool {
         !matches!(self, Self::StoreDiscard | Self::Acquire)
+    }
+
+    pub const fn proves_write(self) -> bool {
+        matches!(self, Self::Load | Self::Clear | Self::Copy | Self::Resolve)
     }
 }
 
@@ -115,6 +117,14 @@ pub struct Tests {
     pub scissor_known: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Probe {
+    pub image: ObjectId,
+    pub aspect: ImageAspect,
+    pub mip_level: u32,
+    pub array_layer: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Writer {
     pub event: u32,
@@ -127,6 +137,7 @@ pub struct Writer {
     pub resolution: Resolution,
     pub tests: Option<Tests>,
     pub clear: Option<ClearValue>,
+    pub probes: Vec<Probe>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,15 +181,59 @@ impl Reading {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub value: Option<Reading>,
+    pub samples: Vec<Reading>,
+    pub depth: Vec<Reading>,
+    pub stencil: Vec<Reading>,
 }
 
 impl Snapshot {
-    pub fn differs(&self, other: &Self) -> bool {
-        match (&self.value, &other.value) {
-            (Some(left), Some(right)) => left.bytes() != right.bytes(),
-            _ => false,
+    pub fn of(value: Option<Reading>, samples: Vec<Reading>) -> Self {
+        Self {
+            value,
+            samples,
+            depth: Vec::new(),
+            stencil: Vec::new(),
         }
     }
+
+    pub fn sample_values(&self) -> &[Reading] {
+        if self.samples.is_empty() {
+            self.value.as_slice()
+        } else {
+            &self.samples
+        }
+    }
+
+    pub fn differs(&self, other: &Self) -> bool {
+        let left = self.sample_values();
+        let right = other.sample_values();
+        !left.is_empty()
+            && !right.is_empty()
+            && left
+                .iter()
+                .zip(right.iter())
+                .any(|(before, after)| before.bytes() != after.bytes())
+    }
+
+    pub fn depth_changed(&self, other: &Self) -> Option<bool> {
+        changed(&self.depth, &other.depth)
+    }
+
+    pub fn stencil_changed(&self, other: &Self) -> Option<bool> {
+        changed(&self.stencil, &other.stencil)
+    }
+}
+
+fn changed(before: &[Reading], after: &[Reading]) -> Option<bool> {
+    if before.is_empty() || after.is_empty() {
+        return None;
+    }
+    Some(
+        before
+            .iter()
+            .zip(after.iter())
+            .any(|(left, right)| left.bytes() != right.bytes()),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +242,17 @@ pub struct Entry {
     pub before: Snapshot,
     pub after: Snapshot,
     pub changed: bool,
+    pub probed: bool,
+}
+
+impl Entry {
+    pub fn depth_changed(&self) -> Option<bool> {
+        self.before.depth_changed(&self.after)
+    }
+
+    pub fn stencil_changed(&self) -> Option<bool> {
+        self.before.stencil_changed(&self.after)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +270,7 @@ pub struct Plan {
     pub extent: [u32; 3],
     pub mip_levels: u32,
     pub array_layers: u32,
+    pub samples: u32,
     pub aspect: ImageAspect,
     pub x: u32,
     pub y: u32,
@@ -231,12 +298,6 @@ pub fn plan(
         image: request.image,
         format: image.format,
     })?;
-    if image.samples > 1 {
-        return Err(Error::Multisampled {
-            image: request.image,
-            samples: image.samples,
-        });
-    }
     if request.mip_level >= image.mip_levels {
         return Err(Error::PixelOutside {
             image: request.image,
@@ -270,6 +331,12 @@ pub fn plan(
             aspect: request.aspect.name(),
         });
     }
+    let traced = Probe {
+        image: request.image,
+        aspect: request.aspect,
+        mip_level: request.mip_level,
+        array_layer: request.array_layer,
+    };
     let ordinals: BTreeSet<u32> = frame
         .events
         .iter()
@@ -281,16 +348,47 @@ pub fn plan(
     let mut writers = Vec::new();
     let mut notes = Vec::new();
     let mut discards: Vec<(usize, Writer)> = Vec::new();
-    let mut resolve_target = false;
+    let mut related: Vec<Probe> = Vec::new();
+    let mut pass_depth: Option<u32> = None;
     for (index, event) in frame.events.iter().enumerate() {
+        if let Some(depth) = pass_depth
+            && event.depth <= depth
+        {
+            pass_depth = None;
+            related.clear();
+        }
+        if let EventKind::Pass = event.kind {
+            if let Some(depth_target) = event.depth_target
+                && depth_target != request.image
+            {
+                related = aspect_probes(capture, depth_target, request.array_layer);
+            }
+            pass_depth = Some(event.depth);
+        }
         match event.kind {
-            EventKind::Pass | EventKind::Subpass => {
+            EventKind::Pass => {
                 let mut loaded = false;
                 for (attachment_index, attachment) in event.attachments.iter().enumerate() {
-                    if attachment.image != request.image {
-                        if attachment.resolve == Some(request.image) {
-                            resolve_target = true;
+                    if attachment.resolve == Some(request.image) && !loaded {
+                        if inside_render_area(request, event) {
+                            loaded = true;
+                            writers.push(Writer {
+                                event: event.id.raw(),
+                                index,
+                                depth: event.depth,
+                                kind: WriterKind::Resolve,
+                                label: event.label.clone(),
+                                pipeline: None,
+                                attachment: Some(attachment_index),
+                                resolution: Resolution::Exact,
+                                tests: None,
+                                clear: None,
+                                probes: probes_of(traced, &related),
+                            });
                         }
+                        continue;
+                    }
+                    if attachment.image != request.image {
                         continue;
                     }
                     if !inside_render_area(request, event) {
@@ -312,6 +410,7 @@ pub fn plan(
                             resolution: Resolution::Exact,
                             tests: None,
                             clear: Some(attachment.clear),
+                            probes: probes_of(traced, &related),
                         });
                     }
                     if attachment.store_op == ATTACHMENT_STORE_DONT_CARE
@@ -330,6 +429,7 @@ pub fn plan(
                                 resolution: Resolution::Exact,
                                 tests: None,
                                 clear: None,
+                                probes: probes_of(traced, &related),
                             },
                         ));
                     }
@@ -346,6 +446,7 @@ pub fn plan(
                 {
                     continue;
                 }
+                let probes = probes_of(traced, &related);
                 writers.push(Writer {
                     event: event.id.raw(),
                     index,
@@ -360,6 +461,7 @@ pub fn plan(
                         .as_ref()
                         .and_then(|state| tests(capture, event.pipeline, state)),
                     clear: None,
+                    probes,
                 });
             }
             EventKind::Dispatch => {
@@ -377,6 +479,7 @@ pub fn plan(
                     resolution: Resolution::Unknown,
                     tests: None,
                     clear: None,
+                    probes: probes_of(traced, &related),
                 });
             }
             EventKind::Copy | EventKind::Clear => {
@@ -422,6 +525,7 @@ pub fn plan(
                     resolution: covered,
                     tests: None,
                     clear,
+                    probes: probes_of(traced, &related),
                 });
             }
             EventKind::Acquire if writes_image(event, request.image) => {
@@ -436,6 +540,7 @@ pub fn plan(
                     resolution: Resolution::Exact,
                     tests: None,
                     clear: None,
+                    probes: Vec::new(),
                 });
             }
             _ => {}
@@ -454,10 +559,11 @@ pub fn plan(
             .unwrap_or(writers.len());
         writers.insert(position, writer);
     }
-    if resolve_target {
+    if image.samples > 1 {
         notes.push(format!(
-            "image #{} is the resolve target of a render pass instance, whose write happens when the pass ends; query the multisampled source instead",
-            request.image.raw()
+            "image #{} carries {} samples, so every writer reports one value per sample",
+            request.image.raw(),
+            image.samples
         ));
     }
     let truncated = writers.len() > limit;
@@ -470,6 +576,7 @@ pub fn plan(
         extent: image.extent,
         mip_levels: image.mip_levels,
         array_layers: image.array_layers,
+        samples: image.samples,
         aspect: request.aspect,
         x: request.x,
         y: request.y,
@@ -479,6 +586,38 @@ pub fn plan(
         truncated,
         notes,
     })
+}
+
+fn probes_of(traced: Probe, related: &[Probe]) -> Vec<Probe> {
+    let mut probes = vec![traced];
+    probes.extend(related.iter().copied());
+    probes
+}
+
+fn aspect_probes(capture: &Capture, image: ObjectId, array_layer: u32) -> Vec<Probe> {
+    let Some(Object::Image(target)) = capture.objects.get(image).map(|entry| &entry.object) else {
+        return Vec::new();
+    };
+    let Some(format) = PixelFormat::from_vulkan_code(target.format) else {
+        return Vec::new();
+    };
+    let layer = if array_layer < target.array_layers {
+        array_layer
+    } else {
+        0
+    };
+    let mut probes = Vec::new();
+    for aspect in [ImageAspect::Depth, ImageAspect::Stencil] {
+        if format.aspect_bytes(aspect).is_some() {
+            probes.push(Probe {
+                image,
+                aspect,
+                mip_level: 0,
+                array_layer: layer,
+            });
+        }
+    }
+    probes
 }
 
 pub fn content_reading(
@@ -511,8 +650,8 @@ pub fn content_reading(
 
 impl Plan {
     pub fn initial(&self, capture: &Capture, frame: u32) -> Snapshot {
-        Snapshot {
-            value: content_reading(
+        Snapshot::of(
+            content_reading(
                 capture,
                 frame,
                 self.image,
@@ -522,26 +661,41 @@ impl Plan {
                 self.x,
                 self.y,
             ),
+            Vec::new(),
+        )
+    }
+
+    pub fn traced_probe(&self) -> Probe {
+        Probe {
+            image: self.image,
+            aspect: self.aspect,
+            mip_level: self.mip_level,
+            array_layer: self.array_layer,
         }
     }
 }
 
 impl History {
-    pub fn build(plan: Plan, initial: Snapshot, observations: Vec<(Writer, Snapshot)>) -> Self {
+    pub fn build(
+        plan: Plan,
+        initial: Snapshot,
+        observations: Vec<(Writer, Snapshot, bool)>,
+    ) -> Self {
         let mut entries = Vec::with_capacity(observations.len());
         let mut before = initial.clone();
         let mut first_change = None;
-        for (writer, after) in observations {
+        for (writer, after, probed) in observations {
             if !writer.kind.carries_value() {
                 entries.push(Entry {
                     writer,
                     before: before.clone(),
                     after: before.clone(),
                     changed: false,
+                    probed,
                 });
                 continue;
             }
-            let changed = before.differs(&after);
+            let changed = probed && (writer.kind.proves_write() || before.differs(&after));
             if changed && first_change.is_none() {
                 first_change = Some(entries.len());
             }
@@ -550,6 +704,7 @@ impl History {
                 before: before.clone(),
                 after: after.clone(),
                 changed,
+                probed,
             });
             before = after;
         }

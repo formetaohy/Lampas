@@ -1669,6 +1669,7 @@ impl Snapshot {
                 command_buffer,
                 set,
                 packing,
+                [0, 0],
                 extent[0],
                 extent[1],
                 placement.sample,

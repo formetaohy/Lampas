@@ -11,11 +11,21 @@ layout(binding = 1, std430) buffer output_block {
 layout(push_constant) uniform parameters {
     uint width;
     uint texels;
+    uint origin_x;
+    uint origin_y;
     uint slice;
     uint sample_index;
     uint kind;
     uint output_offset;
 } push;
+
+ivec3 region_position(uint texel) {
+    return ivec3(
+        int(push.origin_x + texel % push.width),
+        int(push.origin_y + texel / push.width),
+        int(push.slice)
+    );
+}
 
 const uint DEPTH16 = 0;
 const uint DEPTH24 = 1;
@@ -45,17 +55,17 @@ void main() {
             if (texel >= push.texels) {
                 break;
             }
-            ivec3 position = ivec3(int(texel % push.width), int(texel / push.width), int(push.slice));
+            ivec3 position = region_position(texel);
             float depth = texelFetch(depth_source, position, int(push.sample_index)).x;
             packed_value |= unorm16(depth) << (part * 16);
         }
         lanes[push.output_offset + lane] = packed_value;
     } else if (push.kind == DEPTH24) {
-        ivec3 position = ivec3(int(index % push.width), int(index / push.width), int(push.slice));
+        ivec3 position = region_position(index);
         float depth = texelFetch(depth_source, position, int(push.sample_index)).x;
         lanes[push.output_offset + lane] = unorm24(depth);
     } else if (push.kind == DEPTH32F) {
-        ivec3 position = ivec3(int(index % push.width), int(index / push.width), int(push.slice));
+        ivec3 position = region_position(index);
         float depth = texelFetch(depth_source, position, int(push.sample_index)).x;
         lanes[push.output_offset + lane] = floatBitsToUint(depth);
     }

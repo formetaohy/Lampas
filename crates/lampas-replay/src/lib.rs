@@ -9,6 +9,7 @@ pub mod multisample;
 pub mod object;
 pub mod patch;
 pub mod pipeline;
+pub mod probe;
 pub mod profile;
 pub mod replay;
 pub mod scan;
@@ -16,7 +17,10 @@ pub mod schedule;
 pub mod verify;
 
 pub use error::Error;
+pub use probe::{
+    Plan as ProbePlan, Reading as ProbeReading, Source as ProbeSource, Stop as ProbeStop,
+};
 pub use replay::{
     Boundary, BufferRange, BufferRead, Comparison, Options, Profile, ProfileSpan, QueryComparison,
-    Report, ValidationReport, profile_frame, read_buffers, replay,
+    Report, ValidationReport, probe_stops, profile_frame, read_buffers, replay,
 };

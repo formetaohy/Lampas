@@ -52,6 +52,7 @@ pub struct Comparison {
     pub total_bytes: u64,
     pub differing_bytes: u64,
     pub unreadable_bytes: u64,
+    pub discarded_bytes: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub unordered: Vec<ObjectId>,
@@ -129,7 +130,7 @@ pub enum QueryProvenance {
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
-    let (mut replayer, model) = execute(capture, options)?;
+    let (mut replayer, model) = execute(capture, options, None)?;
     let frame = model.frame;
     let unordered = model.unordered.clone();
     trace("queries");
@@ -204,7 +205,7 @@ pub fn read_buffers(
     options: &Options,
     ranges: &[BufferRange],
 ) -> Result<Vec<BufferRead>, Error> {
-    let (mut replayer, model) = execute(capture, options)?;
+    let (mut replayer, model) = execute(capture, options, None)?;
     let errors = replayer
         .context
         .validation
@@ -244,7 +245,7 @@ pub fn read_pixels(
     options: &Options,
     probes: &[PixelProbe],
 ) -> Result<Vec<PixelValue>, Error> {
-    let (mut replayer, model) = execute(capture, options)?;
+    let (mut replayer, model) = execute(capture, options, None)?;
     let errors = replayer
         .context
         .validation
@@ -263,11 +264,42 @@ pub fn read_pixels(
     replayer.read_pixels(capture, model.frame, probes)
 }
 
+pub fn probe_stops(
+    capture: &Capture,
+    options: &Options,
+    plan: &crate::probe::Plan,
+) -> Result<crate::probe::Values, Error> {
+    let (mut replayer, _) = execute(capture, options, Some(plan))?;
+    let errors = replayer
+        .context
+        .validation
+        .as_ref()
+        .map(|validation| {
+            validation
+                .messages()
+                .iter()
+                .filter(|message| message.starts_with("error"))
+                .count()
+        })
+        .unwrap_or(0);
+    if errors > 0 {
+        if let Some(validation) = replayer.context.validation.as_ref() {
+            for message in validation.messages() {
+                eprintln!("v {message}");
+            }
+        }
+        return Err(Error::Validation { count: errors });
+    }
+    replayer
+        .probe_values()
+        .map(|values| values.unwrap_or_default())
+}
+
 pub fn profile_frame(
     capture: &Capture,
     options: &Options,
 ) -> Result<(Profile, Vec<String>), Error> {
-    let (mut replayer, model) = execute(capture, options)?;
+    let (mut replayer, model) = execute(capture, options, None)?;
     let data = replayer.profile_data.take().ok_or_else(|| {
         Error::ProfileUnsupported("profiling was not requested for this replay".to_owned())
     })?;
@@ -280,7 +312,11 @@ pub fn profile_frame(
     Ok((profile_report(&model, data), messages))
 }
 
-fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_frame::Frame), Error> {
+fn execute(
+    capture: &Capture,
+    options: &Options,
+    probes: Option<&crate::probe::Plan>,
+) -> Result<(Replayer, lampas_frame::Frame), Error> {
     if !capture.blockers.is_empty() {
         return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
     }
@@ -298,7 +334,8 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
     trace("create scene");
     let mut warnings = capture.warnings.clone();
     warnings.extend(context.warnings.iter().cloned());
-    let mut scene = Scene::create(&context, capture, frame, &mut warnings)?;
+    let probe_images = probes.map(crate::probe::Plan::images).unwrap_or_default();
+    let mut scene = Scene::create(&context, capture, frame, &mut warnings, &probe_images)?;
     let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
     context.one_shot(upload_queue, upload_family, |command_buffer| {
         scene.transition_dummy(&context.device, command_buffer);
@@ -330,6 +367,9 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
     if let Some(scratch) = scratch_requirement(&scene, &context, capture, &prestate, &scan)? {
         scene.reserve_scratch(&context, scratch)?;
     }
+    let probe = probes
+        .map(|plan| ProbeState::create(&context, capture, plan))
+        .transpose()?;
     let mut replayer = Replayer {
         scene,
         context,
@@ -354,6 +394,8 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
         profile: None,
         profile_events: BTreeMap::new(),
         profile_data: None,
+        probe,
+        discarded: model.discarded_aspects(),
     };
     trace("acceleration prestate");
     replayer.execute_prestate(capture, frame, &prestate)?;
@@ -501,6 +543,84 @@ struct Replayer {
     profile: Option<crate::profile::Profiler>,
     profile_events: BTreeMap<u32, ProfileEvent>,
     profile_data: Option<crate::profile::ProfileData>,
+    probe: Option<ProbeState>,
+    discarded: BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+}
+
+struct ProbeState {
+    origin: [u32; 2],
+    schedule: BTreeMap<u32, usize>,
+    slots: crate::probe::Slots,
+    buffer: ReadbackBuffer,
+    extractor: Option<lampas_multisample::Extractor>,
+    pool: vk::DescriptorPool,
+    views: BTreeMap<crate::probe::Source, vk::ImageView>,
+    sets: BTreeMap<crate::probe::Source, vk::DescriptorSet>,
+    done: Vec<bool>,
+}
+
+impl ProbeState {
+    fn create(
+        context: &Context,
+        capture: &Capture,
+        plan: &crate::probe::Plan,
+    ) -> Result<Self, Error> {
+        let slots = plan.slots(capture)?;
+        let buffer = create_extraction_buffer(context, slots.total.max(1))?;
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 64,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 64,
+            },
+        ];
+        let pool = check("vkCreateDescriptorPool", unsafe {
+            context.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(64)
+                    .pool_sizes(&sizes),
+                None,
+            )
+        })?;
+        Ok(Self {
+            origin: plan.origin,
+            schedule: plan.schedule(),
+            done: vec![false; plan.stops.len()],
+            slots,
+            buffer,
+            extractor: None,
+            pool,
+            views: BTreeMap::new(),
+            sets: BTreeMap::new(),
+        })
+    }
+
+    fn release(&mut self, device: &ash::Device) {
+        if let Some(extractor) = self.extractor.take() {
+            extractor.destroy(device);
+        }
+        for view in std::mem::take(&mut self.views).into_values() {
+            unsafe { device.destroy_image_view(view, None) };
+        }
+        self.sets.clear();
+        if self.pool != vk::DescriptorPool::null() {
+            unsafe { device.destroy_descriptor_pool(self.pool, None) };
+            self.pool = vk::DescriptorPool::null();
+        }
+        if self.buffer.buffer != vk::Buffer::null() {
+            unsafe {
+                device.destroy_buffer(self.buffer.buffer, None);
+                device.free_memory(self.buffer.memory, None);
+            }
+            self.buffer = ReadbackBuffer {
+                buffer: vk::Buffer::null(),
+                memory: vk::DeviceMemory::null(),
+            };
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -539,6 +659,8 @@ enum PassState {
         subpass: u32,
         render_pass_id: ObjectId,
         views: Vec<ObjectId>,
+        begin: Box<Command>,
+        subpass_contents: u32,
         profile: Option<crate::profile::Mark>,
     },
     DynamicRendering {
@@ -548,8 +670,29 @@ enum PassState {
         depth: vk::Format,
         stencil: vk::Format,
         samples: vk::SampleCountFlags,
+        begin: Box<Command>,
         profile: Option<crate::profile::Mark>,
     },
+}
+
+const LOAD_OP_LOAD: u32 = 0;
+const LOAD_OP_CLEAR: u32 = 1;
+const LOAD_OP_DONT_CARE: u32 = 2;
+const STORE_OP_STORE: u32 = 0;
+const STORE_OP_DONT_CARE: u32 = 1;
+
+fn resumable_load(op: u32) -> u32 {
+    match op {
+        LOAD_OP_CLEAR | LOAD_OP_DONT_CARE => LOAD_OP_LOAD,
+        other => other,
+    }
+}
+
+fn preserved_store(op: u32) -> u32 {
+    match op {
+        STORE_OP_DONT_CARE => STORE_OP_STORE,
+        other => other,
+    }
 }
 
 impl PassState {
@@ -644,6 +787,20 @@ impl Replayer {
             self.record_command(
                 capture, buffer, recording, &command, visited, passes, family,
             )?;
+            let probe = self
+                .probe
+                .as_ref()
+                .and_then(|state| state.schedule.get(&self.ordinal))
+                .copied();
+            if let Some(index) = probe {
+                if secondary {
+                    if let Some(state) = self.probe.as_mut() {
+                        state.done[index] = true;
+                    }
+                } else {
+                    self.probe_stop(capture, buffer, passes, index)?;
+                }
+            }
             match opened {
                 Some((mark, true)) => {
                     if let Some(state) = passes.last_mut() {
@@ -906,146 +1063,8 @@ impl Replayer {
         family: u32,
     ) -> Result<(), Error> {
         match command {
-            Command::BeginRenderPass {
-                framebuffer,
-                render_pass,
-                render_area,
-                subpass_contents,
-                clear_values,
-                attachments,
-                sample_locations,
-            } => {
-                if !passes.is_empty() {
-                    return Err(Error::UnsupportedCommand("nested render pass"));
-                }
-                let framebuffer_handle = *self
-                    .scene
-                    .framebuffers
-                    .get(framebuffer)
-                    .ok_or(Error::MissingObject(framebuffer.raw()))?;
-                let render_pass_object = capture
-                    .render_pass(*render_pass)
-                    .ok_or(Error::MissingObject(render_pass.raw()))?;
-                let framebuffer_object = capture.framebuffer(*framebuffer);
-                let views: Vec<ObjectId> = match framebuffer_object {
-                    Some(_) if !attachments.is_empty() => attachments.clone(),
-                    Some(framebuffer) => framebuffer.attachments.clone(),
-                    None => attachments.clone(),
-                };
-                for (index, view) in views.iter().enumerate() {
-                    if let Some(attachment) = render_pass_object.attachments.get(index)
-                        && let Some((image, range)) = self.view_layout(*view)
-                    {
-                        self.ensure_attachment_layouts(
-                            buffer,
-                            image,
-                            &range,
-                            attachment.initial_layout,
-                            attachment.stencil_initial_layout,
-                        )?;
-                    }
-                }
-                let area = rect(render_area);
-                let clears: Vec<vk::ClearValue> =
-                    clear_values.iter().copied().map(raw_clear).collect();
-                let render_pass_handle = *self
-                    .scene
-                    .render_passes
-                    .get(render_pass)
-                    .ok_or(Error::MissingObject(render_pass.raw()))?;
-                let mut info = vk::RenderPassBeginInfo::default()
-                    .render_pass(render_pass_handle)
-                    .framebuffer(framebuffer_handle)
-                    .render_area(area)
-                    .clear_values(&clears);
-                let attachment_handles: Vec<vk::ImageView> = attachments
-                    .iter()
-                    .map(|view| {
-                        self.scene
-                            .views
-                            .get(view)
-                            .copied()
-                            .ok_or(Error::MissingObject(view.raw()))
-                    })
-                    .collect::<Result<_, _>>()?;
-                let imageless = framebuffer_object.is_some_and(|framebuffer| {
-                    framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0
-                });
-                let mut begin_attachments =
-                    vk::RenderPassAttachmentBeginInfo::default().attachments(&attachment_handles);
-                if imageless {
-                    info = info.push_next(&mut begin_attachments);
-                }
-                let mut location_tables: Vec<Vec<vk::SampleLocationEXT>> = sample_locations
-                    .iter()
-                    .map(|locations| {
-                        locations
-                            .locations
-                            .iter()
-                            .map(|location| vk::SampleLocationEXT {
-                                x: location.x,
-                                y: location.y,
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let location_infos: Vec<vk::SampleLocationsInfoEXT> = sample_locations
-                    .iter()
-                    .zip(location_tables.iter_mut())
-                    .map(|(locations, table)| {
-                        vk::SampleLocationsInfoEXT::default()
-                            .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
-                                locations.samples,
-                            ))
-                            .sample_location_grid_size(vk::Extent2D {
-                                width: locations.grid[0],
-                                height: locations.grid[1],
-                            })
-                            .sample_locations(table)
-                    })
-                    .collect();
-                let subpass_locations: Vec<vk::SubpassSampleLocationsEXT> = sample_locations
-                    .iter()
-                    .zip(location_infos.iter())
-                    .map(|(locations, info)| {
-                        vk::SubpassSampleLocationsEXT::default()
-                            .subpass_index(locations.subpass)
-                            .sample_locations_info(*info)
-                    })
-                    .collect();
-                let mut begin_locations = if sample_locations.is_empty() {
-                    None
-                } else {
-                    Some(
-                        vk::RenderPassSampleLocationsBeginInfoEXT::default()
-                            .post_subpass_sample_locations(&subpass_locations),
-                    )
-                };
-                if let Some(locations) = begin_locations.as_mut() {
-                    info = info.push_next(locations);
-                }
-                unsafe {
-                    self.context.device.cmd_begin_render_pass(
-                        buffer,
-                        &info,
-                        vk::SubpassContents::from_raw(*subpass_contents as i32),
-                    )
-                };
-                passes.push(PassState::RenderPass {
-                    render_pass: render_pass_handle,
-                    framebuffer: framebuffer_handle,
-                    subpass: 0,
-                    render_pass_id: *render_pass,
-                    views: views.clone(),
-                    profile: None,
-                });
-                self.enter_subpass_layouts(capture, *render_pass, &views, 0);
-                self.active_attachments.clear();
-                for view in &views {
-                    if let Some((image, _)) = self.scene.view_range(*view) {
-                        self.active_attachments.insert(image);
-                    }
-                }
+            Command::BeginRenderPass { .. } => {
+                self.begin_render_pass(capture, buffer, command, passes, None)?;
             }
             Command::NextSubpass { subpass_contents } => {
                 unsafe {
@@ -1058,9 +1077,11 @@ impl Replayer {
                     subpass,
                     render_pass_id,
                     views,
+                    subpass_contents: recorded,
                     ..
                 }) = passes.last_mut()
                 {
+                    *recorded = *subpass_contents;
                     *subpass = subpass.saturating_add(1);
                     let current = *subpass;
                     let render_pass_id = *render_pass_id;
@@ -1084,106 +1105,8 @@ impl Replayer {
                     self.end_profile(buffer, mark);
                 }
             }
-            Command::BeginRendering {
-                flags,
-                layer_count,
-                area,
-                view_mask,
-                colors,
-                depth,
-                stencil,
-                shading_rate,
-                density_map,
-            } => {
-                for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                    self.ensure_rendering_attachment(buffer, attachment)?;
-                }
-                let rate_layouts: Vec<(ObjectId, u32)> = shading_rate
-                    .iter()
-                    .map(|rate| (rate.view, rate.layout))
-                    .chain(density_map.iter().map(|rate| (rate.view, rate.layout)))
-                    .collect();
-                for (view, layout) in rate_layouts {
-                    if let Some((image, range)) = self.view_layout(view) {
-                        self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
-                    }
-                }
-                self.active_attachments.clear();
-                for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
-                    for view in [Some(attachment.view), attachment.resolve_view]
-                        .into_iter()
-                        .flatten()
-                    {
-                        if let Some((image, _)) = self.scene.view_range(view) {
-                            self.active_attachments.insert(image);
-                        }
-                    }
-                }
-                let colors: Vec<vk::RenderingAttachmentInfo> = colors
-                    .iter()
-                    .map(|attachment| self.rendering_attachment(attachment))
-                    .collect::<Result<_, _>>()?;
-                let depth = depth
-                    .as_ref()
-                    .map(|attachment| self.rendering_attachment(attachment))
-                    .transpose()?;
-                let stencil = stencil
-                    .as_ref()
-                    .map(|attachment| self.rendering_attachment(attachment))
-                    .transpose()?;
-                let mut shading_rate_info = shading_rate
-                    .map(|rate| {
-                        let view = *self
-                            .scene
-                            .views
-                            .get(&rate.view)
-                            .ok_or(Error::MissingObject(rate.view.raw()))?;
-                        Ok::<_, Error>(
-                            vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
-                                .image_view(view)
-                                .image_layout(image_layout(rate.layout))
-                                .shading_rate_attachment_texel_size(vk::Extent2D {
-                                    width: rate.texel_size[0],
-                                    height: rate.texel_size[1],
-                                }),
-                        )
-                    })
-                    .transpose()?;
-                let mut density_map_info = density_map
-                    .map(|rate| {
-                        let view = *self
-                            .scene
-                            .views
-                            .get(&rate.view)
-                            .ok_or(Error::MissingObject(rate.view.raw()))?;
-                        Ok::<_, Error>(
-                            vk::RenderingFragmentDensityMapAttachmentInfoEXT::default()
-                                .image_view(view)
-                                .image_layout(image_layout(rate.layout)),
-                        )
-                    })
-                    .transpose()?;
-                let mut info = vk::RenderingInfo::default()
-                    .flags(vk::RenderingFlags::from_raw(*flags))
-                    .render_area(rect(area))
-                    .layer_count(*layer_count)
-                    .view_mask(*view_mask)
-                    .color_attachments(&colors);
-                if let Some(depth) = depth.as_ref() {
-                    info = info.depth_attachment(depth);
-                }
-                if let Some(stencil) = stencil.as_ref() {
-                    info = info.stencil_attachment(stencil);
-                }
-                if let Some(rate) = shading_rate_info.as_mut() {
-                    info = info.push_next(rate);
-                }
-                if let Some(density) = density_map_info.as_mut() {
-                    info = info.push_next(density);
-                }
-                unsafe { self.context.device.cmd_begin_rendering(buffer, &info) };
-                self.in_rendering = true;
-                passes.push(self.dynamic_pass_state(*flags, *view_mask, command));
+            Command::BeginRendering { .. } => {
+                self.begin_rendering(buffer, command, passes, false)?;
             }
             Command::EndRendering => {
                 unsafe { self.context.device.cmd_end_rendering(buffer) };
@@ -2488,6 +2411,629 @@ impl Replayer {
         Ok(())
     }
 
+    fn probe_stop(
+        &mut self,
+        capture: &Capture,
+        buffer: vk::CommandBuffer,
+        passes: &mut Vec<PassState>,
+        index: usize,
+    ) -> Result<(), Error> {
+        let Some(mut state) = self.probe.take() else {
+            return Ok(());
+        };
+        state.done[index] = true;
+        let targets = state.slots.stops.get(index).cloned().unwrap_or_default();
+        let suspended = std::mem::take(passes);
+        for pass in suspended.iter().rev() {
+            self.end_pass(capture, buffer, pass);
+        }
+        let result = (|| {
+            for target in targets {
+                self.probe_target(buffer, &mut state, target)?;
+            }
+            for pass in &suspended {
+                match pass {
+                    PassState::RenderPass { begin, subpass, .. } => {
+                        self.begin_render_pass(capture, buffer, begin, passes, Some(*subpass))?;
+                    }
+                    PassState::DynamicRendering { begin, .. } => {
+                        self.begin_rendering(buffer, begin, passes, true)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.probe = Some(state);
+        result
+    }
+
+    fn end_pass(&mut self, capture: &Capture, buffer: vk::CommandBuffer, pass: &PassState) {
+        match pass {
+            PassState::RenderPass {
+                render_pass_id,
+                views,
+                ..
+            } => {
+                unsafe { self.context.device.cmd_end_render_pass(buffer) };
+                self.finish_render_pass_layouts(capture, *render_pass_id, views);
+            }
+            PassState::DynamicRendering { .. } => {
+                unsafe { self.context.device.cmd_end_rendering(buffer) };
+            }
+        }
+        self.active_attachments.clear();
+        self.in_rendering = false;
+    }
+
+    fn probe_target(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        state: &mut ProbeState,
+        target: crate::probe::Target,
+    ) -> Result<(), Error> {
+        let source = target.source;
+        let image = self.scene.image(source.image)?;
+        let range = SubresourceRange {
+            aspect: aspect_flag(source.aspect),
+            base_mip_level: source.mip_level,
+            level_count: 1,
+            base_array_layer: source.array_layer,
+            layer_count: 1,
+        };
+        let (layout, access) = match target.packing {
+            Some(lampas_multisample::SamplePacking::Color { .. }) => (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::SHADER_READ,
+            ),
+            Some(_) => (
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::SHADER_READ,
+            ),
+            None => (
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+            ),
+        };
+        let transitions = self.scene.transitions(source.image, &range, layout)?;
+        let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
+        for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
+            let entry = (transition.range, image_layout(transition.from));
+            if merged.contains(&entry) {
+                continue;
+            }
+            merged.push(entry);
+        }
+        for (range, current) in &merged {
+            barrier(
+                &self.context.device,
+                buffer,
+                image,
+                *current,
+                layout,
+                subresource_range(range),
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                access,
+            );
+            self.scene
+                .apply_layout(source.image, range, layout.as_raw() as u32);
+        }
+        match target.packing {
+            None => {
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(target.offset)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::from_raw(aspect_flag(source.aspect)))
+                            .mip_level(source.mip_level)
+                            .base_array_layer(source.array_layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: state.origin[0] as i32,
+                        y: state.origin[1] as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    });
+                unsafe {
+                    self.context.device.cmd_copy_image_to_buffer(
+                        buffer,
+                        image,
+                        layout,
+                        state.buffer.buffer,
+                        &[copy],
+                    )
+                };
+            }
+            Some(packing) => self.probe_extract(buffer, state, target, packing)?,
+        }
+        for (range, current) in merged.iter().rev() {
+            barrier(
+                &self.context.device,
+                buffer,
+                image,
+                layout,
+                *current,
+                subresource_range(range),
+                access,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            );
+            self.scene
+                .apply_layout(source.image, range, current.as_raw() as u32);
+        }
+        Ok(())
+    }
+
+    fn probe_extract(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        state: &mut ProbeState,
+        target: crate::probe::Target,
+        packing: lampas_multisample::SamplePacking,
+    ) -> Result<(), Error> {
+        let source = target.source;
+        let device = &self.context.device;
+        let image = self.scene.image(source.image)?;
+        let view = match state.views.get(&source) {
+            Some(view) => *view,
+            None => {
+                let view = check("vkCreateImageView", unsafe {
+                    device.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(image)
+                            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                            .format(vk::Format::from_raw(target.view_format as i32))
+                            .subresource_range(
+                                vk::ImageSubresourceRange::default()
+                                    .aspect_mask(vk::ImageAspectFlags::from_raw(aspect_flag(
+                                        source.aspect,
+                                    )))
+                                    .base_mip_level(source.mip_level)
+                                    .level_count(1)
+                                    .base_array_layer(source.array_layer)
+                                    .layer_count(1),
+                            ),
+                        None,
+                    )
+                })?;
+                state.views.insert(source, view);
+                view
+            }
+        };
+        let set = match state.sets.get(&source) {
+            Some(set) => *set,
+            None => {
+                let extractor = match state.extractor.as_ref() {
+                    Some(extractor) => extractor,
+                    None => {
+                        let extractor = lampas_multisample::Extractor::create(device)
+                            .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+                        state.extractor.insert(extractor)
+                    }
+                };
+                let layouts = [extractor.set_layout()];
+                let set = check("vkAllocateDescriptorSets", unsafe {
+                    device.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(state.pool)
+                            .set_layouts(&layouts),
+                    )
+                })?[0];
+                let mut image_info = vk::DescriptorImageInfo::default();
+                let mut buffer_info = vk::DescriptorBufferInfo::default();
+                let writes = lampas_multisample::extract_descriptor_writes(
+                    set,
+                    view,
+                    if source.aspect == lampas_image::ImageAspect::Color {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    },
+                    state.buffer.buffer,
+                    &mut image_info,
+                    &mut buffer_info,
+                );
+                unsafe { device.update_descriptor_sets(&writes, &[]) };
+                state.sets.insert(source, set);
+                set
+            }
+        };
+        let stride = packing.padded_plane_bytes(1, 1).max(4);
+        let extractor = state
+            .extractor
+            .as_ref()
+            .expect("lampas probe extraction allocates its extractor before recording");
+        for sample in 0..target.samples {
+            extractor.record(
+                device,
+                buffer,
+                set,
+                packing,
+                state.origin,
+                1,
+                1,
+                sample,
+                target.offset + u64::from(sample) * stride,
+            );
+        }
+        let write_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_READ);
+        unsafe {
+            device.cmd_pipeline_barrier(
+                buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[write_barrier],
+                &[],
+                &[],
+            )
+        };
+        Ok(())
+    }
+
+    fn probe_values(&mut self) -> Result<Option<crate::probe::Values>, Error> {
+        let Some(mut state) = self.probe.take() else {
+            return Ok(None);
+        };
+        let mut values = crate::probe::Values {
+            stops: vec![Vec::new(); state.slots.stops.len()],
+        };
+        if state.slots.total > 0 {
+            let device = &self.context.device;
+            let pointer = check("vkMapMemory", unsafe {
+                device.map_memory(
+                    state.buffer.memory,
+                    0,
+                    state.slots.total,
+                    vk::MemoryMapFlags::empty(),
+                )
+            })?;
+            let data = unsafe {
+                std::slice::from_raw_parts(pointer.cast::<u8>(), state.slots.total as usize)
+            };
+            for (index, targets) in state.slots.stops.iter().enumerate() {
+                if !state.done.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                let mut readings = Vec::with_capacity(targets.len());
+                for target in targets {
+                    let stride = match target.packing {
+                        Some(packing) => packing.padded_plane_bytes(1, 1).max(4),
+                        None => target.slot_bytes(),
+                    };
+                    let texel = target.texel_bytes as usize;
+                    let mut samples = Vec::with_capacity(target.samples as usize);
+                    for sample in 0..target.samples {
+                        let start = target.offset + u64::from(sample) * stride;
+                        let end = start + texel as u64;
+                        if end > state.slots.total {
+                            continue;
+                        }
+                        samples.push(data[start as usize..end as usize].to_vec());
+                    }
+                    readings.push(crate::probe::Reading {
+                        source: target.source,
+                        samples,
+                    });
+                }
+                values.stops[index] = readings;
+            }
+            unsafe { device.unmap_memory(state.buffer.memory) };
+        }
+        state.release(&self.context.device);
+        Ok(Some(values))
+    }
+
+    fn begin_render_pass(
+        &mut self,
+        capture: &Capture,
+        buffer: vk::CommandBuffer,
+        command: &Command,
+        passes: &mut Vec<PassState>,
+        resumed: Option<u32>,
+    ) -> Result<(), Error> {
+        let Command::BeginRenderPass {
+            framebuffer,
+            render_pass,
+            render_area,
+            subpass_contents,
+            clear_values,
+            attachments,
+            sample_locations,
+        } = command
+        else {
+            unreachable!("render pass begin requires a begin render pass command");
+        };
+        if !passes.is_empty() {
+            return Err(Error::UnsupportedCommand("nested render pass"));
+        }
+        let framebuffer_handle = *self
+            .scene
+            .framebuffers
+            .get(framebuffer)
+            .ok_or(Error::MissingObject(framebuffer.raw()))?;
+        let render_pass_object = capture
+            .render_pass(*render_pass)
+            .ok_or(Error::MissingObject(render_pass.raw()))?;
+        let framebuffer_object = capture.framebuffer(*framebuffer);
+        let views: Vec<ObjectId> = match framebuffer_object {
+            Some(_) if !attachments.is_empty() => attachments.clone(),
+            Some(framebuffer) => framebuffer.attachments.clone(),
+            None => attachments.clone(),
+        };
+        for (index, view) in views.iter().enumerate() {
+            if let Some(attachment) = render_pass_object.attachments.get(index)
+                && let Some((image, range)) = self.view_layout(*view)
+            {
+                let resuming = resumed.is_some();
+                let initial = if resuming {
+                    crate::object::probe_initial_layout(render_pass_object, index)
+                } else {
+                    attachment.initial_layout
+                };
+                let stencil = attachment.stencil_initial_layout.map(|recorded| {
+                    if resuming {
+                        crate::object::probe_initial_layout(render_pass_object, index)
+                    } else {
+                        recorded
+                    }
+                });
+                self.ensure_attachment_layouts(buffer, image, &range, initial, stencil)?;
+            }
+        }
+        let area = rect(render_area);
+        let clears: Vec<vk::ClearValue> = clear_values.iter().copied().map(raw_clear).collect();
+        let render_pass_handle = match (self.probe.is_some(), resumed) {
+            (_, Some(_)) => self.scene.probe_render_pass(*render_pass, true)?,
+            (true, None) => self.scene.probe_render_pass(*render_pass, false)?,
+            (false, None) => *self
+                .scene
+                .render_passes
+                .get(render_pass)
+                .ok_or(Error::MissingObject(render_pass.raw()))?,
+        };
+        let mut info = vk::RenderPassBeginInfo::default()
+            .render_pass(render_pass_handle)
+            .framebuffer(framebuffer_handle)
+            .render_area(area)
+            .clear_values(&clears);
+        let attachment_handles: Vec<vk::ImageView> = attachments
+            .iter()
+            .map(|view| {
+                self.scene
+                    .views
+                    .get(view)
+                    .copied()
+                    .ok_or(Error::MissingObject(view.raw()))
+            })
+            .collect::<Result<_, _>>()?;
+        let imageless = framebuffer_object.is_some_and(|framebuffer| {
+            framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0
+        });
+        let mut begin_attachments =
+            vk::RenderPassAttachmentBeginInfo::default().attachments(&attachment_handles);
+        if imageless {
+            info = info.push_next(&mut begin_attachments);
+        }
+        let mut location_tables: Vec<Vec<vk::SampleLocationEXT>> = sample_locations
+            .iter()
+            .map(|locations| {
+                locations
+                    .locations
+                    .iter()
+                    .map(|location| vk::SampleLocationEXT {
+                        x: location.x,
+                        y: location.y,
+                    })
+                    .collect()
+            })
+            .collect();
+        let location_infos: Vec<vk::SampleLocationsInfoEXT> = sample_locations
+            .iter()
+            .zip(location_tables.iter_mut())
+            .map(|(locations, table)| {
+                vk::SampleLocationsInfoEXT::default()
+                    .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(locations.samples))
+                    .sample_location_grid_size(vk::Extent2D {
+                        width: locations.grid[0],
+                        height: locations.grid[1],
+                    })
+                    .sample_locations(table)
+            })
+            .collect();
+        let subpass_locations: Vec<vk::SubpassSampleLocationsEXT> = sample_locations
+            .iter()
+            .zip(location_infos.iter())
+            .map(|(locations, info)| {
+                vk::SubpassSampleLocationsEXT::default()
+                    .subpass_index(locations.subpass)
+                    .sample_locations_info(*info)
+            })
+            .collect();
+        let mut begin_locations = if sample_locations.is_empty() {
+            None
+        } else {
+            Some(
+                vk::RenderPassSampleLocationsBeginInfoEXT::default()
+                    .post_subpass_sample_locations(&subpass_locations),
+            )
+        };
+        if let Some(locations) = begin_locations.as_mut() {
+            info = info.push_next(locations);
+        }
+        unsafe {
+            self.context.device.cmd_begin_render_pass(
+                buffer,
+                &info,
+                vk::SubpassContents::from_raw(*subpass_contents as i32),
+            )
+        };
+        passes.push(PassState::RenderPass {
+            render_pass: render_pass_handle,
+            framebuffer: framebuffer_handle,
+            subpass: 0,
+            render_pass_id: *render_pass,
+            views: views.clone(),
+            begin: Box::new(command.clone()),
+            subpass_contents: *subpass_contents,
+            profile: None,
+        });
+        self.enter_subpass_layouts(capture, *render_pass, &views, 0);
+        if let Some(target) = resumed {
+            for subpass in 1..=target {
+                unsafe {
+                    self.context.device.cmd_next_subpass(
+                        buffer,
+                        vk::SubpassContents::from_raw(*subpass_contents as i32),
+                    )
+                };
+                self.enter_subpass_layouts(capture, *render_pass, &views, subpass);
+            }
+            if let Some(PassState::RenderPass { subpass, .. }) = passes.last_mut() {
+                *subpass = target;
+            }
+        }
+        self.enter_attachments(&views);
+        Ok(())
+    }
+
+    fn enter_attachments(&mut self, views: &[ObjectId]) {
+        self.active_attachments.clear();
+        for view in views {
+            if let Some((image, _)) = self.scene.view_range(*view) {
+                self.active_attachments.insert(image);
+            }
+        }
+    }
+
+    fn begin_rendering(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        command: &Command,
+        passes: &mut Vec<PassState>,
+        resumed: bool,
+    ) -> Result<(), Error> {
+        let Command::BeginRendering {
+            flags,
+            layer_count,
+            area,
+            view_mask,
+            colors,
+            depth,
+            stencil,
+            shading_rate,
+            density_map,
+        } = command
+        else {
+            unreachable!("dynamic rendering begin requires a begin rendering command");
+        };
+        let force = |attachment: &lampas_model::vulkan::Attachment| {
+            let mut attachment = attachment.clone();
+            if resumed {
+                attachment.load_op = resumable_load(attachment.load_op);
+            }
+            attachment.store_op = preserved_store(attachment.store_op);
+            attachment
+        };
+        let colors: Vec<lampas_model::vulkan::Attachment> = colors.iter().map(force).collect();
+        let depth = depth.as_ref().map(force);
+        let stencil = stencil.as_ref().map(force);
+        for attachment in colors.iter().chain(depth.iter()).chain(stencil.iter()) {
+            self.ensure_rendering_attachment(buffer, attachment)?;
+        }
+        let rate_layouts: Vec<(ObjectId, u32)> = shading_rate
+            .iter()
+            .map(|rate| (rate.view, rate.layout))
+            .chain(density_map.iter().map(|rate| (rate.view, rate.layout)))
+            .collect();
+        for (view, layout) in rate_layouts {
+            if let Some((image, range)) = self.view_layout(view) {
+                self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
+            }
+        }
+        let views: Vec<ObjectId> = colors
+            .iter()
+            .chain(depth.iter())
+            .chain(stencil.iter())
+            .flat_map(|attachment| [Some(attachment.view), attachment.resolve_view])
+            .flatten()
+            .collect();
+        let color_infos: Vec<vk::RenderingAttachmentInfo> = colors
+            .iter()
+            .map(|attachment| self.rendering_attachment(attachment))
+            .collect::<Result<_, _>>()?;
+        let depth_info = depth
+            .as_ref()
+            .map(|attachment| self.rendering_attachment(attachment))
+            .transpose()?;
+        let stencil_info = stencil
+            .as_ref()
+            .map(|attachment| self.rendering_attachment(attachment))
+            .transpose()?;
+        let mut shading_rate_info = shading_rate
+            .map(|rate| {
+                let view = *self
+                    .scene
+                    .views
+                    .get(&rate.view)
+                    .ok_or(Error::MissingObject(rate.view.raw()))?;
+                Ok::<_, Error>(
+                    vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
+                        .image_view(view)
+                        .image_layout(image_layout(rate.layout))
+                        .shading_rate_attachment_texel_size(vk::Extent2D {
+                            width: rate.texel_size[0],
+                            height: rate.texel_size[1],
+                        }),
+                )
+            })
+            .transpose()?;
+        let mut density_map_info = density_map
+            .map(|rate| {
+                let view = *self
+                    .scene
+                    .views
+                    .get(&rate.view)
+                    .ok_or(Error::MissingObject(rate.view.raw()))?;
+                Ok::<_, Error>(
+                    vk::RenderingFragmentDensityMapAttachmentInfoEXT::default()
+                        .image_view(view)
+                        .image_layout(image_layout(rate.layout)),
+                )
+            })
+            .transpose()?;
+        let mut info = vk::RenderingInfo::default()
+            .flags(vk::RenderingFlags::from_raw(*flags))
+            .render_area(rect(area))
+            .layer_count(*layer_count)
+            .view_mask(*view_mask)
+            .color_attachments(&color_infos);
+        if let Some(depth) = depth_info.as_ref() {
+            info = info.depth_attachment(depth);
+        }
+        if let Some(stencil) = stencil_info.as_ref() {
+            info = info.stencil_attachment(stencil);
+        }
+        if let Some(rate) = shading_rate_info.as_mut() {
+            info = info.push_next(rate);
+        }
+        if let Some(density) = density_map_info.as_mut() {
+            info = info.push_next(density);
+        }
+        unsafe { self.context.device.cmd_begin_rendering(buffer, &info) };
+        self.in_rendering = true;
+        passes.push(self.dynamic_pass_state(*flags, *view_mask, command));
+        self.enter_attachments(&views);
+        Ok(())
+    }
+
     fn dynamic_pass_state(&self, flags: u32, view_mask: u32, command: &Command) -> PassState {
         let Command::BeginRendering {
             colors,
@@ -2525,6 +3071,7 @@ impl Replayer {
             depth: depth_format,
             stencil: stencil_format,
             samples,
+            begin: Box::new(command.clone()),
             profile: None,
         }
     }
@@ -4658,6 +5205,7 @@ impl Replayer {
                 compared: expected_total,
                 differing,
                 unreadable: 0,
+                discarded: 0,
                 max_difference,
                 first_difference,
                 resources: 1,
@@ -4676,6 +5224,7 @@ impl Replayer {
                 total_bytes: totals.compared,
                 differing_bytes: totals.differing,
                 unreadable_bytes: totals.unreadable,
+                discarded_bytes: totals.discarded,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
                 unordered: totals.unordered.clone(),
@@ -4700,7 +5249,14 @@ impl Replayer {
         frame: u32,
         unordered: &[ObjectId],
     ) -> Result<Option<crate::verify::Totals>, Error> {
-        let totals = crate::verify::run(&self.scene, &self.context, capture, frame, unordered)?;
+        let totals = crate::verify::run(
+            &self.scene,
+            &self.context,
+            capture,
+            frame,
+            unordered,
+            &self.discarded,
+        )?;
         if totals.resources == 0 && totals.unordered.is_empty() {
             return Ok(None);
         }
@@ -4872,6 +5428,7 @@ impl Replayer {
                         command_buffer,
                         *set,
                         *packing,
+                        [0, 0],
                         width,
                         height,
                         layer.sample,
@@ -4954,6 +5511,7 @@ impl Replayer {
                 compared: expected_total,
                 differing,
                 unreadable: 0,
+                discarded: 0,
                 max_difference,
                 first_difference,
                 resources: 1,
@@ -4967,6 +5525,7 @@ impl Replayer {
                 total_bytes: totals.compared,
                 differing_bytes: totals.differing,
                 unreadable_bytes: totals.unreadable,
+                discarded_bytes: totals.discarded,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
                 unordered: totals.unordered.clone(),

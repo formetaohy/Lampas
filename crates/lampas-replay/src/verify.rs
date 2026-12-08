@@ -13,6 +13,7 @@ pub struct Totals {
     pub compared: u64,
     pub differing: u64,
     pub unreadable: u64,
+    pub discarded: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub resources: usize,
@@ -25,6 +26,7 @@ impl Totals {
         self.compared = self.compared.saturating_add(other.compared);
         self.differing = self.differing.saturating_add(other.differing);
         self.unreadable = self.unreadable.saturating_add(other.unreadable);
+        self.discarded = self.discarded.saturating_add(other.discarded);
         self.max_difference = self.max_difference.max(other.max_difference);
         if self.first_difference.is_none() {
             self.first_difference = other.first_difference;
@@ -235,6 +237,7 @@ pub fn run(
     capture: &Capture,
     frame: u32,
     excluded: &[ObjectId],
+    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
 ) -> Result<Totals, Error> {
     let (queue, family) = context.upload_queue(capture, frame)?;
     let reader = Reader {
@@ -264,7 +267,14 @@ pub fn run(
             continue;
         }
         let mut resource = Totals::default();
-        compare(&reader, id, &start.content, &end.content, &mut resource)?;
+        compare(
+            &reader,
+            id,
+            &start.content,
+            &end.content,
+            discarded,
+            &mut resource,
+        )?;
         if resource.differing != 0 {
             crate::replay::trace(&format!(
                 "resource #{id} differs in {} of {} compared bytes, max {}",
@@ -285,6 +295,7 @@ fn compare(
     id: ObjectId,
     start: &Content,
     end: &Content,
+    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
     totals: &mut Totals,
 ) -> Result<(), Error> {
     match (start, end) {
@@ -325,6 +336,10 @@ fn compare(
                 return Ok(());
             }
             for layer in after {
+                if discarded.contains(&(id, layer.aspect)) {
+                    totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
+                    continue;
+                }
                 let matching = before.iter().find(|candidate| {
                     candidate.mip_level == layer.mip_level
                         && candidate.array_layer == layer.array_layer
