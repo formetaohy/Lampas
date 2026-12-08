@@ -95,7 +95,7 @@ impl Profiler {
     fn write(&self, device: &ash::Device, buffer: vk::CommandBuffer, mark: Mark, query: u32) {
         let pool = self.pools[mark.pool].query;
         unsafe {
-            device.cmd_write_timestamp2(buffer, vk::PipelineStageFlags2::ALL_COMMANDS, pool, query);
+            device.cmd_write_timestamp(buffer, vk::PipelineStageFlags::ALL_COMMANDS, pool, query);
         }
     }
 

@@ -8,12 +8,34 @@ use crate::gpu::{
     create_module, fail,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PassKind {
+    Color,
+    Depth,
+    Stencil,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct PassKey {
+    kind: PassKind,
+    format: i32,
+    samples: u32,
+    load: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct PipelineKey {
+    pass: PassKey,
+    sample: u32,
+}
+
 pub struct Restorer {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    color_pipelines: HashMap<(u32, u32), vk::Pipeline>,
-    depth_pipelines: HashMap<(u32, u32), vk::Pipeline>,
-    stencil_pipelines: HashMap<(u32, u32), vk::Pipeline>,
+    render_passes: HashMap<PassKey, vk::RenderPass>,
+    color_pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    depth_pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    stencil_pipelines: HashMap<PipelineKey, vk::Pipeline>,
 }
 
 impl Restorer {
@@ -43,6 +65,7 @@ impl Restorer {
         Ok(Self {
             set_layout,
             layout,
+            render_passes: HashMap::new(),
             color_pipelines: HashMap::new(),
             depth_pipelines: HashMap::new(),
             stencil_pipelines: HashMap::new(),
@@ -59,6 +82,9 @@ impl Restorer {
             }
             for (_, pipeline) in self.stencil_pipelines.drain() {
                 device.destroy_pipeline(pipeline, None);
+            }
+            for (_, render_pass) in self.render_passes.drain() {
+                device.destroy_render_pass(render_pass, None);
             }
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -85,48 +111,59 @@ impl Restorer {
             .buffer_info(std::slice::from_ref(buffer_info))
     }
 
-    pub fn color_pipeline(
+    pub fn render_pass(
         &mut self,
         device: &ash::Device,
-        view_format: vk::Format,
-        samples: vk::SampleCountFlags,
-    ) -> Result<vk::Pipeline, GpuError> {
-        let key = (view_format.as_raw() as u32, samples.as_raw());
-        if let Some(pipeline) = self.color_pipelines.get(&key) {
-            return Ok(*pipeline);
-        }
-        let pipeline = color_pipeline(device, self.layout, view_format, samples)?;
-        self.color_pipelines.insert(key, pipeline);
-        Ok(pipeline)
-    }
-
-    pub fn depth_pipeline(
-        &mut self,
-        device: &ash::Device,
+        kind: PassKind,
         format: vk::Format,
         samples: vk::SampleCountFlags,
-    ) -> Result<vk::Pipeline, GpuError> {
-        let key = (format.as_raw() as u32, samples.as_raw());
-        if let Some(pipeline) = self.depth_pipelines.get(&key) {
-            return Ok(*pipeline);
+        load: bool,
+    ) -> Result<vk::RenderPass, GpuError> {
+        let key = PassKey {
+            kind,
+            format: format.as_raw(),
+            samples: samples.as_raw(),
+            load,
+        };
+        if let Some(render_pass) = self.render_passes.get(&key) {
+            return Ok(*render_pass);
         }
-        let pipeline = graphics_pipeline(device, self.layout, format, samples, DepthMode::Depth)?;
-        self.depth_pipelines.insert(key, pipeline);
-        Ok(pipeline)
+        let render_pass = build_render_pass(device, key)?;
+        self.render_passes.insert(key, render_pass);
+        Ok(render_pass)
     }
 
-    pub fn stencil_pipeline(
+    pub fn pipeline(
         &mut self,
         device: &ash::Device,
+        kind: PassKind,
         format: vk::Format,
         samples: vk::SampleCountFlags,
+        load: bool,
+        sample: u32,
     ) -> Result<vk::Pipeline, GpuError> {
-        let key = (format.as_raw() as u32, samples.as_raw());
-        if let Some(pipeline) = self.stencil_pipelines.get(&key) {
-            return Ok(*pipeline);
+        let pass = PassKey {
+            kind,
+            format: format.as_raw(),
+            samples: samples.as_raw(),
+            load,
+        };
+        let key = PipelineKey { pass, sample };
+        let cached = match kind {
+            PassKind::Color => self.color_pipelines.get(&key).copied(),
+            PassKind::Depth => self.depth_pipelines.get(&key).copied(),
+            PassKind::Stencil => self.stencil_pipelines.get(&key).copied(),
+        };
+        if let Some(pipeline) = cached {
+            return Ok(pipeline);
         }
-        let pipeline = graphics_pipeline(device, self.layout, format, samples, DepthMode::Stencil)?;
-        self.stencil_pipelines.insert(key, pipeline);
+        let render_pass = self.render_pass(device, kind, format, samples, load)?;
+        let pipeline = build_pipeline(device, self.layout, key, render_pass)?;
+        match kind {
+            PassKind::Color => self.color_pipelines.insert(key, pipeline),
+            PassKind::Depth => self.depth_pipelines.insert(key, pipeline),
+            PassKind::Stencil => self.stencil_pipelines.insert(key, pipeline),
+        };
         Ok(pipeline)
     }
 
@@ -201,25 +238,109 @@ impl Restorer {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DepthMode {
-    Depth,
-    Stencil,
-}
-
 fn push_bytes(push: &[u32; 6]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 24) }
 }
 
-fn base_pipeline<'a>(
+fn build_render_pass(device: &ash::Device, key: PassKey) -> Result<vk::RenderPass, GpuError> {
+    let format = vk::Format::from_raw(key.format);
+    let load = if key.load {
+        vk::AttachmentLoadOp::LOAD
+    } else {
+        vk::AttachmentLoadOp::CLEAR
+    };
+    let layout = match key.kind {
+        PassKind::Color => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        PassKind::Depth | PassKind::Stencil => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let attachment = match key.kind {
+        PassKind::Color => vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::from_raw(key.samples))
+            .load_op(load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(layout)
+            .final_layout(layout),
+        PassKind::Depth | PassKind::Stencil => vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::from_raw(key.samples))
+            .load_op(load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(load)
+            .stencil_store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(layout)
+            .final_layout(layout),
+    };
+    let reference = vk::AttachmentReference::default()
+        .attachment(0)
+        .layout(layout);
+    let colors = [reference];
+    let mut subpass =
+        vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS);
+    match key.kind {
+        PassKind::Color => subpass = subpass.color_attachments(&colors),
+        PassKind::Depth | PassKind::Stencil => {
+            subpass.p_depth_stencil_attachment = std::ptr::from_ref(&reference);
+        }
+    }
+    let attachments = [attachment];
+    let subpasses = [subpass];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(&subpasses);
+    unsafe { device.create_render_pass(&info, None) }
+        .map_err(|result| fail("vkCreateRenderPass", result))
+}
+
+fn build_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
-    fragment_module: vk::ShaderModule,
+    key: PipelineKey,
+    render_pass: vk::RenderPass,
+) -> Result<vk::Pipeline, GpuError> {
+    let vertex_module = create_module(device, RESTORE_DEPTH_VERT_SPIRV)?;
+    let (fragment, created) = match key.pass.kind {
+        PassKind::Color => {
+            let fragment = match create_module(device, RESTORE_COLOR_FRAG_SPIRV) {
+                Ok(module) => module,
+                Err(error) => {
+                    unsafe { device.destroy_shader_module(vertex_module, None) };
+                    return Err(error);
+                }
+            };
+            let created =
+                create_pipeline(device, layout, render_pass, key, vertex_module, fragment);
+            (fragment, created)
+        }
+        PassKind::Depth | PassKind::Stencil => {
+            let fragment = match create_module(device, RESTORE_DEPTH_FRAG_SPIRV) {
+                Ok(module) => module,
+                Err(error) => {
+                    unsafe { device.destroy_shader_module(vertex_module, None) };
+                    return Err(error);
+                }
+            };
+            let created =
+                create_pipeline(device, layout, render_pass, key, vertex_module, fragment);
+            (fragment, created)
+        }
+    };
+    unsafe {
+        device.destroy_shader_module(vertex_module, None);
+        device.destroy_shader_module(fragment, None);
+    }
+    created
+}
+
+fn create_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    render_pass: vk::RenderPass,
+    key: PipelineKey,
     vertex_module: vk::ShaderModule,
-    samples: vk::SampleCountFlags,
-    depth_stencil: &'a vk::PipelineDepthStencilStateCreateInfo<'a>,
-    color_blend_attachments: &'a [vk::PipelineColorBlendAttachmentState],
-    rendering: &'a mut vk::PipelineRenderingCreateInfo<'a>,
+    fragment_module: vk::ShaderModule,
 ) -> Result<vk::Pipeline, GpuError> {
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -244,12 +365,45 @@ fn base_pipeline<'a>(
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(samples)
-        .sample_shading_enable(true)
-        .min_sample_shading(1.0);
-    let color_blend =
-        vk::PipelineColorBlendStateCreateInfo::default().attachments(color_blend_attachments);
+    let masks = [sample_mask(key.sample)];
+    let mut multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::from_raw(key.pass.samples));
+    multisample.p_sample_mask = masks.as_ptr();
+    let color_write = vk::ColorComponentFlags::R
+        | vk::ColorComponentFlags::G
+        | vk::ColorComponentFlags::B
+        | vk::ColorComponentFlags::A;
+    let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(false)
+        .color_write_mask(color_write);
+    let blend_attachments = [blend_attachment];
+    let color_blend = match key.pass.kind {
+        PassKind::Color => {
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments)
+        }
+        PassKind::Depth | PassKind::Stencil => vk::PipelineColorBlendStateCreateInfo::default(),
+    };
+    let stencil = key.pass.kind == PassKind::Stencil;
+    let depth = key.pass.kind == PassKind::Depth;
+    let stencil_op = vk::StencilOpState::default()
+        .fail_op(vk::StencilOp::KEEP)
+        .pass_op(if stencil {
+            vk::StencilOp::REPLACE
+        } else {
+            vk::StencilOp::KEEP
+        })
+        .depth_fail_op(vk::StencilOp::KEEP)
+        .compare_op(vk::CompareOp::ALWAYS)
+        .compare_mask(0)
+        .write_mask(if stencil { 0xFF } else { 0 })
+        .reference(0xFF);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(depth)
+        .depth_write_enable(depth)
+        .depth_compare_op(vk::CompareOp::ALWAYS)
+        .stencil_test_enable(stencil)
+        .front(stencil_op)
+        .back(stencil_op);
     let dynamic_states = [
         vk::DynamicState::VIEWPORT,
         vk::DynamicState::SCISSOR,
@@ -264,11 +418,12 @@ fn base_pipeline<'a>(
         .viewport_state(&viewport_state)
         .rasterization_state(&rasterization)
         .multisample_state(&multisample)
-        .depth_stencil_state(depth_stencil)
+        .depth_stencil_state(&depth_stencil)
         .color_blend_state(&color_blend)
         .dynamic_state(&dynamic)
         .layout(layout)
-        .push_next(rendering);
+        .render_pass(render_pass)
+        .subpass(0);
     let created = unsafe {
         device.create_graphics_pipelines(
             vk::PipelineCache::null(),
@@ -282,94 +437,6 @@ fn base_pipeline<'a>(
     }
 }
 
-fn color_pipeline(
-    device: &ash::Device,
-    layout: vk::PipelineLayout,
-    view_format: vk::Format,
-    samples: vk::SampleCountFlags,
-) -> Result<vk::Pipeline, GpuError> {
-    let vertex_module = create_module(device, RESTORE_DEPTH_VERT_SPIRV)?;
-    let fragment_module = create_module(device, RESTORE_COLOR_FRAG_SPIRV)?;
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-    let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-        .blend_enable(false)
-        .color_write_mask(
-            vk::ColorComponentFlags::R
-                | vk::ColorComponentFlags::G
-                | vk::ColorComponentFlags::B
-                | vk::ColorComponentFlags::A,
-        );
-    let blend_attachments = [blend_attachment];
-    let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(std::slice::from_ref(&view_format));
-    let created = base_pipeline(
-        device,
-        layout,
-        fragment_module,
-        vertex_module,
-        samples,
-        &depth_stencil,
-        &blend_attachments,
-        &mut rendering,
-    );
-    unsafe {
-        device.destroy_shader_module(vertex_module, None);
-        device.destroy_shader_module(fragment_module, None);
-    }
-    created
-}
-
-fn graphics_pipeline(
-    device: &ash::Device,
-    layout: vk::PipelineLayout,
-    format: vk::Format,
-    samples: vk::SampleCountFlags,
-    mode: DepthMode,
-) -> Result<vk::Pipeline, GpuError> {
-    let vertex_module = create_module(device, RESTORE_DEPTH_VERT_SPIRV)?;
-    let fragment_module = create_module(device, RESTORE_DEPTH_FRAG_SPIRV)?;
-    let stencil_test = mode == DepthMode::Stencil;
-    let stencil_op = vk::StencilOpState::default()
-        .fail_op(vk::StencilOp::KEEP)
-        .pass_op(if stencil_test {
-            vk::StencilOp::REPLACE
-        } else {
-            vk::StencilOp::KEEP
-        })
-        .depth_fail_op(vk::StencilOp::KEEP)
-        .compare_op(vk::CompareOp::ALWAYS)
-        .compare_mask(0)
-        .write_mask(if stencil_test { 0xFF } else { 0 })
-        .reference(0xFF);
-    let depth_write = mode == DepthMode::Depth;
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(depth_write)
-        .depth_write_enable(depth_write)
-        .depth_compare_op(vk::CompareOp::ALWAYS)
-        .stencil_test_enable(stencil_test)
-        .front(stencil_op)
-        .back(stencil_op);
-    let color_blend_attachments: [vk::PipelineColorBlendAttachmentState; 0] = [];
-    let (depth_format, stencil_format) = match mode {
-        DepthMode::Depth => (format, vk::Format::UNDEFINED),
-        DepthMode::Stencil => (vk::Format::UNDEFINED, format),
-    };
-    let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .depth_attachment_format(depth_format)
-        .stencil_attachment_format(stencil_format);
-    let created = base_pipeline(
-        device,
-        layout,
-        fragment_module,
-        vertex_module,
-        samples,
-        &depth_stencil,
-        &color_blend_attachments,
-        &mut rendering,
-    );
-    unsafe {
-        device.destroy_shader_module(vertex_module, None);
-        device.destroy_shader_module(fragment_module, None);
-    }
-    created
+fn sample_mask(sample: u32) -> vk::SampleMask {
+    1u32.wrapping_shl(sample)
 }

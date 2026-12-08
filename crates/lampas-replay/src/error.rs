@@ -20,6 +20,18 @@ pub enum Error {
     },
     #[error("unsupported: {0}")]
     MissingExtension(&'static str),
+    #[error(
+        "the captured device enabled {0}, which this device does not offer, so replay would not run the same device"
+    )]
+    MissingDeviceExtension(String),
+    #[error(
+        "the captured instance enabled {0}, which this loader does not offer, so replay would not run the same instance"
+    )]
+    MissingInstanceExtension(String),
+    #[error(
+        "the capture created its device as Vulkan {captured}, but this device only supports {available}"
+    )]
+    CaptureApiVersion { captured: String, available: String },
     #[error("validation was requested but the loader offers no VK_LAYER_KHRONOS_validation layer")]
     MissingValidationLayer,
     #[error(

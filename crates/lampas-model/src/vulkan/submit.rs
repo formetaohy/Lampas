@@ -327,12 +327,39 @@ impl SemaphoreSignal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionKind {
+    Submit,
+    Submit2,
+}
+
+impl SubmissionKind {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.u8(match self {
+            Self::Submit => 0,
+            Self::Submit2 => 1,
+        });
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Submit),
+            1 => Ok(Self::Submit2),
+            tag => Err(crate::error::Error::UnknownTag {
+                kind: "queue submission call",
+                value: u32::from(tag),
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Submission {
     pub sequence: u64,
     pub queue: u32,
     pub frame_index: u32,
     pub descriptor_sequence: u64,
+    pub kind: SubmissionKind,
     pub command_buffers: Vec<Recording>,
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
@@ -344,6 +371,7 @@ impl Submission {
         writer.u32(self.queue);
         writer.u32(self.frame_index);
         writer.u64(self.descriptor_sequence);
+        self.kind.encode(writer);
         put_vec(writer, &self.command_buffers, |writer, recording| {
             recording.encode(writer);
             Ok(())
@@ -364,6 +392,7 @@ impl Submission {
             queue: reader.u32()?,
             frame_index: reader.u32()?,
             descriptor_sequence: reader.u64()?,
+            kind: SubmissionKind::decode(reader)?,
             command_buffers: get_vec(reader, Recording::decode)?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,
             signals: get_vec(reader, SemaphoreSignal::decode)?,

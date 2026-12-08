@@ -408,7 +408,7 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 format!(
                     "{} queues={} {}",
                     family.index,
-                    family.queue_count,
+                    family.queue_count(),
                     names::queue_flag(family.flags)
                 ),
             );

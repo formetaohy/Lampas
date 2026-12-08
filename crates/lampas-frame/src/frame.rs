@@ -2748,7 +2748,9 @@ impl<'a> Walker<'a> {
                 let index = self.push_leaf(EventKind::Query, label);
                 self.annotate_query(index, *pool, *query, QueryPhase::End);
             }
-            Command::WriteTimestamp { stage, pool, query } => {
+            Command::WriteTimestamp {
+                stage, pool, query, ..
+            } => {
                 let mut label = format!(
                     "WriteTimestamp({}, query {query}, stage {stage:#x})",
                     self.capture.object_label(*pool)

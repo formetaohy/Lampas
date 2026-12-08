@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use ash::vk;
 use lampas_frame::Capture;
 
-use crate::device::{Profile, REPLAY_API_VERSION};
+use crate::device::Profile;
 use crate::error::{Error, check};
 
 pub fn image_layout(raw: u32) -> vk::ImageLayout {
@@ -261,6 +261,8 @@ pub struct Context {
     pub timestamp_period: f32,
     pub timestamp_valid_bits: BTreeMap<u32, u32>,
     pub separate_depth_stencil_layouts: bool,
+    pub memory_requirements2: bool,
+    pub render_pass2: bool,
     pub name: String,
     pub warnings: Vec<String>,
     pub validation: Option<Validation>,
@@ -357,14 +359,8 @@ impl Context {
             })
             .collect();
         let mut warnings: Vec<String> = Vec::new();
-        let (mut instance_extension_names, missing_instance_extensions) =
-            profile.instance_extensions(&available_instance_extensions);
-        if !missing_instance_extensions.is_empty() {
-            warnings.push(format!(
-                "this loader does not offer the captured instance extensions {}, so replay continues without them",
-                missing_instance_extensions.join(", ")
-            ));
-        }
+        let mut instance_extension_names =
+            profile.instance_extensions(&available_instance_extensions)?;
         let debug_utils = available_instance_extensions
             .iter()
             .any(|extension| extension == "VK_EXT_debug_utils");
@@ -377,13 +373,6 @@ impl Context {
                 .any(|extension| extension == "VK_EXT_debug_utils")
         {
             instance_extension_names.push("VK_EXT_debug_utils".to_owned());
-        }
-        if profile.api_version > profile.captured_api_version {
-            warnings.push(format!(
-                "replay requested Vulkan {} because its own implementation needs it, while the capture used Vulkan {}",
-                version_text(profile.api_version),
-                version_text(profile.captured_api_version),
-            ));
         }
         let instance_extension_strings: Vec<std::ffi::CString> = instance_extension_names
             .iter()
@@ -416,7 +405,7 @@ impl Context {
             .application_version(1)
             .engine_name(c"lampas")
             .engine_version(1)
-            .api_version(profile.api_version);
+            .api_version(profile.instance_api_version());
         let mut instance_info = vk::InstanceCreateInfo::default()
             .application_info(&application)
             .enabled_extension_names(&instance_extension_pointers)
@@ -473,41 +462,55 @@ impl Context {
             .to_string_lossy()
             .into_owned();
         trace(&format!("device {name}"));
-        if properties.api_version < REPLAY_API_VERSION {
+        if profile.device_api_version() > properties.api_version {
             abandon_instance(&instance, validation.as_ref());
-            return Err(Error::VulkanVersion {
-                required: version_text(REPLAY_API_VERSION),
+            return Err(Error::CaptureApiVersion {
+                captured: version_text(profile.device_api_version()),
                 available: version_text(properties.api_version),
             });
         }
-        let families = queue_families(&instance, physical, capture, &mut warnings)?;
         let family_properties =
             unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let family_count = family_properties.len() as u32;
-        for family in families.keys() {
-            if *family >= family_count {
+        let mut create_infos: Vec<vk::DeviceQueueCreateInfo<'_>> =
+            Vec::with_capacity(profile.queues().len());
+        let mut families: BTreeMap<u32, u32> = BTreeMap::new();
+        for queue in profile.queues() {
+            let available = family_properties
+                .get(queue.index as usize)
+                .map(|properties| properties.queue_count);
+            let Some(available) = available else {
                 abandon_instance(&instance, validation.as_ref());
-                return Err(Error::MissingQueueFamily(*family));
+                return Err(Error::MissingQueueFamily(queue.index));
+            };
+            if queue.queue_count() > available {
+                abandon_instance(&instance, validation.as_ref());
+                return Err(Error::MissingQueueFamily(queue.index));
             }
+            create_infos.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(queue.index)
+                    .queue_priorities(&queue.priorities),
+            );
+            families.insert(queue.index, queue.queue_count());
+        }
+        for info in capture.queues.values() {
+            if families
+                .get(&info.family)
+                .is_none_or(|count| info.index >= *count)
+            {
+                abandon_instance(&instance, validation.as_ref());
+                return Err(Error::MissingQueue(info.id));
+            }
+        }
+        if families.is_empty() {
+            abandon_instance(&instance, validation.as_ref());
+            return Err(Error::NoQueue);
         }
         let upload_family = families.keys().copied().find(|family| {
             family_properties[*family as usize]
                 .queue_flags
                 .contains(vk::QueueFlags::GRAPHICS)
         });
-        let priorities: Vec<Vec<f32>> = families
-            .values()
-            .map(|count| vec![1.0f32; *count as usize])
-            .collect();
-        let create_infos: Vec<vk::DeviceQueueCreateInfo<'_>> = families
-            .keys()
-            .zip(priorities.iter())
-            .map(|(family, priorities)| {
-                vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(*family)
-                    .queue_priorities(priorities)
-            })
-            .collect();
         let available: Vec<String> =
             unsafe { instance.enumerate_device_extension_properties(physical) }
                 .map_err(|source| Error::Vulkan {
@@ -521,21 +524,13 @@ impl Context {
                         .into_owned()
                 })
                 .collect();
-        let (enabled_extensions, missing_extensions) = profile.extensions(&available);
-        if capture_needs_ray_tracing(capture) {
-            for required in required_ray_tracing_extensions(capture) {
-                if !enabled_extensions.iter().any(|name| name == required) {
-                    abandon_instance(&instance, validation.as_ref());
-                    return Err(Error::MissingExtension(required));
-                }
+        let enabled_extensions = match profile.extensions(&available) {
+            Ok(extensions) => extensions,
+            Err(error) => {
+                abandon_instance(&instance, validation.as_ref());
+                return Err(error);
             }
-        }
-        if !missing_extensions.is_empty() {
-            warnings.push(format!(
-                "this device does not offer the captured device extensions {}, so replay continues without them",
-                missing_extensions.join(", ")
-            ));
-        }
+        };
         let enabled_extension_names: Vec<std::ffi::CString> = enabled_extensions
             .iter()
             .map(|name| c_string(name))
@@ -544,7 +539,7 @@ impl Context {
             .iter()
             .map(|extension| extension.as_ptr())
             .collect();
-        let unsupported = profile.missing_features(&instance, physical)?;
+        let unsupported = profile.missing_features(&entry, &instance, physical)?;
         if !unsupported.is_empty() {
             abandon_instance(&instance, validation.as_ref());
             return Err(Error::UnsupportedFeatures {
@@ -552,10 +547,13 @@ impl Context {
             });
         }
         let mut chain = profile.chain();
+        let core = profile.core_features();
         let mut create_info = vk::DeviceCreateInfo::default()
+            .flags(vk::DeviceCreateFlags::from_raw(profile.device_flags()))
             .queue_create_infos(&create_infos)
             .enabled_extension_names(&enabled_extension_pointers);
-        create_info.p_next = chain.head().cast();
+        create_info.p_enabled_features = core.as_ptr();
+        create_info.p_next = chain.head();
         trace("creating device");
         let device =
             unsafe { instance.create_device(physical, &create_info, None) }.map_err(|source| {
@@ -863,6 +861,8 @@ impl Context {
             timestamp_period,
             timestamp_valid_bits,
             separate_depth_stencil_layouts: profile.separate_depth_stencil_layouts(),
+            memory_requirements2: profile.memory_requirements2(),
+            render_pass2: profile.render_pass2(),
             name,
             warnings,
             validation,
@@ -1046,54 +1046,6 @@ fn version_text(version: u32) -> String {
     )
 }
 
-fn queue_families(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-    capture: &Capture,
-    warnings: &mut Vec<String>,
-) -> Result<BTreeMap<u32, u32>, Error> {
-    let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-    let mut used: BTreeMap<u32, u32> = BTreeMap::new();
-    for info in capture.queues.values() {
-        let entry = used.entry(info.family).or_default();
-        *entry = (*entry).max(info.index + 1);
-    }
-    let mut required: BTreeMap<u32, u32> = BTreeMap::new();
-    for device in &capture.devices {
-        for info in &device.queue_families {
-            let entry = required.entry(info.index).or_default();
-            *entry = (*entry).max(info.queue_count.max(1));
-        }
-    }
-    for (family, count) in &used {
-        let entry = required.entry(*family).or_default();
-        *entry = (*entry).max(*count);
-    }
-    if required.is_empty() {
-        let fallback = families
-            .iter()
-            .position(|family| family.queue_count > 0)
-            .ok_or(Error::NoQueue)? as u32;
-        required.insert(fallback, 1);
-    }
-    for (family, count) in required.iter_mut() {
-        let available = families
-            .get(*family as usize)
-            .map(|properties| properties.queue_count)
-            .ok_or(Error::MissingQueueFamily(*family))?;
-        if used.get(family).is_some_and(|needed| *needed > available) {
-            return Err(Error::MissingQueueFamily(*family));
-        }
-        if *count > available {
-            warnings.push(format!(
-                "the capture created {count} queue(s) in family {family}, but this device offers {available}, so replay creates {available}"
-            ));
-            *count = available;
-        }
-    }
-    Ok(required)
-}
-
 fn select_physical_device(
     instance: &ash::Instance,
     capture: &Capture,
@@ -1180,36 +1132,6 @@ fn trace(message: &str) {
     if std::env::var_os("LAMPAS_REPLAY_TRACE").is_some() {
         eprintln!("w replay {message}");
     }
-}
-
-fn capture_needs_ray_tracing(capture: &Capture) -> bool {
-    capture.objects.iter().any(|entry| {
-        matches!(
-            &entry.object,
-            lampas_model::vulkan::Object::AccelerationStructure(_)
-                | lampas_model::vulkan::Object::RayTracingPipeline(_)
-        )
-    })
-}
-
-fn required_ray_tracing_extensions(capture: &Capture) -> Vec<&'static str> {
-    let mut required = Vec::new();
-    let mut structures = false;
-    let mut pipelines = false;
-    for entry in capture.objects.iter() {
-        match &entry.object {
-            lampas_model::vulkan::Object::AccelerationStructure(_) => structures = true,
-            lampas_model::vulkan::Object::RayTracingPipeline(_) => pipelines = true,
-            _ => {}
-        }
-    }
-    if structures {
-        required.push("VK_KHR_acceleration_structure");
-    }
-    if pipelines {
-        required.push("VK_KHR_ray_tracing_pipeline");
-    }
-    required
 }
 
 impl Context {

@@ -55,6 +55,7 @@ use crate::host::CaptureRequest;
 pub struct InstanceData {
     pub next: InstanceNext,
     pub properties2: bool,
+    pub api_version: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -3459,6 +3460,14 @@ pub fn instance_next(instance: vk::Instance) -> Option<InstanceNext> {
         .map(|data| data.next)
 }
 
+pub fn instance_api_version_shared(instance: vk::Instance) -> Option<u32> {
+    tables()
+        .registry_read()
+        .instances
+        .get(&(instance.as_raw() as usize))
+        .map(|data| data.api_version)
+}
+
 pub fn device_next(device: vk::Device) -> Option<Arc<DeviceNext>> {
     tables()
         .registry_read()
@@ -3719,10 +3728,19 @@ pub fn destroy_resource_shared(kind: ObjectKind, id: ObjectId) {
     }
 }
 
-pub fn register_instance_shared(instance: vk::Instance, next: InstanceNext, properties2: bool) {
+pub fn register_instance_shared(
+    instance: vk::Instance,
+    next: InstanceNext,
+    properties2: bool,
+    api_version: u32,
+) {
     tables().registry_write().instances.insert(
         instance.as_raw() as usize,
-        InstanceData { next, properties2 },
+        InstanceData {
+            next,
+            properties2,
+            api_version,
+        },
     );
 }
 

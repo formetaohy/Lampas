@@ -6,7 +6,7 @@ use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
     AccelerationStructure, AttachmentReference, Buffer, BufferView, ColorBlendAttachment,
     ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
-    DescriptorSetLayout, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
+    DescriptorSetLayout, DeviceQueue, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
     GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, Object, PipelineLayout,
     PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass,
     RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
@@ -272,6 +272,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         view_formats,
         stencil_usage,
         external_handle_types,
+        initial_layout: info.initial_layout.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
     }
 }
@@ -2175,20 +2176,20 @@ pub fn memory_types(properties: &vk::PhysicalDeviceMemoryProperties) -> Vec<Memo
         .collect()
 }
 
-pub fn queue_families(
+pub fn device_queues(
     info: &vk::DeviceCreateInfo<'_>,
     physical_device: Option<&crate::state::PhysicalDeviceData>,
-) -> Vec<QueueFamilyInfo> {
+) -> Vec<DeviceQueue> {
     if info.p_queue_create_infos.is_null() {
         return Vec::new();
     }
-    let families = unsafe {
+    let queues = unsafe {
         std::slice::from_raw_parts(
             info.p_queue_create_infos,
             info.queue_create_info_count as usize,
         )
     };
-    families
+    queues
         .iter()
         .map(|queue| {
             let flags = physical_device
@@ -2199,13 +2200,21 @@ pub fn queue_families(
                 })
                 .map(|family| family.flags)
                 .unwrap_or(0);
-            QueueFamilyInfo {
+            DeviceQueue {
                 index: queue.queue_family_index,
-                queue_count: queue.queue_count,
                 flags,
+                priorities: queue_priorities(queue),
             }
         })
         .collect()
+}
+
+fn queue_priorities(queue: &vk::DeviceQueueCreateInfo<'_>) -> Vec<f32> {
+    if queue.p_queue_priorities.is_null() || queue.queue_count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(queue.p_queue_priorities, queue.queue_count as usize) }
+        .to_vec()
 }
 
 pub fn queue_family_properties(properties: &[vk::QueueFamilyProperties]) -> Vec<QueueFamilyInfo> {

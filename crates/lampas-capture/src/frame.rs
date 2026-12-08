@@ -10,7 +10,8 @@ use lampas_model::vulkan::layout::{
 };
 use lampas_model::vulkan::{
     Command, ContentStage, HostEvent, ImageLayout, Object, Present, Recording, RecordingBegin,
-    RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission, SubresourceRange,
+    RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission, SubmissionKind,
+    SubresourceRange,
 };
 
 use crate::readback::{BufferRequest, CaptureJob, ImageRequest, Snapshot};
@@ -123,6 +124,7 @@ pub struct SubmitCapture {
     pub recordings: Vec<Recording>,
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
+    pub kind: SubmissionKind,
 }
 
 pub enum SubmitPlan {
@@ -601,6 +603,7 @@ impl Layer {
                 queue: *queue,
                 frame_index: self.frame_index,
                 descriptor_sequence: *descriptor_sequence,
+                kind: submit.kind,
                 command_buffers: submit.recordings,
                 waits: submit.waits,
                 signals: submit.signals,

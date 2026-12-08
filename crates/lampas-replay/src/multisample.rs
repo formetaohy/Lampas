@@ -163,6 +163,7 @@ fn restore_image(
         .get(&image.id)
         .ok_or(Error::MissingObject(image.id.raw()))?;
     let mut transient_views: Vec<vk::ImageView> = Vec::new();
+    let mut transient_framebuffers: Vec<vk::Framebuffer> = Vec::new();
     let outcome = context.one_shot(queue, family, |command_buffer| {
         record_image(
             scene,
@@ -175,11 +176,15 @@ fn restore_image(
             restorer,
             pool,
             &mut transient_views,
+            &mut transient_framebuffers,
             warnings,
         )
     })?;
     for view in transient_views {
         unsafe { context.device.destroy_image_view(view, None) };
+    }
+    for framebuffer in transient_framebuffers {
+        unsafe { context.device.destroy_framebuffer(framebuffer, None) };
     }
     unsafe {
         context.device.destroy_buffer(staging.buffer, None);
@@ -200,6 +205,7 @@ fn record_image(
     restorer: &mut lampas_multisample::Restorer,
     pool: vk::DescriptorPool,
     transient_views: &mut Vec<vk::ImageView>,
+    transient_framebuffers: &mut Vec<vk::Framebuffer>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let device = &context.device;
@@ -258,6 +264,7 @@ fn record_image(
                     restorer,
                     pool,
                     transient_views,
+                    transient_framebuffers,
                     warnings,
                 )?;
             }
@@ -276,6 +283,7 @@ fn record_image(
                     restorer,
                     pool,
                     transient_views,
+                    transient_framebuffers,
                 )?;
             }
             lampas_multisample::SamplePacking::Stencil8 => {
@@ -290,6 +298,7 @@ fn record_image(
                     restorer,
                     pool,
                     transient_views,
+                    transient_framebuffers,
                 )?;
             }
         }
@@ -319,6 +328,7 @@ fn record_color_pass(
     restorer: &mut lampas_multisample::Restorer,
     pool: vk::DescriptorPool,
     transient_views: &mut Vec<vk::ImageView>,
+    transient_framebuffers: &mut Vec<vk::Framebuffer>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
     let [width, height] = image.layer_extent(layer);
@@ -339,11 +349,24 @@ fn record_color_pass(
         layer.mip_level,
     )?;
     transient_views.push(view);
-    let pipeline = restorer
-        .color_pipeline(
+    let samples = vk::SampleCountFlags::from_raw(image.samples.max(1));
+    let render_pass = restorer
+        .render_pass(
             device,
+            lampas_multisample::PassKind::Color,
             view_format,
-            vk::SampleCountFlags::from_raw(image.samples.max(1)),
+            samples,
+            true,
+        )
+        .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+    let pipeline = restorer
+        .pipeline(
+            device,
+            lampas_multisample::PassKind::Color,
+            view_format,
+            samples,
+            true,
+            layer.sample,
         )
         .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
     let set = allocate_set(device, pool, restorer.set_layout())?;
@@ -351,21 +374,16 @@ fn record_color_pass(
     let write =
         lampas_multisample::Restorer::input_descriptor_write(set, staging, &mut buffer_info);
     unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
-    let attachment = vk::RenderingAttachmentInfo::default()
-        .image_view(view)
-        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        .load_op(vk::AttachmentLoadOp::LOAD)
-        .store_op(vk::AttachmentStoreOp::STORE);
-    let info = vk::RenderingInfo::default()
-        .render_area(vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width, height },
-        })
-        .layer_count(1)
-        .color_attachments(std::slice::from_ref(&attachment));
-    unsafe {
-        device.cmd_begin_rendering(command_buffer, &info);
-    }
+    record_pass(
+        device,
+        command_buffer,
+        render_pass,
+        view,
+        width,
+        height,
+        None,
+        transient_framebuffers,
+    )?;
     restorer.record_graphics(
         device,
         command_buffer,
@@ -378,9 +396,7 @@ fn record_color_pass(
         layer.sample,
         lampas_multisample::NO_STENCIL_BIT,
     );
-    unsafe {
-        device.cmd_end_rendering(command_buffer);
-    }
+    end_pass(device, command_buffer);
     let barrier = vk::ImageMemoryBarrier::default()
         .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -409,6 +425,59 @@ fn record_color_pass(
         )
     };
     Ok(())
+}
+
+fn record_pass(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    render_pass: vk::RenderPass,
+    view: vk::ImageView,
+    width: u32,
+    height: u32,
+    clear: Option<vk::ClearValue>,
+    transient_framebuffers: &mut Vec<vk::Framebuffer>,
+) -> Result<(), Error> {
+    let framebuffer = check("vkCreateFramebuffer", unsafe {
+        device.create_framebuffer(
+            &vk::FramebufferCreateInfo::default()
+                .render_pass(render_pass)
+                .attachments(std::slice::from_ref(&view))
+                .width(width)
+                .height(height)
+                .layers(1),
+            None,
+        )
+    })?;
+    transient_framebuffers.push(framebuffer);
+    let area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D { width, height },
+    };
+    let mut info = vk::RenderPassBeginInfo::default()
+        .render_pass(render_pass)
+        .framebuffer(framebuffer)
+        .render_area(area);
+    let clears = [clear.unwrap_or_default()];
+    if clear.is_some() {
+        info = info.clear_values(&clears);
+    }
+    unsafe {
+        device.cmd_begin_render_pass(command_buffer, &info, vk::SubpassContents::INLINE);
+    }
+    Ok(())
+}
+
+fn end_pass(device: &ash::Device, command_buffer: vk::CommandBuffer) {
+    unsafe { device.cmd_end_render_pass(command_buffer) };
+}
+
+fn clear_stencil() -> vk::ClearValue {
+    vk::ClearValue {
+        depth_stencil: vk::ClearDepthStencilValue {
+            depth: 0.0,
+            stencil: 0,
+        },
+    }
 }
 
 fn create_view(
@@ -466,6 +535,7 @@ fn record_depth_pass(
     restorer: &mut lampas_multisample::Restorer,
     pool: vk::DescriptorPool,
     transient_views: &mut Vec<vk::ImageView>,
+    transient_framebuffers: &mut Vec<vk::Framebuffer>,
 ) -> Result<(), Error> {
     let [width, height] = image.layer_extent(layer);
     let view = create_view(
@@ -477,11 +547,24 @@ fn record_depth_pass(
         layer.mip_level,
     )?;
     transient_views.push(view);
-    let pipeline = restorer
-        .depth_pipeline(
+    let samples = vk::SampleCountFlags::from_raw(image.samples.max(1));
+    let render_pass = restorer
+        .render_pass(
             device,
+            lampas_multisample::PassKind::Depth,
             image.format,
-            vk::SampleCountFlags::from_raw(image.samples.max(1)),
+            samples,
+            true,
+        )
+        .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+    let pipeline = restorer
+        .pipeline(
+            device,
+            lampas_multisample::PassKind::Depth,
+            image.format,
+            samples,
+            true,
+            layer.sample,
         )
         .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
     let set = allocate_set(device, pool, restorer.set_layout())?;
@@ -489,21 +572,16 @@ fn record_depth_pass(
     let write =
         lampas_multisample::Restorer::input_descriptor_write(set, staging, &mut buffer_info);
     unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
-    let attachment = vk::RenderingAttachmentInfo::default()
-        .image_view(view)
-        .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-        .load_op(vk::AttachmentLoadOp::LOAD)
-        .store_op(vk::AttachmentStoreOp::STORE);
-    let info = vk::RenderingInfo::default()
-        .render_area(vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width, height },
-        })
-        .layer_count(1)
-        .depth_attachment(&attachment);
-    unsafe {
-        device.cmd_begin_rendering(command_buffer, &info);
-    }
+    record_pass(
+        device,
+        command_buffer,
+        render_pass,
+        view,
+        width,
+        height,
+        None,
+        transient_framebuffers,
+    )?;
     restorer.record_graphics(
         device,
         command_buffer,
@@ -516,9 +594,7 @@ fn record_depth_pass(
         layer.sample,
         lampas_multisample::NO_STENCIL_BIT,
     );
-    unsafe {
-        device.cmd_end_rendering(command_buffer);
-    }
+    end_pass(device, command_buffer);
     attachment_write_barrier(
         device,
         command_buffer,
@@ -553,6 +629,7 @@ fn record_stencil_passes(
     restorer: &mut lampas_multisample::Restorer,
     pool: vk::DescriptorPool,
     transient_views: &mut Vec<vk::ImageView>,
+    transient_framebuffers: &mut Vec<vk::Framebuffer>,
 ) -> Result<(), Error> {
     let [width, height] = image.layer_extent(layer);
     let view = create_view(
@@ -564,39 +641,44 @@ fn record_stencil_passes(
         layer.mip_level,
     )?;
     transient_views.push(view);
-    let pipeline = restorer
-        .stencil_pipeline(
-            device,
-            image.format,
-            vk::SampleCountFlags::from_raw(image.samples.max(1)),
-        )
-        .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+    let samples = vk::SampleCountFlags::from_raw(image.samples.max(1));
     let set = allocate_set(device, pool, restorer.set_layout())?;
     let mut buffer_info = vk::DescriptorBufferInfo::default();
     let write =
         lampas_multisample::Restorer::input_descriptor_write(set, staging, &mut buffer_info);
     unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
     for bit in 0..8u32 {
-        let load_op = if bit == 0 {
-            vk::AttachmentLoadOp::CLEAR
-        } else {
-            vk::AttachmentLoadOp::LOAD
-        };
-        let attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .load_op(load_op)
-            .store_op(vk::AttachmentStoreOp::STORE);
-        let info = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D { width, height },
-            })
-            .layer_count(1)
-            .stencil_attachment(&attachment);
-        unsafe {
-            device.cmd_begin_rendering(command_buffer, &info);
-        }
+        let load = bit != 0;
+        let render_pass = restorer
+            .render_pass(
+                device,
+                lampas_multisample::PassKind::Stencil,
+                image.format,
+                samples,
+                load,
+            )
+            .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+        let pipeline = restorer
+            .pipeline(
+                device,
+                lampas_multisample::PassKind::Stencil,
+                image.format,
+                samples,
+                load,
+                layer.sample,
+            )
+            .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+        let clear = (!load).then(clear_stencil);
+        record_pass(
+            device,
+            command_buffer,
+            render_pass,
+            view,
+            width,
+            height,
+            clear,
+            transient_framebuffers,
+        )?;
         restorer.record_graphics(
             device,
             command_buffer,
@@ -609,9 +691,7 @@ fn record_stencil_passes(
             layer.sample,
             bit,
         );
-        unsafe {
-            device.cmd_end_rendering(command_buffer);
-        }
+        end_pass(device, command_buffer);
         attachment_write_barrier(
             device,
             command_buffer,

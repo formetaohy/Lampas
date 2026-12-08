@@ -472,6 +472,7 @@ pub enum Command {
         memory_barriers: Vec<MemoryBarrier>,
         buffer_barriers: Vec<BufferBarrier>,
         image_barriers: Vec<ImageBarrier>,
+        sync2: bool,
     },
     MarkerBegin {
         name: String,
@@ -573,6 +574,7 @@ pub enum Command {
         stage: u64,
         pool: ObjectId,
         query: u32,
+        sync2: bool,
     },
     CopyQueryPoolResults {
         pool: ObjectId,
@@ -1650,9 +1652,11 @@ impl Command {
                 memory_barriers,
                 buffer_barriers,
                 image_barriers,
+                sync2,
             } => {
                 writer.u8(22);
                 writer.u32(*dependency_flags);
+                writer.u8(u8::from(*sync2));
                 put_vec(writer, memory_barriers, |writer, barrier| {
                     put_memory_barrier(writer, barrier);
                     Ok(())
@@ -1910,11 +1914,17 @@ impl Command {
                 writer.u32(*query);
                 writer.u32(*index);
             }
-            Self::WriteTimestamp { stage, pool, query } => {
+            Self::WriteTimestamp {
+                stage,
+                pool,
+                query,
+                sync2,
+            } => {
                 writer.u8(43);
                 writer.u64(*stage);
                 put_object(writer, *pool);
                 writer.u32(*query);
+                writer.u8(u8::from(*sync2));
             }
             Self::CopyQueryPoolResults {
                 pool,
@@ -2224,6 +2234,7 @@ impl Command {
             },
             22 => Self::Barrier {
                 dependency_flags: reader.u32()?,
+                sync2: reader.u8()? != 0,
                 memory_barriers: get_vec(reader, get_memory_barrier)?,
                 buffer_barriers: get_vec(reader, get_buffer_barrier)?,
                 image_barriers: get_vec(reader, get_image_barrier)?,
@@ -2358,6 +2369,7 @@ impl Command {
                 stage: reader.u64()?,
                 pool: get_object(reader)?,
                 query: reader.u32()?,
+                sync2: reader.u8()? != 0,
             },
             44 => Self::CopyQueryPoolResults {
                 pool: get_object(reader)?,
@@ -2890,9 +2902,14 @@ impl std::fmt::Display for Command {
             Self::EndQuery { pool, query, index } => {
                 write!(formatter, "EndQuery(#{pool}, {query}, index {index})")
             }
-            Self::WriteTimestamp { stage, pool, query } => write!(
+            Self::WriteTimestamp {
+                stage,
+                pool,
+                query,
+                sync2,
+            } => write!(
                 formatter,
-                "WriteTimestamp(#{pool}, {query}, stage {stage:#x})"
+                "WriteTimestamp(#{pool}, {query}, stage {stage:#x}, sync2 {sync2})"
             ),
             Self::CopyQueryPoolResults {
                 pool,

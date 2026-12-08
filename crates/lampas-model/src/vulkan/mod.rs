@@ -33,7 +33,7 @@ pub use layout::{
     SubresourceMemory, merge_depth_stencil, single_aspect_layout,
 };
 pub use metadata::{
-    CaptureInfo, DeviceInfo, FeatureBlock, InstanceInfo, MemoryHeap, MemoryType,
+    CaptureInfo, DeviceInfo, DeviceQueue, FeatureBlock, InstanceInfo, MemoryHeap, MemoryType,
     PhysicalDeviceInfo, QueueFamilyInfo, QueueInfo,
 };
 pub use object::{
@@ -64,5 +64,5 @@ pub use stats::CaptureOverhead;
 pub use submit::{
     Acquire, HostEvent, Present, PresentSwapchain, QueryPoolReset, Recording, RecordingBegin,
     RecordingInheritance, RenderingInheritance, SemaphoreSignal, SparseBind, SparseBindBatch,
-    SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission,
+    SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission, SubmissionKind,
 };

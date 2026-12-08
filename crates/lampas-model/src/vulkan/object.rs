@@ -320,6 +320,7 @@ pub struct Image {
     pub view_formats: Vec<u32>,
     pub stencil_usage: Option<u32>,
     pub external_handle_types: u32,
+    pub initial_layout: u32,
     pub memory: MemoryBinding,
 }
 
@@ -361,6 +362,7 @@ impl Image {
             None => writer.u8(0),
         }
         writer.u32(self.external_handle_types);
+        writer.u32(self.initial_layout);
         self.memory.encode(writer);
         Ok(())
     }
@@ -403,6 +405,7 @@ impl Image {
                 }
             },
             external_handle_types: reader.u32()?,
+            initial_layout: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
         })
     }

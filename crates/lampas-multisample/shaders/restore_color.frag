@@ -16,9 +16,6 @@ layout(push_constant) uniform parameters {
 layout(location = 0) out uvec4 target;
 
 void main() {
-    if (uint(gl_SampleID) != push.target_sample) {
-        discard;
-    }
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     uint texel = uint(pixel.y) * push.width + uint(pixel.x);
     if (push.texel_bytes == 1) {

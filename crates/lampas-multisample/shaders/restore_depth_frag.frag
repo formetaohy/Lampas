@@ -18,9 +18,6 @@ const uint DEPTH24 = 1;
 const uint DEPTH32F = 2;
 
 void main() {
-    if (uint(gl_SampleID) != push.target_sample) {
-        discard;
-    }
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     uint texel = uint(pixel.y) * push.width + uint(pixel.x);
     if (push.stencil_bit != 0xFFFFFFFFu) {

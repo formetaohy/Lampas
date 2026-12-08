@@ -2092,6 +2092,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             view_formats: Vec::new(),
             stencil_usage: None,
             external_handle_types: 0,
+            initial_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
             memory: lampas_model::vulkan::MemoryBinding::default(),
         });
         let pixel_format = translate::pixel_format(format);

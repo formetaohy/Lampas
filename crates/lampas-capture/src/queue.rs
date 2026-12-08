@@ -136,6 +136,7 @@ fn capture_submits(layer: &mut state::Layer, submits: &[vk::SubmitInfo<'_>]) -> 
             recordings,
             waits,
             signals,
+            kind: lampas_model::vulkan::SubmissionKind::Submit,
         });
     }
     captures
@@ -181,6 +182,7 @@ fn capture_semaphore_submits(
             recordings,
             waits,
             signals,
+            kind: lampas_model::vulkan::SubmissionKind::Submit2,
         });
     }
     captures

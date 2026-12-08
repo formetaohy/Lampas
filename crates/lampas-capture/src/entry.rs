@@ -167,6 +167,7 @@ pub unsafe extern "system" fn create_instance(
     }
     let created = unsafe { *instance };
     let info = unsafe { &*create_info };
+    let api_version = application_api_version(info);
     let api = crate::ffi::InstanceApi {
         properties2: supports_properties2(info),
     };
@@ -178,9 +179,9 @@ pub unsafe extern "system" fn create_instance(
             api,
         )
     };
-    state::register_instance_shared(created, next, api.properties2);
+    state::register_instance_shared(created, next, api.properties2, api_version);
     state::tables().push_meta_record(Record::Instance(InstanceInfo {
-        api_version: application_api_version(info),
+        api_version,
         enabled_layers: crate::translate::instance_layers(info),
         enabled_extensions: crate::translate::instance_extensions(info),
     }));
@@ -190,7 +191,7 @@ pub unsafe extern "system" fn create_instance(
 
 fn application_api_version(info: &vk::InstanceCreateInfo<'_>) -> u32 {
     if info.p_application_info.is_null() {
-        0
+        vk::API_VERSION_1_0
     } else {
         unsafe { (*info.p_application_info).api_version }
     }
@@ -560,13 +561,18 @@ pub unsafe extern "system" fn create_device(
             c"vkCreateDevice",
         )
     };
-    let families = crate::translate::queue_families(
+    let families = crate::translate::device_queues(
         unsafe { &*create_info },
         state::physical_device_data(physical_device).as_ref(),
     );
     let instance =
         state::instance_for_physical_device_shared(physical_device).and_then(state::instance_next);
     let Some(instance) = instance else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(instance_api_version) = state::instance_for_physical_device_shared(physical_device)
+        .and_then(state::instance_api_version_shared)
+    else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     state::register_physical_devices_shared(instance.instance, std::iter::once(physical_device));
@@ -588,6 +594,9 @@ pub unsafe extern "system" fn create_device(
         None => create_info,
     };
     let physical_device_index = state::physical_device_index_shared(physical_device);
+    let device_api_version = state::physical_device_data(physical_device)
+        .map(|data| data.api_version.min(instance_api_version))
+        .unwrap_or(instance_api_version);
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*original_info });
@@ -668,6 +677,8 @@ pub unsafe extern "system" fn create_device(
     state::attach_device(created, next);
     state::tables().push_meta_record(Record::Device(DeviceInfo {
         physical_device: physical_device_index,
+        api_version: device_api_version,
+        flags: unsafe { (*original_info).flags.as_raw() },
         enabled_extensions: extensions,
         enabled_features: features_chain.blocks,
         queue_families: families,

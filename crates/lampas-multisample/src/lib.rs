@@ -11,4 +11,4 @@ pub use gpu::{
     RESTORE_COLOR_FRAG_SPIRV, RESTORE_DEPTH_FRAG_SPIRV, RESTORE_DEPTH_VERT_SPIRV,
     extract_descriptor_writes,
 };
-pub use restore::Restorer;
+pub use restore::{PassKind, Restorer};

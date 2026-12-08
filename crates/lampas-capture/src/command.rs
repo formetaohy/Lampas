@@ -4372,6 +4372,7 @@ pub unsafe extern "system" fn pipeline_barrier(
             memory_barriers: memories,
             buffer_barriers: buffers,
             image_barriers: images,
+            sync2: false,
         },
     );
 }
@@ -4444,6 +4445,7 @@ pub unsafe extern "system" fn pipeline_barrier2(
             memory_barriers: memories,
             buffer_barriers: buffers,
             image_barriers: images,
+            sync2: true,
         },
     );
 }
@@ -4737,7 +4739,13 @@ pub unsafe extern "system" fn write_timestamp(
         return;
     };
     unsafe { write(command_buffer, stage, query_pool, query) };
-    record_timestamp(command_buffer, stage.as_raw() as u64, query_pool, query);
+    record_timestamp(
+        command_buffer,
+        stage.as_raw() as u64,
+        query_pool,
+        query,
+        false,
+    );
 }
 
 pub unsafe extern "system" fn write_timestamp2(
@@ -4754,7 +4762,7 @@ pub unsafe extern "system" fn write_timestamp2(
         return;
     };
     unsafe { write(command_buffer, stage, query_pool, query) };
-    record_timestamp(command_buffer, stage.as_raw(), query_pool, query);
+    record_timestamp(command_buffer, stage.as_raw(), query_pool, query, true);
 }
 
 fn record_timestamp(
@@ -4762,6 +4770,7 @@ fn record_timestamp(
     stage: u64,
     query_pool: vk::QueryPool,
     query: u32,
+    sync2: bool,
 ) {
     if !state::tables().capturing() {
         return;
@@ -4769,7 +4778,12 @@ fn record_timestamp(
     let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
     crate::frame::record_command(
         command_buffer,
-        Command::WriteTimestamp { stage, pool, query },
+        Command::WriteTimestamp {
+            stage,
+            pool,
+            query,
+            sync2,
+        },
     );
 }
 

@@ -226,6 +226,10 @@ enum Resource {
 }
 
 fn buffer_requirements(context: &Context, handle: vk::Buffer) -> (vk::MemoryRequirements, bool) {
+    if !context.memory_requirements2 {
+        let requirements = unsafe { context.device.get_buffer_memory_requirements(handle) };
+        return (requirements, false);
+    }
     let mut dedicated = vk::MemoryDedicatedRequirements::default();
     let mut requirements = vk::MemoryRequirements2::default();
     requirements = requirements.push_next(&mut dedicated);
@@ -242,6 +246,10 @@ fn buffer_requirements(context: &Context, handle: vk::Buffer) -> (vk::MemoryRequ
 }
 
 fn image_requirements(context: &Context, handle: vk::Image) -> (vk::MemoryRequirements, bool) {
+    if !context.memory_requirements2 {
+        let requirements = unsafe { context.device.get_image_memory_requirements(handle) };
+        return (requirements, false);
+    }
     let mut dedicated = vk::MemoryDedicatedRequirements::default();
     let mut requirements = vk::MemoryRequirements2::default();
     requirements = requirements.push_next(&mut dedicated);
@@ -1012,14 +1020,27 @@ impl Scene {
         command_buffer: vk::CommandBuffer,
     ) -> Result<(), Error> {
         self.scratch()?;
-        let barrier = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
-            .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
-            .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
-            .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR);
-        let dependency =
-            vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
-        unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::from_raw(
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw() as u32,
+            ))
+            .dst_access_mask(vk::AccessFlags::from_raw(
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw() as u32,
+            ));
+        let stage = vk::PipelineStageFlags::from_raw(
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw() as u32,
+        );
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                stage,
+                stage,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier),
+                &[],
+                &[],
+            );
+        }
         Ok(())
     }
 
@@ -1359,7 +1380,7 @@ impl Scene {
             .usage(usage)
             .sharing_mode(sharing)
             .queue_family_indices(&image.queue_families)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
+            .initial_layout(vk::ImageLayout::from_raw(image.initial_layout as i32));
         let view_formats: Vec<vk::Format> = image
             .view_formats
             .iter()
@@ -1396,7 +1417,7 @@ impl Scene {
                 image.mip_levels,
                 image.array_layers,
                 aspects,
-                lampas_model::vulkan::layout::UNDEFINED_LAYOUT,
+                image.initial_layout,
                 joint,
             ),
         );
@@ -1780,6 +1801,9 @@ impl Scene {
         loads: RenderPassOps,
         stores: RenderPassOps,
     ) -> Result<vk::RenderPass, Error> {
+        if !context.render_pass2 {
+            return self.create_render_pass_one(context, render_pass, loads, stores);
+        }
         let mut stencil_layouts: Vec<Option<vk::AttachmentDescriptionStencilLayout<'_>>> =
             render_pass
                 .attachments
@@ -2007,6 +2031,160 @@ impl Scene {
             context.device.create_render_pass2(&info, None)
         })?;
         Ok(handle)
+    }
+
+    fn create_render_pass_one(
+        &mut self,
+        context: &Context,
+        render_pass: &lampas_model::vulkan::RenderPass,
+        loads: RenderPassOps,
+        stores: RenderPassOps,
+    ) -> Result<vk::RenderPass, Error> {
+        for attachment in &render_pass.attachments {
+            if attachment.stencil_initial_layout.is_some()
+                || attachment.stencil_final_layout.is_some()
+            {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass keeps separate depth and stencil layouts, which needs a Vulkan 1.2 device".to_owned(),
+                ));
+            }
+        }
+        for subpass in &render_pass.subpasses {
+            if subpass.depth_stencil_resolve.is_some() {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass resolves depth or stencil, which needs a Vulkan 1.2 device"
+                        .to_owned(),
+                ));
+            }
+            if subpass.shading_rate.is_some() {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass reads a fragment shading rate attachment, which needs a Vulkan 1.2 device"
+                        .to_owned(),
+                ));
+            }
+        }
+        let attachments: Vec<vk::AttachmentDescription> = render_pass
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                vk::AttachmentDescription::default()
+                    .flags(vk::AttachmentDescriptionFlags::from_raw(attachment.flags))
+                    .format(vk::Format::from_raw(attachment.format as i32))
+                    .samples(vk::SampleCountFlags::from_raw(attachment.samples))
+                    .load_op(loads.load(attachment.load_op))
+                    .store_op(stores.store(attachment.store_op))
+                    .stencil_load_op(loads.load(attachment.stencil_load_op))
+                    .stencil_store_op(stores.store(attachment.stencil_store_op))
+                    .initial_layout(image_layout(initial_layout(
+                        loads,
+                        render_pass,
+                        index,
+                        attachment.initial_layout,
+                    )))
+                    .final_layout(image_layout(attachment.final_layout))
+            })
+            .collect();
+        let reference = |entry: &lampas_model::vulkan::AttachmentReference| {
+            vk::AttachmentReference::default()
+                .attachment(entry.attachment)
+                .layout(image_layout(entry.layout))
+        };
+        struct Build {
+            input: Vec<vk::AttachmentReference>,
+            colors: Vec<vk::AttachmentReference>,
+            depth: Option<vk::AttachmentReference>,
+            resolves: Vec<vk::AttachmentReference>,
+            preserve: Vec<u32>,
+        }
+        let builds: Vec<Build> = render_pass
+            .subpasses
+            .iter()
+            .map(|subpass| Build {
+                input: subpass.input.iter().map(reference).collect(),
+                colors: subpass.colors.iter().map(reference).collect(),
+                depth: subpass.depth_stencil.as_ref().map(reference),
+                resolves: subpass.resolves.iter().map(reference).collect(),
+                preserve: subpass.preserve.clone(),
+            })
+            .collect();
+        let descriptions: Vec<vk::SubpassDescription> = builds
+            .iter()
+            .map(|build| vk::SubpassDescription {
+                pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
+                input_attachment_count: build.input.len() as u32,
+                p_input_attachments: build.input.as_ptr(),
+                color_attachment_count: build.colors.len() as u32,
+                p_color_attachments: build.colors.as_ptr(),
+                p_resolve_attachments: if build.resolves.is_empty() {
+                    std::ptr::null()
+                } else {
+                    build.resolves.as_ptr()
+                },
+                p_depth_stencil_attachment: build
+                    .depth
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                preserve_attachment_count: build.preserve.len() as u32,
+                p_preserve_attachments: build.preserve.as_ptr(),
+                ..Default::default()
+            })
+            .collect();
+        let dependencies: Vec<vk::SubpassDependency> = render_pass
+            .dependencies
+            .iter()
+            .map(|dependency| {
+                vk::SubpassDependency::default()
+                    .src_subpass(dependency.source_subpass)
+                    .dst_subpass(dependency.destination_subpass)
+                    .src_stage_mask(vk::PipelineStageFlags::from_raw(
+                        dependency.source_stage as u32,
+                    ))
+                    .dst_stage_mask(vk::PipelineStageFlags::from_raw(
+                        dependency.destination_stage as u32,
+                    ))
+                    .src_access_mask(vk::AccessFlags::from_raw(dependency.source_access as u32))
+                    .dst_access_mask(vk::AccessFlags::from_raw(
+                        dependency.destination_access as u32,
+                    ))
+                    .dependency_flags(vk::DependencyFlags::from_raw(dependency.dependency_flags))
+            })
+            .collect();
+        let view_masks: Vec<u32> = render_pass
+            .subpasses
+            .iter()
+            .map(|subpass| subpass.view_mask)
+            .collect();
+        let view_offsets: Vec<i32> = render_pass
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.view_offset)
+            .collect();
+        let multiview = view_masks.iter().any(|mask| *mask != 0)
+            || !render_pass.correlation_masks.is_empty()
+            || view_offsets.iter().any(|offset| *offset != 0);
+        let mut multiview_info = vk::RenderPassMultiviewCreateInfo::default()
+            .view_masks(&view_masks)
+            .view_offsets(&view_offsets)
+            .correlation_masks(&render_pass.correlation_masks);
+        let mut density_map = render_pass.density_map.map(|entry| {
+            vk::RenderPassFragmentDensityMapCreateInfoEXT::default()
+                .fragment_density_map_attachment(reference(&entry))
+        });
+        let mut info = vk::RenderPassCreateInfo::default()
+            .flags(vk::RenderPassCreateFlags::from_raw(render_pass.flags))
+            .attachments(&attachments)
+            .subpasses(&descriptions)
+            .dependencies(&dependencies);
+        if multiview {
+            info = info.push_next(&mut multiview_info);
+        }
+        if let Some(density) = density_map.as_mut() {
+            info = info.push_next(density);
+        }
+        check("vkCreateRenderPass", unsafe {
+            context.device.create_render_pass(&info, None)
+        })
     }
 
     fn create_framebuffer(
