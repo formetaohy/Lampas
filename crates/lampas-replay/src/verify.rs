@@ -1,6 +1,6 @@
 use ash::vk;
 use lampas_core::ObjectId;
-use lampas_frame::Capture;
+use lampas_frame::{Capture, ResourceSpan, UnorderedSpan};
 use lampas_image::{ImageAspect, PixelFormat, mip_extent};
 use lampas_model::vulkan::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, SubresourceRange,
@@ -27,6 +27,17 @@ pub struct Difference {
 pub enum Skip {
     Relocated,
     Nondeterministic,
+    Unordered,
+}
+
+impl Skip {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Relocated => 0,
+            Self::Nondeterministic => 1,
+            Self::Unordered => 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,6 +49,7 @@ pub struct Totals {
     pub discarded: u64,
     pub relocated: u64,
     pub nondeterministic: u64,
+    pub unordered_bytes: u64,
     pub uncovered: usize,
     pub uncovered_bytes: u64,
     pub uncaptured: usize,
@@ -47,7 +59,7 @@ pub struct Totals {
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub resources: usize,
-    pub unordered: Vec<ObjectId>,
+    pub unordered: Vec<UnorderedSpan>,
     pub differences: Vec<Difference>,
 }
 
@@ -61,6 +73,7 @@ impl Totals {
         self.discarded = self.discarded.saturating_add(other.discarded);
         self.relocated = self.relocated.saturating_add(other.relocated);
         self.nondeterministic = self.nondeterministic.saturating_add(other.nondeterministic);
+        self.unordered_bytes = self.unordered_bytes.saturating_add(other.unordered_bytes);
         self.uncovered += other.uncovered;
         self.uncovered_bytes = self.uncovered_bytes.saturating_add(other.uncovered_bytes);
         self.uncaptured += other.uncaptured;
@@ -71,9 +84,9 @@ impl Totals {
         if self.first_difference.is_none() {
             self.first_difference = other.first_difference;
         }
-        for resource in &other.unordered {
-            if !self.unordered.contains(resource) {
-                self.unordered.push(*resource);
+        for span in &other.unordered {
+            if !self.unordered.contains(span) {
+                self.unordered.push(*span);
             }
         }
         self.differences.extend(other.differences.iter().copied());
@@ -124,6 +137,9 @@ impl Totals {
                 Skip::Nondeterministic => {
                     self.nondeterministic = self.nondeterministic.saturating_add(width);
                 }
+                Skip::Unordered => {
+                    self.unordered_bytes = self.unordered_bytes.saturating_add(width);
+                }
             }
             index = end;
         }
@@ -155,7 +171,11 @@ pub struct SkipSpan {
     pub kind: Skip,
 }
 
-fn skip_spans(relocated: &[Span], nondeterministic: &[Span]) -> Vec<SkipSpan> {
+fn skip_spans(
+    relocated: &[Span],
+    nondeterministic: &[Span],
+    unordered: &[(u64, u64)],
+) -> Vec<SkipSpan> {
     let mut spans: Vec<SkipSpan> = Vec::with_capacity(relocated.len() + nondeterministic.len());
     spans.extend(relocated.iter().map(|span| SkipSpan {
         offset: span.offset,
@@ -167,6 +187,11 @@ fn skip_spans(relocated: &[Span], nondeterministic: &[Span]) -> Vec<SkipSpan> {
         width: span.width,
         kind: Skip::Nondeterministic,
     }));
+    spans.extend(unordered.iter().map(|(start, end)| SkipSpan {
+        offset: *start,
+        width: end.saturating_sub(*start),
+        kind: Skip::Unordered,
+    }));
     spans.sort_unstable_by_key(|span| (span.offset, span.width));
     let mut merged: Vec<SkipSpan> = Vec::with_capacity(spans.len());
     for span in spans {
@@ -177,14 +202,42 @@ fn skip_spans(relocated: &[Span], nondeterministic: &[Span]) -> Vec<SkipSpan> {
                     .saturating_add(last.width)
                     .max(span.offset + span.width);
                 last.width = end - last.offset;
-                if span.kind == Skip::Nondeterministic {
-                    last.kind = Skip::Nondeterministic;
+                if span.kind.rank() > last.kind.rank() {
+                    last.kind = span.kind;
                 }
             }
             _ => merged.push(span),
         }
     }
     merged
+}
+
+fn buffer_exclusions(spans: &[ResourceSpan]) -> Vec<(u64, u64)> {
+    let mut intervals = Vec::new();
+    for span in spans {
+        match span {
+            ResourceSpan::Bytes { offset, size } => {
+                if *size > 0 {
+                    intervals.push((*offset, offset.saturating_add(*size)));
+                }
+            }
+            ResourceSpan::Whole => intervals.push((0, u64::MAX)),
+            ResourceSpan::Subresource(_) => {}
+        }
+    }
+    intervals
+}
+
+fn unordered_layer(spans: &[ResourceSpan], layer: &ContentLayer) -> bool {
+    spans.iter().any(|span| match span {
+        ResourceSpan::Whole => true,
+        ResourceSpan::Subresource(range) => range.covers(
+            lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+            layer.mip_level,
+            layer.array_layer,
+        ),
+        ResourceSpan::Bytes { .. } => false,
+    })
 }
 
 struct Reader<'a> {
@@ -668,7 +721,7 @@ pub fn run(
     context: &Context,
     capture: &Capture,
     frame: u32,
-    excluded: &[ObjectId],
+    unproven: &[UnorderedSpan],
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     relocated: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
     nondeterministic: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
@@ -683,9 +736,14 @@ pub fn run(
         extraction: None,
     };
     let mut totals = Totals {
-        unordered: excluded.to_vec(),
+        unordered: unproven.to_vec(),
         ..Totals::default()
     };
+    let mut spans: std::collections::BTreeMap<ObjectId, Vec<ResourceSpan>> =
+        std::collections::BTreeMap::new();
+    for span in unproven {
+        spans.entry(span.resource).or_default().push(span.span);
+    }
     let mut ids: std::collections::BTreeSet<ObjectId> = capture
         .contents
         .keys()
@@ -693,10 +751,8 @@ pub fn run(
         .collect();
     ids.extend(frame_resources.iter().copied());
     let empty: Vec<Span> = Vec::new();
+    let none: Vec<ResourceSpan> = Vec::new();
     for id in ids {
-        if excluded.contains(&id) {
-            continue;
-        }
         let content = capture.resource_content(frame, id);
         let Some(content) = content else {
             if comparable_resource(capture, id) {
@@ -741,10 +797,22 @@ pub fn run(
             ));
             continue;
         }
+        let resource_spans = spans.get(&id).map_or(none.as_slice(), Vec::as_slice);
+        if resource_spans
+            .iter()
+            .any(|span| matches!(span, ResourceSpan::Whole))
+        {
+            totals.unordered_bytes = totals.unordered_bytes.saturating_add(expected.byte_len());
+            crate::replay::trace(&format!(
+                "resource #{id} is touched without any ordering the frame proves, so replay left it out of the comparison"
+            ));
+            continue;
+        }
         let mut resource = Totals::default();
         let skips = skip_spans(
             relocated.get(&id).map_or(&empty, Vec::as_slice),
             nondeterministic.get(&id).map_or(&empty, Vec::as_slice),
+            &buffer_exclusions(resource_spans),
         );
         compare(
             &mut reader,
@@ -753,6 +821,7 @@ pub fn run(
             restored,
             discarded,
             &skips,
+            resource_spans,
             &mut resource,
         )?;
         if resource.differing != 0 {
@@ -812,6 +881,7 @@ fn compare(
     restored: Option<&Content>,
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     skips: &[SkipSpan],
+    spans: &[ResourceSpan],
     totals: &mut Totals,
 ) -> Result<(), Error> {
     match (expected, restored) {
@@ -873,11 +943,18 @@ fn compare(
                     },
                     discarded,
                     skips,
+                    spans,
                     totals,
                 )?;
                 return Ok(());
             }
             for layer in after {
+                if unordered_layer(spans, layer) {
+                    totals.unordered_bytes = totals
+                        .unordered_bytes
+                        .saturating_add(layer.data.len() as u64);
+                    continue;
+                }
                 if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
                     totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
                     continue;
@@ -918,6 +995,7 @@ fn compare_samples(
     request: SampleRequest<'_>,
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     skips: &[SkipSpan],
+    spans: &[ResourceSpan],
     totals: &mut Totals,
 ) -> Result<(), Error> {
     let SampleRequest {
@@ -933,6 +1011,12 @@ fn compare_samples(
     let mut groups = std::collections::BTreeSet::new();
     for (layer, read) in after.iter().zip(&actual) {
         groups.insert((layer.mip_level, layer.array_layer, layer.aspect));
+        if unordered_layer(spans, layer) {
+            totals.unordered_bytes = totals
+                .unordered_bytes
+                .saturating_add(layer.data.len() as u64);
+            continue;
+        }
         if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
             totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
             continue;

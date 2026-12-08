@@ -100,9 +100,9 @@ pub enum Error {
     #[error("replay could not read {bytes} byte(s), so equality is unproven")]
     ReplayUnreadable { bytes: u64 },
     #[error(
-        "replay compared {resources} resource(s) whose cross-queue ordering the capture cannot prove, so equality is unproven"
+        "replay compared {spans} span(s) of {resources} resource(s) whose ordering the capture cannot prove, so equality is unproven"
     )]
-    ReplayUnproven { resources: usize },
+    ReplayUnproven { spans: usize, resources: usize },
     #[error(
         "replay could not compare {resources} captured resource(s) holding {bytes} byte(s), so equality is unproven"
     )]
@@ -631,19 +631,20 @@ pub fn run() -> Result<(), Error> {
                 Some(event) => {
                     let frame = Frame::build(&data, index)?;
                     report::issues(&frame);
-                    let edges = frame
+                    let entry = frame
                         .events
                         .iter()
                         .find(|candidate| candidate.id.raw() == event)
-                        .map(|entry| entry.edges.clone())
                         .ok_or(Error::MissingEvent {
                             path: capture.clone(),
                             event,
                         })?;
                     Some(
-                        edges
-                            .into_iter()
+                        entry
+                            .edges
+                            .iter()
                             .map(|edge| edge.resource)
+                            .chain(entry.syncs.iter().map(|point| point.resource))
                             .collect::<BTreeSet<_>>(),
                     )
                 }
@@ -858,7 +859,13 @@ pub fn run() -> Result<(), Error> {
                 }
                 if !comparison.unordered.is_empty() {
                     return Err(Error::ReplayUnproven {
-                        resources: comparison.unordered.len(),
+                        spans: comparison.unordered.len(),
+                        resources: comparison
+                            .unordered
+                            .iter()
+                            .map(|span| span.resource)
+                            .collect::<BTreeSet<_>>()
+                            .len(),
                     });
                 }
                 if comparison.uncovered_resources > 0 {

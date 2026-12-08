@@ -303,6 +303,9 @@ impl Builder<'_> {
         for edge in &event.edges {
             self.referenced.insert(edge.resource);
         }
+        for point in &event.syncs {
+            self.referenced.insert(point.resource);
+        }
         for attachment in &event.attachments {
             self.referenced.insert(attachment.image);
             self.referenced.insert(attachment.view);
@@ -364,6 +367,9 @@ impl Builder<'_> {
         }
         for (index, edge) in event.edges.iter().enumerate() {
             insert(&format!("edges[{index}]"), self.edge(edge));
+        }
+        for (index, point) in event.syncs.iter().enumerate() {
+            insert(&format!("syncs[{index}]"), self.sync(point));
         }
         let descriptors = event.descriptors(self.capture);
         for binding in &descriptors {
@@ -541,11 +547,22 @@ impl Builder<'_> {
 
     fn edge(&self, edge: &ResourceEdge) -> String {
         format!(
-            "resource={} access={} previousLayout={:?} layout={:?}",
+            "resource={} access={} span={}",
             self.catalog.label(edge.resource),
             edge.access.name(),
-            edge.previous_layout,
-            edge.layout
+            edge.span.describe()
+        )
+    }
+
+    fn sync(&self, point: &crate::frame::SyncPoint) -> String {
+        let transition = match point.transition {
+            Some(transition) => format!("{}>{}", transition.previous, transition.next),
+            None => "none".to_owned(),
+        };
+        format!(
+            "resource={} span={} transition={transition}",
+            self.catalog.label(point.resource),
+            point.span.describe()
         )
     }
 

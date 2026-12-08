@@ -6,7 +6,7 @@ use lampas_model::vulkan::names;
 use lampas_model::vulkan::{DynamicState, MemoryBinding, Object, StencilOpState};
 use lampas_shader::Reflection;
 
-use crate::format::{access, bytes, decimal, duration, flag, layout, list, quote, short};
+use crate::format::{access, bytes, decimal, duration, flag, layout, list, quote, short, span};
 
 fn identified(name: &str, fallback: &str) -> String {
     if name.is_empty() {
@@ -1193,7 +1193,7 @@ pub fn usage(capture: &Capture, frame: &Frame, resource: lampas_core::ObjectId) 
             .map(quote)
             .unwrap_or_else(|| "-".to_owned())
     );
-    out.push_str("event kind access layout label\n");
+    out.push_str("event kind access span layout label\n");
     let mut rows = 0usize;
     for event in &frame.events {
         for edge in &event.edges {
@@ -1201,11 +1201,30 @@ pub fn usage(capture: &Capture, frame: &Frame, resource: lampas_core::ObjectId) 
                 continue;
             }
             out.push_str(&format!(
-                "{} {} {} {} {}\n",
+                "{} {} {} {} {} {}\n",
                 event.id.raw(),
                 event.kind.name(),
                 access(edge.access),
-                layout(edge.previous_layout, edge.layout),
+                span(edge.span),
+                layout(None, None),
+                quote(&event.label)
+            ));
+            rows += 1;
+        }
+        for point in &event.syncs {
+            if point.resource != resource {
+                continue;
+            }
+            let (previous, next) = match point.transition {
+                Some(transition) => (Some(transition.previous), Some(transition.next)),
+                None => (None, None),
+            };
+            out.push_str(&format!(
+                "{} {} S {} {} {}\n",
+                event.id.raw(),
+                event.kind.name(),
+                span(point.span),
+                layout(previous, next),
                 quote(&event.label)
             ));
             rows += 1;
@@ -2486,6 +2505,16 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     comparison.relocated_bytes
                 ));
             }
+            if comparison.unordered_bytes > 0 {
+                out.push_str(&format!(
+                    "compare unorderedBytes={}\n",
+                    comparison.unordered_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} byte(s) belong to spans the frame accesses without any ordering that the capture proves, so replay reported them without comparing them\n",
+                    comparison.unordered_bytes
+                ));
+            }
             for difference in &comparison.differences {
                 let id = difference.resource.raw();
                 let resource = match capture.objects.name_of(difference.resource) {
@@ -2512,7 +2541,7 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     comparison
                         .unordered
                         .iter()
-                        .map(|id| id.raw().to_string())
+                        .map(|span| span.describe())
                         .collect::<Vec<_>>()
                         .join(",")
                 ));

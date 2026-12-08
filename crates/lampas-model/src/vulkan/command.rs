@@ -44,7 +44,7 @@ pub struct Viewport {
     pub max_depth: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SubresourceRange {
     pub aspect: u32,
     pub base_mip_level: u32,
@@ -65,6 +65,16 @@ impl SubresourceRange {
             level_count: self.level_count.clamp(1, mip_levels - base_mip_level),
             base_array_layer,
             layer_count: self.layer_count.clamp(1, array_layers - base_array_layer),
+        }
+    }
+
+    pub fn of_layers(layers: SubresourceLayers) -> Self {
+        Self {
+            aspect: layers.aspect,
+            base_mip_level: layers.mip_level,
+            level_count: 1,
+            base_array_layer: layers.base_array_layer,
+            layer_count: layers.layer_count.max(1),
         }
     }
 

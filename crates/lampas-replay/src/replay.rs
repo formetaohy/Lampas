@@ -66,6 +66,7 @@ pub struct Comparison {
     pub discarded_bytes: u64,
     pub relocated_bytes: u64,
     pub nondeterministic_bytes: u64,
+    pub unordered_bytes: u64,
     pub uncovered_resources: usize,
     pub uncovered_bytes: u64,
     pub uncaptured_resources: usize,
@@ -75,7 +76,7 @@ pub struct Comparison {
     pub compared_resources: usize,
     pub max_difference: u8,
     pub first_difference: Option<(ObjectId, u64)>,
-    pub unordered: Vec<ObjectId>,
+    pub unordered: Vec<lampas_frame::UnorderedSpan>,
     pub differences: Vec<crate::verify::Difference>,
 }
 
@@ -172,21 +173,25 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         comparison.identical = false;
         comparison.proven = false;
         replayer.warnings.push(format!(
-            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe and cannot prove those resources match",
+            "the capture leaves {} span(s) of resource(s) accessed without any semaphore chain, barrier or host synchronization ordering the accesses, so replay reproduced the interleaving the capture happened to observe and cannot prove those spans: {}",
+            comparison.unordered.len(),
             comparison
                 .unordered
                 .iter()
-                .map(|id| format!("#{}", id.raw()))
+                .take(8)
+                .map(|span| span.describe())
                 .collect::<Vec<_>>()
                 .join(",")
         ));
     }
     if !unordered.is_empty() && comparison.is_none() {
         replayer.warnings.push(format!(
-            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe",
+            "the capture leaves {} span(s) of resource(s) accessed without any semaphore chain, barrier or host synchronization ordering the accesses, so replay reproduced the interleaving the capture happened to observe: {}",
+            unordered.len(),
             unordered
                 .iter()
-                .map(|id| format!("#{}", id.raw()))
+                .take(8)
+                .map(|span| span.describe())
                 .collect::<Vec<_>>()
                 .join(",")
         ));
@@ -5997,7 +6002,7 @@ impl Replayer {
         &mut self,
         capture: &Capture,
         frame: u32,
-        unordered: &[ObjectId],
+        unordered: &[lampas_frame::UnorderedSpan],
     ) -> Result<Option<Comparison>, Error> {
         let totals = crate::verify::run(
             &self.scene,
@@ -6033,6 +6038,7 @@ impl Replayer {
             discarded_bytes: totals.discarded,
             relocated_bytes: totals.relocated,
             nondeterministic_bytes: totals.nondeterministic,
+            unordered_bytes: totals.unordered_bytes,
             uncovered_resources: totals.uncovered,
             uncovered_bytes: totals.uncovered_bytes,
             uncaptured_resources: totals.uncaptured,

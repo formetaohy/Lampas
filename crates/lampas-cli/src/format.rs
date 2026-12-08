@@ -100,6 +100,9 @@ pub fn access(value: lampas_frame::ResourceAccess) -> &'static str {
         ResourceAccess::Read => "R",
         ResourceAccess::Write => "W",
         ResourceAccess::ReadWrite => "RW",
-        ResourceAccess::Transition => "T",
     }
+}
+
+pub fn span(value: lampas_frame::ResourceSpan) -> String {
+    value.describe()
 }
