@@ -194,12 +194,14 @@ impl DownloadRange {
 #[derive(Clone, Debug)]
 pub struct HostImageEvent {
     pub sequence: u64,
+    pub frame_index: u32,
     pub op: HostImageOp,
 }
 
 impl HostImageEvent {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
+        writer.u32(self.frame_index);
         match &self.op {
             HostImageOp::Transition(transitions) => {
                 writer.u8(0);
@@ -225,6 +227,7 @@ impl HostImageEvent {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let sequence = reader.u64()?;
+        let frame_index = reader.u32()?;
         let op = match reader.u8()? {
             0 => HostImageOp::Transition(get_vec(reader, LayoutTransition::decode)?),
             1 => HostImageOp::Upload(get_vec(reader, ImageWrite::decode)?),
@@ -237,7 +240,11 @@ impl HostImageEvent {
                 });
             }
         };
-        Ok(Self { sequence, op })
+        Ok(Self {
+            sequence,
+            frame_index,
+            op,
+        })
     }
 
     pub fn images(&self) -> Vec<ObjectId> {

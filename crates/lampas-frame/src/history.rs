@@ -23,6 +23,13 @@ pub enum Error {
     #[error("image {image} uses format {format}, which pixel history cannot read")]
     UnreadableFormat { image: ObjectId, format: u32 },
     #[error(
+        "image {image} uses block compressed format {format}, whose texel blocks pixel history cannot address yet"
+    )]
+    CompressedFormat {
+        image: ObjectId,
+        format: &'static str,
+    },
+    #[error(
         "image {image} has extent {extent:?} at mip {mip_level}, which leaves no pixel {x},{y}"
     )]
     PixelOutside {
@@ -74,6 +81,7 @@ pub enum WriterKind {
     Clear,
     Resolve,
     StoreDiscard,
+    Host,
 }
 
 impl WriterKind {
@@ -87,6 +95,7 @@ impl WriterKind {
             Self::Clear => "clear",
             Self::Resolve => "resolve",
             Self::StoreDiscard => "discard",
+            Self::Host => "host",
         }
     }
 
@@ -298,6 +307,12 @@ pub fn plan(
         image: request.image,
         format: image.format,
     })?;
+    if format.is_compressed() {
+        return Err(Error::CompressedFormat {
+            image: request.image,
+            format: format.name(),
+        });
+    }
     if request.mip_level >= image.mip_levels {
         return Err(Error::PixelOutside {
             image: request.image,
@@ -345,6 +360,13 @@ pub fn plan(
         .map(|event| event.command_end.saturating_sub(1))
         .collect();
     let commands = commands_at(capture, frame, &ordinals)?;
+    let host_images: BTreeMap<u64, &lampas_model::vulkan::HostImageEvent> = capture
+        .frame_ops_for(frame.frame)
+        .filter_map(|operation| match operation {
+            FrameOp::HostImage(event) => Some((event.sequence, event)),
+            _ => None,
+        })
+        .collect();
     let mut writers = Vec::new();
     let mut notes = Vec::new();
     let mut discards: Vec<(usize, Writer)> = Vec::new();
@@ -534,6 +556,27 @@ pub fn plan(
                     index,
                     depth: event.depth,
                     kind: WriterKind::Acquire,
+                    label: event.label.clone(),
+                    pipeline: None,
+                    attachment: None,
+                    resolution: Resolution::Exact,
+                    tests: None,
+                    clear: None,
+                    probes: Vec::new(),
+                });
+            }
+            EventKind::HostImage => {
+                let Some(host_image) = host_images.get(&event.submission) else {
+                    continue;
+                };
+                if !host_image_writes(host_image, request) {
+                    continue;
+                }
+                writers.push(Writer {
+                    event: event.id.raw(),
+                    index,
+                    depth: event.depth,
+                    kind: WriterKind::Host,
                     label: event.label.clone(),
                     pipeline: None,
                     attachment: None,
@@ -735,6 +778,43 @@ fn writes_image(event: &Event, image: ObjectId) -> bool {
         .edges
         .iter()
         .any(|edge| edge.resource == image && edge.access.writes())
+}
+
+fn host_image_writes(event: &lampas_model::vulkan::HostImageEvent, request: Request) -> bool {
+    use lampas_model::vulkan::{HostImageOp, ImageWrite};
+    let covers = |write: &ImageWrite| {
+        write.image == request.image
+            && write.subresource.aspect & aspect_flag(request.aspect) != 0
+            && write.subresource.mip_level == request.mip_level
+            && request.array_layer >= write.subresource.base_array_layer
+            && request.array_layer
+                < write
+                    .subresource
+                    .base_array_layer
+                    .saturating_add(write.subresource.layer_count.max(1))
+            && offset_extent_contains(request.x, request.y, write.offset, write.extent)
+    };
+    match &event.op {
+        HostImageOp::Transition(_) | HostImageOp::Download(_) => false,
+        HostImageOp::Upload(writes) => writes.iter().any(covers),
+        HostImageOp::Copy(regions) => regions.iter().any(|region| {
+            region.destination == request.image
+                && region.destination_subresource.aspect & aspect_flag(request.aspect) != 0
+                && region.destination_subresource.mip_level == request.mip_level
+                && request.array_layer >= region.destination_subresource.base_array_layer
+                && request.array_layer
+                    < region
+                        .destination_subresource
+                        .base_array_layer
+                        .saturating_add(region.destination_subresource.layer_count.max(1))
+                && offset_extent_contains(
+                    request.x,
+                    request.y,
+                    region.destination_offset,
+                    region.extent,
+                )
+        }),
+    }
 }
 
 fn attachment_of(event: &Event, image: ObjectId) -> Option<usize> {

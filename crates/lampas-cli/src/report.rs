@@ -1881,6 +1881,40 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 ));
                 rows += 1;
             }
+            FrameOp::HostImage(event) => {
+                let detail = match &event.op {
+                    lampas_model::vulkan::HostImageOp::Transition(transitions) => {
+                        format!("transitions={}", transitions.len())
+                    }
+                    lampas_model::vulkan::HostImageOp::Upload(writes) => {
+                        format!("regions={}", writes.len())
+                    }
+                    lampas_model::vulkan::HostImageOp::Download(ranges) => {
+                        format!("regions={}", ranges.len())
+                    }
+                    lampas_model::vulkan::HostImageOp::Copy(regions) => {
+                        format!("regions={}", regions.len())
+                    }
+                };
+                out.push_str(&format!(
+                    "{} host image {} images={} {detail}\n",
+                    event.sequence,
+                    match &event.op {
+                        lampas_model::vulkan::HostImageOp::Transition(_) => "transition",
+                        lampas_model::vulkan::HostImageOp::Upload(_) => "upload",
+                        lampas_model::vulkan::HostImageOp::Download(_) => "download",
+                        lampas_model::vulkan::HostImageOp::Copy(_) => "copy",
+                    },
+                    list(
+                        &event
+                            .images()
+                            .iter()
+                            .map(|image| label(capture, *image))
+                            .collect::<Vec<_>>()
+                    )
+                ));
+                rows += 1;
+            }
             FrameOp::QueryPoolReset(reset) => {
                 out.push_str(&format!(
                     "{} host reset-queries {} first={} count={}\n",
@@ -2321,6 +2355,16 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
                 out.push_str(&format!(
                     "compare unreadable={}\n",
                     comparison.unreadable_bytes
+                ));
+            }
+            if comparison.unverified_bytes > 0 {
+                out.push_str(&format!(
+                    "compare unverified={}\n",
+                    comparison.unverified_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} byte(s) belong to multisampled resources, whose per-sample content replay restored and re-read but the byte comparison does not cover, so equality of those bytes is unproven\n",
+                    comparison.unverified_bytes
                 ));
             }
             if comparison.discarded_bytes > 0 {

@@ -13,6 +13,7 @@ pub struct Totals {
     pub compared: u64,
     pub differing: u64,
     pub unreadable: u64,
+    pub unverified: u64,
     pub discarded: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
@@ -26,6 +27,7 @@ impl Totals {
         self.compared = self.compared.saturating_add(other.compared);
         self.differing = self.differing.saturating_add(other.differing);
         self.unreadable = self.unreadable.saturating_add(other.unreadable);
+        self.unverified = self.unverified.saturating_add(other.unverified);
         self.discarded = self.discarded.saturating_add(other.discarded);
         self.max_difference = self.max_difference.max(other.max_difference);
         if self.first_difference.is_none() {
@@ -100,7 +102,16 @@ impl Reader<'_> {
         let layout = format
             .aspect_layout(layer.aspect)
             .ok_or(Error::MissingContent(id))?;
-        let aspect_extent = lampas_image::mip_extent(layout.extent(extent), layer.mip_level);
+        let geometry = layout.geometry(extent, layer.mip_level);
+        if geometry.bytes() != size || geometry.row_bytes != layer.row_pitch {
+            return Err(Error::ContentGeometry {
+                id,
+                mip_level: layer.mip_level,
+                array_layer: layer.array_layer,
+                aspect: layer.aspect.name(),
+            });
+        }
+        let aspect_extent = geometry.copy_extent;
         let source = self.scene.image(id)?;
         let staging = create_readback_buffer(self.context, size)?;
         let range = SubresourceRange {
@@ -333,6 +344,11 @@ fn compare(
             Content::Image { layers: after, .. },
         ) => {
             if samples.stored_samples() != 1 || *source_samples != 1 {
+                let bytes: u64 = after
+                    .iter()
+                    .map(|layer| layer.data.len() as u64)
+                    .fold(0u64, u64::saturating_add);
+                totals.unverified = totals.unverified.saturating_add(bytes);
                 return Ok(());
             }
             for layer in after {

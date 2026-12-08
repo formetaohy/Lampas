@@ -4,8 +4,8 @@ use lampas_core::{EventId, ObjectId};
 use lampas_image::ImageAspect;
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, BuildGeometry, Command, DescriptorBindingContent,
-    DescriptorContent, DynamicKind, DynamicState, Object, Rect, RenderPassSubpass, Viewport,
-    pipeline_state,
+    DescriptorContent, DynamicKind, DynamicState, HostImageEvent, HostImageOp, Object, Rect,
+    RenderPassSubpass, Viewport, pipeline_state,
 };
 
 const GRAPHICS_BIND_POINT: u32 = 0;
@@ -43,6 +43,7 @@ pub enum EventKind {
     Acquire,
     Present,
     SparseBind,
+    HostImage,
     Bind,
 }
 
@@ -66,6 +67,7 @@ impl EventKind {
             Self::Acquire => "acquire",
             Self::Present => "present",
             Self::SparseBind => "sparse bind",
+            Self::HostImage => "host image",
             Self::Bind => "bind",
         }
     }
@@ -857,6 +859,62 @@ pub struct QueueTree {
     pub dependencies: Vec<QueueDependency>,
 }
 
+fn host_image_event(capture: &Capture, event: &HostImageEvent) -> (String, Vec<ResourceEdge>) {
+    let edges = match &event.op {
+        HostImageOp::Transition(transitions) => transitions
+            .iter()
+            .map(|transition| {
+                ResourceEdge::transition(
+                    transition.image,
+                    transition.old_layout,
+                    transition.new_layout,
+                )
+            })
+            .collect(),
+        HostImageOp::Upload(writes) => writes
+            .iter()
+            .map(|write| ResourceEdge::write(write.image))
+            .collect(),
+        HostImageOp::Download(ranges) => ranges
+            .iter()
+            .map(|range| ResourceEdge::read(range.image))
+            .collect(),
+        HostImageOp::Copy(regions) => regions
+            .iter()
+            .flat_map(|region| {
+                [
+                    ResourceEdge::read(region.source),
+                    ResourceEdge::write(region.destination),
+                ]
+            })
+            .collect(),
+    };
+    let first = event
+        .images()
+        .first()
+        .copied()
+        .map(|image| capture.object_label(image))
+        .unwrap_or_else(|| "no image".to_owned());
+    let label = match &event.op {
+        HostImageOp::Transition(transitions) => {
+            format!("TransitionImageLayout({} on the host)", transitions.len())
+        }
+        HostImageOp::Upload(writes) => format!(
+            "CopyMemoryToImage({} region(s) into {first}, on the host)",
+            writes.len()
+        ),
+        HostImageOp::Download(ranges) => format!(
+            "CopyImageToMemory({} region(s) from {first}, on the host)",
+            ranges.len()
+        ),
+        HostImageOp::Copy(regions) => format!(
+            "CopyImageToImage({} region(s) into {first}, on the host)",
+            regions.len()
+        ),
+    };
+    (label, merge_edges(edges))
+}
+
 fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
     let operations: Vec<&FrameOp> = capture.frame_ops_for(frame).collect();
     let mut producers: BTreeMap<ObjectId, Vec<(u64, u32, u64)>> = BTreeMap::new();
@@ -882,6 +940,7 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
             }
             FrameOp::Present(_)
             | FrameOp::HostEvent(_)
+            | FrameOp::HostImage(_)
             | FrameOp::QueryPoolReset(_)
             | FrameOp::SparseBind(_) => {}
         }
@@ -904,6 +963,7 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
             }
             FrameOp::Acquire(_)
             | FrameOp::HostEvent(_)
+            | FrameOp::HostImage(_)
             | FrameOp::QueryPoolReset(_)
             | FrameOp::SparseBind(_) => {}
         }
@@ -1030,6 +1090,7 @@ impl Frame {
                 FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
                 FrameOp::Present(present) => (present.queue, present.sequence),
                 FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
+                FrameOp::HostImage(event) => (HOST_QUEUE, event.sequence),
                 FrameOp::QueryPoolReset(reset) => (HOST_QUEUE, reset.sequence),
                 FrameOp::SparseBind(bind) => (bind.queue, bind.sequence),
             };
@@ -1082,6 +1143,11 @@ impl Frame {
                     let label =
                         format!("{action} {} on the host", capture.object_label(event.event));
                     walker.push_leaf_with(EventKind::Event, label, Vec::new());
+                }
+                FrameOp::HostImage(event) => {
+                    walker.begin_command_buffer();
+                    let (label, edges) = host_image_event(capture, event);
+                    walker.push_leaf_with(EventKind::HostImage, label, edges);
                 }
                 FrameOp::QueryPoolReset(reset) => {
                     walker.begin_command_buffer();
@@ -1163,6 +1229,7 @@ impl Frame {
                 | EventKind::Acquire
                 | EventKind::Present
                 | EventKind::SparseBind
+                | EventKind::HostImage
                 | EventKind::Bind => {}
             }
         }
@@ -1536,6 +1603,8 @@ impl<'a> Walker<'a> {
                 self.current_subpass = 0;
                 self.pass_clear_values = clear_values.clone();
                 self.current_render_pass = Some(*render_pass);
+                self.view_mask = self.subpass_view_mask(*render_pass, 0);
+                self.layer_count = self.framebuffer_layers(*framebuffer);
                 self.current_attachments = attachments.clone();
                 self.attachments = self.render_pass_attachments(
                     *framebuffer,
@@ -1557,6 +1626,8 @@ impl<'a> Walker<'a> {
                 if let (Some(framebuffer), Some(render_pass)) =
                     (self.current_framebuffer, self.current_render_pass)
                 {
+                    self.view_mask = self.subpass_view_mask(render_pass, self.current_subpass);
+                    self.layer_count = self.framebuffer_layers(framebuffer);
                     let clear_values = self.pass_clear_values.clone();
                     let attachments = self.current_attachments.clone();
                     self.attachments = self.render_pass_attachments(
@@ -2960,16 +3031,41 @@ impl<'a> Walker<'a> {
         let scissors = (!scissor_dynamic)
             .then(|| self.static_scissors(pipeline))
             .flatten();
-        self.state.viewports = viewports.clone().unwrap_or_default();
-        self.state.viewport_source = match viewports {
-            Some(_) => StateSource::Static,
-            None => StateSource::Absent,
-        };
-        self.state.scissors = scissors.clone().unwrap_or_default();
-        self.state.scissor_source = match scissors {
-            Some(_) => StateSource::Static,
-            None => StateSource::Absent,
-        };
+        if let Some(viewports) = viewports {
+            self.state.viewports = viewports;
+            self.state.viewport_source = StateSource::Static;
+        }
+        if let Some(scissors) = scissors {
+            self.state.scissors = scissors;
+            self.state.scissor_source = StateSource::Static;
+        }
+    }
+
+    fn subpass_view_mask(&self, render_pass: ObjectId, subpass: u32) -> u32 {
+        match self
+            .capture
+            .objects
+            .get(render_pass)
+            .map(|entry| &entry.object)
+        {
+            Some(Object::RenderPass(pass)) => pass
+                .subpasses
+                .get(subpass as usize)
+                .map_or(0, |subpass| subpass.view_mask),
+            _ => 0,
+        }
+    }
+
+    fn framebuffer_layers(&self, framebuffer: ObjectId) -> u32 {
+        match self
+            .capture
+            .objects
+            .get(framebuffer)
+            .map(|entry| &entry.object)
+        {
+            Some(Object::Framebuffer(framebuffer)) => framebuffer.layers,
+            _ => 0,
+        }
     }
 
     fn attachment_access_edge(&self, attachment: &EventAttachment, edges: &mut Vec<ResourceEdge>) {
@@ -3334,6 +3430,10 @@ impl<'a> Walker<'a> {
                     .chain(subpass.resolves.iter())
                     .find(|reference| reference.attachment == index)
                     .map(|reference| reference.layout);
+                let depth_resolve = subpass
+                    .depth_stencil
+                    .filter(|depth| depth.attachment == index)
+                    .and(subpass.depth_stencil_resolve);
                 let resolve = resolve_attachment(&subpass, index).and_then(|reference| {
                     views
                         .get(reference.attachment as usize)
@@ -3345,7 +3445,7 @@ impl<'a> Walker<'a> {
                     view,
                     image: self.capture.image_of_view(view).unwrap_or(ObjectId::NONE),
                     resolve,
-                    resolve_mode: None,
+                    resolve_mode: depth_resolve.map(|resolve| resolve.depth_mode),
                     format: self.attachment_format(view),
                     usage,
                     layout: subpass_layout
@@ -3563,6 +3663,14 @@ fn viewport_range(first: u32, count: usize) -> Option<(usize, usize)> {
 }
 
 fn resolve_attachment(subpass: &RenderPassSubpass, attachment: u32) -> Option<AttachmentReference> {
+    if subpass
+        .depth_stencil
+        .is_some_and(|depth| depth.attachment == attachment)
+        && let Some(resolve) = subpass.depth_stencil_resolve
+        && resolve.reference.attachment != u32::MAX
+    {
+        return Some(resolve.reference);
+    }
     let position = subpass
         .colors
         .iter()
@@ -3604,32 +3712,35 @@ fn unordered_cross_queue_access(
     frame: u32,
     warnings: &mut Vec<String>,
 ) -> Vec<ObjectId> {
-    let submissions = || {
-        capture
-            .frame_ops_for(frame)
-            .filter_map(|operation| match operation {
-                crate::capture::FrameOp::Submit(submission) => Some(submission),
-                _ => None,
-            })
-    };
-    let signals: BTreeMap<u64, BTreeSet<ObjectId>> = submissions()
-        .map(|submission| {
-            (
+    let signals: BTreeMap<u64, BTreeSet<ObjectId>> = capture
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            crate::capture::FrameOp::Submit(submission) => Some((
                 submission.sequence,
                 submission
                     .signals
                     .iter()
                     .map(|signal| signal.semaphore)
                     .collect(),
-            )
+            )),
+            crate::capture::FrameOp::Acquire(acquire) => {
+                Some((acquire.sequence, acquire.semaphore.into_iter().collect()))
+            }
+            _ => None,
         })
         .collect();
-    let waits: BTreeMap<u64, BTreeSet<ObjectId>> = submissions()
-        .map(|submission| {
-            (
+    let waits: BTreeMap<u64, BTreeSet<ObjectId>> = capture
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            crate::capture::FrameOp::Submit(submission) => Some((
                 submission.sequence,
                 submission.waits.iter().map(|wait| wait.semaphore).collect(),
-            )
+            )),
+            crate::capture::FrameOp::Present(present) => Some((
+                present.sequence,
+                present.waits.iter().map(|wait| wait.semaphore).collect(),
+            )),
+            _ => None,
         })
         .collect();
     let ordered = |producer: u64, consumer: u64| {
@@ -3663,6 +3774,9 @@ fn unordered_cross_queue_access(
                 last_writer.insert(edge.resource, index);
             }
             if previous_event.queue == event.queue {
+                continue;
+            }
+            if previous_event.queue == HOST_QUEUE || event.queue == HOST_QUEUE {
                 continue;
             }
             if ordered(previous_event.submission, event.submission) {

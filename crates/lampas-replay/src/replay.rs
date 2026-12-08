@@ -52,6 +52,7 @@ pub struct Comparison {
     pub total_bytes: u64,
     pub differing_bytes: u64,
     pub unreadable_bytes: u64,
+    pub unverified_bytes: u64,
     pub discarded_bytes: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
@@ -354,9 +355,13 @@ fn execute(
         &patcher,
     )?;
     trace("upload host image copies");
-    let mut pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> =
-        capture.host_images.clone();
-    pending_host_images.sort_by_key(|event| event.sequence);
+    let pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> = capture
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            lampas_frame::FrameOp::HostImage(event) => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
     let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
     let remaining = options
         .boundary
@@ -5205,6 +5210,7 @@ impl Replayer {
                 compared: expected_total,
                 differing,
                 unreadable: 0,
+                unverified: 0,
                 discarded: 0,
                 max_difference,
                 first_difference,
@@ -5224,6 +5230,7 @@ impl Replayer {
                 total_bytes: totals.compared,
                 differing_bytes: totals.differing,
                 unreadable_bytes: totals.unreadable,
+                unverified_bytes: totals.unverified,
                 discarded_bytes: totals.discarded,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
@@ -5511,6 +5518,7 @@ impl Replayer {
                 compared: expected_total,
                 differing,
                 unreadable: 0,
+                unverified: 0,
                 discarded: 0,
                 max_difference,
                 first_difference,
@@ -5525,6 +5533,7 @@ impl Replayer {
                 total_bytes: totals.compared,
                 differing_bytes: totals.differing,
                 unreadable_bytes: totals.unreadable,
+                unverified_bytes: totals.unverified,
                 discarded_bytes: totals.discarded,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,

@@ -28,9 +28,20 @@ pub fn apply_one(
 ) -> Result<(), Error> {
     match &event.op {
         HostImageOp::Transition(transitions) => {
-            for transition in transitions {
-                scene.set_layout(transition.image, &transition.range, transition.new_layout);
-            }
+            let device = &context.device;
+            let recorded = context.one_shot(queue, family, |command_buffer| {
+                for transition in transitions {
+                    scene.ensure_layout(
+                        device,
+                        command_buffer,
+                        transition.image,
+                        &transition.range,
+                        crate::context::image_layout(transition.new_layout),
+                    )?;
+                }
+                Ok::<(), Error>(())
+            });
+            recorded??;
             Ok(())
         }
         HostImageOp::Upload(uploads) => {

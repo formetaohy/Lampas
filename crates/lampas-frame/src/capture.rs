@@ -212,6 +212,7 @@ pub enum FrameOp {
     Acquire(Acquire),
     Present(Present),
     HostEvent(HostEvent),
+    HostImage(lampas_model::vulkan::HostImageEvent),
     QueryPoolReset(lampas_model::vulkan::QueryPoolReset),
     SparseBind(lampas_model::vulkan::SparseBind),
 }
@@ -223,6 +224,7 @@ impl FrameOp {
             Self::Acquire(acquire) => acquire.sequence,
             Self::Present(present) => present.sequence,
             Self::HostEvent(event) => event.sequence,
+            Self::HostImage(event) => event.sequence,
             Self::QueryPoolReset(reset) => reset.sequence,
             Self::SparseBind(bind) => bind.sequence,
         }
@@ -234,6 +236,7 @@ impl FrameOp {
             Self::Acquire(acquire) => acquire.frame_index,
             Self::Present(present) => present.frame_index,
             Self::HostEvent(event) => event.frame_index,
+            Self::HostImage(event) => event.frame_index,
             Self::QueryPoolReset(reset) => reset.frame_index,
             Self::SparseBind(bind) => bind.frame_index,
         }
@@ -263,7 +266,6 @@ pub struct Capture {
     pub query_index: BTreeMap<(ObjectId, u32), Vec<usize>>,
     pub query_origin: BTreeMap<u32, f64>,
     pub frame_ops: Vec<FrameOp>,
-    pub host_images: Vec<lampas_model::vulkan::HostImageEvent>,
     pub warnings: Vec<String>,
     pub frames: Vec<u32>,
     pub path: PathBuf,
@@ -395,7 +397,6 @@ impl Capture {
             query_index: BTreeMap::new(),
             query_origin: BTreeMap::new(),
             frame_ops: Vec::new(),
-            host_images: Vec::new(),
             warnings: Vec::new(),
             frames: Vec::new(),
             path: path.to_owned(),
@@ -533,7 +534,7 @@ impl Capture {
                 Record::SparseBind(bind) => {
                     capture.frame_ops.push(FrameOp::SparseBind(bind));
                 }
-                Record::HostImage(event) => capture.host_images.push(event),
+                Record::HostImage(event) => capture.frame_ops.push(FrameOp::HostImage(event)),
                 Record::QueryResult(result) => capture.query_results.push(result),
                 Record::QueryClock(clock) => capture.query_clocks.push(clock),
                 Record::ShaderGroupHandles {
@@ -675,6 +676,7 @@ impl Capture {
                 FrameOp::Submit(submission) => submission.frame_index == frame,
                 FrameOp::Present(present) => present.frame_index == frame,
                 FrameOp::HostEvent(event) => event.frame_index == frame,
+                FrameOp::HostImage(event) => event.frame_index == frame,
                 FrameOp::QueryPoolReset(reset) => reset.frame_index == frame,
                 FrameOp::SparseBind(bind) => bind.frame_index <= frame,
             })
@@ -689,6 +691,7 @@ impl Capture {
                 | FrameOp::Acquire(_)
                 | FrameOp::Present(_)
                 | FrameOp::HostEvent(_)
+                | FrameOp::HostImage(_)
                 | FrameOp::QueryPoolReset(_)
                 | FrameOp::SparseBind(_) => None,
             })

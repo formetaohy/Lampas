@@ -832,14 +832,16 @@ impl Snapshot {
             let first = items.len();
             let mut layers = Vec::with_capacity(group.placements.len());
             for placement in &group.placements {
-                let image_extent = mip_extent(group.request.extent, placement.mip_level);
-                let row_pitch = placement.request.layout.row_bytes(image_extent);
+                let geometry = placement
+                    .request
+                    .layout
+                    .geometry(group.request.extent, placement.mip_level);
                 layers.push(ContentLayer {
                     mip_level: placement.mip_level,
                     array_layer: placement.array_layer,
                     sample: placement.sample,
                     aspect: placement.request.aspect,
-                    row_pitch,
+                    row_pitch: geometry.row_bytes,
                     data: Vec::new(),
                 });
             }
@@ -1743,7 +1745,8 @@ impl Snapshot {
         placement: &Placement<ImageRequest>,
     ) {
         let request = placement.request.clone();
-        let extent = aspect_mip_extent(&request, placement.mip_level, request.aspect);
+        let geometry = request.layout.geometry(request.extent, placement.mip_level);
+        let extent = geometry.copy_extent;
         let region = vk::BufferImageCopy::default()
             .buffer_offset(placement.block_offset)
             .buffer_row_length(0)
@@ -2234,17 +2237,6 @@ pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
     lampas_image::mip_extent(extent, mip_level)
 }
 
-fn aspect_mip_extent(request: &ImageRequest, mip_level: u32, aspect: ImageAspect) -> [u32; 3] {
-    let layout = if aspect == request.aspect {
-        request.layout
-    } else {
-        request
-            .format
-            .aspect_layout(aspect)
-            .expect("lampas readback resolves an aspect the image request carries")
-    };
-    mip_extent(layout.extent(request.extent), mip_level)
-}
 fn resolve_count(base: u32, count: u32, limit: u32, remaining: u32) -> u32 {
     if count == remaining {
         limit

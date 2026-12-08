@@ -216,6 +216,22 @@ pub struct PlaneLayout {
     pub channel_shift: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SubresourceGeometry {
+    pub copy_extent: [u32; 3],
+    pub row_bytes: u32,
+    pub rows: u32,
+    pub slices: u32,
+}
+
+impl SubresourceGeometry {
+    pub fn bytes(self) -> u64 {
+        u64::from(self.row_bytes)
+            .saturating_mul(u64::from(self.rows))
+            .saturating_mul(u64::from(self.slices))
+    }
+}
+
 impl AspectLayout {
     pub fn row_bytes(self, pixel_extent: [u32; 3]) -> u32 {
         self.extent(pixel_extent)[0].saturating_mul(self.element_bytes)
@@ -223,6 +239,21 @@ impl AspectLayout {
 
     pub fn element_rows(self, pixel_extent: [u32; 3]) -> u32 {
         self.extent(pixel_extent)[1]
+    }
+
+    pub fn geometry(self, pixel_extent: [u32; 3], mip_level: u32) -> SubresourceGeometry {
+        let element = mip_extent(self.extent(pixel_extent), mip_level);
+        let copy = if self.plane.is_some() {
+            element
+        } else {
+            mip_extent(pixel_extent, mip_level)
+        };
+        SubresourceGeometry {
+            copy_extent: copy,
+            row_bytes: element[0].saturating_mul(self.element_bytes),
+            rows: element[1],
+            slices: element[2],
+        }
     }
 }
 
@@ -710,11 +741,6 @@ impl PixelFormat {
                 | Self::R32Sint
                 | Self::Rgba32Uint
         )
-    }
-
-    pub fn row_pitch(self, width: u32) -> u32 {
-        let block = self.block();
-        width.div_ceil(block.width).saturating_mul(block.bytes)
     }
 
     pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
@@ -1206,11 +1232,6 @@ impl PixelFormat {
 
     pub fn aspect_layout(self, aspect: ImageAspect) -> Option<AspectLayout> {
         AspectLayout::of(self, aspect)
-    }
-
-    pub fn aspect_extent(self, extent: [u32; 3], aspect: ImageAspect) -> [u32; 3] {
-        self.aspect_layout(aspect)
-            .map_or(extent, |layout| layout.extent(extent))
     }
 }
 

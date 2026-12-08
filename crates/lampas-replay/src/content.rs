@@ -474,12 +474,8 @@ fn record_chunk(
                     .get(image)
                     .copied()
                     .ok_or(Error::MissingObject(image.raw()))?;
-                let region = upload_region(
-                    *format,
-                    layer,
-                    *offset,
-                    mip_extent(*extent, layer.mip_level),
-                );
+                let geometry = layer_geometry(*image, *format, *extent, layer)?;
+                let region = upload_region(layer, *offset, geometry);
                 unsafe {
                     device.cmd_copy_buffer_to_image(
                         command_buffer,
@@ -594,13 +590,35 @@ pub(crate) fn full_range(aspect: ImageAspect) -> SubresourceRange {
     }
 }
 
-fn upload_region(
+fn layer_geometry(
+    image: ObjectId,
     format: lampas_image::PixelFormat,
+    extent: [u32; 3],
+    layer: &ContentLayer,
+) -> Result<lampas_image::SubresourceGeometry, Error> {
+    let layout = format
+        .aspect_layout(layer.aspect)
+        .ok_or(Error::UnreadableFormat {
+            id: image,
+            format: format.name(),
+        })?;
+    let geometry = layout.geometry(extent, layer.mip_level);
+    if geometry.bytes() != layer.data.len() as u64 || geometry.row_bytes != layer.row_pitch {
+        return Err(Error::ContentGeometry {
+            id: image,
+            mip_level: layer.mip_level,
+            array_layer: layer.array_layer,
+            aspect: layer.aspect.name(),
+        });
+    }
+    Ok(geometry)
+}
+
+fn upload_region(
     layer: &ContentLayer,
     offset: u64,
-    extent: [u32; 3],
+    geometry: lampas_image::SubresourceGeometry,
 ) -> vk::BufferImageCopy {
-    let plane = format.aspect_extent(extent, layer.aspect);
     vk::BufferImageCopy::default()
         .buffer_offset(offset)
         .buffer_row_length(0)
@@ -614,14 +632,10 @@ fn upload_region(
         )
         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
         .image_extent(vk::Extent3D {
-            width: plane[0],
-            height: plane[1],
-            depth: plane[2],
+            width: geometry.copy_extent[0],
+            height: geometry.copy_extent[1],
+            depth: geometry.copy_extent[2],
         })
-}
-
-fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
-    lampas_image::mip_extent(extent, mip_level)
 }
 
 fn align(value: u64) -> u64 {

@@ -2690,7 +2690,7 @@ impl Layer {
     }
 
     pub fn record_host_image(&mut self, mut event: lampas_model::vulkan::HostImageEvent) {
-        if !self.capturing() {
+        if !self.capturing() || self.boundary_taken {
             return;
         }
         self.ensure_frame_open();
@@ -2698,6 +2698,7 @@ impl Layer {
             tables().referenced.insert(image);
         }
         event.sequence = self.next_frame_sequence();
+        event.frame_index = self.frame_index;
         self.extend_frame_stream(Record::HostImage(event));
     }
 

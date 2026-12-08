@@ -84,6 +84,15 @@ pub enum Error {
     UnsupportedObject { id: u32, operation: &'static str },
     #[error("no presented image")]
     NoPresentedImage,
+    #[error(
+        "image {id} mip {mip_level} layer {array_layer} {aspect} content does not match the geometry its format defines, so the capture and replay disagree about it"
+    )]
+    ContentGeometry {
+        id: ObjectId,
+        mip_level: u32,
+        array_layer: u32,
+        aspect: &'static str,
+    },
     #[error("image {0} has no end content")]
     MissingContent(ObjectId),
     #[error("image {0} was captured with incomplete content")]

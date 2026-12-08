@@ -38,29 +38,51 @@ fn host_region_extent(region: &vk::ImageToMemoryCopyEXT<'_>) -> [u32; 3] {
         region.image_extent.depth,
     ]
 }
+fn aspect_of(mask: u32) -> Option<lampas_image::ImageAspect> {
+    let flag =
+        |aspect: lampas_image::ImageAspect| lampas_model::vulkan::layout::aspect_flag(aspect);
+    [
+        lampas_image::ImageAspect::Color,
+        lampas_image::ImageAspect::Depth,
+        lampas_image::ImageAspect::Stencil,
+        lampas_image::ImageAspect::Plane0,
+        lampas_image::ImageAspect::Plane1,
+        lampas_image::ImageAspect::Plane2,
+    ]
+    .into_iter()
+    .find(|aspect| mask & flag(*aspect) != 0)
+}
+
 fn region_bytes(
     format: lampas_image::PixelFormat,
+    aspect: lampas_image::ImageAspect,
     row_length: u32,
     image_height: u32,
     extent: [u32; 3],
 ) -> Option<u64> {
-    let aspect = lampas_image::ImageAspect::Color;
-    let block_bytes = format.aspect_bytes(aspect)?;
-    let element = block_bytes as u64;
-    let row_pixels = if row_length == 0 {
+    let layout = format.aspect_layout(aspect)?;
+    let block = format.block();
+    let (block_width, block_height) =
+        if aspect == lampas_image::ImageAspect::Color && format.is_compressed() {
+            (block.width.max(1), block.height.max(1))
+        } else {
+            (1, 1)
+        };
+    let row_elements = if row_length == 0 {
         extent[0]
     } else {
         row_length
     };
     let rows = if image_height == 0 {
-        extent[1].max(1)
+        extent[1]
     } else {
         image_height
     };
-    let row_bytes = (row_pixels as u64).checked_mul(element)?;
+    let row_bytes = u64::from(row_elements.div_ceil(block_width).max(1))
+        .checked_mul(u64::from(layout.element_bytes))?;
     row_bytes
-        .checked_mul(rows as u64)?
-        .checked_mul(extent[2].max(1) as u64)
+        .checked_mul(u64::from(rows.div_ceil(block_height).max(1)))?
+        .checked_mul(u64::from(extent[2].max(1)))
 }
 pub unsafe extern "system" fn transition_image_layout(
     device: vk::Device,
@@ -102,6 +124,7 @@ pub unsafe extern "system" fn transition_image_layout(
     }
     state::record_host_image(HostImageEvent {
         sequence: 0,
+        frame_index: 0,
         op: HostImageOp::Transition(modelled),
     });
     result
@@ -145,12 +168,22 @@ pub unsafe extern "system" fn copy_memory_to_image(
             region.image_extent.height,
             region.image_extent.depth,
         ];
+        let Some(aspect) = aspect_of(region.image_subresource.aspect_mask.as_raw()) else {
+            state::warning_now(format!(
+                "host image copy into image #{image} uses an aspect lampas cannot model, so that region was not captured"
+            ));
+            continue;
+        };
         let Some(bytes) = region_bytes(
             format,
+            aspect,
             region.memory_row_length,
             region.memory_image_height,
             extent,
         ) else {
+            state::warning_now(format!(
+                "host image copy into image #{image} covers an aspect its format does not carry, so that region was not captured"
+            ));
             continue;
         };
         let Ok(length) = usize::try_from(bytes) else {
@@ -179,6 +212,7 @@ pub unsafe extern "system" fn copy_memory_to_image(
     }
     state::record_host_image(HostImageEvent {
         sequence: 0,
+        frame_index: 0,
         op: HostImageOp::Upload(writes),
     });
     result
@@ -229,6 +263,7 @@ pub unsafe extern "system" fn copy_image_to_memory(
     }
     state::record_host_image(HostImageEvent {
         sequence: 0,
+        frame_index: 0,
         op: HostImageOp::Download(ranges),
     });
     result
@@ -291,6 +326,7 @@ pub unsafe extern "system" fn copy_image_to_image(
     }
     state::record_host_image(HostImageEvent {
         sequence: 0,
+        frame_index: 0,
         op: HostImageOp::Copy(modelled),
     });
     result

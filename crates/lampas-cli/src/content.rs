@@ -395,7 +395,7 @@ fn plane_view<'a>(
             layer: selection.array_layer,
             aspect: name,
         })?;
-    let plane_extent = format.aspect_extent(extent, aspect);
+    let plane_extent = mip_extent(extent, selection.mip_level);
     Ok(ImageView::new(
         format,
         aspect,
