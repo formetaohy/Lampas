@@ -2418,6 +2418,16 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     comparison.uncovered_resources
                 ));
             }
+            if comparison.uncaptured_resources > 0 {
+                out.push_str(&format!(
+                    "compare uncaptured={} uncapturedBytes={}\n",
+                    comparison.uncaptured_resources, comparison.uncaptured_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} resource(s) are used by the frame but the capture holds no content for them, so replay could not compare them\n",
+                    comparison.uncaptured_resources
+                ));
+            }
             if comparison.unverified_bytes > 0 {
                 out.push_str(&format!(
                     "compare unverified={}\n",

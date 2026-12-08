@@ -40,6 +40,8 @@ pub struct Totals {
     pub nondeterministic: u64,
     pub uncovered: usize,
     pub uncovered_bytes: u64,
+    pub uncaptured: usize,
+    pub uncaptured_bytes: u64,
     pub end_only: usize,
     pub end_only_bytes: u64,
     pub max_difference: u8,
@@ -61,6 +63,8 @@ impl Totals {
         self.nondeterministic = self.nondeterministic.saturating_add(other.nondeterministic);
         self.uncovered += other.uncovered;
         self.uncovered_bytes = self.uncovered_bytes.saturating_add(other.uncovered_bytes);
+        self.uncaptured += other.uncaptured;
+        self.uncaptured_bytes = self.uncaptured_bytes.saturating_add(other.uncaptured_bytes);
         self.end_only += other.end_only;
         self.end_only_bytes = self.end_only_bytes.saturating_add(other.end_only_bytes);
         self.max_difference = self.max_difference.max(other.max_difference);
@@ -665,7 +669,7 @@ pub fn run(
     capture: &Capture,
     frame: u32,
     excluded: &[ObjectId],
-    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     relocated: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
     nondeterministic: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
     frame_resources: &std::collections::BTreeSet<ObjectId>,
@@ -682,15 +686,28 @@ pub fn run(
         unordered: excluded.to_vec(),
         ..Totals::default()
     };
-    let ids: Vec<ObjectId> = capture
+    let mut ids: std::collections::BTreeSet<ObjectId> = capture
         .contents
         .keys()
         .filter_map(|(content_frame, id)| (*content_frame == frame).then_some(*id))
-        .filter(|id| !excluded.contains(id))
         .collect();
+    ids.extend(frame_resources.iter().copied());
     let empty: Vec<Span> = Vec::new();
     for id in ids {
-        let Some(content) = capture.resource_content(frame, id) else {
+        if excluded.contains(&id) {
+            continue;
+        }
+        let content = capture.resource_content(frame, id);
+        let Some(content) = content else {
+            if comparable_resource(capture, id) {
+                totals.uncaptured += 1;
+                totals.uncaptured_bytes = totals
+                    .uncaptured_bytes
+                    .saturating_add(resource_bytes(capture, id));
+                crate::replay::trace(&format!(
+                    "resource #{id} is used by frame {frame} but the capture holds no content for it"
+                ));
+            }
             continue;
         };
         let Some(expected) = content.end.as_ref() else {
@@ -769,12 +786,31 @@ pub fn run(
     Ok(totals)
 }
 
+fn comparable_resource(capture: &Capture, id: ObjectId) -> bool {
+    matches!(
+        capture.objects.get(id).map(|entry| &entry.object),
+        Some(lampas_model::vulkan::Object::Buffer(_) | lampas_model::vulkan::Object::Image(_))
+    )
+}
+
+fn resource_bytes(capture: &Capture, id: ObjectId) -> u64 {
+    match capture.objects.get(id).map(|entry| &entry.object) {
+        Some(lampas_model::vulkan::Object::Buffer(buffer)) => buffer.size,
+        Some(lampas_model::vulkan::Object::Image(image)) => {
+            PixelFormat::from_vulkan_raw(image.format).map_or(0, |format| {
+                format.size_of_extent(image.extent, image.mip_levels, image.array_layers)
+            })
+        }
+        _ => 0,
+    }
+}
+
 fn compare(
     reader: &mut Reader<'_>,
     id: ObjectId,
     expected: &Content,
     restored: Option<&Content>,
-    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     skips: &[SkipSpan],
     totals: &mut Totals,
 ) -> Result<(), Error> {
@@ -842,7 +878,7 @@ fn compare(
                 return Ok(());
             }
             for layer in after {
-                if discarded.contains(&(id, layer.aspect)) {
+                if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
                     totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
                     continue;
                 }
@@ -880,7 +916,7 @@ struct SampleRequest<'a> {
 fn compare_samples(
     reader: &mut Reader<'_>,
     request: SampleRequest<'_>,
-    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     skips: &[SkipSpan],
     totals: &mut Totals,
 ) -> Result<(), Error> {
@@ -897,7 +933,7 @@ fn compare_samples(
     let mut groups = std::collections::BTreeSet::new();
     for (layer, read) in after.iter().zip(&actual) {
         groups.insert((layer.mip_level, layer.array_layer, layer.aspect));
-        if discarded.contains(&(id, layer.aspect)) {
+        if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
             totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
             continue;
         }

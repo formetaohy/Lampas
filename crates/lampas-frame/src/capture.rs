@@ -911,6 +911,20 @@ impl Capture {
         }
     }
 
+    pub fn image_view(&self, view: ObjectId) -> Option<&lampas_model::vulkan::ImageView> {
+        match self.objects.get(view).map(|entry| &entry.object) {
+            Some(Object::ImageView(image_view)) => Some(image_view),
+            _ => None,
+        }
+    }
+
+    pub fn image_levels(&self, id: ObjectId) -> Option<(u32, u32)> {
+        match self.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::Image(image)) => Some((image.mip_levels, image.array_layers)),
+            _ => None,
+        }
+    }
+
     pub fn buffer_span(&self, id: ObjectId) -> Option<u64> {
         match self.objects.get(id).map(|entry| &entry.object) {
             Some(Object::Buffer(buffer)) => Some(buffer.size),

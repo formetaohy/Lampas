@@ -63,12 +63,18 @@ pub fn recombine(
     } else {
         chroma_red.data()
     };
+    let red_stride = if interleaved {
+        chroma_stride
+    } else {
+        chroma_red.row_pitch() as usize
+    };
     let mut pixels = vec![0f32; width as usize * height as usize * 4];
     for y in 0..height {
         let chroma_y =
             ((y / subsample_height) as usize).min(chroma_height.saturating_sub(1) as usize);
         let luma_base = y as usize * luma_stride;
         let chroma_base = chroma_y * chroma_stride;
+        let red_base = chroma_y * red_stride;
         for x in 0..width {
             let chroma_x =
                 ((x / subsample_width) as usize).min(chroma_width.saturating_sub(1) as usize);
@@ -76,7 +82,8 @@ pub fn recombine(
             let chroma_offset = chroma_base + chroma_x * chroma_step;
             let luma_value = luma_plane.channel(luma_data, luma_offset);
             let blue_value = chroma_plane.channel(blue_data, chroma_offset);
-            let red_value = chroma_plane.channel(red_data, chroma_offset + red_step);
+            let red_value =
+                chroma_plane.channel(red_data, red_base + chroma_x * chroma_step + red_step);
             let colour = to_rgb(luma_value, blue_value, red_value, conversion)?;
             let target = (y as usize * width as usize + x as usize) * 4;
             pixels[target] = colour[0];

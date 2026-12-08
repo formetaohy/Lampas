@@ -67,6 +67,8 @@ pub struct Comparison {
     pub nondeterministic_bytes: u64,
     pub uncovered_resources: usize,
     pub uncovered_bytes: u64,
+    pub uncaptured_resources: usize,
+    pub uncaptured_bytes: u64,
     pub end_only_resources: usize,
     pub end_only_bytes: u64,
     pub compared_resources: usize,
@@ -430,7 +432,7 @@ fn execute(
         profile_events: BTreeMap::new(),
         profile_data: None,
         probe,
-        discarded: model.discarded_aspects(),
+        discarded: model.discarded_subresources(capture),
         nondeterministic: BTreeMap::new(),
         frame_resources: frame_resources(&model),
     };
@@ -644,7 +646,7 @@ struct Replayer {
     profile_events: BTreeMap<u32, ProfileEvent>,
     profile_data: Option<crate::profile::ProfileData>,
     probe: Option<ProbeState>,
-    discarded: BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    discarded: BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     nondeterministic: BTreeMap<ObjectId, Vec<crate::patch::Span>>,
     frame_resources: BTreeSet<ObjectId>,
 }
@@ -5621,13 +5623,18 @@ impl Replayer {
             &self.nondeterministic,
             &self.frame_resources,
         )?;
-        if totals.resources == 0 && totals.unordered.is_empty() && totals.uncovered == 0 {
+        if totals.resources == 0
+            && totals.unordered.is_empty()
+            && totals.uncovered == 0
+            && totals.uncaptured == 0
+        {
             return Ok(None);
         }
         let proven = totals.differing == 0
             && totals.unreadable == 0
             && totals.unverified == 0
             && totals.uncovered == 0
+            && totals.uncaptured == 0
             && totals.unordered.is_empty();
         Ok(Some(Comparison {
             identical: totals.differing == 0 && totals.unreadable == 0,
@@ -5641,6 +5648,8 @@ impl Replayer {
             nondeterministic_bytes: totals.nondeterministic,
             uncovered_resources: totals.uncovered,
             uncovered_bytes: totals.uncovered_bytes,
+            uncaptured_resources: totals.uncaptured,
+            uncaptured_bytes: totals.uncaptured_bytes,
             end_only_resources: totals.end_only,
             end_only_bytes: totals.end_only_bytes,
             compared_resources: totals.resources,

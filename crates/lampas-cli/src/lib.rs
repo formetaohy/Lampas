@@ -107,6 +107,10 @@ pub enum Error {
         "replay could not compare {resources} captured resource(s) holding {bytes} byte(s), so equality is unproven"
     )]
     ReplayUncovered { resources: usize, bytes: u64 },
+    #[error(
+        "the frame uses {resources} resource(s) the capture holds no content for, so equality is unproven"
+    )]
+    ReplayUncaptured { resources: usize },
     #[error("replay never compared {bytes} captured byte(s), so equality is unproven")]
     ReplayUnverified { bytes: u64 },
     #[error("replay reproduced {count} captured query value(s) differently")]
@@ -121,6 +125,7 @@ impl Error {
             Self::ReplayMismatch { .. }
             | Self::ReplayUnproven { .. }
             | Self::ReplayUncovered { .. }
+            | Self::ReplayUncaptured { .. }
             | Self::ReplayUnverified { .. }
             | Self::ReplayUnreadable { .. }
             | Self::QueryMismatch { .. }
@@ -860,6 +865,11 @@ pub fn run() -> Result<(), Error> {
                     return Err(Error::ReplayUncovered {
                         resources: comparison.uncovered_resources,
                         bytes: comparison.uncovered_bytes,
+                    });
+                }
+                if comparison.uncaptured_resources > 0 {
+                    return Err(Error::ReplayUncaptured {
+                        resources: comparison.uncaptured_resources,
                     });
                 }
                 return Err(Error::ReplayUnverified {

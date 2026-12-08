@@ -127,12 +127,10 @@ pub fn read(
             data.len() * std::mem::size_of::<u64>(),
             data.as_mut_ptr().cast(),
             (slot * std::mem::size_of::<u64>()) as u64,
-            vk::QueryResultFlags::TYPE_64
-                | vk::QueryResultFlags::WITH_AVAILABILITY
-                | vk::QueryResultFlags::WAIT,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
         )
     };
-    if status != vk::Result::SUCCESS {
+    if !matches!(status, vk::Result::SUCCESS | vk::Result::NOT_READY) {
         return Err(format!(
             "query pool #{} of {} queries starting at query {} could not be read at the frame boundary: {status:?}",
             request.pool.raw(),

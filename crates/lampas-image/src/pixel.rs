@@ -502,14 +502,31 @@ fn packed_value(kind: crate::format::PackedKind, pixel: &[u8]) -> [f32; 4] {
 }
 
 fn plane_rgba8(plane: PlaneLayout, pixel: &[u8]) -> [u8; 4] {
-    let value = plane.channel(pixel, 0);
-    let encoded = crate::format::unorm8(f64::from(value));
-    [encoded, encoded, encoded, 255]
+    let first = crate::format::unorm8(f64::from(plane.channel(pixel, 0)));
+    match plane.channels {
+        2 => [
+            first,
+            crate::format::unorm8(f64::from(
+                plane.channel(pixel, plane.channel_bytes as usize),
+            )),
+            0,
+            255,
+        ],
+        _ => [first, first, first, 255],
+    }
 }
 
 fn plane_rgba32f(plane: PlaneLayout, pixel: &[u8]) -> [f32; 4] {
-    let value = plane.channel(pixel, 0);
-    [value, value, value, 1.0]
+    let first = plane.channel(pixel, 0);
+    match plane.channels {
+        2 => [
+            first,
+            plane.channel(pixel, plane.channel_bytes as usize),
+            0.0,
+            1.0,
+        ],
+        _ => [first, first, first, 1.0],
+    }
 }
 
 pub(crate) fn validate_extent(width: u32, height: u32) -> Result<()> {

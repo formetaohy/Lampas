@@ -553,10 +553,10 @@ formats! {
     D16Unorm = 124, "D16_UNORM", depth_stencil(2, Some(aspect(2, &[ch(Depth, Unorm, 16, 0)])), None);
     X8D24UnormPack32 = 125, "X8_D24_UNORM_PACK32", depth_stencil(4, Some(aspect(4, &[ch(Depth, Unorm, 24, 0), ch(X, Unorm, 8, 24)])), None);
     D32Sfloat = 126, "D32_SFLOAT", depth_stencil(4, Some(aspect(4, &[ch(Depth, Float, 32, 0)])), None);
-    S8Uint = 127, "S8_UINT", depth_stencil(1, None, Some(aspect(1, &[ch(Stencil, Unorm, 8, 0)])));
-    D16UnormS8Uint = 128, "D16_UNORM_S8_UINT", depth_stencil(3, Some(aspect(2, &[ch(Depth, Unorm, 16, 0)])), Some(aspect(1, &[ch(Stencil, Unorm, 8, 0)])));
-    D24UnormS8Uint = 129, "D24_UNORM_S8_UINT", depth_stencil(4, Some(aspect(4, &[ch(Depth, Unorm, 24, 0)])), Some(aspect(1, &[ch(Stencil, Unorm, 8, 0)])));
-    D32SfloatS8Uint = 130, "D32_SFLOAT_S8_UINT", depth_stencil(8, Some(aspect(4, &[ch(Depth, Float, 32, 0)])), Some(aspect(1, &[ch(Stencil, Unorm, 8, 0)])));
+    S8Uint = 127, "S8_UINT", depth_stencil(1, None, Some(aspect(1, &[ch(Stencil, Uint, 8, 0)])));
+    D16UnormS8Uint = 128, "D16_UNORM_S8_UINT", depth_stencil(3, Some(aspect(2, &[ch(Depth, Unorm, 16, 0)])), Some(aspect(1, &[ch(Stencil, Uint, 8, 0)])));
+    D24UnormS8Uint = 129, "D24_UNORM_S8_UINT", depth_stencil(4, Some(aspect(4, &[ch(Depth, Unorm, 24, 0)])), Some(aspect(1, &[ch(Stencil, Uint, 8, 0)])));
+    D32SfloatS8Uint = 130, "D32_SFLOAT_S8_UINT", depth_stencil(8, Some(aspect(4, &[ch(Depth, Float, 32, 0)])), Some(aspect(1, &[ch(Stencil, Uint, 8, 0)])));
     BC1RgbUnormBlock = 131, "BC1_RGB_UNORM_BLOCK", block(4, 4, 8, false, Some(BlockCodec::Bc1Rgb));
     BC1RgbSrgbBlock = 132, "BC1_RGB_SRGB_BLOCK", block(4, 4, 8, true, Some(BlockCodec::Bc1Rgb));
     BC1RgbaUnormBlock = 133, "BC1_RGBA_UNORM_BLOCK", block(4, 4, 8, false, Some(BlockCodec::Bc1));

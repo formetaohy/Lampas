@@ -276,6 +276,11 @@ impl Layer {
         }
         self.ensure_frame_open();
         self.frame.insert_host(pool);
+        let end = first.saturating_add(count);
+        if let Some(indices) = self.frame_queries.get_mut(&pool) {
+            indices.retain(|index| *index < first || *index >= end);
+        }
+        self.frame_queries.retain(|_, indices| !indices.is_empty());
         let sequence = self.next_sequence();
         self.extend_frame_stream(Record::QueryPoolReset(
             lampas_model::vulkan::QueryPoolReset {
@@ -1839,6 +1844,15 @@ fn aggregate_queries(buffer: &mut RecordingBuffer, command: &Command) {
         } => {
             let count = structures.len() as u32;
             (pool, (*first..first.saturating_add(count)).collect())
+        }
+        Command::ResetQueryPool { pool, first, count } => {
+            if !pool.is_none()
+                && let Some(indices) = buffer.queries.get_mut(pool)
+            {
+                let end = first.saturating_add(*count);
+                indices.retain(|index| *index < *first || *index >= end);
+            }
+            return;
         }
         _ => return,
     };

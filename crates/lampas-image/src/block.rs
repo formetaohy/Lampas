@@ -4,6 +4,7 @@ use crate::pixel::BlockSize;
 
 const MAX_BLOCK_PIXELS: usize = 12 * 12;
 const ETC_BLOCK_PIXELS: usize = 4 * 4;
+const EAC_SIGNED_CENTER: f32 = 127.875;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockCodec {
@@ -337,7 +338,7 @@ fn decode_float_block(codec: BlockCodec, source: &[u8], block: BlockSize, out: &
 
 fn eac_channel(value: u8, signed: bool) -> f32 {
     match signed {
-        true => (f32::from(value) - 127.0) / 127.0,
+        true => (f32::from(value) - EAC_SIGNED_CENTER) / EAC_SIGNED_CENTER,
         false => f32::from(value) / 255.0,
     }
 }

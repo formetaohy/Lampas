@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::{EventId, ObjectId};
 use lampas_image::ImageAspect;
+use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, BuildGeometry, Command, DescriptorBindingContent,
     DescriptorContent, DynamicKind, DynamicState, HostImageEvent, HostImageOp, Object, Rect,
@@ -671,7 +672,11 @@ pub struct Event {
 const fn carries_pass(kind: EventKind) -> bool {
     matches!(
         kind,
-        EventKind::Pass | EventKind::Subpass | EventKind::Draw | EventKind::Execute
+        EventKind::Pass
+            | EventKind::Subpass
+            | EventKind::Draw
+            | EventKind::Execute
+            | EventKind::Clear
     )
 }
 
@@ -1077,23 +1082,49 @@ pub struct Frame {
     pub unordered: Vec<ObjectId>,
 }
 
+type DiscardedSubresource = (ObjectId, lampas_image::ImageAspect, u32, u32);
+
 fn mark(
-    discarded: &mut std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
-    image: ObjectId,
+    discarded: &mut std::collections::BTreeSet<DiscardedSubresource>,
+    capture: &Capture,
+    attachment: &EventAttachment,
     aspect: lampas_image::ImageAspect,
     store_op: u32,
 ) {
-    if store_op == ATTACHMENT_STORE_DONT_CARE {
-        discarded.insert((image, aspect));
-    } else {
-        discarded.remove(&(image, aspect));
+    let Some(view) = capture.image_view(attachment.view) else {
+        return;
+    };
+    if view.aspects & aspect_flag(aspect) == 0 {
+        return;
+    }
+    let Some((mip_levels, array_layers)) = capture.image_levels(attachment.image) else {
+        return;
+    };
+    let mips = view
+        .level_count
+        .max(1)
+        .min(mip_levels.saturating_sub(view.base_mip_level));
+    let layers = view
+        .layer_count
+        .max(1)
+        .min(array_layers.saturating_sub(view.base_array_layer));
+    for mip_level in view.base_mip_level..view.base_mip_level.saturating_add(mips) {
+        for array_layer in view.base_array_layer..view.base_array_layer.saturating_add(layers) {
+            let key = (attachment.image, aspect, mip_level, array_layer);
+            if store_op == ATTACHMENT_STORE_DONT_CARE {
+                discarded.insert(key);
+            } else {
+                discarded.remove(&key);
+            }
+        }
     }
 }
 
 impl Frame {
-    pub fn discarded_aspects(
+    pub fn discarded_subresources(
         &self,
-    ) -> std::collections::BTreeSet<(lampas_core::ObjectId, lampas_image::ImageAspect)> {
+        capture: &Capture,
+    ) -> std::collections::BTreeSet<DiscardedSubresource> {
         use lampas_image::ImageAspect;
         let mut discarded = std::collections::BTreeSet::new();
         for event in &self.events {
@@ -1105,7 +1136,8 @@ impl Frame {
                     if attachment.usage.contains(AttachmentUsage::COLOR) {
                         mark(
                             &mut discarded,
-                            attachment.image,
+                            capture,
+                            attachment,
                             ImageAspect::Color,
                             attachment.store_op,
                         );
@@ -1113,19 +1145,21 @@ impl Frame {
                     if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
                         mark(
                             &mut discarded,
-                            attachment.image,
+                            capture,
+                            attachment,
                             ImageAspect::Depth,
                             attachment.store_op,
                         );
                         mark(
                             &mut discarded,
-                            attachment.image,
+                            capture,
+                            attachment,
                             ImageAspect::Stencil,
                             attachment.stencil_store_op,
                         );
                     }
                     if let Some(resolve) = attachment.resolve {
-                        discarded.remove(&(resolve, ImageAspect::Color));
+                        discarded.retain(|key| !(key.0 == resolve && key.1 == ImageAspect::Color));
                     }
                 }
             }
