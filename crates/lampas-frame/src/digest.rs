@@ -353,7 +353,7 @@ impl Builder<'_> {
                 .map(|target| self.catalog.label(target))
                 .unwrap_or_else(|| "none".to_owned()),
         );
-        if let Some(draw) = event.draw {
+        if let Some(draw) = event.draw.as_ref() {
             insert("draw", self.draw(draw));
         }
         for (index, attachment) in event.attachments.iter().enumerate() {
@@ -424,7 +424,7 @@ impl Builder<'_> {
         }
     }
 
-    fn draw(&self, draw: DrawCall) -> String {
+    fn draw(&self, draw: &DrawCall) -> String {
         match draw {
             DrawCall::Vertices {
                 vertex_count,
@@ -451,7 +451,7 @@ impl Builder<'_> {
                 indexed,
             } => format!(
                 "indirect(buffer={} offset={offset} drawCount={draw_count} stride={stride} indexed={indexed})",
-                self.catalog.label(buffer)
+                self.catalog.label(*buffer)
             ),
             DrawCall::IndirectCount {
                 buffer,
@@ -463,16 +463,25 @@ impl Builder<'_> {
                 indexed,
             } => format!(
                 "indirectCount(buffer={} offset={offset} countBuffer={} countOffset={count_offset} maxDrawCount={max_draw_count} stride={stride} indexed={indexed})",
-                self.catalog.label(buffer),
-                self.catalog.label(count_buffer)
+                self.catalog.label(*buffer),
+                self.catalog.label(*count_buffer)
             ),
             DrawCall::Multi {
-                draws,
+                segments,
                 instances,
                 first_instance,
                 indexed,
             } => format!(
-                "multi(draws={draws} instances={instances} firstInstance={first_instance} indexed={indexed})"
+                "multi(draws={} instances={instances} firstInstance={first_instance} indexed={indexed} segments={})",
+                segments.len(),
+                segments
+                    .iter()
+                    .map(|segment| format!(
+                        "{}:{}:{}",
+                        segment.first, segment.count, segment.vertex_offset
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
             ),
             DrawCall::MeshTasks { group_count } => {
                 format!("meshTasks(groups={group_count:?})")
@@ -488,7 +497,7 @@ impl Builder<'_> {
                 stride,
             } => format!(
                 "meshTasksIndirect(buffer={} offset={offset} drawCount={draw_count} stride={stride})",
-                self.catalog.label(buffer)
+                self.catalog.label(*buffer)
             ),
             DrawCall::MeshTasksIndirectCount {
                 buffer,
@@ -499,8 +508,8 @@ impl Builder<'_> {
                 stride,
             } => format!(
                 "meshTasksIndirectCount(buffer={} offset={offset} countBuffer={} countOffset={count_offset} maxDrawCount={max_draw_count} stride={stride})",
-                self.catalog.label(buffer),
-                self.catalog.label(count_buffer)
+                self.catalog.label(*buffer),
+                self.catalog.label(*count_buffer)
             ),
         }
     }

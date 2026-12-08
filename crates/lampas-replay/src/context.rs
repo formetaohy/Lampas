@@ -81,7 +81,10 @@ pub struct OptionalCommands {
     pub set_ray_tracing_pipeline_stack_size: Option<FnCmdSetRayTracingPipelineStackSize>,
     pub write_acceleration_structures_properties:
         Option<FnCmdWriteAccelerationStructuresProperties>,
+    pub cmd_trace_rays_indirect2: Option<FnCmdTraceRaysIndirect2>,
 }
+
+pub type FnCmdTraceRaysIndirect2 = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);
 
 pub type FnCmdDrawMeshTasks = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
 pub type FnCmdBeginQueryIndexed =
@@ -666,6 +669,7 @@ impl Context {
             bind_shaders: None,
             set_ray_tracing_pipeline_stack_size: None,
             write_acceleration_structures_properties: None,
+            cmd_trace_rays_indirect2: None,
         };
         macro_rules! extended {
             ($field:ident, $name:literal) => {
@@ -796,6 +800,7 @@ impl Context {
             write_acceleration_structures_properties,
             c"vkCmdWriteAccelerationStructuresPropertiesKHR"
         );
+        extended!(cmd_trace_rays_indirect2, c"vkCmdTraceRaysIndirect2KHR");
         optional.set_viewport_with_count =
             command_pointer(&instance, handle, c"vkCmdSetViewportWithCount")
                 .or_else(|| command_pointer(&instance, handle, c"vkCmdSetViewportWithCountEXT"))

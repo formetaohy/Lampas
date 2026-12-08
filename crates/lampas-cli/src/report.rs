@@ -2746,14 +2746,25 @@ fn history_tests(tests: &lampas_frame::history::Tests) -> String {
         .map(|mask| format!("{mask:#x}"))
         .unwrap_or_else(|| "-".to_owned());
     let mut text = format!(
-        "depthTest={} depthWrite={} depthCompare={compare} stencilTest={} cull={cull} topology={topology} writeMask={mask} blend={} rasterizerDiscard={} discardRectangle={} sampleMaskZero={}",
+        "depthTest={} depthWrite={} depthCompare={compare} stencilTest={} cull={cull} topology={topology} writeMask={mask} blend={} rasterizerDiscard={} sampleMask={:#x} discardRectangles={} exclusiveScissors={}",
         flag(tests.depth_test),
         flag(tests.depth_write),
         flag(tests.stencil_test),
         flag(tests.blend),
         flag(tests.rasterizer_discard),
-        flag(tests.discard_rectangle),
-        flag(tests.sample_mask_zero),
+        tests.sample_mask,
+        match &tests.discard_rectangles {
+            Some(discard) => format!(
+                "{}:{}",
+                match discard.mode {
+                    0 => "inclusive",
+                    _ => "exclusive",
+                },
+                discard.rectangles.len()
+            ),
+            None => "-".to_owned(),
+        },
+        tests.exclusive_scissors.len(),
     );
     if !tests.viewport_known || !tests.scissor_known {
         text.push_str(&format!(
@@ -2768,6 +2779,9 @@ fn history_tests(tests: &lampas_frame::history::Tests) -> String {
 fn history_outcome(entry: &lampas_frame::history::Entry) -> &'static str {
     if !entry.probed {
         return "unprobed";
+    }
+    if !entry.writer.blockers.is_empty() {
+        return "blocked";
     }
     if entry.changed {
         return "wrote";
@@ -2858,10 +2872,12 @@ pub fn history(history: &lampas_frame::history::History) -> String {
             ));
         }
         if plan.samples > 1
-            && let Some(mask) =
-                history_mask(entry.before.sample_values(), entry.after.sample_values())
+            && let Some(mask) = entry.change.written_mask()
         {
-            out.push_str(&format!(" sampleChangedMask={mask:#x}"));
+            out.push_str(&format!(
+                " sampleChangedMask={mask:#x} sampleChangeComplete={}",
+                flag(entry.change.complete)
+            ));
         }
         if !entry.after.samples.is_empty() {
             out.push_str(&format!(
@@ -2877,6 +2893,9 @@ pub fn history(history: &lampas_frame::history::History) -> String {
         }
         if entry.writer.kind.carries_value() {
             out.push_str(&format!(" outcome={}", history_outcome(entry)));
+        }
+        if !entry.writer.blockers.is_empty() {
+            out.push_str(&format!(" blockedBy={}", entry.writer.blockers.join("+")));
         }
         if let Some(clear) = entry.writer.clear
             && entry.changed

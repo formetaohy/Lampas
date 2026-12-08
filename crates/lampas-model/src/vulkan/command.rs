@@ -536,6 +536,9 @@ pub enum Command {
         callable: SbtRegion,
         dispatch: BufferSlice,
     },
+    TraceRaysIndirect2 {
+        dispatch: BufferSlice,
+    },
     BuildAccelerationStructures {
         builds: Vec<AccelerationStructureBuild>,
     },
@@ -1853,6 +1856,10 @@ impl Command {
                 put_sbt_region(writer, callable);
                 put_buffer_slice(writer, dispatch);
             }
+            Self::TraceRaysIndirect2 { dispatch } => {
+                writer.u8(63);
+                put_buffer_slice(writer, dispatch);
+            }
             Self::BuildAccelerationStructures { builds } => {
                 writer.u8(54);
                 put_vec(writer, builds, put_build)?;
@@ -2317,6 +2324,9 @@ impl Command {
                 miss: get_sbt_region(reader)?,
                 hit: get_sbt_region(reader)?,
                 callable: get_sbt_region(reader)?,
+                dispatch: get_buffer_slice(reader)?,
+            },
+            63 => Self::TraceRaysIndirect2 {
                 dispatch: get_buffer_slice(reader)?,
             },
             39 => Self::PushDescriptorSet {
@@ -2830,6 +2840,11 @@ impl std::fmt::Display for Command {
                 formatter,
                 "TraceRaysIndirect(#{}, +{}, raygen #{})",
                 dispatch.buffer, dispatch.offset, raygen.buffer
+            ),
+            Self::TraceRaysIndirect2 { dispatch } => write!(
+                formatter,
+                "TraceRaysIndirect2(#{}, +{})",
+                dispatch.buffer, dispatch.offset
             ),
             Self::BuildAccelerationStructures { builds } => {
                 write!(formatter, "BuildAccelerationStructures(")?;

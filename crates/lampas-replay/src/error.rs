@@ -137,6 +137,25 @@ pub enum Error {
     UnsupportedCapture(String),
     #[error("buffer {0} has no device address because the capture did not record one")]
     MissingBufferAddress(ObjectId),
+    #[error(
+        "buffer {buffer} holds a device address 0x{address:x} that no captured buffer owns, so replay cannot relocate it"
+    )]
+    UnresolvedBufferAddress { buffer: ObjectId, address: u64 },
+    #[error(
+        "the shader binding table entry at buffer {buffer} offset {offset} carries no captured shader group handle, so replay cannot rewrite it"
+    )]
+    UnpatchedShaderGroupHandle { buffer: ObjectId, offset: u64 },
+    #[error("buffer {buffer} at offset {offset} cannot hold an indirect ray tracing dispatch")]
+    Indirect2Overflow { buffer: ObjectId, offset: u64 },
+    #[error(
+        "buffer {buffer} holds {available} bytes, but the indirect ray tracing dispatch at offset {offset} needs {needed}"
+    )]
+    Indirect2Short {
+        buffer: ObjectId,
+        offset: u64,
+        needed: u64,
+        available: u64,
+    },
     #[error("this device cannot report buffer device addresses, which the capture needs")]
     MissingDeviceAddress,
     #[error("ray tracing pipeline {0} has no captured shader group handles")]

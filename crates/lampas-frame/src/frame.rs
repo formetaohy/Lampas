@@ -10,7 +10,7 @@ use lampas_model::vulkan::{
 
 const GRAPHICS_BIND_POINT: u32 = 0;
 const COMPUTE_BIND_POINT: u32 = 1;
-const RAY_TRACING_BIND_POINT: u32 = 1_000_169_000;
+const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
 
 pub const fn bind_point_name(bind_point: u32) -> &'static str {
     match bind_point {
@@ -96,6 +96,13 @@ impl EventKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiDrawSegment {
+    pub first: u32,
+    pub count: u32,
+    pub vertex_offset: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawCall {
     Vertices {
         vertex_count: u32,
@@ -127,7 +134,7 @@ pub enum DrawCall {
         indexed: bool,
     },
     Multi {
-        draws: u32,
+        segments: std::sync::Arc<[MultiDrawSegment]>,
         instances: u32,
         first_instance: u32,
         indexed: bool,
@@ -2195,11 +2202,20 @@ impl<'a> Walker<'a> {
                     "DrawMulti({} draws, {instances} instances, base {first_instance})",
                     draws.len()
                 );
+                let segments: std::sync::Arc<[MultiDrawSegment]> = draws
+                    .iter()
+                    .map(|draw| MultiDrawSegment {
+                        first: draw.first,
+                        count: draw.count,
+                        vertex_offset: 0,
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
                 self.push_draw(
                     label,
                     false,
                     DrawCall::Multi {
-                        draws: draws.len() as u32,
+                        segments,
                         instances: *instances,
                         first_instance: *first_instance,
                         indexed: false,
@@ -2210,17 +2226,29 @@ impl<'a> Walker<'a> {
                 draws,
                 instances,
                 first_instance,
-                ..
+                vertex_offset,
             } => {
                 let label = format!(
                     "DrawMultiIndexed({} draws, {instances} instances, base {first_instance})",
                     draws.len()
                 );
+                let segments: std::sync::Arc<[MultiDrawSegment]> = draws
+                    .iter()
+                    .map(|draw| MultiDrawSegment {
+                        first: draw.first_index,
+                        count: draw.index_count,
+                        vertex_offset: match vertex_offset {
+                            Some(base) => *base,
+                            None => draw.vertex_offset,
+                        },
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
                 self.push_draw(
                     label,
                     true,
                     DrawCall::Multi {
-                        draws: draws.len() as u32,
+                        segments,
                         instances: *instances,
                         first_instance: *first_instance,
                         indexed: true,
@@ -2382,6 +2410,21 @@ impl<'a> Walker<'a> {
                     EventKind::Dispatch,
                     format!(
                         "TraceRaysIndirect(#{}, +{})",
+                        dispatch.buffer, dispatch.offset
+                    ),
+                    RAY_TRACING_BIND_POINT,
+                );
+                self.events[index].edges = merge_edges(edges);
+            }
+            Command::TraceRaysIndirect2 { dispatch } => {
+                let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT);
+                if !dispatch.buffer.is_none() {
+                    edges.push(ResourceEdge::read(dispatch.buffer));
+                }
+                let index = self.push_leaf_at(
+                    EventKind::Dispatch,
+                    format!(
+                        "TraceRaysIndirect2(#{}, +{})",
                         dispatch.buffer, dispatch.offset
                     ),
                     RAY_TRACING_BIND_POINT,

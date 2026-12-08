@@ -162,6 +162,10 @@ pub enum Record {
         id: ObjectId,
         binding: MemoryBinding,
     },
+    BufferAddress {
+        buffer: ObjectId,
+        address: u64,
+    },
     DescriptorSetSnapshot {
         set: ObjectId,
         sequence: u64,
@@ -239,6 +243,7 @@ impl Record {
             Self::ObjectDestroyed(_) => ids::OBJECT_DESTROYED,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::ObjectMemory { .. } => ids::OBJECT_MEMORY,
+            Self::BufferAddress { .. } => ids::BUFFER_ADDRESS,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
             Self::DescriptorBufferSet { .. } => ids::DESCRIPTOR_BUFFER_SET,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
@@ -298,6 +303,10 @@ impl Record {
             Self::ObjectMemory { id, binding } => {
                 writer.u32(id.raw());
                 binding.encode(&mut writer);
+            }
+            Self::BufferAddress { buffer, address } => {
+                writer.u32(buffer.raw());
+                writer.u64(*address);
             }
             Self::DescriptorSetSnapshot {
                 set,
@@ -431,6 +440,11 @@ impl Record {
             Self::ObjectMemory {
                 id: ObjectId::from_raw(reader.u32()?),
                 binding: MemoryBinding::decode(&mut reader)?,
+            }
+        } else if id == ids::BUFFER_ADDRESS {
+            Self::BufferAddress {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                address: reader.u64()?,
             }
         } else if id == ids::DESCRIPTOR_WRITE {
             Self::DescriptorSetSnapshot {

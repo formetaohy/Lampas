@@ -49,6 +49,7 @@ pub mod ids {
     pub const OBJECT_DESTROYED: ChunkId = chunk_id(b"OBJD");
     pub const OBJECT_NAMED: ChunkId = chunk_id(b"OBJN");
     pub const OBJECT_MEMORY: ChunkId = chunk_id(b"OBJM");
+    pub const BUFFER_ADDRESS: ChunkId = chunk_id(b"BADR");
     pub const DESCRIPTOR_WRITE: ChunkId = chunk_id(b"DSET");
     pub const DESCRIPTOR_BUFFER_SET: ChunkId = chunk_id(b"DSBF");
     pub const IMAGE_STATE: ChunkId = chunk_id(b"IMGS");
@@ -81,7 +82,7 @@ pub mod ids {
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 39] = [
+    pub const KNOWN: [ChunkId; 40] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -90,6 +91,7 @@ pub mod ids {
         OBJECT_DESTROYED,
         OBJECT_NAMED,
         OBJECT_MEMORY,
+        BUFFER_ADDRESS,
         DESCRIPTOR_WRITE,
         DESCRIPTOR_BUFFER_SET,
         IMAGE_STATE,

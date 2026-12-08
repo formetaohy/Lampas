@@ -370,7 +370,7 @@ fn write_chunk(
         {
             let target =
                 unsafe { std::slice::from_raw_parts_mut(base.add(*offset as usize), length) };
-            patcher.patch(*buffer, *source_offset, target);
+            patcher.patch(*buffer, *source_offset, target)?;
         }
     }
     Ok(())

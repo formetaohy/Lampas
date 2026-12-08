@@ -4238,10 +4238,14 @@ pub unsafe extern "system" fn trace_rays_indirect2(
     if !state::tables().capturing() {
         return;
     }
-    state::blocker_now(
-        "vkCmdTraceRaysIndirect2KHR read its dispatch size and its shader binding table addresses from a device buffer, which lampas does not model"
-            .to_owned(),
-    );
+    let Some(dispatch) = buffer_slice(address, "vkCmdTraceRaysIndirect2KHR dispatch") else {
+        state::blocker_now(
+            "vkCmdTraceRaysIndirect2KHR read its dispatch size and shader binding table addresses from a null device address, so the call cannot be replayed"
+                .to_owned(),
+        );
+        return;
+    };
+    crate::frame::record_command(command_buffer, Command::TraceRaysIndirect2 { dispatch });
 }
 
 pub unsafe extern "system" fn trace_rays_nv(

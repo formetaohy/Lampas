@@ -898,14 +898,10 @@ impl Replayer {
                 .as_ref()
                 .and_then(|state| state.schedule.get(&self.ordinal))
                 .copied();
-            if let Some(index) = probe {
-                if secondary {
-                    if let Some(state) = self.probe.as_mut() {
-                        state.done[index] = true;
-                    }
-                } else {
-                    self.probe_stop(capture, buffer, passes, index)?;
-                }
+            if let Some(index) = probe
+                && !secondary
+            {
+                self.probe_stop(capture, buffer, passes, index)?;
             }
             match opened {
                 Some((mark, true)) => {
@@ -2061,7 +2057,7 @@ impl Replayer {
             } => {
                 let handle = self.scene.buffer(*target)?;
                 let mut patched = data.clone();
-                self.patcher.patch_bytes(*target, *offset, &mut patched);
+                self.patcher.patch_bytes(*target, *offset, &mut patched)?;
                 unsafe {
                     self.context
                         .device
@@ -2088,6 +2084,27 @@ impl Replayer {
             }
             Command::MarkerBegin { .. } | Command::MarkerEnd | Command::InsertLabel { .. } => {}
             Command::ExecuteCommands { command_buffers } => {
+                if self.probe.is_some() {
+                    for child in command_buffers {
+                        if !capture.recordings.contains_key(&child.recording) {
+                            self.warnings.push(format!(
+                                "recording {recording} executes sub-recording {} which the capture does not contain",
+                                child.recording
+                            ));
+                            continue;
+                        }
+                        self.record_recording(
+                            capture,
+                            buffer,
+                            child.recording,
+                            visited,
+                            passes,
+                            family,
+                            false,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 let mut children = Vec::with_capacity(command_buffers.len());
                 for child in command_buffers {
                     if !capture.recordings.contains_key(&child.recording) {
@@ -2272,6 +2289,20 @@ impl Replayer {
                         .ray_tracing
                         .cmd_trace_rays_indirect(buffer, &raygen, &miss, &hit, &callable, address)
                 };
+            }
+            Command::TraceRaysIndirect2 { dispatch } => {
+                if let Some(pipeline) = self.bound_pipelines.get(&buffer)
+                    && !self.scene.ray_tracing_handles.contains_key(pipeline)
+                {
+                    return Err(Error::MissingShaderGroupHandles(*pipeline));
+                }
+                let trace = self
+                    .context
+                    .optional
+                    .cmd_trace_rays_indirect2
+                    .ok_or(Error::MissingExtension("VK_KHR_ray_tracing_maintenance1"))?;
+                let address = self.scene.buffer_address(dispatch.buffer)? + dispatch.offset;
+                unsafe { trace(buffer, address) };
             }
             Command::BuildAccelerationStructures { builds } => {
                 for build in builds {
@@ -3450,6 +3481,12 @@ impl Replayer {
     }
 
     fn record_dynamic(&self, buffer: vk::CommandBuffer, state: DynamicState) -> Result<(), Error> {
+        if let Some(variant) = self.variant
+            && variant.bound.is_some()
+            && variant.kind.suppresses(&state)
+        {
+            return Ok(());
+        }
         let device = &self.context.device;
         unsafe {
             match state {

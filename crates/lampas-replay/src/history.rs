@@ -52,6 +52,15 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
             });
             continue;
         }
+        if !writer.blockers.is_empty() {
+            observations.push(Observation {
+                writer: writer.clone(),
+                after: Snapshot::default(),
+                probed: true,
+                variants: Vec::new(),
+            });
+            continue;
+        }
         let readings = stops
             .get(index)
             .copied()
@@ -96,7 +105,6 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
         );
     }
     let mut tested = 0usize;
-    let mut secondary_skipped = false;
     let candidates: Vec<usize> = match multisampled {
         true => Vec::new(),
         false => history
@@ -107,6 +115,7 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
                 entry.writer.kind == WriterKind::Draw
                     && entry.probed
                     && !entry.changed
+                    && entry.writer.blockers.is_empty()
                     && !entry.writer.probes.is_empty()
             })
             .map(|(index, _)| index)
@@ -114,12 +123,7 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
     };
     for index in candidates {
         let writer = history.entries[index].writer.clone();
-        if model
-            .events
-            .get(writer.index)
-            .is_none_or(|event| event.in_secondary)
-        {
-            secondary_skipped = true;
+        if model.events.get(writer.index).is_none() {
             continue;
         }
         if tested >= VARIANT_BUDGET {
@@ -139,12 +143,6 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
             tested = tested.saturating_add(1);
         }
         history.entries[index].variants = variants;
-    }
-    if secondary_skipped {
-        history.plan.notes.push(
-            "pixel history leaves draws recorded into secondary command buffers unclassified, because their commands are not numbered against the frame stream"
-                .to_owned(),
-        );
     }
     Ok(history)
 }

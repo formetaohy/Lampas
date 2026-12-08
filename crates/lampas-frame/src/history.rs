@@ -117,6 +117,14 @@ impl WriterKind {
 }
 
 #[derive(Clone, Debug)]
+pub struct DiscardRectangles {
+    pub mode: u32,
+    pub rectangles: Vec<lampas_model::vulkan::Rect>,
+}
+
+const DISCARD_RECTANGLE_MODE_INCLUSIVE: u32 = 0;
+
+#[derive(Clone, Debug)]
 pub struct Tests {
     pub depth_test: bool,
     pub depth_write: bool,
@@ -128,10 +136,40 @@ pub struct Tests {
     pub color_write_mask: Option<u32>,
     pub blend: bool,
     pub rasterizer_discard: bool,
-    pub discard_rectangle: bool,
-    pub sample_mask_zero: bool,
+    pub sample_mask: u32,
+    pub discard_rectangles: Option<DiscardRectangles>,
+    pub exclusive_scissors: Vec<lampas_model::vulkan::Rect>,
     pub viewport_known: bool,
     pub scissor_known: bool,
+}
+
+impl Tests {
+    pub fn analytic_blockers(&self, x: u32, y: u32) -> Vec<&'static str> {
+        let mut blockers = Vec::new();
+        if self.sample_mask == 0 {
+            blockers.push("sample mask");
+        }
+        if self.discard_rectangles.as_ref().is_some_and(|discard| {
+            let inside = discard
+                .rectangles
+                .iter()
+                .any(|rectangle| rect_contains(x, y, rectangle.offset, rectangle.extent));
+            match discard.mode == DISCARD_RECTANGLE_MODE_INCLUSIVE {
+                true => !inside,
+                false => inside,
+            }
+        }) {
+            blockers.push("discard rectangle");
+        }
+        if self
+            .exclusive_scissors
+            .iter()
+            .any(|scissor| !rect_contains(x, y, scissor.offset, scissor.extent))
+        {
+            blockers.push("exclusive scissor");
+        }
+        blockers
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -158,6 +196,22 @@ impl VariantKind {
             Self::StencilTestDisabled => "stencil test",
             Self::CullingDisabled => "face culling",
             Self::RasterizerDiscardDisabled => "rasterization discard",
+        }
+    }
+
+    pub fn suppresses(self, state: &DynamicState) -> bool {
+        match self {
+            Self::DepthTestDisabled => matches!(
+                state,
+                DynamicState::DepthTestEnable(_)
+                    | DynamicState::DepthBoundsTestEnable(_)
+                    | DynamicState::DepthCompareOp(_)
+            ),
+            Self::StencilTestDisabled => matches!(state, DynamicState::StencilTestEnable(_)),
+            Self::CullingDisabled => matches!(state, DynamicState::CullMode(_)),
+            Self::RasterizerDiscardDisabled => {
+                matches!(state, DynamicState::RasterizerDiscardEnable(_))
+            }
         }
     }
 }
@@ -207,6 +261,7 @@ pub struct Writer {
     pub attachment: Option<usize>,
     pub resolution: Resolution,
     pub tests: Option<Tests>,
+    pub blockers: Vec<&'static str>,
     pub clear: Option<ClearValue>,
     pub probes: Vec<Probe>,
 }
@@ -296,6 +351,23 @@ impl Reading {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SampleChange {
+    pub samples: u32,
+    pub written: u64,
+    pub complete: bool,
+}
+
+impl SampleChange {
+    pub const fn changed(self) -> bool {
+        self.written != 0
+    }
+
+    pub fn written_mask(self) -> Option<u64> {
+        (self.samples > 0).then_some(self.written)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub value: Option<Reading>,
@@ -322,15 +394,36 @@ impl Snapshot {
         }
     }
 
+    pub fn change(&self, other: &Self) -> SampleChange {
+        let before = self.sample_values();
+        let after = other.sample_values();
+        if before.is_empty() || after.is_empty() {
+            return SampleChange::default();
+        }
+        let samples = before.len().max(after.len()) as u32;
+        let mut written = 0u64;
+        if before.len() == 1 {
+            for (index, candidate) in after.iter().enumerate() {
+                if before[0].bytes() != candidate.bytes() {
+                    written |= 1u64 << (index.min(63) as u32);
+                }
+            }
+        } else {
+            for (index, pair) in before.iter().zip(after.iter()).enumerate() {
+                if pair.0.bytes() != pair.1.bytes() {
+                    written |= 1u64 << (index.min(63) as u32);
+                }
+            }
+        }
+        SampleChange {
+            samples,
+            written,
+            complete: before.len() == after.len(),
+        }
+    }
+
     pub fn differs(&self, other: &Self) -> bool {
-        let left = self.sample_values();
-        let right = other.sample_values();
-        !left.is_empty()
-            && !right.is_empty()
-            && left
-                .iter()
-                .zip(right.iter())
-                .any(|(before, after)| before.bytes() != after.bytes())
+        self.change(other).changed()
     }
 
     pub fn depth_changed(&self, other: &Self) -> Option<bool> {
@@ -359,6 +452,7 @@ pub struct Entry {
     pub writer: Writer,
     pub before: Snapshot,
     pub after: Snapshot,
+    pub change: SampleChange,
     pub changed: bool,
     pub probed: bool,
     pub variants: Vec<VariantResult>,
@@ -374,11 +468,13 @@ impl Entry {
     }
 
     pub fn blocked_by(&self) -> Vec<&'static str> {
-        self.variants
-            .iter()
-            .filter(|variant| variant.wrote)
-            .map(|variant| variant.kind.blocker())
-            .collect()
+        let mut blockers: Vec<&'static str> = self.writer.blockers.clone();
+        for variant in self.variants.iter().filter(|variant| variant.wrote) {
+            if !blockers.contains(&variant.kind.blocker()) {
+                blockers.push(variant.kind.blocker());
+            }
+        }
+        blockers
     }
 }
 
@@ -548,6 +644,7 @@ pub fn plan(
                                 attachment: Some(attachment_index),
                                 resolution: Resolution::Exact,
                                 tests: None,
+                                blockers: Vec::new(),
                                 clear: None,
                                 probes: probes_of(traced, &related),
                             });
@@ -575,6 +672,7 @@ pub fn plan(
                             attachment: Some(attachment_index),
                             resolution: Resolution::Exact,
                             tests: None,
+                            blockers: Vec::new(),
                             clear: Some(attachment.clear),
                             probes: probes_of(traced, &related),
                         });
@@ -594,6 +692,7 @@ pub fn plan(
                                 attachment: Some(attachment_index),
                                 resolution: Resolution::Exact,
                                 tests: None,
+                                blockers: Vec::new(),
                                 clear: None,
                                 probes: probes_of(traced, &related),
                             },
@@ -613,6 +712,15 @@ pub fn plan(
                     continue;
                 }
                 let probes = probes_of(traced, &related);
+                let attachment = attachment_of(event, request.image);
+                let tests = event
+                    .state
+                    .as_ref()
+                    .and_then(|state| tests(capture, event.pipeline, state, attachment));
+                let blockers = tests
+                    .as_ref()
+                    .map(|tests| tests.analytic_blockers(request.x, request.y))
+                    .unwrap_or_default();
                 writers.push(Writer {
                     event: event.id.raw(),
                     index,
@@ -620,12 +728,10 @@ pub fn plan(
                     kind: WriterKind::Draw,
                     label: event.label.clone(),
                     pipeline: event.pipeline,
-                    attachment: attachment_of(event, request.image),
+                    attachment,
                     resolution: Resolution::Unknown,
-                    tests: event
-                        .state
-                        .as_ref()
-                        .and_then(|state| tests(capture, event.pipeline, state)),
+                    tests,
+                    blockers,
                     clear: None,
                     probes,
                 });
@@ -644,6 +750,7 @@ pub fn plan(
                     attachment: None,
                     resolution: Resolution::Unknown,
                     tests: None,
+                    blockers: Vec::new(),
                     clear: None,
                     probes: probes_of(traced, &related),
                 });
@@ -690,6 +797,7 @@ pub fn plan(
                     attachment: attachment_of(event, request.image),
                     resolution: covered,
                     tests: None,
+                    blockers: Vec::new(),
                     clear,
                     probes: probes_of(traced, &related),
                 });
@@ -705,6 +813,7 @@ pub fn plan(
                     attachment: None,
                     resolution: Resolution::Exact,
                     tests: None,
+                    blockers: Vec::new(),
                     clear: None,
                     probes: Vec::new(),
                 });
@@ -726,6 +835,7 @@ pub fn plan(
                     attachment: None,
                     resolution: Resolution::Exact,
                     tests: None,
+                    blockers: Vec::new(),
                     clear: None,
                     probes: Vec::new(),
                 });
@@ -833,14 +943,14 @@ fn aspect_probes(
     probes
 }
 
-pub fn content_reading(
+pub fn content_readings(
     capture: &Capture,
     frame: u32,
     image: ObjectId,
     window: TexelWindow,
     mip_level: u32,
     array_layer: u32,
-) -> Result<Option<Reading>, Error> {
+) -> Result<Option<Vec<Reading>>, Error> {
     let Some(snapshot) = capture.content_at(frame, image, ContentStage::Start) else {
         return Ok(None);
     };
@@ -853,14 +963,19 @@ pub fn content_reading(
     else {
         return Ok(None);
     };
-    let Some(layer) = layers.iter().find(|layer| {
-        layer.aspect == window.aspect
-            && layer.mip_level == mip_level
-            && layer.array_layer == array_layer
-            && layer.sample == 0
-    }) else {
+    let mut candidates: Vec<(&lampas_model::vulkan::ContentLayer, u32)> = layers
+        .iter()
+        .filter(|layer| {
+            layer.aspect == window.aspect
+                && layer.mip_level == mip_level
+                && layer.array_layer == array_layer
+        })
+        .map(|layer| (layer, layer.sample))
+        .collect();
+    if candidates.is_empty() {
         return Ok(None);
-    };
+    }
+    candidates.sort_unstable_by_key(|(_, sample)| *sample);
     let layout = format
         .aspect_layout(window.aspect)
         .ok_or(Error::MissingAspect {
@@ -869,66 +984,70 @@ pub fn content_reading(
             aspect: window.aspect.name(),
         })?;
     let geometry = layout.geometry(*extent, mip_level);
-    if layer.row_pitch != geometry.row_bytes {
-        return Err(Error::ContentRowPitch {
+    let mut readings = Vec::with_capacity(candidates.len());
+    for (layer, _) in candidates {
+        if layer.row_pitch != geometry.row_bytes {
+            return Err(Error::ContentRowPitch {
+                image,
+                mip_level,
+                pitch: layer.row_pitch,
+                expected: geometry.row_bytes,
+            });
+        }
+        let offset = window
+            .layer_offset(layer.row_pitch)
+            .ok_or(Error::PixelOutside {
+                image,
+                extent: geometry.copy_extent,
+                mip_level,
+                x: window.pixel[0],
+                y: window.pixel[1],
+            })?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = start
+            .checked_add(window.element_bytes as usize)
+            .ok_or(Error::PixelOutside {
+                image,
+                extent: geometry.copy_extent,
+                mip_level,
+                x: window.pixel[0],
+                y: window.pixel[1],
+            })?;
+        let bytes = layer.data.get(start..end).ok_or_else(|| Error::Window {
             image,
-            mip_level,
-            pitch: layer.row_pitch,
-            expected: geometry.row_bytes,
-        });
+            source: lampas_image::Error::Truncated {
+                format: format.name(),
+                width: window.extent[0],
+                height: window.extent[1],
+                pitch: layer.row_pitch,
+                needed: end as u64,
+                available: layer.data.len() as u64,
+            },
+        })?;
+        readings.push(Reading::of(image, bytes, *format, window.aspect, window)?);
     }
-    let offset = window
-        .layer_offset(layer.row_pitch)
-        .ok_or(Error::PixelOutside {
-            image,
-            extent: geometry.copy_extent,
-            mip_level,
-            x: window.pixel[0],
-            y: window.pixel[1],
-        })?;
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    let end = start
-        .checked_add(window.element_bytes as usize)
-        .ok_or(Error::PixelOutside {
-            image,
-            extent: geometry.copy_extent,
-            mip_level,
-            x: window.pixel[0],
-            y: window.pixel[1],
-        })?;
-    let bytes = layer.data.get(start..end).ok_or_else(|| Error::Window {
-        image,
-        source: lampas_image::Error::Truncated {
-            format: format.name(),
-            width: window.extent[0],
-            height: window.extent[1],
-            pitch: layer.row_pitch,
-            needed: end as u64,
-            available: layer.data.len() as u64,
-        },
-    })?;
-    Ok(Some(Reading::of(
-        image,
-        bytes,
-        *format,
-        window.aspect,
-        window,
-    )?))
+    Ok(Some(readings))
 }
 
 impl Plan {
     pub fn initial(&self, capture: &Capture, frame: u32) -> Result<Snapshot, Error> {
-        Ok(Snapshot::of(
-            content_reading(
-                capture,
-                frame,
-                self.image,
-                self.window,
-                self.mip_level,
-                self.array_layer,
-            )?,
-            Vec::new(),
-        ))
+        let Some(readings) = content_readings(
+            capture,
+            frame,
+            self.image,
+            self.window,
+            self.mip_level,
+            self.array_layer,
+        )?
+        else {
+            return Ok(Snapshot::default());
+        };
+        Ok(Snapshot {
+            value: readings.first().copied(),
+            samples: readings,
+            depth: Vec::new(),
+            stencil: Vec::new(),
+        })
     }
 
     pub fn traced_probe(&self) -> Probe {
@@ -958,13 +1077,26 @@ impl History {
                     writer,
                     before: before.clone(),
                     after: before.clone(),
+                    change: SampleChange::default(),
                     changed: false,
                     probed,
                     variants,
                 });
                 continue;
             }
-            let changed = probed && (writer.kind.proves_write() || before.differs(&after));
+            let after = match writer.blockers.is_empty() {
+                true => after,
+                false => before.clone(),
+            };
+            let mut change = before.change(&after);
+            if change.samples == 0 {
+                change.samples = plan.samples.max(1);
+            }
+            if writer.kind.proves_write() {
+                let sample_count = change.samples.clamp(1, 64);
+                change.written = u64::MAX >> (64 - sample_count);
+            }
+            let changed = probed && writer.blockers.is_empty() && change.changed();
             if changed && first_change.is_none() {
                 first_change = Some(entries.len());
             }
@@ -972,6 +1104,7 @@ impl History {
                 writer,
                 before: before.clone(),
                 after: after.clone(),
+                change,
                 changed,
                 probed,
                 variants,
@@ -1178,13 +1311,19 @@ fn latest(state: &DrawState, wants: fn(&DynamicState) -> bool) -> Option<&Dynami
         .find(|candidate| wants(candidate))
 }
 
-fn tests(capture: &Capture, id: Option<ObjectId>, state: &DrawState) -> Option<Tests> {
+fn tests(
+    capture: &Capture,
+    id: Option<ObjectId>,
+    state: &DrawState,
+    attachment: Option<usize>,
+) -> Option<Tests> {
     let id = id?;
     let Some(Object::GraphicsPipeline(pipeline)) =
         capture.objects.get(id).map(|entry| &entry.object)
     else {
         return None;
     };
+    let attachment = attachment.unwrap_or(0);
     let depth_test = match latest(state, |candidate| {
         matches!(candidate, DynamicState::DepthTestEnable(_))
     }) {
@@ -1230,27 +1369,98 @@ fn tests(capture: &Capture, id: Option<ObjectId>, state: &DrawState) -> Option<T
     let color_write_mask = match latest(state, |candidate| {
         matches!(candidate, DynamicState::ColorWriteMask { .. })
     }) {
-        Some(DynamicState::ColorWriteMask { masks, .. }) => masks.first().copied(),
+        Some(DynamicState::ColorWriteMask { first, masks }) => masks
+            .get(attachment.saturating_sub(*first as usize))
+            .copied(),
         _ => pipeline
             .color_attachments
-            .first()
+            .get(attachment)
             .map(|attachment| attachment.write_mask),
     };
     let blend = match latest(state, |candidate| {
         matches!(candidate, DynamicState::ColorBlendEnable { .. })
     }) {
-        Some(DynamicState::ColorBlendEnable { masks, .. }) => {
-            masks.first().is_some_and(|mask| *mask != 0)
-        }
+        Some(DynamicState::ColorBlendEnable { first, masks }) => masks
+            .get(attachment.saturating_sub(*first as usize))
+            .is_some_and(|mask| *mask != 0),
         _ => pipeline
             .color_attachments
-            .first()
+            .get(attachment)
             .is_some_and(|attachment| attachment.blend_enable),
     };
-    let discard_rectangle = matches!(
-        latest(state, |candidate| matches!(candidate, DynamicState::DiscardRectangle { .. })),
-        Some(DynamicState::DiscardRectangle { rectangles, .. }) if !rectangles.is_empty()
-    ) || pipeline.discard_rectangles.is_some();
+    let sample_mask = match latest(state, |candidate| {
+        matches!(candidate, DynamicState::SampleMask { .. })
+    }) {
+        Some(DynamicState::SampleMask { masks, .. }) => {
+            masks.first().copied().unwrap_or(pipeline.sample_mask[0])
+        }
+        _ => pipeline.sample_mask[0],
+    };
+    let discard_rectangles = match latest(state, |candidate| {
+        matches!(candidate, DynamicState::DiscardRectangle { .. })
+    }) {
+        Some(DynamicState::DiscardRectangle { rectangles, .. }) => rectangles.clone(),
+        _ => pipeline
+            .discard_rectangles
+            .as_ref()
+            .map(|discard| discard.rectangles.clone())
+            .unwrap_or_default(),
+    };
+    let discard_mode = match latest(state, |candidate| {
+        matches!(candidate, DynamicState::DiscardRectangleMode(_))
+    }) {
+        Some(DynamicState::DiscardRectangleMode(mode)) => *mode,
+        _ => pipeline
+            .discard_rectangles
+            .as_ref()
+            .map(|discard| discard.mode)
+            .unwrap_or(1),
+    };
+    let discard_enabled = match latest(state, |candidate| {
+        matches!(candidate, DynamicState::DiscardRectangleEnable(_))
+    }) {
+        Some(DynamicState::DiscardRectangleEnable(enabled)) => *enabled,
+        _ => pipeline.discard_rectangles.is_some(),
+    };
+    let discard_rectangles = match discard_enabled {
+        true => Some(DiscardRectangles {
+            mode: discard_mode,
+            rectangles: discard_rectangles,
+        }),
+        false => None,
+    };
+    let mut exclusive_scissors = Vec::new();
+    let enables = latest(state, |candidate| {
+        matches!(candidate, DynamicState::ExclusiveScissorEnable { .. })
+    });
+    let rectangles = latest(state, |candidate| {
+        matches!(candidate, DynamicState::ExclusiveScissor { .. })
+    });
+    if let (
+        Some(DynamicState::ExclusiveScissorEnable {
+            first: enable_first,
+            enables,
+        }),
+        Some(DynamicState::ExclusiveScissor {
+            first: rect_first,
+            rectangles,
+        }),
+    ) = (enables, rectangles)
+    {
+        for (index, enable) in enables.iter().enumerate() {
+            if *enable == 0 {
+                continue;
+            }
+            let viewport = enable_first.saturating_add(index as u32);
+            let Some(rect) = viewport
+                .checked_sub(*rect_first)
+                .and_then(|offset| rectangles.get(offset as usize))
+            else {
+                continue;
+            };
+            exclusive_scissors.push(*rect);
+        }
+    }
     Some(Tests {
         depth_test,
         depth_write,
@@ -1262,8 +1472,9 @@ fn tests(capture: &Capture, id: Option<ObjectId>, state: &DrawState) -> Option<T
         color_write_mask,
         blend,
         rasterizer_discard,
-        discard_rectangle,
-        sample_mask_zero: pipeline.sample_mask == [0, 0],
+        sample_mask,
+        discard_rectangles,
+        exclusive_scissors,
         viewport_known: state.viewport_source != StateSource::Absent,
         scissor_known: state.scissor_source != StateSource::Absent,
     })

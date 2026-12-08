@@ -1507,14 +1507,29 @@ pub fn register_buffer_address_shared(handle: usize, address: u64) {
     if address == 0 {
         return;
     }
-    let mut addresses = tables().addresses_write();
-    if let Some(previous) = addresses.buffer_address_of_handle.insert(handle, address) {
-        if previous == address {
-            return;
+    {
+        let mut addresses = tables().addresses_write();
+        if let Some(previous) = addresses.buffer_address_of_handle.insert(handle, address) {
+            if previous == address {
+                return;
+            }
+            addresses.buffer_addresses.remove(&previous);
         }
-        addresses.buffer_addresses.remove(&previous);
+        addresses.buffer_addresses.insert(address, handle);
     }
-    addresses.buffer_addresses.insert(address, handle);
+    if !tables().capturing() {
+        return;
+    }
+    let Some(id) = tables().handles().id(ObjectKind::Buffer, handle) else {
+        return;
+    };
+    tables().push_object_record_for(
+        id,
+        lampas_model::record::Record::BufferAddress {
+            buffer: id,
+            address,
+        },
+    );
 }
 
 pub fn register_descriptor_set_shared(set: ObjectId, pool: usize) {

@@ -278,6 +278,7 @@ pub struct Capture {
     pub overhead: Option<lampas_model::vulkan::CaptureOverhead>,
     pub shader_group_handles: BTreeMap<ObjectId, BTreeMap<u32, (u32, Vec<u8>)>>,
     pub acceleration_builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>,
+    pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub blockers: Vec<String>,
 }
 
@@ -411,6 +412,7 @@ impl Capture {
             overhead: None,
             shader_group_handles: BTreeMap::new(),
             acceleration_builds: BTreeMap::new(),
+            buffer_addresses: BTreeMap::new(),
             blockers: Vec::new(),
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
@@ -561,6 +563,9 @@ impl Capture {
                 }
                 Record::AccelerationStructureBuilds { structure, builds } => {
                     capture.acceleration_builds.insert(structure, builds);
+                }
+                Record::BufferAddress { buffer, address } => {
+                    capture.buffer_addresses.insert(buffer, address);
                 }
                 Record::ReplayBlocker(reason) => {
                     capture.warnings.push(reason.clone());

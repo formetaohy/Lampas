@@ -192,6 +192,13 @@ struct IndirectPlan {
     indexed: bool,
 }
 
+#[derive(Clone, Debug)]
+enum Sequence {
+    Direct(Draw),
+    Multi(Vec<Draw>),
+    Indirect(IndirectPlan),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Draw {
     vertex_count: u32,
@@ -222,8 +229,7 @@ impl Draw {
 pub struct Plan {
     event: u32,
     label: String,
-    direct: Option<Draw>,
-    indirect: Option<IndirectPlan>,
+    sequence: Sequence,
     index: Option<IndexPlan>,
     bindings: Vec<BindingPlan>,
     attributes: Vec<AttributePlan>,
@@ -244,7 +250,7 @@ impl Plan {
                 kind: entry.kind.name(),
             });
         }
-        let call = entry.draw.ok_or(Error::MissingDraw { event })?;
+        let call = entry.draw.clone().ok_or(Error::MissingDraw { event })?;
         let state = entry.state.as_ref().ok_or(Error::MissingState { event })?;
         let pipeline_id = state.pipeline.ok_or(Error::MissingPipeline { event })?;
         let Some(Object::GraphicsPipeline(pipeline)) =
@@ -334,7 +340,8 @@ impl Plan {
             (
                 DrawCall::Indexed { .. }
                 | DrawCall::Indirect { indexed: true, .. }
-                | DrawCall::IndirectCount { indexed: true, .. },
+                | DrawCall::IndirectCount { indexed: true, .. }
+                | DrawCall::Multi { indexed: true, .. },
                 Some(binding),
             ) => {
                 let (size, restart) = match binding.index_type {
@@ -355,14 +362,14 @@ impl Plan {
             }
             _ => None,
         };
-        let (direct, indirect, indexed) = match call {
+        let (sequence, indexed) = match call {
             DrawCall::Vertices {
                 vertex_count,
                 instance_count,
                 first_vertex,
                 first_instance,
             } => (
-                Some(Draw {
+                Sequence::Direct(Draw {
                     vertex_count,
                     index_count: 0,
                     instance_count,
@@ -372,7 +379,6 @@ impl Plan {
                     first_instance,
                     sub: 0,
                 }),
-                None,
                 false,
             ),
             DrawCall::Indexed {
@@ -382,7 +388,7 @@ impl Plan {
                 vertex_offset,
                 first_instance,
             } => (
-                Some(Draw {
+                Sequence::Direct(Draw {
                     vertex_count: 0,
                     index_count,
                     instance_count,
@@ -392,7 +398,6 @@ impl Plan {
                     first_instance,
                     sub: 0,
                 }),
-                None,
                 true,
             ),
             DrawCall::Indirect {
@@ -404,8 +409,7 @@ impl Plan {
             } => {
                 note(buffer)?;
                 (
-                    None,
-                    Some(IndirectPlan {
+                    Sequence::Indirect(IndirectPlan {
                         buffer,
                         offset,
                         stride: u64::from(stride),
@@ -428,8 +432,7 @@ impl Plan {
                 note(buffer)?;
                 note(count_buffer)?;
                 (
-                    None,
-                    Some(IndirectPlan {
+                    Sequence::Indirect(IndirectPlan {
                         buffer,
                         offset,
                         stride: u64::from(stride),
@@ -440,7 +443,40 @@ impl Plan {
                     indexed,
                 )
             }
-            DrawCall::Multi { .. } => return Err(Error::UnsupportedDraw("multi draw")),
+            DrawCall::Multi {
+                segments,
+                instances,
+                first_instance,
+                indexed,
+            } => {
+                let draws = segments
+                    .iter()
+                    .enumerate()
+                    .map(|(sub, segment)| Draw {
+                        vertex_count: match indexed {
+                            true => 0,
+                            false => segment.count,
+                        },
+                        index_count: match indexed {
+                            true => segment.count,
+                            false => 0,
+                        },
+                        instance_count: instances,
+                        first_vertex: match indexed {
+                            true => 0,
+                            false => segment.first,
+                        },
+                        first_index: match indexed {
+                            true => segment.first,
+                            false => 0,
+                        },
+                        vertex_offset: segment.vertex_offset,
+                        first_instance,
+                        sub: sub as u32,
+                    })
+                    .collect();
+                (Sequence::Multi(draws), indexed)
+            }
             DrawCall::MeshTasks { .. } | DrawCall::MeshTasksNv { .. } => {
                 return Err(Error::UnsupportedDraw("mesh tasks"));
             }
@@ -456,8 +492,7 @@ impl Plan {
         Ok(Self {
             event,
             label: entry.label.clone(),
-            direct,
-            indirect,
+            sequence,
             index,
             bindings: plans,
             attributes,
@@ -477,18 +512,15 @@ impl Plan {
                 .map(Vec::as_slice)
                 .ok_or(Error::MissingBufferContent { buffer: id })
         };
-        let draws = match self.indirect {
-            None => vec![
-                self.direct
-                    .expect("lampas direct draws carry their parameters")
-                    .parameters(),
-            ],
-            Some(indirect) => {
-                let count = self.indirect_count(buffer, indirect)?;
+        let draws = match &self.sequence {
+            Sequence::Direct(draw) => vec![draw.parameters()],
+            Sequence::Multi(draws) => draws.iter().map(|draw| draw.parameters()).collect(),
+            Sequence::Indirect(indirect) => {
+                let count = self.indirect_count(buffer, *indirect)?;
                 let data = buffer(indirect.buffer)?;
                 (0..count)
                     .map(|sub| {
-                        self.indirect_draw(data, indirect, sub, count)
+                        self.indirect_draw(data, *indirect, sub, count)
                             .map(Draw::parameters)
                     })
                     .collect::<Result<Vec<_>, Error>>()?
@@ -498,7 +530,7 @@ impl Plan {
             event: self.event,
             label: self.label.clone(),
             indexed: self.indexed,
-            indirect: self.indirect.is_some(),
+            indirect: matches!(self.sequence, Sequence::Indirect(_)),
             draws,
         })
     }
@@ -685,11 +717,8 @@ impl Plan {
             event: self.event,
             label: self.label.clone(),
             indexed: self.indexed,
-            indirect: self.indirect.is_some(),
-            draws: match self.indirect {
-                None => 1,
-                Some(indirect) => self.indirect_count(buffer, indirect)?,
-            },
+            indirect: matches!(self.sequence, Sequence::Indirect(_)),
+            draws: self.count(buffer)?,
             draw: draw.parameters(),
             instance,
             columns,
@@ -698,31 +727,53 @@ impl Plan {
         })
     }
 
+    fn count<'a>(
+        &self,
+        buffer: impl Fn(ObjectId) -> Result<&'a [u8], Error>,
+    ) -> Result<u32, Error> {
+        Ok(match &self.sequence {
+            Sequence::Direct(_) => 1,
+            Sequence::Multi(draws) => draws.len() as u32,
+            Sequence::Indirect(indirect) => self.indirect_count(buffer, *indirect)?,
+        })
+    }
+
     fn draw<'a>(
         &self,
         buffer: impl Fn(ObjectId) -> Result<&'a [u8], Error>,
         sub: u32,
     ) -> Result<Draw, Error> {
-        let Some(indirect) = self.indirect else {
-            if sub != 0 {
-                return Err(Error::SubDrawOutOfRange {
-                    event: self.event,
-                    count: 1,
-                });
+        match &self.sequence {
+            Sequence::Direct(draw) => {
+                if sub != 0 {
+                    return Err(Error::SubDrawOutOfRange {
+                        event: self.event,
+                        count: 1,
+                    });
+                }
+                Ok(*draw)
             }
-            return Ok(self
-                .direct
-                .expect("lampas direct draws carry their parameters"));
-        };
-        let count = self.indirect_count(&buffer, indirect)?;
-        if sub >= count {
-            return Err(Error::SubDrawOutOfRange {
-                event: self.event,
-                count,
-            });
+            Sequence::Multi(draws) => {
+                draws
+                    .get(sub as usize)
+                    .copied()
+                    .ok_or(Error::SubDrawOutOfRange {
+                        event: self.event,
+                        count: draws.len() as u32,
+                    })
+            }
+            Sequence::Indirect(indirect) => {
+                let count = self.indirect_count(&buffer, *indirect)?;
+                if sub >= count {
+                    return Err(Error::SubDrawOutOfRange {
+                        event: self.event,
+                        count,
+                    });
+                }
+                let data = buffer(indirect.buffer)?;
+                self.indirect_draw(data, *indirect, sub, count)
+            }
         }
-        let data = buffer(indirect.buffer)?;
-        self.indirect_draw(data, indirect, sub, count)
     }
 
     fn indirect_draw(

@@ -2302,6 +2302,11 @@ fn collect_command_resources(command: &Command, used: &mut Vec<ObjectId>) {
                 used.push(dispatch.buffer);
             }
         }
+        Command::TraceRaysIndirect2 { dispatch } => {
+            if !dispatch.buffer.is_none() {
+                used.push(dispatch.buffer);
+            }
+        }
         Command::BuildAccelerationStructures { builds } => {
             for build in builds {
                 if !build.destination.is_none() {
