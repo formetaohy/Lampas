@@ -40,13 +40,8 @@ impl BlockCodec {
     }
 }
 
-pub fn decode(
-    codec: BlockCodec,
-    data: &[u8],
-    width: u32,
-    height: u32,
-    row_pitch: u32,
-) -> Result<Vec<u8>> {
+pub fn decode(codec: BlockCodec, data: &[u8], extent: [u32; 2], row_pitch: u32) -> Result<Vec<u8>> {
+    let [width, height] = extent;
     if width == 0 || height == 0 {
         return Err(Error::EmptyExtent(width, height));
     }

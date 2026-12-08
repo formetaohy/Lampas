@@ -7,7 +7,8 @@ pub use capture::{Capture, Error, FrameOp, LossyContent, ObjectEntry, ObjectTabl
 pub use frame::{
     AttachmentUsage, CommandBudget, DescriptorSlotState, DrawState, Event, EventAttachment,
     EventKind, Frame, FrameStats, HOST_QUEUE, IndexBindingState, PushConstantRange,
-    QueueDependency, QueueTree, ResolvedBinding, ResourceAccess, ResourceEdge, VertexBindingState,
+    QueueDependency, QueueTree, ResolvedBinding, ResourceAccess, ResourceEdge, StateSource,
+    VertexBindingState,
 };
 pub use lampas_model::vulkan::{QueryClock, QueryKind, QueryOrigin, QueryResult};
 pub use stream::{CommandRunEntry, CommandStream};

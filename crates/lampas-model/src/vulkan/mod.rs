@@ -55,7 +55,7 @@ pub use query::{
 pub use state::{
     CoarseSampleLocation, CoarseSampleOrder, ColorBlendAdvanced, ColorBlendAttachment,
     ColorBlendEquation, DynamicKind, DynamicState, SampleLocation, StencilOpState,
-    ViewportWScaling,
+    ViewportWScaling, dynamic_state,
 };
 pub use stats::CaptureOverhead;
 pub use submit::{

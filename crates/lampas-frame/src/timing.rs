@@ -142,7 +142,11 @@ impl Timing {
                         label: annotation.label(),
                         pool: annotation.pool,
                         query: annotation.query,
-                        nanoseconds: capture.query_elapsed(annotation.pool, annotation.query),
+                        nanoseconds: capture.query_elapsed(
+                            frame.frame,
+                            annotation.pool,
+                            annotation.query,
+                        ),
                     });
                 }
                 QueryKind::Occlusion
@@ -154,7 +158,7 @@ impl Timing {
                         continue;
                     }
                     let values = capture
-                        .query_result_of(annotation.pool, annotation.query)
+                        .query_result_at(frame.frame, annotation.pool, annotation.query)
                         .and_then(|result| statistics(capture, result, annotation.query));
                     match values {
                         Some(statistics) => counters.push(Counter {
@@ -210,47 +214,89 @@ fn pairs_of(
     frame: &Frame,
     unpaired: &mut Vec<Marker>,
 ) {
-    let mut open: BTreeMap<(Option<usize>, ObjectId, u64), usize> = BTreeMap::new();
+    let resets: Vec<(u64, ObjectId, u32, u32)> = capture
+        .frame_ops_for(frame.frame)
+        .filter_map(|operation| match operation {
+            crate::capture::FrameOp::QueryPoolReset(reset) => {
+                Some((reset.sequence, reset.pool, reset.first, reset.count))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut groups: BTreeMap<(Option<usize>, ObjectId, u64), Vec<usize>> = BTreeMap::new();
     for (pointer, point) in points.iter().enumerate() {
         let event = &frame.events[point.event as usize];
-        let key = (event.parent, point.pool, event.submission);
-        let Some(begin) = open.remove(&key) else {
-            open.insert(key, pointer);
-            continue;
-        };
-        let start = &points[begin];
-        let paired = capture
-            .query_result_of(start.pool, start.query)
-            .zip(capture.query_result_of(point.pool, point.query))
-            .is_some_and(|(first, last)| first.sequence == last.sequence)
-            && capture
-                .query_span(start.pool, start.query, point.query)
-                .is_some();
-        if !paired {
-            unpaired.push(marker_at(start));
-            unpaired.push(marker_at(point));
-            continue;
+        groups
+            .entry((event.parent, point.pool, event.submission))
+            .or_default()
+            .push(pointer);
+    }
+    for pointers in groups.values() {
+        let mut cursor = 0;
+        while cursor < pointers.len() {
+            let start = &points[pointers[cursor]];
+            let Some(&next) = pointers.get(cursor + 1) else {
+                unpaired.push(marker_at(start));
+                break;
+            };
+            let end = &points[next];
+            cursor += 2;
+            if invalid_pair(start, end, frame, &resets) {
+                unpaired.push(marker_at(start));
+                unpaired.push(marker_at(end));
+                continue;
+            }
+            let paired = capture
+                .query_result_at(frame.frame, start.pool, start.query)
+                .zip(capture.query_result_at(frame.frame, end.pool, end.query))
+                .is_some_and(|(first, last)| first.sequence == last.sequence);
+            let nanoseconds = paired
+                .then(|| capture.query_span(frame.frame, start.pool, start.query, end.query))
+                .flatten();
+            let Some(nanoseconds) = nanoseconds else {
+                unpaired.push(marker_at(start));
+                unpaired.push(marker_at(end));
+                continue;
+            };
+            let start_nanoseconds = capture
+                .query_elapsed(frame.frame, start.pool, start.query)
+                .unwrap_or(0.0);
+            spans.push(Span {
+                event: start.event,
+                label: start.label.clone(),
+                pool: start.pool,
+                depth: frame.events[start.event as usize].depth,
+                begin: start.query,
+                end: end.query,
+                start_nanoseconds,
+                nanoseconds,
+            });
         }
-        let nanoseconds = capture
-            .query_span(start.pool, start.query, point.query)
-            .expect("lampas timestamp pair reports a span");
-        let start_nanoseconds = capture
-            .query_elapsed(start.pool, start.query)
-            .unwrap_or(0.0);
-        spans.push(Span {
-            event: start.event,
-            label: start.label.clone(),
-            pool: start.pool,
-            depth: frame.events[start.event as usize].depth,
-            begin: start.query,
-            end: point.query,
-            start_nanoseconds,
-            nanoseconds,
-        });
     }
-    for pointer in open.into_values() {
-        unpaired.push(marker_at(&points[pointer]));
+}
+
+fn invalid_pair(
+    start: &Point,
+    end: &Point,
+    frame: &Frame,
+    resets: &[(u64, ObjectId, u32, u32)],
+) -> bool {
+    if start.pool != end.pool || start.query == end.query {
+        return true;
     }
+    let first = frame.events[start.event as usize].submission;
+    let last = frame.events[end.event as usize].submission;
+    resets.iter().any(|(sequence, pool, first_query, count)| {
+        *pool == start.pool
+            && *sequence > first
+            && *sequence < last
+            && (covers(start.query, *first_query, *count)
+                || covers(end.query, *first_query, *count))
+    })
+}
+
+fn covers(query: u32, first: u32, count: u32) -> bool {
+    query >= first && query < first.saturating_add(count)
 }
 
 fn marker_at(point: &Point) -> Marker {

@@ -3,16 +3,14 @@ use std::path::{Path, PathBuf};
 
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_image::{ImageAspect, PixelFormat};
-use lampas_model::vulkan::{Content, ContentLayer, ContentStage};
+use lampas_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, encode_exr, encode_png};
+use lampas_model::vulkan::{Content, ContentLayer, ContentStage, Object};
 
 use crate::Error;
-use crate::slice::{self, Volume};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AspectChoice {
     Aspect(ImageAspect),
-    /// Recombine every plane of a multi-planar image into RGB.
     Recombined,
 }
 
@@ -33,6 +31,18 @@ pub struct Selection {
     pub sample: u32,
     pub aspect: Option<AspectChoice>,
     pub depth_slice: Option<u32>,
+}
+
+impl Selection {
+    const fn flat() -> Self {
+        Self {
+            mip_level: 0,
+            array_layer: 0,
+            sample: 0,
+            aspect: None,
+            depth_slice: None,
+        }
+    }
 }
 
 pub fn target(
@@ -85,7 +95,7 @@ pub fn export(
 ) -> Result<Exported, Error> {
     let id = target(capture, capture_path, frame, id)?;
     let content = snapshot(capture, frame, id, stage)?;
-    write_content(&content.content, selection, out, force)
+    write_content(capture, &content.content, selection, out, force)
 }
 
 pub fn export_presented(
@@ -100,12 +110,13 @@ pub fn export_presented(
         .ok_or_else(|| Error::NoPresentedImage(capture_path.to_path_buf()))?;
     let content = snapshot(capture, frame, image, ContentStage::End)?;
     write_content(
+        capture,
         &content.content,
         Selection {
             mip_level: 0,
             array_layer: 0,
             sample: 0,
-            aspect: Some(AspectChoice::Aspect(ImageAspect::Color)),
+            aspect: None,
             depth_slice: None,
         },
         out,
@@ -136,10 +147,10 @@ pub fn export_all(
     } = &content.content
     else {
         if depth_slice.is_some() {
-            return Err(slice::Error::NotImage.into());
+            return Err(Error::NotImage);
         }
         let path = directory.join(format!("{}-buffer.raw", id.raw()));
-        let exported = write_content(&content.content, Selection::flat(), &path, force)?;
+        let exported = write_content(capture, &content.content, Selection::flat(), &path, force)?;
         return Ok(ExportedSet {
             files: vec![path],
             bytes: exported.bytes,
@@ -158,33 +169,30 @@ pub fn export_all(
             Subresource::build(*image, *format, layer, mip_extent(*extent, layer.mip_level))?;
         let stem = subresource.stem();
         let depth = subresource.depth();
-        if let Some(index) = depth_slice {
-            if depth < 2 {
-                return Err(slice::Error::NotVolumetric { depth }.into());
-            }
-            if index >= depth {
-                return Err(slice::Error::OutOfDepth {
-                    slice: index,
-                    depth,
+        let view = subresource.view()?;
+        match depth_slice {
+            Some(index) => {
+                if depth < 2 {
+                    return Err(Error::NotVolumetric { depth });
                 }
-                .into());
-            }
-            let path = directory.join(format!("{stem}-slice{index}.raw"));
-            let exported = write_raw(&path, &subresource.volume()?.slice(index)?.bytes, force)?;
-            bytes += exported.bytes;
-            files.push(path);
-        } else if depth < 2 {
-            let path = directory.join(format!("{stem}.raw"));
-            let exported = write_raw(&path, &layer.data, force)?;
-            bytes += exported.bytes;
-            files.push(path);
-        } else {
-            let volume = subresource.volume()?;
-            for index in 0..depth {
                 let path = directory.join(format!("{stem}-slice{index}.raw"));
-                let exported = write_raw(&path, &volume.slice(index)?.bytes, force)?;
+                let exported = write_raw(&path, &view.plane(index)?.tight_bytes(), force)?;
                 bytes += exported.bytes;
                 files.push(path);
+            }
+            None if depth < 2 => {
+                let path = directory.join(format!("{stem}.raw"));
+                let exported = write_raw(&path, &view.tight_bytes(), force)?;
+                bytes += exported.bytes;
+                files.push(path);
+            }
+            None => {
+                for index in 0..depth {
+                    let path = directory.join(format!("{stem}-slice{index}.raw"));
+                    let exported = write_raw(&path, &view.plane(index)?.tight_bytes(), force)?;
+                    bytes += exported.bytes;
+                    files.push(path);
+                }
             }
         }
     }
@@ -211,26 +219,17 @@ pub fn write_image(
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
-    Plane {
-        format,
-        aspect,
-        bytes: data,
-        metrics: format
-            .aspect_layout(aspect)
-            .ok_or(Error::MissingAspect {
-                id: 0,
-                aspect: aspect.name(),
-            })?
-            .metrics([width, height, 1]),
-        row_pitch: format
-            .aspect_layout(aspect)
-            .map(|layout| layout.metrics([width, height, 1]).row_bytes)
-            .unwrap_or_else(|| format.row_pitch(width)),
-    }
-    .write(Extension::parse(out)?, out, force)
+    let layout = format.aspect_layout(aspect).ok_or(Error::MissingAspect {
+        id: 0,
+        aspect: aspect.name(),
+    })?;
+    let extent = [width, height, 1];
+    let view = ImageView::new(format, aspect, extent, layout.row_bytes(extent), data)?;
+    write_view(&view, Extension::parse(out)?, out, force)
 }
 
 fn write_content(
+    capture: &Capture,
     content: &Content,
     selection: Selection,
     out: &Path,
@@ -240,14 +239,9 @@ fn write_content(
     match content {
         Content::Buffer { data, .. } => {
             if selection.depth_slice.is_some() {
-                return Err(slice::Error::NotImage.into());
+                return Err(Error::NotImage);
             }
-            if extension != Extension::Raw {
-                return Err(Error::UnsupportedExtension {
-                    path: out.to_path_buf(),
-                    extension: extension.name().to_owned(),
-                });
-            }
+            require_raw(out, extension)?;
             write_file(out, data, force)?;
             Ok(Exported {
                 bytes: data.len() as u64,
@@ -256,14 +250,9 @@ fn write_content(
         }
         Content::Memory { ranges, .. } => {
             if selection.depth_slice.is_some() {
-                return Err(slice::Error::NotImage.into());
+                return Err(Error::NotImage);
             }
-            if extension != Extension::Raw {
-                return Err(Error::UnsupportedExtension {
-                    path: out.to_path_buf(),
-                    extension: extension.name().to_owned(),
-                });
-            }
+            require_raw(out, extension)?;
             let bytes: u64 = ranges.iter().map(|range| range.data.len() as u64).sum();
             let mut flattened = Vec::with_capacity(bytes as usize);
             for range in ranges {
@@ -282,160 +271,245 @@ fn write_content(
             ..
         } => {
             if selection.aspect == Some(AspectChoice::Recombined) {
-                if format.plane_count().is_none() {
-                    return Err(Error::MissingAspect {
-                        id: image.raw(),
-                        aspect: "plane",
-                    });
-                }
-                return Recombined::of(
-                    content,
-                    *image,
-                    *format,
-                    *extent,
-                    selection.mip_level,
-                    selection.array_layer,
-                )?
-                .write(extension, out, force);
+                return write_recombined(
+                    capture, content, *image, *format, *extent, selection, extension, out, force,
+                );
             }
             let subresource = Subresource::select(content, *image, *format, *extent, selection)?;
             match Placement::new(subresource.depth(), selection.depth_slice, extension)? {
                 Placement::Volume => write_raw(out, &subresource.layer.data, force),
-                Placement::Plane => subresource.plane().write(extension, out, force),
+                Placement::Plane => write_view(&subresource.view()?, extension, out, force),
+                Placement::One(index) => {
+                    write_view(&subresource.view()?.plane(index)?, extension, out, force)
+                }
                 Placement::Rejected(slices) => Err(Error::MultiSlice {
                     path: out.to_path_buf(),
                     slices,
                     id: subresource.id.raw(),
                 }),
-                Placement::One(index) => {
-                    let extracted = subresource.volume()?.slice(index)?;
-                    Plane {
-                        format: subresource.format,
-                        aspect: subresource.aspect,
-                        bytes: &extracted.bytes,
-                        metrics: lampas_image::PlaneMetrics {
-                            columns: extracted.width,
-                            rows: extracted.height,
-                            depth: 1,
-                            row_bytes: extracted.row_pitch,
-                            element_bytes: subresource.metrics.element_bytes,
-                        },
-                        row_pitch: extracted.row_pitch,
-                    }
-                    .write(extension, out, force)
-                }
             }
         }
     }
 }
 
-struct Recombined<'a> {
+fn write_recombined(
+    capture: &Capture,
+    content: &Content,
+    image: ObjectId,
     format: PixelFormat,
-    luma: &'a [u8],
-    chroma_blue: &'a [u8],
-    chroma_red: &'a [u8],
-    luma_pitch: u32,
-    chroma_pitch: u32,
-    width: u32,
-    height: u32,
-}
-
-impl<'a> Recombined<'a> {
-    fn of(
-        content: &'a Content,
-        id: ObjectId,
-        format: PixelFormat,
-        extent: [u32; 3],
-        mip_level: u32,
-        array_layer: u32,
-    ) -> Result<Self, Error> {
-        let luma = content
-            .layer_with_aspect(mip_level, array_layer, 0, ImageAspect::Plane0)
-            .ok_or(Error::MissingSubresourceAspect {
-                id: id.raw(),
-                mip: mip_level,
-                layer: array_layer,
-                aspect: "plane 0",
-            })?;
-        let blue = content
-            .layer_with_aspect(mip_level, array_layer, 0, ImageAspect::Plane1)
-            .ok_or(Error::MissingSubresourceAspect {
-                id: id.raw(),
-                mip: mip_level,
-                layer: array_layer,
-                aspect: "plane 1",
-            })?;
-        let extent = format.aspect_extent(mip_extent(extent, mip_level), ImageAspect::Plane0);
-        let red = match content.layer_with_aspect(mip_level, array_layer, 0, ImageAspect::Plane2) {
-            Some(red) => red,
-            None if format.plane_count() == Some(3) => {
-                return Err(Error::MissingSubresourceAspect {
-                    id: id.raw(),
-                    mip: mip_level,
-                    layer: array_layer,
-                    aspect: "plane 2",
-                });
-            }
-            None => blue,
-        };
-        let (Some(luma_layout), Some(chroma_layout)) = (
-            format.aspect_layout(ImageAspect::Plane0),
-            format.aspect_layout(ImageAspect::Plane1),
-        ) else {
-            return Err(Error::MissingAspect {
-                id: id.raw(),
-                aspect: "plane",
-            });
-        };
-        let chroma_metrics = chroma_layout.metrics(extent);
-        Ok(Self {
-            format,
-            luma: &luma.data,
-            chroma_blue: &blue.data,
-            chroma_red: &red.data,
-            luma_pitch: luma.row_pitch.max(luma_layout.metrics(extent).row_bytes),
-            chroma_pitch: blue.row_pitch.max(chroma_metrics.row_bytes),
-            width: extent[0],
-            height: extent[1],
-        })
+    extent: [u32; 3],
+    selection: Selection,
+    extension: Extension,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
+    if format.plane_count().is_none() {
+        return Err(Error::MissingAspect {
+            id: image.raw(),
+            aspect: "plane",
+        });
     }
-
-    fn write(&self, extension: Extension, out: &Path, force: bool) -> Result<Exported, Error> {
-        let rgba = lampas_image::recombine(&lampas_image::Planes {
-            format: self.format,
-            luma: self.luma,
-            luma_pitch: self.luma_pitch,
-            chroma_blue: self.chroma_blue,
-            chroma_red: self.chroma_red,
-            chroma_pitch: self.chroma_pitch,
-            width: self.width,
-            height: self.height,
-        })?;
-        match extension {
-            Extension::Raw => write_raw(out, &rgba, force),
-            Extension::Png => {
-                let encoded = lampas_image::encode_png(self.width, self.height, &rgba)?;
-                write_file(out, &encoded, force)?;
-                Ok(Exported {
-                    bytes: encoded.len() as u64,
-                    format: "png",
-                })
-            }
-            Extension::Exr => {
-                let floats = rgba_to_float(&rgba);
-                let encoded = lampas_image::encode_exr(self.width, self.height, &floats)?;
-                write_file(out, &encoded, force)?;
-                Ok(Exported {
-                    bytes: encoded.len() as u64,
-                    format: "exr",
-                })
-            }
+    if selection.depth_slice.is_some() {
+        return Err(Error::NotImage);
+    }
+    let extent = mip_extent(extent, selection.mip_level);
+    let luma = plane_view(
+        content,
+        image,
+        format,
+        extent,
+        selection,
+        ImageAspect::Plane0,
+        "plane 0",
+    )?;
+    let blue = plane_view(
+        content,
+        image,
+        format,
+        extent,
+        selection,
+        ImageAspect::Plane1,
+        "plane 1",
+    )?;
+    let red = match plane_view(
+        content,
+        image,
+        format,
+        extent,
+        selection,
+        ImageAspect::Plane2,
+        "plane 2",
+    ) {
+        Ok(view) => view,
+        Err(_) if format.plane_count() == Some(3) => {
+            return Err(Error::MissingSubresourceAspect {
+                id: image.raw(),
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+                aspect: "plane 2",
+            });
+        }
+        Err(_) => blue,
+    };
+    let converted = lampas_image::recombine(&luma, &blue, &red, ycbcr_of(capture, image, format))?;
+    match extension {
+        Extension::Raw => write_raw(out, &to_rgba8(&converted), force),
+        Extension::Png => {
+            let encoded = encode_png(converted.width, converted.height, &to_rgba8(&converted))?;
+            write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "png",
+            })
+        }
+        Extension::Exr => {
+            let encoded = encode_exr(converted.width, converted.height, &converted.pixels)?;
+            write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "exr",
+            })
         }
     }
 }
 
-fn rgba_to_float(rgba: &[u8]) -> Vec<f32> {
-    rgba.iter().map(|value| f32::from(*value) / 255.0).collect()
+fn plane_view<'a>(
+    content: &'a Content,
+    image: ObjectId,
+    format: PixelFormat,
+    extent: [u32; 3],
+    selection: Selection,
+    aspect: ImageAspect,
+    name: &'static str,
+) -> Result<ImageView<'a>, Error> {
+    let layer = content
+        .layer_with_aspect(
+            selection.mip_level,
+            selection.array_layer,
+            selection.sample,
+            aspect,
+        )
+        .ok_or_else(|| Error::MissingSubresourceAspect {
+            id: image.raw(),
+            mip: selection.mip_level,
+            layer: selection.array_layer,
+            aspect: name,
+        })?;
+    let plane_extent = format.aspect_extent(extent, aspect);
+    Ok(ImageView::new(
+        format,
+        aspect,
+        plane_extent,
+        layer.row_pitch,
+        &layer.data,
+    )?)
+}
+
+fn ycbcr_of(capture: &Capture, image: ObjectId, format: PixelFormat) -> Ycbcr {
+    if format.plane_count().is_none() {
+        return Ycbcr::default();
+    }
+    for entry in capture.objects.iter() {
+        let Object::ImageView(view) = &entry.object else {
+            continue;
+        };
+        if view.image != image {
+            continue;
+        }
+        let Some(conversion) = view.ycbcr_conversion else {
+            continue;
+        };
+        let Some(Object::SamplerYcbcrConversion(conversion)) =
+            capture.objects.get(conversion).map(|entry| &entry.object)
+        else {
+            continue;
+        };
+        return Ycbcr {
+            model: conversion.model,
+            range: conversion.range,
+        };
+    }
+    Ycbcr::default()
+}
+
+fn to_rgba8(image: &lampas_image::FloatImage) -> Vec<u8> {
+    image
+        .pixels
+        .iter()
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
+}
+
+fn require_raw(out: &Path, extension: Extension) -> Result<(), Error> {
+    match extension {
+        Extension::Raw => Ok(()),
+        extension => Err(Error::UnsupportedExtension {
+            path: out.to_path_buf(),
+            extension: extension.name().to_owned(),
+        }),
+    }
+}
+
+fn write_view(
+    view: &ImageView<'_>,
+    extension: Extension,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
+    match extension {
+        Extension::Raw => write_raw(out, &view.tight_bytes(), force),
+        Extension::Png => {
+            let image = view.to_rgba8()?;
+            let encoded = encode_png(image.width, image.height, &image.pixels)?;
+            write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "png",
+            })
+        }
+        Extension::Exr => {
+            let image = view.to_rgba32f()?;
+            let encoded = encode_exr(image.width, image.height, &image.pixels)?;
+            write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "exr",
+            })
+        }
+    }
+}
+
+fn write_raw(out: &Path, data: &[u8], force: bool) -> Result<Exported, Error> {
+    write_file(out, data, force)?;
+    Ok(Exported {
+        bytes: data.len() as u64,
+        format: "image",
+    })
+}
+
+pub(crate) fn write_file(out: &Path, data: &[u8], force: bool) -> Result<(), Error> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = match options.open(out) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::DestinationExists {
+                path: out.to_path_buf(),
+            });
+        }
+        Err(error) => return Err(Error::Io(error)),
+    };
+    file.write_all(data)?;
+    Ok(())
+}
+
+fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
+    lampas_image::mip_extent(extent, mip_level)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -485,69 +559,11 @@ enum Placement {
 impl Placement {
     fn new(depth: u32, depth_slice: Option<u32>, extension: Extension) -> Result<Self, Error> {
         match depth_slice {
-            Some(_) if depth < 2 => Err(slice::Error::NotVolumetric { depth }.into()),
+            Some(_) if depth < 2 => Err(Error::NotVolumetric { depth }),
             Some(index) => Ok(Self::One(index)),
             None if depth < 2 => Ok(Self::Plane),
             None if extension == Extension::Raw => Ok(Self::Volume),
             None => Ok(Self::Rejected(depth)),
-        }
-    }
-}
-
-impl Selection {
-    const fn flat() -> Self {
-        Self {
-            mip_level: 0,
-            array_layer: 0,
-            sample: 0,
-            aspect: None,
-            depth_slice: None,
-        }
-    }
-}
-
-struct Plane<'a> {
-    format: PixelFormat,
-    aspect: ImageAspect,
-    bytes: &'a [u8],
-    metrics: lampas_image::PlaneMetrics,
-    row_pitch: u32,
-}
-
-impl Plane<'_> {
-    fn write(&self, extension: Extension, out: &Path, force: bool) -> Result<Exported, Error> {
-        match extension {
-            Extension::Raw => write_raw(out, self.bytes, force),
-            Extension::Png => {
-                let rgba = self.format.to_rgba8_aspect(
-                    self.aspect,
-                    self.bytes,
-                    self.metrics,
-                    self.row_pitch,
-                )?;
-                let encoded =
-                    lampas_image::encode_png(self.metrics.columns, self.metrics.rows, &rgba)?;
-                write_file(out, &encoded, force)?;
-                Ok(Exported {
-                    bytes: encoded.len() as u64,
-                    format: "png",
-                })
-            }
-            Extension::Exr => {
-                let rgba = self.format.to_rgba32f_aspect(
-                    self.aspect,
-                    self.bytes,
-                    self.metrics,
-                    self.row_pitch,
-                )?;
-                let encoded =
-                    lampas_image::encode_exr(self.metrics.columns, self.metrics.rows, &rgba)?;
-                write_file(out, &encoded, force)?;
-                Ok(Exported {
-                    bytes: encoded.len() as u64,
-                    format: "exr",
-                })
-            }
         }
     }
 }
@@ -557,7 +573,6 @@ struct Subresource<'a> {
     format: PixelFormat,
     aspect: ImageAspect,
     extent: [u32; 3],
-    metrics: lampas_image::PlaneMetrics,
     layer: &'a ContentLayer,
 }
 
@@ -566,20 +581,19 @@ impl<'a> Subresource<'a> {
         id: ObjectId,
         format: PixelFormat,
         layer: &'a ContentLayer,
-        image_extent: [u32; 3],
+        extent: [u32; 3],
     ) -> Result<Self, Error> {
-        let layout = format
-            .aspect_layout(layer.aspect)
-            .ok_or(Error::MissingAspect {
+        if format.aspect_layout(layer.aspect).is_none() {
+            return Err(Error::MissingAspect {
                 id: id.raw(),
                 aspect: layer.aspect.name(),
-            })?;
+            });
+        }
         Ok(Self {
             id,
             format,
             aspect: layer.aspect,
-            extent: layout.extent(image_extent),
-            metrics: layout.metrics(image_extent),
+            extent,
             layer,
         })
     }
@@ -651,8 +665,8 @@ impl<'a> Subresource<'a> {
         }
     }
 
-    fn volume(&self) -> Result<Volume<'a>, Error> {
-        Ok(Volume::new(
+    fn view(&self) -> Result<ImageView<'a>, Error> {
+        Ok(ImageView::new(
             self.format,
             self.aspect,
             self.extent,
@@ -660,47 +674,4 @@ impl<'a> Subresource<'a> {
             &self.layer.data,
         )?)
     }
-
-    fn plane(&self) -> Plane<'_> {
-        Plane {
-            format: self.format,
-            aspect: self.aspect,
-            bytes: &self.layer.data,
-            metrics: self.metrics,
-            row_pitch: self.layer.row_pitch,
-        }
-    }
-}
-
-fn write_raw(out: &Path, data: &[u8], force: bool) -> Result<Exported, Error> {
-    write_file(out, data, force)?;
-    Ok(Exported {
-        bytes: data.len() as u64,
-        format: "image",
-    })
-}
-
-pub(crate) fn write_file(out: &Path, data: &[u8], force: bool) -> Result<(), Error> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
-    let mut file = match options.open(out) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(Error::DestinationExists {
-                path: out.to_path_buf(),
-            });
-        }
-        Err(error) => return Err(Error::Io(error)),
-    };
-    file.write_all(data)?;
-    Ok(())
-}
-
-fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
-    lampas_image::mip_extent(extent, mip_level)
 }

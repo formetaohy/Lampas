@@ -13,7 +13,6 @@ pub mod content;
 pub mod format;
 pub mod report;
 pub mod shader;
-pub mod slice;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -73,8 +72,10 @@ pub enum Error {
     MissingAspect { id: u32, aspect: &'static str },
     #[error("{path}: resource {id} has {slices} depth slices; use --dir, --slice or .raw")]
     MultiSlice { id: u32, slices: u32, path: PathBuf },
-    #[error("slice: {0}")]
-    Slice(#[from] slice::Error),
+    #[error("a depth slice was requested but the content is not an image")]
+    NotImage,
+    #[error("a depth slice was requested but the image holds {depth} of them")]
+    NotVolumetric { depth: u32 },
     #[error("shader {id}: {source}")]
     Shader {
         id: u32,
@@ -92,6 +93,8 @@ pub enum Error {
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replay differs in {differing}/{total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
+    #[error("replay could not read {bytes} byte(s), so equality is unproven")]
+    ReplayUnreadable { bytes: u64 },
     #[error(
         "replay compared {resources} resource(s) whose cross-queue ordering the capture cannot prove, so equality is unproven"
     )]
@@ -101,7 +104,9 @@ pub enum Error {
 impl Error {
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::ReplayMismatch { .. } | Self::ReplayUnproven { .. } => 3,
+            Self::ReplayMismatch { .. }
+            | Self::ReplayUnproven { .. }
+            | Self::ReplayUnreadable { .. } => 3,
             _ => 1,
         }
     }
@@ -697,6 +702,11 @@ pub fn run() -> Result<(), Error> {
                     return Err(Error::ReplayMismatch {
                         differing: comparison.differing_bytes,
                         total: comparison.total_bytes,
+                    });
+                }
+                if comparison.unreadable_bytes > 0 {
+                    return Err(Error::ReplayUnreadable {
+                        bytes: comparison.unreadable_bytes,
                     });
                 }
                 return Err(Error::ReplayUnproven {

@@ -445,8 +445,15 @@ fn record_chunk(
             } => {
                 let handle = scene.memory(*memory)?;
                 let allocation = scene.memory_size(*memory)?;
-                let (alias, pad) =
-                    bind_alias(device, *memory, handle, *memory_offset, *size, allocation)?;
+                let (alias, pad) = bind_alias(
+                    device,
+                    *memory,
+                    handle,
+                    *memory_offset,
+                    *size,
+                    allocation,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                )?;
                 aliases.push(alias);
                 let region = vk::BufferCopy::default()
                     .src_offset(*offset)
@@ -526,20 +533,21 @@ fn record_chunk(
     Ok(())
 }
 
-fn bind_alias(
+pub(crate) fn bind_alias(
     device: &ash::Device,
     memory: ObjectId,
     handle: vk::DeviceMemory,
     memory_offset: u64,
     size: u64,
     allocation: u64,
+    usage: vk::BufferUsageFlags,
 ) -> Result<(vk::Buffer, u64), Error> {
     let mut pad = 0u64;
     for _ in 0..4 {
         let extent = size + pad;
         let info = vk::BufferCreateInfo::default()
             .size(extent.max(1))
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = check("vkCreateBuffer", unsafe {
             device.create_buffer(&info, None)

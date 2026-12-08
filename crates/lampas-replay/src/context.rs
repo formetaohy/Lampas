@@ -246,6 +246,78 @@ pub struct Context {
     pub separate_depth_stencil_layouts: bool,
     pub name: String,
     pub warnings: Vec<String>,
+    pub validation: Option<Validation>,
+}
+
+pub struct Validation {
+    loader: ash::ext::debug_utils::Instance,
+    messenger: vk::DebugUtilsMessengerEXT,
+    messages: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Validation {
+    pub fn messages(&self) -> Vec<String> {
+        match self.messages.lock() {
+            Ok(messages) => messages.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+unsafe extern "system" fn validation_message(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    kinds: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    if data.is_null() || user.is_null() {
+        return vk::FALSE;
+    }
+    let data = unsafe { &*data };
+    let messages = unsafe { &*user.cast::<std::sync::Mutex<Vec<String>>>() };
+    let text = if data.p_message.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(data.p_message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let severity = if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        "error"
+    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
+        "warning"
+    } else {
+        "info"
+    };
+    let mut labels = Vec::new();
+    for (flag, label) in [
+        (vk::DebugUtilsMessageTypeFlagsEXT::GENERAL, "general"),
+        (vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION, "validation"),
+        (
+            vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+            "performance",
+        ),
+        (
+            vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING,
+            "device_address_binding",
+        ),
+    ] {
+        if kinds.contains(flag) {
+            labels.push(label);
+        }
+    }
+    let entry = format!(
+        "{severity}[{}] {text}",
+        if labels.is_empty() {
+            "-".to_owned()
+        } else {
+            labels.join("|")
+        }
+    );
+    if let Ok(mut messages) = messages.lock() {
+        messages.push(entry);
+    }
+    vk::FALSE
 }
 
 impl Context {
@@ -276,10 +348,13 @@ impl Context {
                 missing_instance_extensions.join(", ")
             ));
         }
+        let debug_utils = available_instance_extensions
+            .iter()
+            .any(|extension| extension == "VK_EXT_debug_utils");
+        if validate && !debug_utils {
+            return Err(Error::MissingDebugUtils);
+        }
         if validate
-            && available_instance_extensions
-                .iter()
-                .any(|extension| extension == "VK_EXT_debug_utils")
             && !instance_extension_names
                 .iter()
                 .any(|extension| extension == "VK_EXT_debug_utils")
@@ -301,16 +376,20 @@ impl Context {
             .iter()
             .map(|name| name.as_ptr())
             .collect();
-        let layer_names: Vec<*const std::ffi::c_char> = if validate
-            && unsafe { entry.enumerate_instance_layer_properties() }
-                .map(|layers| {
-                    layers.iter().any(|layer| {
-                        unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) }.to_bytes()
-                            == b"VK_LAYER_KHRONOS_validation"
-                    })
-                })
-                .unwrap_or(false)
-        {
+        let layer_names: Vec<*const std::ffi::c_char> = if validate {
+            let available = unsafe { entry.enumerate_instance_layer_properties() }
+                .map_err(|source| Error::Vulkan {
+                    call: "vkEnumerateInstanceLayerProperties",
+                    source,
+                })?
+                .iter()
+                .any(|layer| {
+                    unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) }.to_bytes()
+                        == b"VK_LAYER_KHRONOS_validation"
+                });
+            if !available {
+                return Err(Error::MissingValidationLayer);
+            }
             vec![c"VK_LAYER_KHRONOS_validation".as_ptr()]
         } else {
             Vec::new()
@@ -339,6 +418,37 @@ impl Context {
                 }
             })?;
         trace("instance created");
+        let validation = if validate {
+            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(validation_message))
+                .user_data(std::sync::Arc::as_ptr(&messages).cast_mut().cast());
+            let messenger =
+                unsafe { loader.create_debug_utils_messenger(&info, None) }.map_err(|source| {
+                    unsafe { instance.destroy_instance(None) };
+                    Error::Vulkan {
+                        call: "vkCreateDebugUtilsMessengerEXT",
+                        source,
+                    }
+                })?;
+            Some(Validation {
+                loader,
+                messenger,
+                messages,
+            })
+        } else {
+            None
+        };
         let physical = select_physical_device(&instance, capture, &mut warnings)?;
         trace("physical device selected");
         let properties = unsafe { instance.get_physical_device_properties(physical) };
@@ -347,7 +457,7 @@ impl Context {
             .into_owned();
         trace(&format!("device {name}"));
         if properties.api_version < REPLAY_API_VERSION {
-            unsafe { instance.destroy_instance(None) };
+            abandon_instance(&instance, validation.as_ref());
             return Err(Error::VulkanVersion {
                 required: version_text(REPLAY_API_VERSION),
                 available: version_text(properties.api_version),
@@ -359,7 +469,7 @@ impl Context {
         let family_count = family_properties.len() as u32;
         for family in families.keys() {
             if *family >= family_count {
-                unsafe { instance.destroy_instance(None) };
+                abandon_instance(&instance, validation.as_ref());
                 return Err(Error::MissingQueueFamily(*family));
             }
         }
@@ -401,7 +511,7 @@ impl Context {
                 "VK_KHR_ray_tracing_pipeline",
             ] {
                 if !enabled_extensions.iter().any(|name| name == required) {
-                    unsafe { instance.destroy_instance(None) };
+                    abandon_instance(&instance, validation.as_ref());
                     return Err(Error::MissingExtension(required));
                 }
             }
@@ -422,7 +532,7 @@ impl Context {
             .collect();
         let unsupported = profile.missing_features(&instance, physical)?;
         if !unsupported.is_empty() {
-            unsafe { instance.destroy_instance(None) };
+            abandon_instance(&instance, validation.as_ref());
             return Err(Error::UnsupportedFeatures {
                 features: unsupported.join(", "),
             });
@@ -435,7 +545,7 @@ impl Context {
         trace("creating device");
         let device =
             unsafe { instance.create_device(physical, &create_info, None) }.map_err(|source| {
-                unsafe { instance.destroy_instance(None) };
+                abandon_instance(&instance, validation.as_ref());
                 Error::Vulkan {
                     call: "vkCreateDevice",
                     source,
@@ -717,6 +827,7 @@ impl Context {
             separate_depth_stencil_layouts: profile.separate_depth_stencil_layouts(),
             name,
             warnings,
+            validation,
         })
     }
 
@@ -858,6 +969,11 @@ impl Drop for Context {
                 self.device.destroy_command_pool(pool, None);
             }
             self.device.destroy_device(None);
+            if let Some(validation) = self.validation.take() {
+                validation
+                    .loader
+                    .destroy_debug_utils_messenger(validation.messenger, None);
+            }
             self.instance.destroy_instance(None);
         }
         let _ = &self.entry;
@@ -870,6 +986,17 @@ fn command_pointer(
     name: &std::ffi::CStr,
 ) -> vk::PFN_vkVoidFunction {
     unsafe { instance.get_device_proc_addr(device, name.as_ptr()) }
+}
+
+fn abandon_instance(instance: &ash::Instance, validation: Option<&Validation>) {
+    unsafe {
+        if let Some(validation) = validation {
+            validation
+                .loader
+                .destroy_debug_utils_messenger(validation.messenger, None);
+        }
+        instance.destroy_instance(None);
+    }
 }
 
 fn version_text(version: u32) -> String {

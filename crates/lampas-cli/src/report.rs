@@ -633,17 +633,34 @@ fn stencil_line(face: &str, state: &StencilOpState) -> String {
 
 fn attachment_line(capture: &Capture, attachment: &lampas_frame::EventAttachment) -> String {
     let usage = attachment.usage.name();
-    let mut text = format!(
-        "attach {} {} view={} image={} layout={} load={} store={} clear={}",
-        attachment.index,
-        if usage.is_empty() { "-" } else { &usage },
-        label(capture, attachment.view),
-        label(capture, attachment.image),
-        names::image_layout(attachment.layout).unwrap_or("?"),
-        names::attachment_load_op(attachment.load_op).unwrap_or("?"),
-        names::attachment_store_op(attachment.store_op).unwrap_or("?"),
-        clear_text(attachment.clear)
-    );
+    let rate = attachment
+        .usage
+        .contains(lampas_frame::AttachmentUsage::SHADING_RATE)
+        || attachment
+            .usage
+            .contains(lampas_frame::AttachmentUsage::DENSITY_MAP);
+    let mut text = if rate {
+        format!(
+            "attach {} {} view={} image={} layout={}",
+            attachment.index,
+            if usage.is_empty() { "-" } else { &usage },
+            label(capture, attachment.view),
+            label(capture, attachment.image),
+            names::image_layout(attachment.layout).unwrap_or("?")
+        )
+    } else {
+        format!(
+            "attach {} {} view={} image={} layout={} load={} store={} clear={}",
+            attachment.index,
+            if usage.is_empty() { "-" } else { &usage },
+            label(capture, attachment.view),
+            label(capture, attachment.image),
+            names::image_layout(attachment.layout).unwrap_or("?"),
+            names::attachment_load_op(attachment.load_op).unwrap_or("?"),
+            names::attachment_store_op(attachment.store_op).unwrap_or("?"),
+            clear_text(attachment.clear)
+        )
+    };
     if let Some(resolve) = attachment.resolve {
         text.push_str(&format!(
             " resolve={} mode={}",
@@ -667,6 +684,14 @@ fn queue_text(capture: &Capture, queue: u32) -> String {
     match capture.queues.get(&queue) {
         Some(info) => format!("q{}", info.id),
         None => format!("q{queue}"),
+    }
+}
+
+fn state_source(source: lampas_frame::StateSource) -> &'static str {
+    match source {
+        lampas_frame::StateSource::Absent => "absent",
+        lampas_frame::StateSource::Static => "static",
+        lampas_frame::StateSource::Dynamic => "dynamic",
     }
 }
 
@@ -713,6 +738,13 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
         out.push_str(&format!(
             "render x={} y={} w={} h={}\n",
             render[0], render[1], render[2], render[3]
+        ));
+    }
+    if event.view_mask != 0 || event.layer_count > 1 {
+        out.push_str(&format!(
+            "multiview mask={:#x} layers={}\n",
+            event.view_mask,
+            event.layer_count.max(1)
         ));
     }
     if event.attachments.is_empty() && !event.targets.is_empty() {
@@ -935,6 +967,37 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 .unwrap_or_else(|| "rest".to_owned())
         ));
     }
+    if let Some(Object::GraphicsPipeline(pipeline)) = state
+        .pipeline
+        .and_then(|pipeline| capture.objects.get(pipeline))
+        .map(|entry| &entry.object)
+    {
+        for attribute in &pipeline.vertex_attributes {
+            let binding = pipeline
+                .vertex_bindings
+                .iter()
+                .find(|candidate| candidate.binding == attribute.binding);
+            out.push_str(&format!(
+                "vertexInput {} binding={} format={} offset={} stride={} rate={} divisor={}\n",
+                attribute.location,
+                attribute.binding,
+                names::format(attribute.format).unwrap_or("?"),
+                attribute.offset,
+                binding
+                    .map(|binding| binding.stride.to_string())
+                    .unwrap_or_else(|| "?".to_owned()),
+                binding
+                    .and_then(|binding| names::vertex_input_rate(binding.input_rate))
+                    .unwrap_or("?"),
+                binding.map(|binding| binding.divisor).unwrap_or(0)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "viewState viewport={} scissor={}\n",
+        state_source(state.viewport_source),
+        state_source(state.scissor_source)
+    ));
     for (index, viewport) in state.viewports.iter().enumerate() {
         out.push_str(&format!(
             "viewport {index} {},{},{},{} depth={},{}\n",
@@ -1653,7 +1716,7 @@ pub fn pipelines(capture: &Capture) -> String {
         match &entry.object {
             Object::GraphicsPipeline(pipeline) => {
                 let mut details = format!(
-                    "topology={} cull={} depth={}/{}/{} blend={} samples={} layout={}",
+                    "topology={} cull={} depth={}/{}/{} blend={} samples={} layout={} vertex={}/{} viewport={}/{} dynamic={}",
                     names::primitive_topology(pipeline.topology).unwrap_or("?"),
                     names::cull_mode(pipeline.cull_mode),
                     flag(pipeline.depth_test),
@@ -1661,7 +1724,12 @@ pub fn pipelines(capture: &Capture) -> String {
                     names::compare_op(pipeline.depth_compare).unwrap_or("?"),
                     pipeline.blend_attachment_mask().count_ones(),
                     pipeline.samples,
-                    label(capture, pipeline.layout)
+                    label(capture, pipeline.layout),
+                    pipeline.vertex_attributes.len(),
+                    pipeline.vertex_bindings.len(),
+                    pipeline.viewports.len(),
+                    pipeline.scissors.len(),
+                    pipeline.dynamic_states.len()
                 );
                 if !pipeline.libraries.is_empty() {
                     details.push_str(&format!(
@@ -1933,6 +2001,8 @@ pub struct Validation {
     pub warnings: usize,
     pub frame_warnings: usize,
     pub categories: Vec<(&'static str, u64)>,
+    pub blockers: Vec<String>,
+    pub warning_text: Vec<String>,
 }
 
 impl Validation {
@@ -1965,6 +2035,8 @@ impl Validation {
                 .into_iter()
                 .map(|category| (category.name(), stats.category(category)))
                 .collect(),
+            blockers: capture.blockers.clone(),
+            warning_text: capture.warnings.clone(),
         }
     }
 }
@@ -2009,6 +2081,12 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     ));
+    for blocker in &validation.blockers {
+        out.push_str(&format!("blocker {}\n", quote(blocker)));
+    }
+    for warning in &validation.warning_text {
+        out.push_str(&format!("warning {}\n", quote(warning)));
+    }
     out
 }
 
@@ -2296,26 +2374,53 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
         "replayed submits={} cbs={}\n",
         report.submissions, report.command_buffers
     ));
-    if let Some(comparison) = &report.comparison {
-        if comparison.identical {
-            out.push_str("compare identical\n");
-        } else {
-            out.push_str(&format!(
-                "compare differ={}/{} max={}\n",
-                comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
-            ));
+    match &report.comparison {
+        Some(comparison) => {
+            if comparison.identical {
+                out.push_str("compare identical\n");
+            } else {
+                out.push_str(&format!(
+                    "compare differ={}/{} max={}\n",
+                    comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
+                ));
+            }
+            if comparison.unreadable_bytes > 0 {
+                out.push_str(&format!(
+                    "compare unreadable={}\n",
+                    comparison.unreadable_bytes
+                ));
+            }
+            if let Some(first) = comparison.first_difference {
+                out.push_str(&format!("compare firstDifference={first}\n"));
+            }
+            if !comparison.unordered.is_empty() {
+                out.push_str(&format!(
+                    "compare unordered={}\n",
+                    comparison
+                        .unordered
+                        .iter()
+                        .map(|id| id.raw().to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
         }
-        if !comparison.unordered.is_empty() {
+        None => match report.boundary {
+            Some(_) => out.push_str("compare notApplicable boundary\n"),
+            None => out.push_str("compare unavailable\n"),
+        },
+    }
+    match &report.validation {
+        Some(validation) => {
             out.push_str(&format!(
-                "compare unordered={}\n",
-                comparison
-                    .unordered
-                    .iter()
-                    .map(|id| id.raw().to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
+                "validate active messages={}\n",
+                validation.messages.len()
             ));
+            for message in &validation.messages {
+                out.push_str(&format!("v {}\n", quote(message)));
+            }
         }
+        None => out.push_str("validate inactive\n"),
     }
     if let Some(boundary) = report.boundary {
         out.push_str(&format!("boundary {boundary}\n"));

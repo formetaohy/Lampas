@@ -29,6 +29,10 @@ pub enum Error {
     },
     #[error("image extent {0}x{1} is empty")]
     EmptyExtent(u32, u32),
+    #[error("image holds {depth} depth plane(s), so plane {index} does not exist")]
+    OutOfDepth { index: u32, depth: u32 },
+    #[error("ycbcr conversion value {value} is not modeled")]
+    UnsupportedYcbcr { value: u32 },
     #[error("png: {0}")]
     Png(String),
     #[error("exr: {0}")]

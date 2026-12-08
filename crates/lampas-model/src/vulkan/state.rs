@@ -5,6 +5,14 @@ use crate::error::{Error, Result};
 use crate::vulkan::command::Rect;
 use crate::vulkan::object::{VertexAttribute, VertexBinding};
 
+pub mod dynamic_state {
+    pub const VIEWPORT: u32 = 0;
+    pub const SCISSOR: u32 = 1;
+    pub const EXCLUSIVE_SCISSOR: u32 = 1_000_205_001;
+    pub const VIEWPORT_WITH_COUNT: u32 = 1_000_267_003;
+    pub const SCISSOR_WITH_COUNT: u32 = 1_000_267_004;
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StencilOpState {
     pub fail_op: u32,

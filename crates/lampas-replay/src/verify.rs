@@ -12,6 +12,7 @@ use crate::replay::{ReadbackBuffer, barrier, create_readback_buffer, subresource
 pub struct Totals {
     pub compared: u64,
     pub differing: u64,
+    pub unreadable: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub resources: usize,
@@ -23,6 +24,7 @@ impl Totals {
         self.resources += other.resources;
         self.compared = self.compared.saturating_add(other.compared);
         self.differing = self.differing.saturating_add(other.differing);
+        self.unreadable = self.unreadable.saturating_add(other.unreadable);
         self.max_difference = self.max_difference.max(other.max_difference);
         if self.first_difference.is_none() {
             self.first_difference = other.first_difference;
@@ -53,8 +55,7 @@ impl Totals {
     }
 
     fn unreadable(&mut self, bytes: u64) {
-        self.compared = self.compared.saturating_add(bytes);
-        self.differing = self.differing.saturating_add(bytes);
+        self.unreadable = self.unreadable.saturating_add(bytes);
     }
 }
 
@@ -184,40 +185,27 @@ impl Reader<'_> {
             return Ok(Vec::new());
         }
         let handle = self.scene.memory(id)?;
-        let info = vk::BufferCreateInfo::default()
-            .size(size + 4096)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let alias = check("vkCreateBuffer", unsafe {
-            self.context.device.create_buffer(&info, None)
-        })?;
-        let result = self.memory_through(alias, handle, offset, size);
+        let allocation = self.scene.memory_size(id)?;
+        let (alias, pad) = crate::content::bind_alias(
+            &self.context.device,
+            id,
+            handle,
+            offset,
+            size,
+            allocation,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
+        let result = self.copy_alias(alias, pad, size);
         unsafe { self.context.device.destroy_buffer(alias, None) };
         result
     }
 
-    fn memory_through(
-        &self,
-        alias: vk::Buffer,
-        memory: vk::DeviceMemory,
-        offset: u64,
-        size: u64,
-    ) -> Result<Vec<u8>, Error> {
-        let requirements = unsafe { self.context.device.get_buffer_memory_requirements(alias) };
-        let alignment = requirements.alignment.max(1);
-        let bind_offset = offset - offset % alignment;
-        check("vkBindBufferMemory", unsafe {
-            self.context
-                .device
-                .bind_buffer_memory(alias, memory, bind_offset)
-        })?;
+    fn copy_alias(&self, alias: vk::Buffer, pad: u64, size: u64) -> Result<Vec<u8>, Error> {
         let staging = create_readback_buffer(self.context, size)?;
         let device = &self.context.device;
         unsafe {
             self.context.one_shot(self.queue, self.family, |buffer| {
-                let region = vk::BufferCopy::default()
-                    .src_offset(offset - bind_offset)
-                    .size(size);
+                let region = vk::BufferCopy::default().src_offset(pad).size(size);
                 device.cmd_copy_buffer(buffer, alias, staging.buffer, &[region]);
                 Ok::<(), Error>(())
             })??;

@@ -13,4 +13,6 @@ pub mod schedule;
 pub mod verify;
 
 pub use error::Error;
-pub use replay::{Boundary, Comparison, Options, QueryComparison, Report, replay};
+pub use replay::{
+    Boundary, Comparison, Options, QueryComparison, Report, ValidationReport, replay,
+};

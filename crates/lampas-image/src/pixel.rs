@@ -3,6 +3,32 @@ use crate::error::{Error, Result};
 
 type Sampler<T> = fn(&[u8]) -> [T; 4];
 
+#[derive(Clone, Copy)]
+enum Channel<T> {
+    Sample(Sampler<T>),
+    Plane {
+        layout: PlaneLayout,
+        scale: fn(f32) -> T,
+        alpha: T,
+    },
+}
+
+impl<T: Copy> Channel<T> {
+    fn sample(&self, pixel: &[u8]) -> [T; 4] {
+        match self {
+            Self::Sample(sampler) => sampler(pixel),
+            Self::Plane {
+                layout,
+                scale,
+                alpha,
+            } => {
+                let value = scale(layout.channel(pixel, 0));
+                [value, value, value, *alpha]
+            }
+        }
+    }
+}
+
 macro_rules! pixel_formats {
     ($($vulkan:literal => $variant:ident),+ $(,)?) => {
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -190,25 +216,13 @@ pub struct PlaneLayout {
     pub channel_shift: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct PlaneMetrics {
-    pub columns: u32,
-    pub rows: u32,
-    pub depth: u32,
-    pub row_bytes: u32,
-    pub element_bytes: u32,
-}
-
 impl AspectLayout {
-    pub fn metrics(self, image_extent: [u32; 3]) -> PlaneMetrics {
-        let extent = self.extent(image_extent);
-        PlaneMetrics {
-            columns: extent[0],
-            rows: extent[1],
-            depth: extent[2],
-            row_bytes: extent[0].saturating_mul(self.element_bytes),
-            element_bytes: self.element_bytes,
-        }
+    pub fn row_bytes(self, pixel_extent: [u32; 3]) -> u32 {
+        self.extent(pixel_extent)[0].saturating_mul(self.element_bytes)
+    }
+
+    pub fn element_rows(self, pixel_extent: [u32; 3]) -> u32 {
+        self.extent(pixel_extent)[1]
     }
 }
 
@@ -726,15 +740,6 @@ impl PixelFormat {
         level_bytes.saturating_mul(u64::from(array_layers))
     }
 
-    pub fn to_rgba8(self, data: &[u8], width: u32, height: u32, row_pitch: u32) -> Result<Vec<u8>> {
-        validate_extent(width, height)?;
-        if let Some(codec) = self.codec() {
-            return block::decode(codec, data, width, height, row_pitch);
-        }
-        let sampler = self.rgba8_sampler()?;
-        self.decode_pixels(data, width, height, row_pitch, sampler)
-    }
-
     fn rgba8_sampler(self) -> Result<Sampler<u8>> {
         match self {
             Self::R8Unorm => Ok(|pixel| [pixel[0], 0, 0, 255]),
@@ -1166,77 +1171,6 @@ impl PixelFormat {
         }
     }
 
-    fn decode_pixels<T: Copy>(
-        self,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        row_pitch: u32,
-        sampler: Sampler<T>,
-    ) -> Result<Vec<T>> {
-        let layout = self
-            .aspect_layout(ImageAspect::Color)
-            .expect("lampas decodes color pixels only for formats with a color aspect");
-        self.decode_blocks(data, layout.metrics([width, height, 1]), row_pitch, sampler)
-    }
-
-    fn decode_blocks<T: Copy>(
-        self,
-        data: &[u8],
-        metrics: PlaneMetrics,
-        row_pitch: u32,
-        sampler: Sampler<T>,
-    ) -> Result<Vec<T>> {
-        let columns = metrics.columns;
-        let rows = metrics.rows;
-        let block_bytes = metrics.element_bytes;
-        let tight_pitch = columns.checked_mul(block_bytes).ok_or(Error::RowPitch {
-            format: self.name(),
-            width: columns,
-            pitch: row_pitch,
-            minimum: u32::MAX,
-        })?;
-        if row_pitch < tight_pitch {
-            return Err(Error::RowPitch {
-                format: self.name(),
-                width: columns,
-                pitch: row_pitch,
-                minimum: tight_pitch,
-            });
-        }
-
-        let needed = u64::from(row_pitch)
-            .saturating_mul(u64::from(rows.saturating_sub(1)))
-            .saturating_add(u64::from(tight_pitch));
-        let available = data.len() as u64;
-        if available < needed {
-            return Err(Error::Truncated {
-                format: self.name(),
-                width: columns,
-                height: rows,
-                pitch: row_pitch,
-                needed,
-                available,
-            });
-        }
-
-        let stride = row_pitch as usize;
-        let block_bytes = block_bytes as usize;
-        let mut rgba = Vec::with_capacity(
-            (columns as usize)
-                .saturating_mul(rows as usize)
-                .saturating_mul(4),
-        );
-
-        for row in data.chunks(stride).take(rows as usize) {
-            for pixel in row.chunks_exact(block_bytes).take(columns as usize) {
-                rgba.extend_from_slice(&sampler(pixel));
-            }
-        }
-
-        Ok(rgba)
-    }
-
     pub fn combines_depth_stencil(self) -> bool {
         self.aspect_bytes(ImageAspect::Depth).is_some()
             && self.aspect_bytes(ImageAspect::Stencil).is_some()
@@ -1278,150 +1212,210 @@ impl PixelFormat {
         self.aspect_layout(aspect)
             .map_or(extent, |layout| layout.extent(extent))
     }
+}
 
-    pub fn to_rgba8_aspect(
-        self,
-        aspect: ImageAspect,
-        data: &[u8],
-        metrics: PlaneMetrics,
-        row_pitch: u32,
-    ) -> Result<Vec<u8>> {
-        validate_extent(metrics.columns, metrics.rows)?;
-        if aspect == ImageAspect::Color
-            && let Some(codec) = self.codec()
-        {
-            return block::decode(codec, data, metrics.columns, metrics.rows, row_pitch);
-        }
-        let sampler = self.aspect_rgba8_sampler(aspect)?;
-        self.decode_aspect_blocks(data, metrics, row_pitch, aspect, sampler)
+pub(crate) fn decode_rgba8(
+    format: PixelFormat,
+    aspect: ImageAspect,
+    data: &[u8],
+    extent: [u32; 3],
+    row_pitch: u32,
+) -> Result<crate::view::RgbaImage> {
+    let layout = layout_of(format, aspect)?;
+    if aspect == ImageAspect::Color
+        && let Some(codec) = format.codec()
+    {
+        let pixels = block::decode(codec, data, [extent[0], extent[1]], row_pitch)?;
+        return Ok(crate::view::RgbaImage {
+            width: extent[0],
+            height: extent[1],
+            pixels,
+        });
     }
+    let element = layout.extent(extent);
+    let sampler = sampler_rgba8(format, aspect, layout)?;
+    let pixels = decode_elements(data, element, layout.element_bytes, row_pitch, sampler);
+    Ok(crate::view::RgbaImage {
+        width: element[0],
+        height: element[1],
+        pixels,
+    })
+}
 
-    pub fn to_rgba32f_aspect(
-        self,
-        aspect: ImageAspect,
-        data: &[u8],
-        metrics: PlaneMetrics,
-        row_pitch: u32,
-    ) -> Result<Vec<f32>> {
-        validate_extent(metrics.columns, metrics.rows)?;
-        if aspect == ImageAspect::Color
-            && let Some(codec) = self.codec()
-        {
-            let rgba = block::decode(codec, data, metrics.columns, metrics.rows, row_pitch)?;
-            return Ok(block_to_float(&rgba, self.is_srgb()));
-        }
-        let sampler = self.aspect_rgba32f_sampler(aspect)?;
-        self.decode_aspect_blocks(data, metrics, row_pitch, aspect, sampler)
+pub(crate) fn decode_rgba32f(
+    format: PixelFormat,
+    aspect: ImageAspect,
+    data: &[u8],
+    extent: [u32; 3],
+    row_pitch: u32,
+) -> Result<crate::view::FloatImage> {
+    let layout = layout_of(format, aspect)?;
+    if aspect == ImageAspect::Color
+        && let Some(codec) = format.codec()
+    {
+        let pixels = block::decode(codec, data, [extent[0], extent[1]], row_pitch)?;
+        return Ok(crate::view::FloatImage {
+            width: extent[0],
+            height: extent[1],
+            pixels: block_to_float(&pixels, format.is_srgb()),
+        });
     }
+    let element = layout.extent(extent);
+    let sampler = sampler_rgba32f(format, aspect, layout)?;
+    let pixels = decode_elements(data, element, layout.element_bytes, row_pitch, sampler);
+    Ok(crate::view::FloatImage {
+        width: element[0],
+        height: element[1],
+        pixels,
+    })
+}
 
-    fn decode_aspect_blocks<T: Copy>(
-        self,
-        data: &[u8],
-        metrics: PlaneMetrics,
-        row_pitch: u32,
-        aspect: ImageAspect,
-        sampler: Sampler<T>,
-    ) -> Result<Vec<T>> {
-        self.aspect_layout(aspect).ok_or(Error::MissingAspect {
-            format: self.name(),
+fn layout_of(format: PixelFormat, aspect: ImageAspect) -> Result<AspectLayout> {
+    format.aspect_layout(aspect).ok_or(Error::MissingAspect {
+        format: format.name(),
+        aspect: aspect.name(),
+    })
+}
+
+fn decode_elements<T: Copy>(
+    data: &[u8],
+    element: [u32; 3],
+    element_bytes: u32,
+    row_pitch: u32,
+    channel: Channel<T>,
+) -> Vec<T> {
+    let columns = element[0] as usize;
+    let rows = element[1] as usize;
+    let bytes = element_bytes as usize;
+    let stride = row_pitch as usize;
+    let mut pixels = Vec::with_capacity(columns.saturating_mul(rows).saturating_mul(4));
+    for row in data.chunks(stride).take(rows) {
+        for pixel in row.chunks_exact(bytes).take(columns) {
+            pixels.extend_from_slice(&channel.sample(pixel));
+        }
+    }
+    pixels
+}
+
+fn sampler_rgba8(
+    format: PixelFormat,
+    aspect: ImageAspect,
+    layout: AspectLayout,
+) -> Result<Channel<u8>> {
+    if let Some(plane) = layout.plane {
+        return Ok(Channel::Plane {
+            layout: plane,
+            scale: unorm_to_unorm8,
+            alpha: 255,
+        });
+    }
+    match (format, aspect) {
+        (format, ImageAspect::Color) => Ok(Channel::Sample(format.rgba8_sampler()?)),
+        (format, ImageAspect::Depth) => Ok(Channel::Sample(depth_sampler_rgba8(format)?)),
+        (format, ImageAspect::Stencil) => Ok(Channel::Sample(stencil_sampler_rgba8(format)?)),
+        _ => Err(Error::MissingAspect {
+            format: format.name(),
             aspect: aspect.name(),
-        })?;
-        self.decode_blocks(data, metrics, row_pitch, sampler)
+        }),
     }
+}
 
-    fn aspect_rgba8_sampler(self, aspect: ImageAspect) -> Result<Sampler<u8>> {
-        match (self, aspect) {
-            (format, ImageAspect::Color) => format.rgba8_sampler(),
-            (Self::Depth16Unorm | Self::Depth16UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
-                let depth = unorm16_to_unorm8(u16_at(pixel, 0));
-                [depth, depth, depth, 255]
-            }),
-            (Self::Depth32Float | Self::Depth32FloatStencil8, ImageAspect::Depth) => Ok(|pixel| {
-                let depth = float_to_unorm8(f32_at(pixel, 0));
-                [depth, depth, depth, 255]
-            }),
-            (Self::Depth24UnormStencil8 | Self::X8D24UnormPack32, ImageAspect::Depth) => {
-                Ok(|pixel| {
-                    let depth = unorm24_to_unorm8(u32_at(pixel, 0));
-                    [depth, depth, depth, 255]
-                })
-            }
-            (
-                Self::Depth24UnormStencil8
-                | Self::Depth32FloatStencil8
-                | Self::Depth16UnormStencil8
-                | Self::S8Uint,
-                ImageAspect::Stencil,
-            ) => Ok(|pixel| [pixel[0], pixel[0], pixel[0], 255]),
-            (format, aspect) if format.plane_layout(aspect).is_some() => {
-                let plane = format
-                    .plane_layout(aspect)
-                    .expect("plane layout is present for a planar aspect");
-                if plane.element_bytes == 1 {
-                    Ok(|pixel| [pixel[0], pixel[0], pixel[0], 255])
-                } else {
-                    Ok(|pixel| {
-                        let value = narrow_wide_channel(u16_at(pixel, 0));
-                        [value, value, value, 255]
-                    })
-                }
-            }
-            _ => Err(Error::MissingAspect {
-                format: self.name(),
-                aspect: aspect.name(),
-            }),
-        }
+fn depth_sampler_rgba8(format: PixelFormat) -> Result<Sampler<u8>> {
+    match format {
+        PixelFormat::Depth16Unorm | PixelFormat::Depth16UnormStencil8 => Ok(|pixel| {
+            let depth = unorm16_to_unorm8(u16_at(pixel, 0));
+            [depth, depth, depth, 255]
+        }),
+        PixelFormat::Depth32Float | PixelFormat::Depth32FloatStencil8 => Ok(|pixel| {
+            let depth = float_to_unorm8(f32_at(pixel, 0));
+            [depth, depth, depth, 255]
+        }),
+        PixelFormat::Depth24UnormStencil8 | PixelFormat::X8D24UnormPack32 => Ok(|pixel| {
+            let depth = unorm24_to_unorm8(u32_at(pixel, 0));
+            [depth, depth, depth, 255]
+        }),
+        format => Err(Error::MissingAspect {
+            format: format.name(),
+            aspect: "depth",
+        }),
     }
+}
 
-    fn aspect_rgba32f_sampler(self, aspect: ImageAspect) -> Result<Sampler<f32>> {
-        match (self, aspect) {
-            (format, ImageAspect::Color) => format.rgba32f_sampler(),
-            (Self::Depth16Unorm | Self::Depth16UnormStencil8, ImageAspect::Depth) => Ok(|pixel| {
-                let depth = unorm16_to_float(u16_at(pixel, 0));
-                [depth, depth, depth, 1.0]
-            }),
-            (Self::Depth32Float | Self::Depth32FloatStencil8, ImageAspect::Depth) => Ok(|pixel| {
-                let depth = f32_at(pixel, 0);
-                [depth, depth, depth, 1.0]
-            }),
-            (Self::Depth24UnormStencil8 | Self::X8D24UnormPack32, ImageAspect::Depth) => {
-                Ok(|pixel| {
-                    let depth = unorm24_to_float(u32_at(pixel, 0));
-                    [depth, depth, depth, 1.0]
-                })
-            }
-            (
-                Self::Depth24UnormStencil8
-                | Self::Depth32FloatStencil8
-                | Self::Depth16UnormStencil8
-                | Self::S8Uint,
-                ImageAspect::Stencil,
-            ) => Ok(|pixel| {
-                let value = f32::from(pixel[0]) / 255.0;
-                [value, value, value, 1.0]
-            }),
-            (format, aspect) if format.plane_layout(aspect).is_some() => {
-                let plane = format
-                    .plane_layout(aspect)
-                    .expect("plane layout is present for a planar aspect");
-                if plane.element_bytes == 1 {
-                    Ok(|pixel| {
-                        let value = f32::from(pixel[0]) / 255.0;
-                        [value, value, value, 1.0]
-                    })
-                } else {
-                    Ok(|pixel| {
-                        let value = u16_to_float(u16_at(pixel, 0));
-                        [value, value, value, 1.0]
-                    })
-                }
-            }
-            _ => Err(Error::MissingAspect {
-                format: self.name(),
-                aspect: aspect.name(),
-            }),
-        }
+fn stencil_sampler_rgba8(format: PixelFormat) -> Result<Sampler<u8>> {
+    match format {
+        PixelFormat::Depth24UnormStencil8
+        | PixelFormat::Depth32FloatStencil8
+        | PixelFormat::Depth16UnormStencil8
+        | PixelFormat::S8Uint => Ok(|pixel| [pixel[0], pixel[0], pixel[0], 255]),
+        format => Err(Error::MissingAspect {
+            format: format.name(),
+            aspect: "stencil",
+        }),
     }
+}
+
+fn sampler_rgba32f(
+    format: PixelFormat,
+    aspect: ImageAspect,
+    layout: AspectLayout,
+) -> Result<Channel<f32>> {
+    if let Some(plane) = layout.plane {
+        return Ok(Channel::Plane {
+            layout: plane,
+            scale: |value| value,
+            alpha: 1.0,
+        });
+    }
+    match (format, aspect) {
+        (format, ImageAspect::Color) => Ok(Channel::Sample(format.rgba32f_sampler()?)),
+        (format, ImageAspect::Depth) => Ok(Channel::Sample(depth_sampler_rgba32f(format)?)),
+        (format, ImageAspect::Stencil) => Ok(Channel::Sample(stencil_sampler_rgba32f(format)?)),
+        _ => Err(Error::MissingAspect {
+            format: format.name(),
+            aspect: aspect.name(),
+        }),
+    }
+}
+
+fn depth_sampler_rgba32f(format: PixelFormat) -> Result<Sampler<f32>> {
+    match format {
+        PixelFormat::Depth16Unorm | PixelFormat::Depth16UnormStencil8 => Ok(|pixel| {
+            let depth = unorm16_to_float(u16_at(pixel, 0));
+            [depth, depth, depth, 1.0]
+        }),
+        PixelFormat::Depth32Float | PixelFormat::Depth32FloatStencil8 => Ok(|pixel| {
+            let depth = f32_at(pixel, 0);
+            [depth, depth, depth, 1.0]
+        }),
+        PixelFormat::Depth24UnormStencil8 | PixelFormat::X8D24UnormPack32 => Ok(|pixel| {
+            let depth = unorm24_to_float(u32_at(pixel, 0));
+            [depth, depth, depth, 1.0]
+        }),
+        format => Err(Error::MissingAspect {
+            format: format.name(),
+            aspect: "depth",
+        }),
+    }
+}
+
+fn stencil_sampler_rgba32f(format: PixelFormat) -> Result<Sampler<f32>> {
+    match format {
+        PixelFormat::Depth24UnormStencil8
+        | PixelFormat::Depth32FloatStencil8
+        | PixelFormat::Depth16UnormStencil8
+        | PixelFormat::S8Uint => Ok(|pixel| {
+            let value = f32::from(pixel[0]) / 255.0;
+            [value, value, value, 1.0]
+        }),
+        format => Err(Error::MissingAspect {
+            format: format.name(),
+            aspect: "stencil",
+        }),
+    }
+}
+
+fn unorm_to_unorm8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 impl std::fmt::Display for PixelFormat {
@@ -1490,16 +1484,6 @@ fn unorm8_to_float(value: u8) -> f32 {
 
 fn unorm16_to_float(value: u16) -> f32 {
     f32::from(value) / 65535.0
-}
-
-fn u16_to_float(value: u16) -> f32 {
-    let depth = value >> 6;
-    f32::from(depth) / 1023.0
-}
-
-fn narrow_wide_channel(value: u16) -> u8 {
-    let depth = value >> 6;
-    ((u32::from(depth) * 255 + 511) / 1023) as u8
 }
 
 fn snorm8_to_float(value: i8) -> f32 {

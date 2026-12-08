@@ -5,6 +5,7 @@ use lampas_image::ImageAspect;
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, BuildGeometry, Command, DescriptorBindingContent,
     DescriptorContent, DynamicKind, DynamicState, Object, Rect, RenderPassSubpass, Viewport,
+    pipeline_state,
 };
 
 const GRAPHICS_BIND_POINT: u32 = 0;
@@ -101,6 +102,8 @@ impl AttachmentUsage {
     pub const COLOR: Self = Self(1 << 0);
     pub const DEPTH_STENCIL: Self = Self(1 << 1);
     pub const INPUT: Self = Self(1 << 2);
+    pub const SHADING_RATE: Self = Self(1 << 3);
+    pub const DENSITY_MAP: Self = Self(1 << 4);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -112,6 +115,8 @@ impl AttachmentUsage {
             (Self::COLOR, "color"),
             (Self::DEPTH_STENCIL, "depth_stencil"),
             (Self::INPUT, "input"),
+            (Self::SHADING_RATE, "shading_rate"),
+            (Self::DENSITY_MAP, "density_map"),
         ] {
             if self.contains(flag) {
                 if !name.is_empty() {
@@ -217,6 +222,14 @@ impl DescriptorSlotState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StateSource {
+    #[default]
+    Absent,
+    Static,
+    Dynamic,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DrawState {
     pub pipeline: Option<ObjectId>,
@@ -227,7 +240,9 @@ pub struct DrawState {
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
     pub viewports: Vec<Viewport>,
+    pub viewport_source: StateSource,
     pub scissors: Vec<Rect>,
+    pub scissor_source: StateSource,
     pub push_constants: Vec<PushConstantRange>,
     pub dynamic: Vec<DynamicState>,
 }
@@ -522,6 +537,8 @@ pub struct Event {
     pub depth_target: Option<ObjectId>,
     pub attachments: Vec<EventAttachment>,
     pub render_area: [u32; 4],
+    pub view_mask: u32,
+    pub layer_count: u32,
     pub edges: Vec<ResourceEdge>,
     pub state: Option<std::sync::Arc<DrawState>>,
     pub query: Option<QueryAnnotation>,
@@ -538,7 +555,9 @@ const fn carries_pass(kind: EventKind) -> bool {
 
 const ATTACHMENT_LOAD_LOAD: u32 = 0;
 const ATTACHMENT_LOAD_CLEAR: u32 = 1;
+const ATTACHMENT_LOAD_DONT_CARE: u32 = 2;
 const ATTACHMENT_STORE_STORE: u32 = 0;
+const ATTACHMENT_STORE_DONT_CARE: u32 = 1;
 
 const LAYOUT_DEPTH_STENCIL_READ_ONLY: u32 = 4;
 const LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT: u32 = 1_000_117_000;
@@ -580,9 +599,100 @@ fn depth_target_of(attachments: &[EventAttachment]) -> Option<ObjectId> {
         .map(|attachment| attachment.image)
 }
 
-const ACCESS_READ: u64 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x8000;
-const ACCESS_WRITE: u64 = 0x40 | 0x100 | 0x400 | 0x1000 | 0x4000 | 0x10000;
+const ACCESS_READ: u64 = {
+    const INDIRECT_COMMAND_READ: u64 = 0x1;
+    const INDEX_READ: u64 = 0x2;
+    const VERTEX_ATTRIBUTE_READ: u64 = 0x4;
+    const UNIFORM_READ: u64 = 0x8;
+    const INPUT_ATTACHMENT_READ: u64 = 0x10;
+    const SHADER_READ: u64 = 0x20;
+    const COLOR_ATTACHMENT_READ: u64 = 0x80;
+    const DEPTH_STENCIL_ATTACHMENT_READ: u64 = 0x200;
+    const TRANSFER_READ: u64 = 0x800;
+    const HOST_READ: u64 = 0x2000;
+    const MEMORY_READ: u64 = 0x8000;
+    const COMMAND_PREPROCESS_READ: u64 = 0x2_0000;
+    const COLOR_ATTACHMENT_READ_NONCOHERENT: u64 = 0x8_0000;
+    const CONDITIONAL_RENDERING_READ: u64 = 0x10_0000;
+    const ACCELERATION_STRUCTURE_READ: u64 = 0x20_0000;
+    const FRAGMENT_SHADING_RATE_ATTACHMENT_READ: u64 = 0x80_0000;
+    const FRAGMENT_DENSITY_MAP_READ: u64 = 0x100_0000;
+    const TRANSFORM_FEEDBACK_COUNTER_READ: u64 = 0x400_0000;
+    const SHADER_SAMPLED_READ: u64 = 0x1_0000_0000;
+    const SHADER_STORAGE_READ: u64 = 0x2_0000_0000;
+    const VIDEO_DECODE_READ: u64 = 0x8_0000_0000;
+    const VIDEO_ENCODE_READ: u64 = 0x20_0000_0000;
+    const INVOCATION_MASK_READ: u64 = 0x80_0000_0000;
+    const SHADER_BINDING_TABLE_READ: u64 = 0x100_0000_0000;
+    const DESCRIPTOR_BUFFER_READ: u64 = 0x200_0000_0000;
+    const OPTICAL_FLOW_READ: u64 = 0x400_0000_0000;
+    const MICROMAP_READ: u64 = 0x1000_0000_0000;
+    const DATA_GRAPH_READ: u64 = 0x8000_0000_0000;
+    const SHADER_TILE_ATTACHMENT_READ: u64 = 0x8_0000_0000_0000;
+    INDIRECT_COMMAND_READ
+        | INDEX_READ
+        | VERTEX_ATTRIBUTE_READ
+        | UNIFORM_READ
+        | INPUT_ATTACHMENT_READ
+        | SHADER_READ
+        | COLOR_ATTACHMENT_READ
+        | DEPTH_STENCIL_ATTACHMENT_READ
+        | TRANSFER_READ
+        | HOST_READ
+        | MEMORY_READ
+        | COMMAND_PREPROCESS_READ
+        | COLOR_ATTACHMENT_READ_NONCOHERENT
+        | CONDITIONAL_RENDERING_READ
+        | ACCELERATION_STRUCTURE_READ
+        | FRAGMENT_SHADING_RATE_ATTACHMENT_READ
+        | FRAGMENT_DENSITY_MAP_READ
+        | TRANSFORM_FEEDBACK_COUNTER_READ
+        | SHADER_SAMPLED_READ
+        | SHADER_STORAGE_READ
+        | VIDEO_DECODE_READ
+        | VIDEO_ENCODE_READ
+        | INVOCATION_MASK_READ
+        | SHADER_BINDING_TABLE_READ
+        | DESCRIPTOR_BUFFER_READ
+        | OPTICAL_FLOW_READ
+        | MICROMAP_READ
+        | DATA_GRAPH_READ
+        | SHADER_TILE_ATTACHMENT_READ
+};
+const ACCESS_WRITE: u64 = {
+    const SHADER_WRITE: u64 = 0x40;
+    const COLOR_ATTACHMENT_WRITE: u64 = 0x100;
+    const DEPTH_STENCIL_ATTACHMENT_WRITE: u64 = 0x400;
+    const TRANSFER_WRITE: u64 = 0x1000;
+    const HOST_WRITE: u64 = 0x4000;
+    const MEMORY_WRITE: u64 = 0x1_0000;
+    const COMMAND_PREPROCESS_WRITE: u64 = 0x4_0000;
+    const ACCELERATION_STRUCTURE_WRITE: u64 = 0x40_0000;
+    const TRANSFORM_FEEDBACK_WRITE: u64 = 0x200_0000;
+    const TRANSFORM_FEEDBACK_COUNTER_WRITE: u64 = 0x800_0000;
+    const SHADER_STORAGE_WRITE: u64 = 0x4_0000_0000;
+    const VIDEO_DECODE_WRITE: u64 = 0x10_0000_0000;
+    const VIDEO_ENCODE_WRITE: u64 = 0x40_0000_0000;
+    const OPTICAL_FLOW_WRITE: u64 = 0x800_0000_0000;
+    const MICROMAP_WRITE: u64 = 0x2000_0000_0000;
+    const SHADER_TILE_ATTACHMENT_WRITE: u64 = 0x10_0000_0000_0000;
+    SHADER_WRITE
+        | COLOR_ATTACHMENT_WRITE
+        | DEPTH_STENCIL_ATTACHMENT_WRITE
+        | TRANSFER_WRITE
+        | HOST_WRITE
+        | MEMORY_WRITE
+        | COMMAND_PREPROCESS_WRITE
+        | ACCELERATION_STRUCTURE_WRITE
+        | TRANSFORM_FEEDBACK_WRITE
+        | TRANSFORM_FEEDBACK_COUNTER_WRITE
+        | SHADER_STORAGE_WRITE
+        | VIDEO_DECODE_WRITE
+        | VIDEO_ENCODE_WRITE
+        | OPTICAL_FLOW_WRITE
+        | MICROMAP_WRITE
+        | SHADER_TILE_ATTACHMENT_WRITE
+};
 
 fn access_roles(source: u64, destination: u64) -> (bool, bool) {
     let access = if destination != 0 {
@@ -636,6 +746,7 @@ const fn mutates_state(command: &Command) -> bool {
             | Command::SetViewport { .. }
             | Command::SetScissor { .. }
             | Command::SetDynamic(_)
+            | Command::BindShaders { .. }
     )
 }
 
@@ -793,6 +904,7 @@ pub struct Frame {
 impl Frame {
     pub fn build(capture: &Capture, frame: u32) -> Result<Self, crate::Error> {
         let mut walker = Walker::new(capture);
+        walker.capture_frame = frame;
         for operation in capture.frame_ops_for(frame) {
             if walker.budget.is_some() {
                 break;
@@ -865,6 +977,9 @@ impl Frame {
                     walker.push_leaf_with(EventKind::Query, label, Vec::new());
                 }
                 FrameOp::SparseBind(bind) => {
+                    if bind.frame_index != frame {
+                        continue;
+                    }
                     walker.begin_command_buffer();
                     let count = bind.buffers.len() + bind.opaque_images.len() + bind.images.len();
                     let label = format!("Bind sparse memory for {count} resources");
@@ -979,6 +1094,8 @@ struct Walker<'a> {
     current_subpass: u32,
     pass_clear_values: Vec<lampas_image::ClearValue>,
     render_area: [u32; 4],
+    view_mask: u32,
+    layer_count: u32,
     next_event: u32,
     visiting: Vec<u32>,
     queue: u32,
@@ -989,6 +1106,7 @@ struct Walker<'a> {
     command_ordinal: Option<u32>,
     ordinal_count: u32,
     budget: Option<CommandBudget>,
+    capture_frame: u32,
     warnings: Vec<String>,
 }
 
@@ -1014,6 +1132,8 @@ impl<'a> Walker<'a> {
             current_subpass: 0,
             pass_clear_values: Vec::new(),
             render_area: [0; 4],
+            view_mask: 0,
+            layer_count: 0,
             next_event: 0,
             visiting: Vec::new(),
             queue: 0,
@@ -1024,11 +1144,18 @@ impl<'a> Walker<'a> {
             command_ordinal: None,
             ordinal_count: 0,
             budget: None,
+            capture_frame: 0,
             warnings: Vec::new(),
         }
     }
 
     fn begin_command_buffer(&mut self) {
+        if !self.stack.is_empty() {
+            self.warning(
+                "a command buffer begins while marker, pass or condition events are still open, so they were closed"
+                    .to_owned(),
+            );
+        }
         self.state_serial = self.state_serial.wrapping_add(1);
         self.state = DrawState::default();
         self.saved.clear();
@@ -1110,6 +1237,16 @@ impl<'a> Walker<'a> {
                 Vec::new()
             },
             render_area: self.render_area,
+            view_mask: if carries_pass(kind) {
+                self.view_mask
+            } else {
+                0
+            },
+            layer_count: if carries_pass(kind) {
+                self.layer_count
+            } else {
+                0
+            },
             edges: Vec::new(),
             state: None,
             query: None,
@@ -1212,7 +1349,7 @@ impl<'a> Walker<'a> {
     }
 
     fn walk_recording(&mut self, recording: u32) -> Result<(), crate::Error> {
-        if self.budget.is_some() || self.visiting.contains(&recording) {
+        if self.budget.is_some() {
             return Ok(());
         }
         if !self.capture.recordings.contains_key(&recording) {
@@ -1221,6 +1358,13 @@ impl<'a> Walker<'a> {
                 EventKind::Label,
                 format!("missing command stream for recording {recording}"),
             );
+            return Ok(());
+        }
+        if self.visiting.contains(&recording) {
+            self.command_ordinal = None;
+            self.warning(format!(
+                "recording {recording} executes itself recursively, so the repeated execution was not walked"
+            ));
             return Ok(());
         }
         let mut stream = self.capture.command_stream(recording)?;
@@ -1285,7 +1429,7 @@ impl<'a> Walker<'a> {
                 );
                 self.collect_pass_targets();
                 let mut edges = self.record_pass_transitions();
-                edges.extend(self.attachment_load_store_edges());
+                edges.extend(self.attachment_edges());
                 let label = format!("RenderPass ({})", self.target_labels());
                 self.open_with(EventKind::Pass, label, edges);
                 let subpass = self.attachment_subpass_edges();
@@ -1316,7 +1460,7 @@ impl<'a> Walker<'a> {
                     edges.extend(self.attachment_subpass_edges());
                     if !fresh.is_empty() {
                         let load_store: Vec<ResourceEdge> = self
-                            .attachment_load_store_edges()
+                            .attachment_edges()
                             .into_iter()
                             .filter(|edge| {
                                 self.attachments.iter().any(|attachment| {
@@ -1340,11 +1484,15 @@ impl<'a> Walker<'a> {
                 self.clear_pass();
             }
             Command::BeginRendering {
+                flags: _,
+                layer_count,
                 area,
+                view_mask,
                 colors,
                 depth,
                 stencil,
-                ..
+                shading_rate,
+                density_map,
             } => {
                 self.current_render_pass = None;
                 self.current_framebuffer = None;
@@ -1352,31 +1500,57 @@ impl<'a> Walker<'a> {
                 self.pass_clear_values.clear();
                 self.attachments = Vec::new();
                 for (index, color) in colors.iter().enumerate() {
-                    self.attachments.push(rendering_attachment(
+                    self.push_attachment(rendering_attachment(
                         self.capture,
                         color,
                         index as u32,
                         AttachmentUsage::COLOR,
                     ));
                 }
-                let depth_index = colors.len() as u32;
+                let mut index = colors.len() as u32;
                 if let Some(depth) = depth {
-                    self.attachments.push(rendering_attachment(
+                    self.push_attachment(rendering_attachment(
                         self.capture,
                         depth,
-                        depth_index,
+                        index,
                         AttachmentUsage::DEPTH_STENCIL,
                     ));
+                    index += 1;
                 }
                 if let Some(stencil) = stencil {
-                    self.attachments.push(rendering_attachment(
+                    self.push_attachment(rendering_attachment(
                         self.capture,
                         stencil,
-                        depth_index + 1,
+                        index,
                         AttachmentUsage::DEPTH_STENCIL,
                     ));
+                    index += 1;
+                }
+                if let Some(rate) = shading_rate {
+                    self.push_attachment(rate_attachment(
+                        self.capture,
+                        rate.view,
+                        rate.layout,
+                        index,
+                        AttachmentUsage::SHADING_RATE,
+                    ));
+                    index += 1;
+                }
+                if let Some(map) = density_map {
+                    self.push_attachment(rate_attachment(
+                        self.capture,
+                        map.view,
+                        map.layout,
+                        index,
+                        AttachmentUsage::DENSITY_MAP,
+                    ));
+                }
+                for (position, attachment) in self.attachments.iter_mut().enumerate() {
+                    attachment.index = position as u32;
                 }
                 self.depth_target = depth_target_of(&self.attachments);
+                self.view_mask = *view_mask;
+                self.layer_count = *layer_count;
                 self.render_area = [
                     area.offset[0].max(0) as u32,
                     area.offset[1].max(0) as u32,
@@ -1384,7 +1558,7 @@ impl<'a> Walker<'a> {
                     area.extent[1],
                 ];
                 self.collect_targets();
-                let edges = self.attachment_pass_edges();
+                let edges = self.attachment_edges();
                 let label = format!("RenderPass ({})", self.target_labels());
                 self.open_with(EventKind::Pass, label, edges);
             }
@@ -1398,6 +1572,7 @@ impl<'a> Walker<'a> {
             } => {
                 if *bind_point == GRAPHICS_BIND_POINT {
                     self.state.pipeline = Some(*pipeline);
+                    self.seed_viewport_state(*pipeline);
                 } else {
                     self.state.compute_pipeline = Some(*pipeline);
                 }
@@ -1592,6 +1767,7 @@ impl<'a> Walker<'a> {
                     self.state.viewports.resize(range.1, Viewport::default());
                 }
                 self.state.viewports[range.0..range.1].copy_from_slice(viewports);
+                self.state.viewport_source = StateSource::Dynamic;
             }
             Command::SetScissor {
                 first,
@@ -1609,6 +1785,7 @@ impl<'a> Walker<'a> {
                     self.state.scissors.resize(range.1, Rect::default());
                 }
                 self.state.scissors[range.0..range.1].copy_from_slice(scissors);
+                self.state.scissor_source = StateSource::Dynamic;
             }
             Command::SetDynamic(state) => {
                 self.state.apply_dynamic(state.clone());
@@ -2067,7 +2244,10 @@ impl<'a> Walker<'a> {
                     "WriteTimestamp({}, query {query}, stage {stage:#x})",
                     self.capture.object_label(*pool)
                 );
-                if let Some(elapsed) = self.capture.query_elapsed(*pool, *query) {
+                if let Some(elapsed) = self
+                    .capture
+                    .query_elapsed(self.capture_frame, *pool, *query)
+                {
                     label.push_str(&format!(" at {elapsed:.3} ns"));
                 }
                 let index = self.push_leaf(EventKind::Query, label);
@@ -2193,12 +2373,32 @@ impl<'a> Walker<'a> {
     }
 
     fn annotate_query(&mut self, index: usize, pool: ObjectId, query: u32, phase: QueryPhase) {
-        self.events[index].query = self.capture.query_kind(pool).map(|kind| QueryAnnotation {
-            pool,
-            query,
-            kind,
-            phase,
-        });
+        match self.capture.query_kind(pool) {
+            Some(kind) => {
+                self.events[index].query = Some(QueryAnnotation {
+                    pool,
+                    query,
+                    kind,
+                    phase,
+                });
+            }
+            None => self.warning(format!(
+                "query pool {pool} is recorded but the capture does not hold it, so query {query} is not decoded"
+            )),
+        }
+    }
+
+    fn push_attachment(&mut self, attachment: EventAttachment) {
+        if let Some(existing) = self
+            .attachments
+            .iter_mut()
+            .find(|existing| existing.view == attachment.view)
+        {
+            existing.usage |= attachment.usage;
+            existing.color_index = existing.color_index.or(attachment.color_index);
+            return;
+        }
+        self.attachments.push(attachment);
     }
 
     fn attachment_format(&self, view: ObjectId) -> Option<lampas_image::PixelFormat> {
@@ -2284,7 +2484,9 @@ impl<'a> Walker<'a> {
             return (false, false);
         }
         let input = attachment.usage.contains(AttachmentUsage::INPUT);
-        let mut reads = input;
+        let rate = attachment.usage.contains(AttachmentUsage::SHADING_RATE)
+            || attachment.usage.contains(AttachmentUsage::DENSITY_MAP);
+        let mut reads = input || rate;
         let mut writes = false;
         if attachment.usage.contains(AttachmentUsage::COLOR) {
             let pipeline = self.graphics_pipeline();
@@ -2325,32 +2527,107 @@ impl<'a> Walker<'a> {
         }
         if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
             let pipeline = self.graphics_pipeline();
-            let depth_test = self
-                .dynamic_flag(DynamicKind::DepthTestEnable)
-                .or_else(|| pipeline.map(|pipeline| pipeline.depth_test))
-                .unwrap_or(true);
-            let depth_write = self
-                .dynamic_flag(DynamicKind::DepthWriteEnable)
-                .or_else(|| pipeline.map(|pipeline| pipeline.depth_write))
-                .unwrap_or(true);
-            let stencil_test = self
-                .dynamic_flag(DynamicKind::StencilTestEnable)
-                .or_else(|| pipeline.map(|pipeline| pipeline.stencil_test))
-                .unwrap_or(true);
-            let has_depth = attachment
-                .format
-                .is_none_or(|format| format.aspect_bytes(ImageAspect::Depth).is_some());
-            let has_stencil = attachment
-                .format
-                .is_none_or(|format| format.aspect_bytes(ImageAspect::Stencil).is_some());
-            let depth_writes =
-                has_depth && depth_test && depth_write && !depth_read_only(attachment.layout);
-            let stencil_writes =
-                has_stencil && stencil_test && !stencil_read_only(attachment.layout);
-            reads |= (has_depth && depth_test) || (has_stencil && stencil_test);
-            writes |= depth_writes || stencil_writes;
+            if self.state.pipeline.is_some() && pipeline.is_none() {
+                reads = true;
+                writes = true;
+            } else {
+                let depth_test = self
+                    .dynamic_flag(DynamicKind::DepthTestEnable)
+                    .or_else(|| pipeline.map(|pipeline| pipeline.depth_test))
+                    .unwrap_or(false);
+                let depth_write = self
+                    .dynamic_flag(DynamicKind::DepthWriteEnable)
+                    .or_else(|| pipeline.map(|pipeline| pipeline.depth_write))
+                    .unwrap_or(false);
+                let stencil_test = self
+                    .dynamic_flag(DynamicKind::StencilTestEnable)
+                    .or_else(|| pipeline.map(|pipeline| pipeline.stencil_test))
+                    .unwrap_or(false);
+                let stencil_write_capable = self.stencil_write_capable(pipeline);
+                let has_depth = attachment
+                    .format
+                    .is_none_or(|format| format.aspect_bytes(ImageAspect::Depth).is_some());
+                let has_stencil = attachment
+                    .format
+                    .is_none_or(|format| format.aspect_bytes(ImageAspect::Stencil).is_some());
+                let depth_writes =
+                    has_depth && depth_test && depth_write && !depth_read_only(attachment.layout);
+                let stencil_writes = has_stencil
+                    && stencil_test
+                    && stencil_write_capable
+                    && !stencil_read_only(attachment.layout);
+                reads |= (has_depth && depth_test) || (has_stencil && stencil_test);
+                writes |= depth_writes || stencil_writes;
+            }
         }
         (reads, writes)
+    }
+
+    fn stencil_write_capable(
+        &self,
+        pipeline: Option<&lampas_model::vulkan::GraphicsPipeline>,
+    ) -> bool {
+        const STENCIL_FACE_FRONT: u32 = 1;
+        const STENCIL_FACE_BACK: u32 = 2;
+        const STENCIL_KEEP: u32 = 0;
+        let ops_write = |write_mask: u32, fail: u32, pass: u32, depth_fail: u32| {
+            write_mask != 0
+                && (fail != STENCIL_KEEP || pass != STENCIL_KEEP || depth_fail != STENCIL_KEEP)
+        };
+        let mut front_mask: Option<u32> = None;
+        let mut back_mask: Option<u32> = None;
+        let mut front_ops: Option<(u32, u32, u32)> = None;
+        let mut back_ops: Option<(u32, u32, u32)> = None;
+        for state in &self.state.dynamic {
+            match state {
+                DynamicState::StencilWriteMask { faces, mask } => {
+                    if faces & STENCIL_FACE_FRONT != 0 {
+                        front_mask = Some(*mask);
+                    }
+                    if faces & STENCIL_FACE_BACK != 0 {
+                        back_mask = Some(*mask);
+                    }
+                }
+                DynamicState::StencilOp {
+                    faces,
+                    fail_op,
+                    pass_op,
+                    depth_fail_op,
+                    ..
+                } => {
+                    if faces & STENCIL_FACE_FRONT != 0 {
+                        front_ops = Some((*fail_op, *pass_op, *depth_fail_op));
+                    }
+                    if faces & STENCIL_FACE_BACK != 0 {
+                        back_ops = Some((*fail_op, *pass_op, *depth_fail_op));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let face_capable = |front: bool| -> bool {
+            let dynamic_mask = if front { front_mask } else { back_mask };
+            let dynamic_ops = if front { front_ops } else { back_ops };
+            let recorded = pipeline.map(|pipeline| {
+                if front {
+                    pipeline.stencil_front
+                } else {
+                    pipeline.stencil_back
+                }
+            });
+            let write_mask = match (dynamic_mask, recorded) {
+                (Some(mask), _) => mask,
+                (None, Some(state)) => state.write_mask,
+                (None, None) => return true,
+            };
+            let (fail, pass, depth_fail) = match (dynamic_ops, recorded) {
+                (Some(ops), _) => ops,
+                (None, Some(state)) => (state.fail_op, state.pass_op, state.depth_fail_op),
+                (None, None) => return true,
+            };
+            ops_write(write_mask, fail, pass, depth_fail)
+        };
+        face_capable(true) || face_capable(false)
     }
 
     fn dynamic_value(&self, kind: DynamicKind) -> Option<&DynamicState> {
@@ -2385,6 +2662,94 @@ impl<'a> Walker<'a> {
             Some(lampas_model::vulkan::Object::GraphicsPipeline(pipeline)) => Some(pipeline),
             _ => None,
         }
+    }
+
+    fn pipeline_libraries(
+        &self,
+        pipeline: ObjectId,
+    ) -> Vec<&'a lampas_model::vulkan::GraphicsPipeline> {
+        let mut libraries = Vec::new();
+        let mut pending = vec![pipeline];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(lampas_model::vulkan::Object::GraphicsPipeline(pipeline)) =
+                self.capture.objects.get(id).map(|entry| &entry.object)
+            else {
+                continue;
+            };
+            libraries.push(pipeline.as_ref());
+            pending.extend(pipeline.libraries.iter().copied());
+        }
+        libraries
+    }
+
+    fn declares_dynamic(&self, pipeline: ObjectId, states: &[u32]) -> bool {
+        self.pipeline_libraries(pipeline).iter().any(|pipeline| {
+            pipeline
+                .dynamic_states
+                .iter()
+                .any(|state| states.contains(state))
+        })
+    }
+
+    fn static_viewports(&self, pipeline: ObjectId) -> Option<Vec<Viewport>> {
+        self.pipeline_libraries(pipeline)
+            .into_iter()
+            .find(|recorded| {
+                recorded.has_state(pipeline_state::VIEWPORT) && !recorded.viewports.is_empty()
+            })
+            .map(|recorded| recorded.viewports.clone())
+    }
+
+    fn static_scissors(&self, pipeline: ObjectId) -> Option<Vec<Rect>> {
+        self.pipeline_libraries(pipeline)
+            .into_iter()
+            .find(|recorded| {
+                recorded.has_state(pipeline_state::VIEWPORT) && !recorded.scissors.is_empty()
+            })
+            .map(|recorded| recorded.scissors.clone())
+    }
+
+    fn seed_viewport_state(&mut self, pipeline: ObjectId) {
+        if self.capture.objects.get(pipeline).is_none() {
+            self.warning(format!(
+                "pipeline {} is bound but the capture does not hold it, so its viewport and scissor state stays unknown",
+                pipeline
+            ));
+        }
+        let viewport_dynamic = self.declares_dynamic(
+            pipeline,
+            &[
+                lampas_model::vulkan::dynamic_state::VIEWPORT,
+                lampas_model::vulkan::dynamic_state::VIEWPORT_WITH_COUNT,
+            ],
+        );
+        let scissor_dynamic = self.declares_dynamic(
+            pipeline,
+            &[
+                lampas_model::vulkan::dynamic_state::SCISSOR,
+                lampas_model::vulkan::dynamic_state::SCISSOR_WITH_COUNT,
+            ],
+        );
+        let viewports = (!viewport_dynamic)
+            .then(|| self.static_viewports(pipeline))
+            .flatten();
+        let scissors = (!scissor_dynamic)
+            .then(|| self.static_scissors(pipeline))
+            .flatten();
+        self.state.viewports = viewports.clone().unwrap_or_default();
+        self.state.viewport_source = match viewports {
+            Some(_) => StateSource::Static,
+            None => StateSource::Absent,
+        };
+        self.state.scissors = scissors.clone().unwrap_or_default();
+        self.state.scissor_source = match scissors {
+            Some(_) => StateSource::Static,
+            None => StateSource::Absent,
+        };
     }
 
     fn attachment_access_edge(&self, attachment: &EventAttachment, edges: &mut Vec<ResourceEdge>) {
@@ -2446,34 +2811,31 @@ impl<'a> Walker<'a> {
         merge_edges(edges)
     }
 
-    fn attachment_load_store_edges(&self) -> Vec<ResourceEdge> {
+    fn attachment_edges(&self) -> Vec<ResourceEdge> {
         let mut edges = Vec::new();
         for attachment in &self.attachments {
             if attachment.image.is_none() {
                 continue;
             }
+            let rate = attachment.usage.contains(AttachmentUsage::SHADING_RATE)
+                || attachment.usage.contains(AttachmentUsage::DENSITY_MAP);
             let loads = [attachment.load_op, attachment.stencil_load_op];
             let stores = [attachment.store_op, attachment.stencil_store_op];
-            if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
-                edges.push(ResourceEdge::write(attachment.image));
-            }
-            if loads.contains(&ATTACHMENT_LOAD_LOAD) {
-                edges.push(ResourceEdge::read(attachment.image));
-            }
-            if stores.contains(&ATTACHMENT_STORE_STORE) {
-                edges.push(ResourceEdge::write(attachment.image));
-            }
-        }
-        merge_edges(edges)
-    }
-
-    fn attachment_subpass_edges(&self) -> Vec<ResourceEdge> {
-        let mut edges = Vec::new();
-        for attachment in &self.attachments {
-            if attachment.image.is_none() {
-                continue;
+            if !rate {
+                if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
+                    edges.push(ResourceEdge::write(attachment.image));
+                }
+                if loads.contains(&ATTACHMENT_LOAD_LOAD) {
+                    edges.push(ResourceEdge::read(attachment.image));
+                }
+                if stores.contains(&ATTACHMENT_STORE_STORE) {
+                    edges.push(ResourceEdge::write(attachment.image));
+                }
             }
             if attachment.usage.contains(AttachmentUsage::INPUT) {
+                edges.push(ResourceEdge::read(attachment.image));
+            }
+            if rate {
                 edges.push(ResourceEdge::read(attachment.image));
             }
             if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
@@ -2490,22 +2852,11 @@ impl<'a> Walker<'a> {
         merge_edges(edges)
     }
 
-    fn attachment_pass_edges(&self) -> Vec<ResourceEdge> {
+    fn attachment_subpass_edges(&self) -> Vec<ResourceEdge> {
         let mut edges = Vec::new();
         for attachment in &self.attachments {
             if attachment.image.is_none() {
                 continue;
-            }
-            let loads = [attachment.load_op, attachment.stencil_load_op];
-            let stores = [attachment.store_op, attachment.stencil_store_op];
-            if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
-                edges.push(ResourceEdge::write(attachment.image));
-            }
-            if loads.contains(&ATTACHMENT_LOAD_LOAD) {
-                edges.push(ResourceEdge::read(attachment.image));
-            }
-            if stores.contains(&ATTACHMENT_STORE_STORE) {
-                edges.push(ResourceEdge::write(attachment.image));
             }
             if attachment.usage.contains(AttachmentUsage::INPUT) {
                 edges.push(ResourceEdge::read(attachment.image));
@@ -2667,6 +3018,8 @@ impl<'a> Walker<'a> {
         self.current_subpass = 0;
         self.pass_clear_values.clear();
         self.render_area = [0, 0, 0, 0];
+        self.view_mask = 0;
+        self.layer_count = 0;
     }
 
     fn render_pass_attachments(
@@ -2677,12 +3030,19 @@ impl<'a> Walker<'a> {
         subpass_index: usize,
         attachments: &[ObjectId],
     ) -> Vec<EventAttachment> {
-        let framebuffer_attachments = self
-            .capture
-            .framebuffer(framebuffer)
-            .map(|framebuffer| framebuffer.attachments.clone())
-            .unwrap_or_default();
+        let framebuffer_attachments = match self.capture.framebuffer(framebuffer) {
+            Some(framebuffer) => framebuffer.attachments.clone(),
+            None => {
+                self.warning(format!(
+                    "framebuffer {framebuffer} is referenced but the capture does not hold it, so the pass attachments stay unknown"
+                ));
+                Vec::new()
+            }
+        };
         let Some(pass) = self.capture.render_pass(render_pass) else {
+            self.warning(format!(
+                "render pass {render_pass} is referenced but the capture does not hold it, so the pass attachments stay unknown"
+            ));
             return Vec::new();
         };
         self.current_render_pass = Some(render_pass);
@@ -2735,10 +3095,16 @@ impl<'a> Walker<'a> {
                 None => merged.push((index, usage, color_index)),
             }
         }
-        merged
+        let mut pending: Vec<String> = Vec::new();
+        let attachments: Vec<EventAttachment> = merged
             .into_iter()
             .map(|(index, usage, color_index)| {
                 let view = views[index as usize];
+                if self.capture.image_of_view(view).is_none() {
+                    pending.push(format!(
+                        "attachment {index} names view {view}, which carries no image in the capture, so its content and layout stay unknown"
+                    ));
+                }
                 let description = pass.attachments.get(index as usize);
                 let subpass_layout = subpass
                     .input
@@ -2781,7 +3147,11 @@ impl<'a> Walker<'a> {
                         .unwrap_or(lampas_image::ClearValue::ZERO),
                 }
             })
-            .collect()
+            .collect();
+        for message in pending {
+            self.warning(message);
+        }
+        attachments
     }
 
     fn target_labels(&self) -> String {
@@ -2833,6 +3203,38 @@ fn rendering_attachment(
         stencil_load_op: attachment.load_op,
         stencil_store_op: attachment.store_op,
         clear: attachment.clear,
+    }
+}
+
+fn rate_attachment(
+    capture: &Capture,
+    view: ObjectId,
+    layout: u32,
+    index: u32,
+    usage: AttachmentUsage,
+) -> EventAttachment {
+    let image = capture.image_of_view(view).unwrap_or(ObjectId::NONE);
+    let format = match capture.objects.get(image).map(|entry| &entry.object) {
+        Some(Object::Image(image)) => lampas_image::PixelFormat::from_vulkan_raw(image.format),
+        _ => None,
+    };
+    EventAttachment {
+        index,
+        color_index: None,
+        view,
+        image,
+        resolve: None,
+        resolve_mode: None,
+        format,
+        usage,
+        layout,
+        initial_layout: layout,
+        final_layout: layout,
+        load_op: ATTACHMENT_LOAD_DONT_CARE,
+        store_op: ATTACHMENT_STORE_DONT_CARE,
+        stencil_load_op: ATTACHMENT_LOAD_DONT_CARE,
+        stencil_store_op: ATTACHMENT_STORE_DONT_CARE,
+        clear: lampas_image::ClearValue::ZERO,
     }
 }
 

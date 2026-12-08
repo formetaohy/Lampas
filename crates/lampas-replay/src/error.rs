@@ -20,6 +20,12 @@ pub enum Error {
     },
     #[error("unsupported: {0}")]
     MissingExtension(&'static str),
+    #[error("validation was requested but the loader offers no VK_LAYER_KHRONOS_validation layer")]
+    MissingValidationLayer,
+    #[error(
+        "validation was requested but the loader offers no VK_EXT_debug_utils extension to receive its messages"
+    )]
+    MissingDebugUtils,
     #[error("vulkan {available} < required {required}")]
     VulkanVersion { required: String, available: String },
     #[error("{0:?} is not a valid Vulkan name because it contains a NUL byte")]
@@ -51,6 +57,12 @@ pub enum Error {
     },
     #[error("no event {0}")]
     MissingEvent(u32),
+    #[error("event {event} sits at depth {expected} but the boundary claims depth {given}")]
+    BoundaryDepth {
+        event: u32,
+        expected: u32,
+        given: u32,
+    },
     #[error("the capture carries no frame {frame}")]
     MissingFrame { frame: u32 },
     #[error("the capture carries no frame")]
@@ -91,8 +103,16 @@ pub enum Error {
     MissingShaderStages(ObjectId),
     #[error("shader {0} has no SPIR-V code")]
     MissingShaderCode(ObjectId),
-    #[error("image {id} uses pixel format {format}, which replay cannot read")]
+    #[error("image {id} uses format {format}, which replay cannot read")]
     UnreadableFormat { id: ObjectId, format: &'static str },
+    #[error(
+        "image {id} uses format {format}, whose {aspect} aspect replay cannot extract per sample"
+    )]
+    UnreadableSample {
+        id: ObjectId,
+        format: &'static str,
+        aspect: &'static str,
+    },
     #[error("replay cannot execute command {0}")]
     UnsupportedCommand(&'static str),
     #[error("this capture cannot be replayed: {0}")]

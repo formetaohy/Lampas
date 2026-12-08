@@ -49,9 +49,15 @@ pub struct Comparison {
     pub identical: bool,
     pub total_bytes: u64,
     pub differing_bytes: u64,
+    pub unreadable_bytes: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub unordered: Vec<ObjectId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidationReport {
+    pub messages: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +75,7 @@ pub struct Report {
     pub submissions: usize,
     pub command_buffers: usize,
     pub boundary: Option<u32>,
+    pub validation: Option<ValidationReport>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -197,6 +204,13 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         ));
     }
     trace("report");
+    let validation = replayer
+        .context
+        .validation
+        .as_ref()
+        .map(|validation| ValidationReport {
+            messages: validation.messages(),
+        });
     let report = Report {
         device: replayer.context.name.clone(),
         image: readback.image,
@@ -214,6 +228,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
             .count(),
         command_buffers: replayer.command_buffer_count,
         boundary: options.boundary.map(|boundary| boundary.event),
+        validation,
     };
     Ok(report)
 }
@@ -237,6 +252,13 @@ fn locate(capture: &Capture, frame: u32, boundary: Boundary) -> Result<Remaining
         .ok_or(Error::MissingEvent(boundary.event))?;
     if event.in_secondary {
         return Err(Error::SecondaryEventBoundary(boundary.event));
+    }
+    if event.depth != boundary.depth {
+        return Err(Error::BoundaryDepth {
+            event: boundary.event,
+            expected: event.depth,
+            given: boundary.depth,
+        });
     }
     Ok(Remaining {
         commands: event.command_end as usize,
@@ -4118,6 +4140,7 @@ impl Replayer {
             Some(crate::verify::Totals {
                 compared: expected_total,
                 differing,
+                unreadable: 0,
                 max_difference,
                 first_difference,
                 resources: 1,
@@ -4132,9 +4155,10 @@ impl Replayer {
                 totals.add(&resources);
             }
             comparison = Some(Comparison {
-                identical: totals.differing == 0,
+                identical: totals.differing == 0 && totals.unreadable == 0,
                 total_bytes: totals.compared,
                 differing_bytes: totals.differing,
+                unreadable_bytes: totals.unreadable,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
                 unordered: totals.unordered.clone(),
@@ -4214,14 +4238,24 @@ impl Replayer {
         let mut recordable = Vec::new();
         for (index, layer) in layers.iter().enumerate() {
             let Some(packing) = lampas_multisample::SamplePacking::of(*format, layer.aspect) else {
-                continue;
+                return Err(Error::UnreadableSample {
+                    id: image,
+                    format: format.name(),
+                    aspect: layer.aspect.name(),
+                });
             };
             let aspect_flags = vk::ImageAspectFlags::from_raw(aspect_flag(layer.aspect));
             let view_format = match packing {
                 lampas_multisample::SamplePacking::Color { texel_bytes } => {
                     match lampas_multisample::color_view_format(texel_bytes) {
                         Some(bits) => vk::Format::from_raw(bits as i32),
-                        None => continue,
+                        None => {
+                            return Err(Error::UnreadableSample {
+                                id: image,
+                                format: format.name(),
+                                aspect: layer.aspect.name(),
+                            });
+                        }
                     }
                 }
                 _ => vk::Format::from_raw(format.vulkan_code() as i32),
@@ -4401,6 +4435,7 @@ impl Replayer {
             let mut totals = crate::verify::Totals {
                 compared: expected_total,
                 differing,
+                unreadable: 0,
                 max_difference,
                 first_difference,
                 resources: 1,
@@ -4410,9 +4445,10 @@ impl Replayer {
                 totals.add(&resources);
             }
             comparison = Some(Comparison {
-                identical: totals.differing == 0,
+                identical: totals.differing == 0 && totals.unreadable == 0,
                 total_bytes: totals.compared,
                 differing_bytes: totals.differing,
+                unreadable_bytes: totals.unreadable,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
                 unordered: totals.unordered.clone(),

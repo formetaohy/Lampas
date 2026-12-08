@@ -607,28 +607,23 @@ impl Capture {
                     .push(index);
             }
         }
-        let mut samples: Vec<(u32, f64)> = Vec::new();
-        for (pool, query) in self.query_index.keys().copied().collect::<Vec<_>>() {
-            if !timestamps.contains(&pool) {
-                continue;
-            }
-            let Some(index) = self.query_index_of(pool, query) else {
-                continue;
-            };
-            let result = &self.query_results[index];
-            let Some(ticks) = result.ticks(query) else {
-                continue;
-            };
-            if ticks == 0 {
-                continue;
-            }
-            samples.push((result.device, ticks as f64 * f64::from(result.period)));
-        }
         let mut origin: BTreeMap<u32, f64> = BTreeMap::new();
-        for (device, nanoseconds) in samples {
-            let entry = origin.entry(device).or_insert(nanoseconds);
-            if nanoseconds < *entry {
-                *entry = nanoseconds;
+        for result in &self.query_results {
+            if !timestamps.contains(&result.pool) {
+                continue;
+            }
+            for query in result.first..result.end() {
+                let Some(ticks) = result.ticks(query) else {
+                    continue;
+                };
+                if ticks == 0 {
+                    continue;
+                }
+                let nanoseconds = ticks as f64 * f64::from(result.period);
+                let entry = origin.entry(result.device).or_insert(nanoseconds);
+                if nanoseconds < *entry {
+                    *entry = nanoseconds;
+                }
             }
         }
         self.query_origin = origin;
@@ -1065,36 +1060,31 @@ impl Capture {
         }
     }
 
-    pub fn query_result_of(&self, pool: ObjectId, query: u32) -> Option<&crate::QueryResult> {
-        self.query_index_of(pool, query)
-            .and_then(|index| self.query_results.get(index))
-    }
-
-    fn query_index_of(&self, pool: ObjectId, query: u32) -> Option<usize> {
+    pub fn query_result_at(
+        &self,
+        frame: u32,
+        pool: ObjectId,
+        query: u32,
+    ) -> Option<&crate::QueryResult> {
         let candidates = self.query_index.get(&(pool, query))?;
-        candidates
+        let index = candidates
             .iter()
             .copied()
-            .max_by_key(|index| self.query_results[*index].sequence)
+            .filter(|index| self.query_results[*index].frame_index <= frame)
+            .max_by_key(|index| self.query_results[*index].sequence)?;
+        self.query_results.get(index)
     }
 
-    pub fn query_ticks(&self, pool: ObjectId, query: u32) -> Option<u64> {
-        self.query_result_of(pool, query)?.ticks(query)
+    pub fn query_ticks(&self, frame: u32, pool: ObjectId, query: u32) -> Option<u64> {
+        self.query_result_at(frame, pool, query)?.ticks(query)
     }
 
-    pub fn query_mask(&self, pool: ObjectId, query: u32) -> Option<u64> {
-        Some(self.query_result_of(pool, query)?.mask())
-    }
-
-    pub fn query_period(&self, pool: ObjectId, query: u32) -> Option<f32> {
-        Some(self.query_result_of(pool, query)?.period)
-    }
-
-    pub fn query_span(&self, pool: ObjectId, first: u32, last: u32) -> Option<f64> {
-        let period = f64::from(self.query_period(pool, last)?);
-        let mask = self.query_mask(pool, last)?;
-        let start = self.query_ticks(pool, first)?;
-        let end = self.query_ticks(pool, last)?;
+    pub fn query_span(&self, frame: u32, pool: ObjectId, first: u32, last: u32) -> Option<f64> {
+        let result = self.query_result_at(frame, pool, last)?;
+        let period = f64::from(result.period);
+        let mask = result.mask();
+        let start = self.query_ticks(frame, pool, first)?;
+        let end = result.ticks(last)?;
         let delta = if end >= start {
             end - start
         } else {
@@ -1103,17 +1093,12 @@ impl Capture {
         Some(delta as f64 * period)
     }
 
-    pub fn query_elapsed(&self, pool: ObjectId, query: u32) -> Option<f64> {
-        let absolute = self.query_absolute(pool, query)?;
-        let device = self.query_result_of(pool, query)?.device;
-        let origin = *self.query_origin.get(&device)?;
+    pub fn query_elapsed(&self, frame: u32, pool: ObjectId, query: u32) -> Option<f64> {
+        let result = self.query_result_at(frame, pool, query)?;
+        let ticks = result.ticks(query)?;
+        let absolute = ticks as f64 * f64::from(result.period);
+        let origin = *self.query_origin.get(&result.device)?;
         Some(absolute - origin)
-    }
-
-    pub fn query_absolute(&self, pool: ObjectId, query: u32) -> Option<f64> {
-        let period = f64::from(self.query_period(pool, query)?);
-        let ticks = self.query_ticks(pool, query)?;
-        Some(ticks as f64 * period)
     }
 
     pub fn query_clock(&self, device: u32) -> Option<&crate::QueryClock> {

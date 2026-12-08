@@ -1,145 +1,122 @@
 use crate::error::{Error, Result};
-use crate::pixel::{ImageAspect, PixelFormat};
+use crate::view::{FloatImage, ImageView};
 
-const RED_LUMA: f32 = 0.2126;
-const BLUE_LUMA: f32 = 0.0722;
-const KR_KB_DENOMINATOR: f32 = 1.0 - RED_LUMA - BLUE_LUMA;
+pub const MODEL_RGB_IDENTITY: u32 = 0;
+pub const MODEL_YCBCR_IDENTITY: u32 = 1;
+pub const MODEL_709: u32 = 2;
+pub const MODEL_601: u32 = 3;
+pub const MODEL_2020: u32 = 4;
+pub const RANGE_FULL: u32 = 0;
+pub const RANGE_NARROW: u32 = 1;
 
-pub struct Planes<'a> {
-    pub format: PixelFormat,
-    pub luma: &'a [u8],
-    pub luma_pitch: u32,
-    pub chroma_blue: &'a [u8],
-    pub chroma_red: &'a [u8],
-    pub chroma_pitch: u32,
-    pub width: u32,
-    pub height: u32,
+const CHROMA_CENTER: f32 = 128.0 / 255.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ycbcr {
+    pub model: u32,
+    pub range: u32,
 }
 
-pub fn recombine(planes: &Planes<'_>) -> Result<Vec<u8>> {
-    let Planes {
-        format,
-        luma,
-        luma_pitch,
-        chroma_blue,
-        chroma_red,
-        chroma_pitch,
-        width,
-        height,
-    } = *planes;
+impl Default for Ycbcr {
+    fn default() -> Self {
+        Self {
+            model: MODEL_709,
+            range: RANGE_NARROW,
+        }
+    }
+}
+
+pub fn recombine(
+    luma: &ImageView<'_>,
+    chroma_blue: &ImageView<'_>,
+    chroma_red: &ImageView<'_>,
+    conversion: Ycbcr,
+) -> Result<FloatImage> {
+    let [width, height, _] = luma.extent();
     if width == 0 || height == 0 {
         return Err(Error::EmptyExtent(width, height));
     }
-    let luma_layout = format
-        .aspect_layout(ImageAspect::Plane0)
-        .ok_or(Error::MissingAspect {
-            format: format.name(),
-            aspect: "plane 0",
-        })?;
-    let chroma_layout = format
-        .aspect_layout(ImageAspect::Plane1)
-        .ok_or(Error::MissingAspect {
-            format: format.name(),
-            aspect: "plane 1",
-        })?;
-    let interleaved = format.plane_count() == Some(2);
-    let luma_metrics = luma_layout.metrics([width, height, 1]);
-    let chroma_metrics = chroma_layout.metrics([width, height, 1]);
-    let chroma_width = chroma_metrics.columns;
-    let chroma_height = chroma_metrics.rows;
-    let luma_pitch = luma_pitch.max(luma_metrics.row_bytes);
-    let chroma_pitch = chroma_pitch.max(chroma_metrics.row_bytes);
-    if available_rows(luma, luma_pitch) < luma_metrics.rows {
-        return Err(Error::Truncated {
-            format: format.name(),
-            width,
-            height,
-            pitch: luma_pitch,
-            needed: u64::from(luma_pitch).saturating_mul(u64::from(luma_metrics.rows)),
-            available: luma.len() as u64,
-        });
-    }
-    if available_rows(chroma_blue, chroma_pitch) < chroma_height {
-        return Err(Error::Truncated {
-            format: format.name(),
-            width: chroma_width,
-            height: chroma_height,
-            pitch: chroma_pitch,
-            needed: u64::from(chroma_pitch).saturating_mul(u64::from(chroma_height)),
-            available: chroma_blue.len() as u64,
-        });
-    }
-    if !interleaved && available_rows(chroma_red, chroma_pitch) < chroma_height {
-        return Err(Error::Truncated {
-            format: format.name(),
-            width: chroma_width,
-            height: chroma_height,
-            pitch: chroma_pitch,
-            needed: u64::from(chroma_pitch).saturating_mul(u64::from(chroma_height)),
-            available: chroma_red.len() as u64,
-        });
-    }
+    let luma_layout = luma.layout();
+    let chroma_layout = chroma_blue.layout();
+    let luma_plane = luma_layout.plane.ok_or(Error::MissingAspect {
+        format: luma.format().name(),
+        aspect: "plane 0",
+    })?;
+    let chroma_plane = chroma_layout.plane.ok_or(Error::MissingAspect {
+        format: chroma_blue.format().name(),
+        aspect: "plane 1",
+    })?;
+    let interleaved = chroma_plane.channels == 2;
+    let component = chroma_plane.channel_bytes as usize;
     let luma_step = luma_layout.element_bytes as usize;
     let chroma_step = chroma_layout.element_bytes as usize;
-    let component_step = chroma_layout
-        .plane
-        .map_or(chroma_layout.element_bytes, |plane| plane.channel_bytes)
-        as usize;
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let luma_stride = luma.row_pitch() as usize;
+    let chroma_stride = chroma_blue.row_pitch() as usize;
+    let subsample_width = chroma_layout.subsample_width.max(1);
+    let subsample_height = chroma_layout.subsample_height.max(1);
+    let [chroma_width, chroma_height, _] = chroma_blue.extent();
+    let luma_data = luma.data();
+    let blue_data = chroma_blue.data();
+    let red_step = if interleaved { component } else { 0 };
+    let red_data = if interleaved {
+        chroma_blue.data()
+    } else {
+        chroma_red.data()
+    };
+    let mut pixels = vec![0f32; width as usize * height as usize * 4];
     for y in 0..height {
-        let luma_base = y as usize * luma_pitch as usize;
-        let chroma_y = (y / chroma_layout.subsample_height.max(1)) as usize;
-        let chroma_base = chroma_y * chroma_pitch as usize;
+        let chroma_y =
+            ((y / subsample_height) as usize).min(chroma_height.saturating_sub(1) as usize);
+        let luma_base = y as usize * luma_stride;
+        let chroma_base = chroma_y * chroma_stride;
         for x in 0..width {
-            let chroma_x = (x / chroma_layout.subsample_width.max(1)) as usize;
+            let chroma_x =
+                ((x / subsample_width) as usize).min(chroma_width.saturating_sub(1) as usize);
             let luma_offset = luma_base + x as usize * luma_step;
             let chroma_offset = chroma_base + chroma_x * chroma_step;
-            let luma_value = luma_layout
-                .plane
-                .map(|plane| plane.channel(luma, luma_offset))
-                .unwrap_or(0.0);
-            let blue = plane_channel(chroma_layout, chroma_blue, chroma_offset);
-            let red = if interleaved {
-                plane_channel(chroma_layout, chroma_blue, chroma_offset + component_step)
-            } else {
-                plane_channel(chroma_layout, chroma_red, chroma_offset)
-            };
-            let colour = to_rgb(luma_value, blue, red);
+            let luma_value = luma_plane.channel(luma_data, luma_offset);
+            let blue_value = chroma_plane.channel(blue_data, chroma_offset);
+            let red_value = chroma_plane.channel(red_data, chroma_offset + red_step);
+            let colour = to_rgb(luma_value, blue_value, red_value, conversion)?;
             let target = (y as usize * width as usize + x as usize) * 4;
-            rgba[target] = colour[0];
-            rgba[target + 1] = colour[1];
-            rgba[target + 2] = colour[2];
-            rgba[target + 3] = 255;
+            pixels[target] = colour[0];
+            pixels[target + 1] = colour[1];
+            pixels[target + 2] = colour[2];
+            pixels[target + 3] = 1.0;
         }
     }
-    Ok(rgba)
+    Ok(FloatImage {
+        width,
+        height,
+        pixels,
+    })
 }
 
-fn plane_channel(layout: crate::pixel::AspectLayout, bytes: &[u8], offset: usize) -> f32 {
-    layout
-        .plane
-        .map(|plane| plane.channel(bytes, offset))
-        .unwrap_or(0.0)
-}
-
-fn to_rgb(luma: f32, blue_difference: f32, red_difference: f32) -> [u8; 3] {
-    let blue = blue_difference - 0.5;
-    let red = red_difference - 0.5;
-    let green = (luma - RED_LUMA * red - BLUE_LUMA * blue) / KR_KB_DENOMINATOR;
-    [
-        to_unorm8(luma + red),
-        to_unorm8(green),
-        to_unorm8(luma + blue),
-    ]
-}
-
-fn to_unorm8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-fn available_rows(data: &[u8], pitch: u32) -> u32 {
-    if pitch == 0 {
-        return 0;
+fn to_rgb(luma: f32, blue: f32, red: f32, conversion: Ycbcr) -> Result<[f32; 3]> {
+    if matches!(conversion.model, MODEL_RGB_IDENTITY | MODEL_YCBCR_IDENTITY) {
+        return Ok([red, luma, blue]);
     }
-    (data.len() as u64 / u64::from(pitch)) as u32
+    let (luma_scale, luma_offset, chroma_scale) = match conversion.range {
+        RANGE_FULL => (1.0, 0.0, 1.0),
+        RANGE_NARROW => (255.0 / 219.0, 16.0 / 255.0, 255.0 / 224.0),
+        range => {
+            return Err(Error::UnsupportedYcbcr { value: range });
+        }
+    };
+    let luma = (luma - luma_offset) * luma_scale;
+    let blue = (blue - CHROMA_CENTER) * chroma_scale;
+    let red = (red - CHROMA_CENTER) * chroma_scale;
+    let (red_luma, blue_luma) = match conversion.model {
+        MODEL_709 => (0.2126, 0.0722),
+        MODEL_601 => (0.299, 0.114),
+        MODEL_2020 => (0.2627, 0.0593),
+        model => {
+            return Err(Error::UnsupportedYcbcr { value: model });
+        }
+    };
+    let green_luma = 1.0 - red_luma - blue_luma;
+    let red = luma + 2.0 * (1.0 - red_luma) * red;
+    let blue = luma + 2.0 * (1.0 - blue_luma) * blue;
+    let green = (luma - red_luma * red - blue_luma * blue) / green_luma;
+    Ok([red, green, blue])
 }
