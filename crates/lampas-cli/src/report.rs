@@ -2423,13 +2423,14 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                 ));
             }
             for difference in &comparison.differences {
+                let id = difference.resource.raw();
+                let resource = match capture.objects.name_of(difference.resource) {
+                    Some(name) => format!("#{id}({})", quote(name)),
+                    None => format!("#{id}"),
+                };
                 out.push_str(&format!(
-                    "compare resource #{}({}) differing={} compared={} max={}\n",
-                    difference.resource.raw(),
-                    label(capture, difference.resource),
-                    difference.differing,
-                    difference.compared,
-                    difference.max_difference
+                    "compare resource {resource} differing={} compared={} max={}\n",
+                    difference.differing, difference.compared, difference.max_difference
                 ));
             }
             if let Some(first) = comparison.first_difference {
