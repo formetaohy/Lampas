@@ -1580,7 +1580,7 @@ pub struct DeviceNext {
     pub destroy_event: FnDestroyEvent,
     pub set_event: FnSetEvent,
     pub reset_event: FnResetEvent,
-    pub reset_query_pool: FnResetQueryPool,
+    pub reset_query_pool: Option<FnResetQueryPool>,
     pub cmd_set_depth_bias2: Option<FnCmdSetDepthBias2>,
     pub cmd_set_alpha_to_coverage_enable: Option<FnCmdSetBool>,
     pub cmd_set_color_blend_enable: Option<FnCmdSetColorBlendEnable>,
@@ -2006,7 +2006,7 @@ impl DeviceNext {
                 destroy_event: load!(c"vkDestroyEvent"),
                 set_event: load!(c"vkSetEvent"),
                 reset_event: load!(c"vkResetEvent"),
-                reset_query_pool: load!(c"vkResetQueryPool"),
+                reset_query_pool: load_optional!(c"vkResetQueryPool"),
                 cmd_set_depth_bias2: load_optional!(c"vkCmdSetDepthBias2EXT"),
                 cmd_set_alpha_to_coverage_enable: load_optional!(
                     c"vkCmdSetAlphaToCoverageEnableEXT"

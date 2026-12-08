@@ -16,6 +16,7 @@ mod hostimage;
 mod io;
 mod memory;
 mod object;
+mod query;
 mod queue;
 mod readback;
 mod sparse;

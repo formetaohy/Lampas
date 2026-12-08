@@ -133,6 +133,7 @@ pub enum SubmitPlan {
         queue_handle: usize,
         family: Option<u32>,
         descriptor_sequence: u64,
+        resources: BTreeSet<ObjectId>,
         job: Option<CaptureJob>,
     },
 }
@@ -149,6 +150,13 @@ impl SubmitPlan {
         match self {
             Self::Absent => None,
             Self::Reserved { job, .. } => job.take(),
+        }
+    }
+
+    fn take_resources(&mut self) -> BTreeSet<ObjectId> {
+        match self {
+            Self::Absent => BTreeSet::new(),
+            Self::Reserved { resources, .. } => std::mem::take(resources),
         }
     }
 }
@@ -267,7 +275,7 @@ impl Layer {
             return;
         }
         self.ensure_frame_open();
-        tables().referenced.insert(pool);
+        self.frame.insert_host(pool);
         let sequence = self.next_sequence();
         self.extend_frame_stream(Record::QueryPoolReset(
             lampas_model::vulkan::QueryPoolReset {
@@ -280,36 +288,42 @@ impl Layer {
         ));
     }
 
-    fn commit_submit(&mut self, recordings: &[Recording], family: Option<u32>, queue: usize) {
+    fn commit_submit(
+        &mut self,
+        recordings: &BTreeSet<u32>,
+        resources: &BTreeSet<ObjectId>,
+        family: Option<u32>,
+        queue: usize,
+    ) {
         let mut visited = BTreeSet::new();
         let mut updates = Vec::new();
         let mut transfers = Vec::new();
         for recording in recordings {
-            self.collect_recording_updates(
-                recording.recording,
-                &mut visited,
-                &mut updates,
-                &mut transfers,
-            );
+            self.collect_recording_updates(*recording, &mut visited, &mut updates, &mut transfers);
         }
         for (image, range, layout) in updates {
             self.set_image_layouts(image, &range, layout);
         }
-        self.claim_ownership(recordings, family, queue);
+        self.claim_ownership(resources, family, queue);
         for transfer in transfers {
             self.apply_transfer(transfer, family, queue);
         }
     }
 
-    fn claim_ownership(&mut self, recordings: &[Recording], family: Option<u32>, queue: usize) {
+    fn claim_ownership(
+        &mut self,
+        resources: &BTreeSet<ObjectId>,
+        family: Option<u32>,
+        queue: usize,
+    ) {
         let Some(family) = family else {
             return;
         };
-        for id in self.submit_resources(recordings) {
-            let Some(current) = self.ownership_entry(id) else {
+        for id in resources {
+            let Some(current) = self.ownership_entry(*id) else {
                 continue;
             };
-            self.set_owner(id, current.claimed(family, queue));
+            self.set_owner(*id, current.claimed(family, queue));
         }
     }
 
@@ -370,7 +384,7 @@ impl Layer {
         self.ensure_frame_open();
         self.seed_sparse_binds(queue);
         for entry in &present.swapchains {
-            tables().referenced.insert(entry.image);
+            self.frame.insert_host(entry.image);
         }
         if self.present_count + 1 < self.capture_first() {
             return PresentOutcome::RecordOnly;
@@ -409,31 +423,35 @@ impl Layer {
             return SubmitPlan::Absent;
         }
         self.dirty_queues.insert(queue.as_raw() as usize);
-        let recordings: Vec<Recording> = submits
-            .iter()
-            .flat_map(|submit| submit.recordings.iter().copied())
-            .collect();
         self.ensure_frame_open();
         self.seed_sparse_binds(queue);
         let captures_frame = self.captures_frame();
-        for recording in &recordings {
-            for reachable in crate::state::reachable_recordings(recording.recording) {
-                self.frame_recordings.insert(reachable);
-                if captures_frame {
-                    self.submitted_recordings.insert(reachable);
+        let mut recordings = BTreeSet::new();
+        for submit in submits {
+            for recording in &submit.recordings {
+                for reachable in crate::state::reachable_recordings(recording.recording) {
+                    recordings.insert(reachable);
+                    self.frame_recordings.insert(reachable);
+                    if captures_frame {
+                        self.submitted_recordings.insert(reachable);
+                    }
                 }
             }
         }
+        let resources = self.frame_resource_set(&recordings);
         let snapshot_targets = captures_frame.then(|| {
             let mut targets = BTreeSet::new();
-            for id in self.submit_resources(&recordings) {
-                if self.frame_used.insert(id) {
-                    targets.insert(id);
+            for id in &resources {
+                if self.frame.insert(*id) {
+                    targets.insert(*id);
                 }
             }
             crate::state::acceleration_inputs(&mut targets);
             targets
         });
+        if captures_frame {
+            self.merge_queries(&recordings);
+        }
         self.snapshot_descriptors_for(&recordings);
         let descriptor_sequence = self.snapshot_descriptor_buffers_for(&recordings);
         let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
@@ -467,6 +485,7 @@ impl Layer {
             queue_handle: queue.as_raw() as usize,
             family,
             descriptor_sequence,
+            resources,
             job,
         }
     }
@@ -516,18 +535,18 @@ impl Layer {
             }
         }
         for batch in buffers.iter().chain(opaque_images.iter()) {
-            tables().referenced.insert(batch.resource);
+            self.frame.insert_host(batch.resource);
             for bind in &batch.binds {
                 if let Some(memory) = bind.memory {
-                    tables().referenced.insert(memory);
+                    self.frame.insert_host(memory);
                 }
             }
         }
         for batch in &images {
-            tables().referenced.insert(batch.resource);
+            self.frame.insert_host(batch.resource);
             for bind in &batch.binds {
                 if let Some(memory) = bind.memory {
-                    tables().referenced.insert(memory);
+                    self.frame.insert_host(memory);
                 }
             }
         }
@@ -544,6 +563,7 @@ impl Layer {
     }
 
     pub fn record_submit(&mut self, plan: &mut SubmitPlan, submits: Vec<SubmitCapture>) {
+        let resources = plan.take_resources();
         let SubmitPlan::Reserved {
             sequences,
             queue,
@@ -578,7 +598,11 @@ impl Layer {
                 signals: submit.signals,
             }));
         }
-        self.commit_submit(&recordings, *family, *queue_handle);
+        let mut reachable = BTreeSet::new();
+        for recording in &recordings {
+            reachable.extend(crate::state::reachable_recordings(recording.recording));
+        }
+        self.commit_submit(&reachable, &resources, *family, *queue_handle);
         for recording in &recordings {
             let entry = tables()
                 .recordings_read()
@@ -632,16 +656,16 @@ impl Layer {
         }
     }
 
-    fn submit_resources(&self, recordings: &[Recording]) -> BTreeSet<ObjectId> {
+    fn frame_resource_set(&self, recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {
         let mut used = BTreeSet::new();
         let mut visited = BTreeSet::new();
         for recording in recordings {
-            self.collect_recording_resources(recording.recording, &mut used, &mut visited);
+            self.collect_recording_resources(*recording, &mut used, &mut visited);
         }
         for set in crate::state::referenced_sets(recordings) {
             self.collect_descriptor_resources(set, &mut used);
         }
-        for (buffer, offset, layout) in self.referenced_descriptor_buffers(recordings) {
+        for (buffer, offset, layout) in crate::state::referenced_descriptor_buffers(recordings) {
             if let Ok(resolved) = self.resolve_descriptor_buffer_set(buffer, offset, layout) {
                 collect_binding_resources(&resolved.bindings, &mut used);
             }
@@ -679,6 +703,19 @@ impl Layer {
         used.extend(resources);
         for child in children {
             self.collect_recording_resources(child, used, visited);
+        }
+    }
+
+    fn merge_queries(&mut self, recordings: &BTreeSet<u32>) {
+        let table = tables().recordings_read();
+        for recording in recordings {
+            let Some(entry) = table.get(recording) else {
+                continue;
+            };
+            let writes = crate::state::lock_recording(entry).queries.clone();
+            for (pool, indices) in writes {
+                self.frame_queries.entry(pool).or_default().extend(indices);
+            }
         }
     }
 
@@ -722,6 +759,10 @@ impl Layer {
                 tables().referenced.insert(id);
             }
             self.frame_recordings = std::mem::take(&mut self.last_frame_recordings);
+            let recordings = self.frame_recordings.clone();
+            let resources = self.frame_resource_set(&recordings);
+            self.frame.insert_all(resources);
+            self.merge_queries(&recordings);
             self.frame_open = true;
         }
         self.boundary_taken = true;
@@ -732,6 +773,7 @@ impl Layer {
         if self.captures_frame() {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
             self.frame_recordings.clear();
+            self.frame.clear();
             drop(tables().referenced.take());
         } else {
             self.last_frames = std::mem::replace(&mut self.frames, self.last_frames.fork());
@@ -740,6 +782,7 @@ impl Layer {
             self.last_submitted_recordings = std::mem::take(&mut self.submitted_recordings);
         }
         self.frame_open = false;
+        self.frame_queries.clear();
         self.prune_recordings();
     }
 
@@ -760,56 +803,12 @@ impl Layer {
                     .to_owned(),
             );
         }
-        let mut targets: BTreeSet<ObjectId> = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        let recordings: Vec<u32> = self.frame_recordings.iter().copied().collect();
-        for recording in &recordings {
-            self.collect_recording_resources(*recording, &mut targets, &mut visited);
-        }
-        let referenced: Vec<ObjectId> = tables().referenced.snapshot();
-        targets.extend(referenced.iter().copied());
-        for id in &referenced {
-            if let Some(image) = image_of_view_shared(*id) {
-                targets.insert(image);
-            }
-            if let Some(bindings) = crate::state::descriptor_bindings(*id) {
-                let bindings: Vec<lampas_model::vulkan::DescriptorBindingContent> =
-                    bindings.to_vec();
-                for binding in &bindings {
-                    match &binding.content {
-                        lampas_model::vulkan::DescriptorContent::Buffer { buffer, .. } => {
-                            targets.insert(*buffer);
-                        }
-                        lampas_model::vulkan::DescriptorContent::Image { view, .. } => {
-                            if let Some(image) = image_of_view_shared(*view) {
-                                targets.insert(image);
-                            }
-                        }
-                        lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
-                            if let Some(buffer) = buffer_of_view_shared(*view) {
-                                targets.insert(buffer);
-                            }
-                        }
-                        lampas_model::vulkan::DescriptorContent::TexelBufferRange {
-                            buffer,
-                            ..
-                        } => {
-                            targets.insert(*buffer);
-                        }
-                        lampas_model::vulkan::DescriptorContent::AccelerationStructure {
-                            ..
-                        }
-                        | lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
-                        | lampas_model::vulkan::DescriptorContent::Unused => {}
-                    }
-                }
-            }
-        }
-        if let Some(presented) = presented
-            && !presented.is_none()
-        {
+        let mut targets: BTreeSet<ObjectId> = self.frame.iter().collect();
+        crate::state::acceleration_inputs(&mut targets);
+        if let Some(presented) = presented.filter(|presented| !presented.is_none()) {
             targets.insert(presented);
         }
+        warnings.extend(self.out_of_frame_resources(&targets));
         self.snapshot_job(
             targets,
             trigger,
@@ -818,6 +817,36 @@ impl Layer {
             flush,
             self.frame_index,
         )
+    }
+
+    fn out_of_frame_resources(&self, targets: &BTreeSet<ObjectId>) -> Vec<String> {
+        let reachable: BTreeSet<u32> = tables().recordings_read().keys().copied().collect();
+        let resources = tables().resources_read();
+        let mut shown = Vec::new();
+        let mut total = 0usize;
+        for id in self.frame_resource_set(&reachable) {
+            if targets.contains(&id) {
+                continue;
+            }
+            if !matches!(
+                resources.get(&id),
+                Some(ResourceEntry::Buffer { .. } | ResourceEntry::Image { .. })
+            ) {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if shown.len() < 8 {
+                shown.push(format!("#{id}"));
+            }
+        }
+        if total == 0 {
+            return Vec::new();
+        }
+        vec![format!(
+            "the capture recorded {total} buffer or image object(s) that no command buffer submitted in frame {} reaches, so their content was left out of the capture: {}",
+            self.frame_index,
+            shown.join(" ")
+        )]
     }
 
     fn snapshot_job(
@@ -830,12 +859,16 @@ impl Layer {
         frame_index: u32,
     ) -> CaptureJob {
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
+        let queries = if stage == ContentStage::End {
+            crate::query::Request::requests(&self.frame_queries)
+        } else {
+            Vec::new()
+        };
         let mut skipped_presented = false;
         let mut has_sparse = false;
         for id in targets {
             let owner = self.ownership(id);
-            let family = owner.family();
-            let released_from = owner.released_from();
+            let family = owner.owner_family();
             match tables().resources_read().get(&id).cloned() {
                 Some(ResourceEntry::Buffer {
                     device,
@@ -881,7 +914,6 @@ impl Layer {
                         id,
                         buffer: vk::Buffer::from_raw(handle as u64),
                         size,
-                        acquire_from: released_from,
                     });
                 }
                 Some(ResourceEntry::Image {
@@ -1004,10 +1036,10 @@ impl Layer {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                                 .get(&id)
                                 .cloned(),
-                            acquire_from: released_from,
                         });
                     }
                 }
+                Some(ResourceEntry::Pool { .. }) => {}
                 Some(ResourceEntry::View { .. })
                 | Some(ResourceEntry::BufferView { .. })
                 | Some(ResourceEntry::Other)
@@ -1099,7 +1131,7 @@ impl Layer {
             else {
                 warnings.push(match owner {
                     Some(family) => format!(
-                        "{} resource(s) on vk device 0x{device_handle:x} are owned by queue family {family} but lampas found no queue in that family, so they were captured without content",
+                        "{} resource(s) on vk device 0x{device_handle:x} are owned by queue family {family} but lampas found no queue in that family, so they were captured without content instead of moving the ownership the application set up",
                         group.resources.len()
                     ),
                     None => format!(
@@ -1144,7 +1176,7 @@ impl Layer {
                 memories: memory_requests,
             });
         }
-        if snapshots.is_empty() {
+        if snapshots.is_empty() && queries.is_empty() {
             if flush {
                 warnings.push(
                     "the flushed capture saved no resource content because the recorded resources no longer existed"
@@ -1163,6 +1195,7 @@ impl Layer {
         }
         CaptureJob {
             snapshots,
+            queries,
             warnings,
             stage,
             frame_index,
@@ -1289,7 +1322,8 @@ impl Layer {
             return;
         }
         self.frame_index = self.present_count + 1;
-        self.frame_used.clear();
+        self.frame.clear();
+        self.frame_queries.clear();
         self.clock_devices.clear();
         tables()
             .descriptor_sequences
@@ -1464,7 +1498,8 @@ impl Layer {
         self.last_submitted_recordings.clear();
         tables().referenced.clear();
         self.last_referenced.clear();
-        self.frame_used.clear();
+        self.frame.clear();
+        self.frame_queries.clear();
         tables().pending_write().clear();
         tables().resources_write().clear();
         {
@@ -1794,6 +1829,29 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
     }
     buffer.updates.extend(updates);
     aggregate_resources(buffer, command);
+    aggregate_queries(buffer, command);
+}
+
+fn aggregate_queries(buffer: &mut RecordingBuffer, command: &Command) {
+    let (pool, indices): (&ObjectId, Vec<u32>) = match command {
+        Command::BeginQuery { pool, query, .. }
+        | Command::EndQuery { pool, query, .. }
+        | Command::WriteTimestamp { pool, query, .. } => (pool, vec![*query]),
+        Command::WriteAccelerationStructuresProperties {
+            structures,
+            pool,
+            first,
+            ..
+        } => {
+            let count = structures.len() as u32;
+            (pool, (*first..first.saturating_add(count)).collect())
+        }
+        _ => return,
+    };
+    if pool.is_none() {
+        return;
+    }
+    buffer.queries.entry(*pool).or_default().extend(indices);
 }
 
 fn aggregate_resources(buffer: &mut RecordingBuffer, command: &Command) {
@@ -1942,6 +2000,7 @@ pub fn begin_recording_shared(
         children: BTreeSet::new(),
         descriptor_sets: BTreeSet::new(),
         descriptor_buffers: BTreeSet::new(),
+        queries: BTreeMap::new(),
         submitted: false,
     }));
     tables().recordings_write().insert(recording, entry.clone());

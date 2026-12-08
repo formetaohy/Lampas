@@ -217,8 +217,6 @@ pub enum Error {
         "sparse image {0} carries no captured block geometry, so no device can be proven to reproduce it"
     )]
     MissingSparseGeometry(ObjectId),
-    #[error("semaphore {semaphore} waited by submission {sequence} has no producer in the capture")]
-    MissingSemaphoreProducer { semaphore: u32, sequence: u64 },
     #[error("the captured submissions wait on each other in a cycle")]
     SubmissionCycle,
     #[error("frame analysis failure: {0}")]

@@ -10,7 +10,7 @@ use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, DescriptorBindingContent, DescriptorContent,
     DescriptorCounts, DescriptorKind, LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType,
     Object, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult,
-    QueueFamilyInfo, QueueInfo, Recording, RecordingBegin, SubresourceLayouts, SubresourceMemory,
+    QueueFamilyInfo, QueueInfo, RecordingBegin, SubresourceLayouts, SubresourceMemory,
     SubresourceRange,
 };
 
@@ -282,13 +282,6 @@ impl Ownership {
         }
     }
 
-    pub fn family(self) -> Option<u32> {
-        match self {
-            Self::Exclusive { family, .. } => Some(family),
-            Self::Unused | Self::Shared => None,
-        }
-    }
-
     pub fn queue(self) -> Option<usize> {
         match self {
             Self::Exclusive { queue, .. } => queue,
@@ -296,9 +289,13 @@ impl Ownership {
         }
     }
 
-    pub fn released_from(self) -> Option<u32> {
+    pub fn owner_family(self) -> Option<u32> {
         match self {
-            Self::Exclusive { released_from, .. } => released_from,
+            Self::Exclusive {
+                family,
+                released_from,
+                ..
+            } => Some(released_from.unwrap_or(family)),
             Self::Unused | Self::Shared => None,
         }
     }
@@ -370,21 +367,33 @@ pub enum ResourceEntry {
     BufferView {
         buffer: ObjectId,
     },
+    Pool {
+        device: usize,
+    },
     Other,
 }
 
 impl ResourceEntry {
     pub fn device(&self) -> Option<usize> {
         match self {
-            Self::Buffer { device, .. } | Self::Image { device, .. } => Some(*device),
+            Self::Buffer { device, .. } | Self::Image { device, .. } | Self::Pool { device } => {
+                Some(*device)
+            }
             Self::View { .. } | Self::BufferView { .. } | Self::Other => None,
         }
     }
 
     pub fn sparse(&self) -> bool {
+        matches!(
+            self,
+            Self::Buffer { sparse: true, .. } | Self::Image { sparse: true, .. }
+        )
+    }
+
+    pub fn pool(&self) -> Option<usize> {
         match self {
-            Self::Buffer { sparse, .. } | Self::Image { sparse, .. } => *sparse,
-            Self::View { .. } | Self::BufferView { .. } | Self::Other => false,
+            Self::Pool { device } => Some(*device),
+            _ => None,
         }
     }
 }
@@ -501,6 +510,7 @@ pub struct RecordingBuffer {
     pub children: BTreeSet<u32>,
     pub descriptor_sets: BTreeSet<ObjectId>,
     pub descriptor_buffers: BTreeSet<(ObjectId, u64, ObjectId)>,
+    pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
     pub submitted: bool,
 }
 
@@ -609,13 +619,6 @@ impl ReferencedSet {
         }
     }
 
-    pub fn clear(&self) {
-        self.segments
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-
     pub fn take(&self) -> HashSet<ObjectId> {
         let mut segments = self
             .segments
@@ -640,33 +643,46 @@ impl ReferencedSet {
         referenced
     }
 
-    pub fn snapshot(&self) -> Vec<ObjectId> {
-        let segments = self
-            .segments
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut referenced = Vec::new();
-        for (segment, bits) in segments.iter().enumerate() {
-            for (word, value) in bits.iter().enumerate() {
-                let value = value.load(std::sync::atomic::Ordering::Relaxed);
-                if value == 0 {
-                    continue;
-                }
-                for bit in 0..64 {
-                    if value & (1u64 << bit) != 0 {
-                        let index = segment * Self::BITS + word * 64 + bit;
-                        referenced.push(ObjectId::from_raw(index as u32 + 1));
-                    }
-                }
-            }
-        }
-        referenced
+    pub fn clear(&self) {
+        self.segments
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 
 pub struct DescriptorWriteTable {
     pub writes: BTreeMap<(ObjectId, u64), DescriptorWrite>,
     pub generation: u64,
+}
+
+#[derive(Default)]
+pub struct FrameResources {
+    recorded: BTreeSet<ObjectId>,
+    host: BTreeSet<ObjectId>,
+}
+
+impl FrameResources {
+    pub fn insert(&mut self, id: ObjectId) -> bool {
+        self.recorded.insert(id)
+    }
+
+    pub fn insert_all(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
+        self.recorded.extend(ids);
+    }
+
+    pub fn insert_host(&mut self, id: ObjectId) {
+        self.host.insert(id);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.recorded.iter().chain(self.host.iter()).copied()
+    }
+
+    pub fn clear(&mut self) {
+        self.recorded.clear();
+        self.host.clear();
+    }
 }
 
 #[derive(Default)]
@@ -1890,7 +1906,8 @@ pub struct Layer {
     pub descriptor_sequence: u64,
     pub descriptor_buffer_sequences: HashMap<(ObjectId, u64, ObjectId), (u64, u64)>,
     pub last_referenced: HashSet<ObjectId>,
-    pub frame_used: BTreeSet<ObjectId>,
+    pub frame: FrameResources,
+    pub frame_queries: BTreeMap<ObjectId, BTreeSet<u32>>,
     pub clock_devices: HashSet<usize>,
     pub session_start: std::time::Instant,
     pub overhead: lampas_model::vulkan::CaptureOverhead,
@@ -1937,7 +1954,8 @@ impl Layer {
             descriptor_sequence: 0,
             descriptor_buffer_sequences: HashMap::new(),
             last_referenced: HashSet::new(),
-            frame_used: BTreeSet::new(),
+            frame: FrameResources::default(),
+            frame_queries: BTreeMap::new(),
             clock_devices: HashSet::new(),
             session_start: std::time::Instant::now(),
             overhead: lampas_model::vulkan::CaptureOverhead::default(),
@@ -1976,6 +1994,25 @@ impl Layer {
     ) -> Option<u64> {
         let started = std::time::Instant::now();
         self.drain_content();
+        for request in &job.queries {
+            let device = tables()
+                .registry_read()
+                .devices
+                .get(&request.device())
+                .map(|data| Arc::clone(&data.ash));
+            let Some(device) = device else {
+                self.warning(format!(
+                    "query pool #{} belongs to a vk device that is gone, so its results were not read at the frame boundary",
+                    request.pool().raw()
+                ));
+                continue;
+            };
+            let sequence = self.reserve_sequence();
+            match crate::query::read(&device, request, job.frame_index, sequence) {
+                Ok(result) => self.record(Record::QueryResult(result)),
+                Err(message) => self.warning(message),
+            }
+        }
         let stage = job.stage;
         let mut pending = crate::readback::Pending::new(stage, job.frame_index, &self.spool);
         let mut messages = job.warnings;
@@ -2320,9 +2357,7 @@ impl Layer {
                 &present_range(),
                 lampas_model::vulkan::layout::UNDEFINED_LAYOUT,
             );
-            if self.frame_used.insert(image) {
-                tables().referenced.insert(image);
-            }
+            self.frame.insert_host(image);
         }
         self.record(Record::Acquire(Acquire {
             sequence,
@@ -2720,7 +2755,7 @@ impl Layer {
         }
         self.ensure_frame_open();
         for image in event.images() {
-            tables().referenced.insert(image);
+            self.frame.insert_host(image);
         }
         event.sequence = self.next_frame_sequence();
         event.frame_index = self.frame_index;
@@ -2911,25 +2946,7 @@ impl Layer {
         self.descriptor_sequence
     }
 
-    pub fn referenced_sets(&self, recordings: &[Recording]) -> BTreeSet<ObjectId> {
-        let mut sets = BTreeSet::new();
-        let table = tables().recordings_read();
-        for recording in recordings {
-            for reachable in reachable_recordings(recording.recording) {
-                if let Some(entry) = table.get(&reachable) {
-                    let referenced: Vec<ObjectId> = crate::state::lock_recording(entry)
-                        .descriptor_sets
-                        .iter()
-                        .copied()
-                        .collect();
-                    sets.extend(referenced);
-                }
-            }
-        }
-        sets
-    }
-
-    pub fn snapshot_descriptors_for(&mut self, recordings: &[Recording]) -> u64 {
+    pub fn snapshot_descriptors_for(&mut self, recordings: &BTreeSet<u32>) -> u64 {
         if !self.capturing() {
             return self.descriptor_sequence;
         }
@@ -2989,33 +3006,11 @@ impl Layer {
             .generation
     }
 
-    pub fn referenced_descriptor_buffers(
-        &self,
-        recordings: &[Recording],
-    ) -> BTreeSet<(ObjectId, u64, ObjectId)> {
-        let mut entries = BTreeSet::new();
-        let table = tables().recordings_read();
-        for recording in recordings {
-            for reachable in reachable_recordings(recording.recording) {
-                if let Some(entry) = table.get(&reachable) {
-                    let referenced: Vec<(ObjectId, u64, ObjectId)> =
-                        crate::state::lock_recording(entry)
-                            .descriptor_buffers
-                            .iter()
-                            .copied()
-                            .collect();
-                    entries.extend(referenced);
-                }
-            }
-        }
-        entries
-    }
-
-    pub fn snapshot_descriptor_buffers_for(&mut self, recordings: &[Recording]) -> u64 {
+    pub fn snapshot_descriptor_buffers_for(&mut self, recordings: &BTreeSet<u32>) -> u64 {
         if !self.capturing() {
             return self.descriptor_sequence;
         }
-        for (buffer, offset, layout) in self.referenced_descriptor_buffers(recordings) {
+        for (buffer, offset, layout) in referenced_descriptor_buffers(recordings) {
             if let Some((generation, _)) = self
                 .descriptor_buffer_sequences
                 .get(&(buffer, offset, layout))
@@ -3110,22 +3105,38 @@ pub fn reachable_recordings(root: u32) -> BTreeSet<u32> {
     reachable
 }
 
-pub fn referenced_sets(recordings: &[Recording]) -> BTreeSet<ObjectId> {
+pub fn referenced_sets(recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {
     let mut sets = BTreeSet::new();
     let table = tables().recordings_read();
     for recording in recordings {
-        for reachable in reachable_recordings(recording.recording) {
-            if let Some(entry) = table.get(&reachable) {
-                let referenced: Vec<ObjectId> = lock_recording(entry)
-                    .descriptor_sets
-                    .iter()
-                    .copied()
-                    .collect();
-                sets.extend(referenced);
-            }
+        if let Some(entry) = table.get(recording) {
+            let referenced: Vec<ObjectId> = lock_recording(entry)
+                .descriptor_sets
+                .iter()
+                .copied()
+                .collect();
+            sets.extend(referenced);
         }
     }
     sets
+}
+
+pub fn referenced_descriptor_buffers(
+    recordings: &BTreeSet<u32>,
+) -> BTreeSet<(ObjectId, u64, ObjectId)> {
+    let mut entries = BTreeSet::new();
+    let table = tables().recordings_read();
+    for recording in recordings {
+        if let Some(entry) = table.get(recording) {
+            let referenced: Vec<(ObjectId, u64, ObjectId)> = lock_recording(entry)
+                .descriptor_buffers
+                .iter()
+                .copied()
+                .collect();
+            entries.extend(referenced);
+        }
+    }
+    entries
 }
 
 pub fn descriptor_bindings(set: ObjectId) -> Option<Vec<DescriptorBindingContent>> {
@@ -3977,6 +3988,7 @@ pub fn detach_capture(
                     children: BTreeSet::new(),
                     descriptor_sets: BTreeSet::new(),
                     descriptor_buffers: BTreeSet::new(),
+                    queries: BTreeMap::new(),
                     submitted: buffer.submitted,
                 }
             })

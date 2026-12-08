@@ -43,8 +43,8 @@ pub struct Plan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalSource {
     Acquired,
-    History,
-    Unknown,
+    Timeline,
+    SignaledBeforeFrame,
 }
 
 struct Producer {
@@ -139,9 +139,9 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
                         let source = if acquired.contains(&wait.semaphore) {
                             ExternalSource::Acquired
                         } else if timeline.contains(&wait.semaphore) {
-                            ExternalSource::History
+                            ExternalSource::Timeline
                         } else {
-                            ExternalSource::Unknown
+                            ExternalSource::SignaledBeforeFrame
                         };
                         (wait, source, operation.sequence())
                     })

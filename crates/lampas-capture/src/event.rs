@@ -43,7 +43,10 @@ pub unsafe extern "system" fn reset_query_pool(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    unsafe { (next.reset_query_pool)(device, query_pool, first, count) };
+    let Some(reset) = state::next_function(next.reset_query_pool, "vkResetQueryPool") else {
+        return;
+    };
+    unsafe { reset(device, query_pool, first, count) };
     let mut layer = state::layer();
     if !layer.capturing() {
         return;

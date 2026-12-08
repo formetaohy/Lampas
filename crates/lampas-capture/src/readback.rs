@@ -37,7 +37,6 @@ pub struct BufferRequest {
     pub id: ObjectId,
     pub buffer: vk::Buffer,
     pub size: u64,
-    pub acquire_from: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,7 +85,6 @@ pub struct ImageRequest {
     pub host: Vec<LayoutRange>,
     pub memory: Option<HostMemory>,
     pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
-    pub acquire_from: Option<u32>,
 }
 
 impl ImageRequest {
@@ -120,6 +118,7 @@ pub struct Captured {
 
 pub struct CaptureJob {
     pub snapshots: Vec<Snapshot>,
+    pub queries: Vec<crate::query::Request>,
     pub warnings: Vec<String>,
     pub stage: ContentStage,
     pub frame_index: u32,
@@ -1334,7 +1333,6 @@ impl Snapshot {
             return None;
         }
         Self::record_availability(device, command_buffer);
-        self.record_ownership_acquires(device, command_buffer, buffers, groups);
         for placement in buffers {
             let region = vk::BufferCopy::default()
                 .src_offset(0)
@@ -1781,69 +1779,6 @@ impl Snapshot {
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 slot.stagings[placement.block].buffer,
                 &[region],
-            )
-        };
-    }
-
-    fn record_ownership_acquires(
-        &self,
-        device: &ash::Device,
-        command_buffer: vk::CommandBuffer,
-        buffers: &[Placement<BufferRequest>],
-        groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
-    ) {
-        let buffer_barriers: Vec<vk::BufferMemoryBarrier<'_>> = buffers
-            .iter()
-            .filter_map(|placement| {
-                let from = placement.request.acquire_from?;
-                Some(
-                    vk::BufferMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::empty())
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                        .src_queue_family_index(from)
-                        .dst_queue_family_index(self.family)
-                        .buffer(placement.request.buffer)
-                        .offset(0)
-                        .size(vk::WHOLE_SIZE),
-                )
-            })
-            .collect();
-        let mut image_barriers: Vec<vk::ImageMemoryBarrier<'_>> = Vec::new();
-        for (_, group) in groups.values() {
-            let Some(from) = group.request.acquire_from else {
-                continue;
-            };
-            for entry in &group.device {
-                let layout = image_layout(entry.layout);
-                image_barriers.push(
-                    vk::ImageMemoryBarrier::default()
-                        .old_layout(layout)
-                        .new_layout(layout)
-                        .src_access_mask(vk::AccessFlags::empty())
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                        .src_queue_family_index(from)
-                        .dst_queue_family_index(self.family)
-                        .image(group.request.image)
-                        .subresource_range(concrete_range(
-                            &entry.range,
-                            group.request.mip_levels,
-                            group.request.array_layers,
-                        )),
-                );
-            }
-        }
-        if buffer_barriers.is_empty() && image_barriers.is_empty() {
-            return;
-        }
-        unsafe {
-            device.cmd_pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &buffer_barriers,
-                &image_barriers,
             )
         };
     }

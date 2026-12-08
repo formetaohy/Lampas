@@ -2593,7 +2593,9 @@ pub unsafe extern "system" fn create_query_pool(
             count: info.query_count,
             statistics: info.pipeline_statistics.as_raw(),
         }),
-        ResourceEntry::Other,
+        ResourceEntry::Pool {
+            device: device.as_raw() as usize,
+        },
     );
     result
 }

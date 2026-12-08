@@ -4502,16 +4502,26 @@ impl Replayer {
         );
         operations.sort_by_key(crate::schedule::Operation::sequence);
         let plan = crate::schedule::plan(capture, frame, &operations)?;
+        let mut before_frame_semaphores: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut before_frame_waits = 0usize;
         for waits in &plan.external {
-            for (wait, source, sequence) in waits {
-                if *source != crate::schedule::ExternalSource::Unknown {
+            for (wait, source, _) in waits {
+                if *source != crate::schedule::ExternalSource::SignaledBeforeFrame {
                     continue;
                 }
-                return Err(Error::MissingSemaphoreProducer {
-                    semaphore: wait.semaphore.raw(),
-                    sequence: *sequence,
-                });
+                before_frame_waits = before_frame_waits.saturating_add(1);
+                before_frame_semaphores.insert(wait.semaphore);
             }
+        }
+        if before_frame_waits > 0 {
+            self.warnings.push(format!(
+                "{before_frame_waits} wait(s) on semaphore(s) {} that the capture signals before frame {frame} were treated as satisfied, because replay starts from the content the capture holds for that moment",
+                before_frame_semaphores
+                    .iter()
+                    .map(|semaphore| format!("#{}", semaphore.raw()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
         }
         let mut recorded: Vec<Option<Recorded<'_>>> = Vec::with_capacity(operations.len());
         for operation in &operations {
