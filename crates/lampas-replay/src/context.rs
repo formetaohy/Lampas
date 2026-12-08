@@ -10,7 +10,7 @@ use crate::error::{Error, check};
 pub fn image_layout(raw: u32) -> vk::ImageLayout {
     match vk::ImageLayout::from_raw(raw as i32) {
         vk::ImageLayout::PRESENT_SRC_KHR | vk::ImageLayout::SHARED_PRESENT_KHR => {
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            vk::ImageLayout::GENERAL
         }
         layout => layout,
     }
