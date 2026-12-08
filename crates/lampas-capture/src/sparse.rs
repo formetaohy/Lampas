@@ -1,32 +1,10 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use ash::vk;
 use lampas_core::ObjectId;
+use lampas_model::vulkan::SparseImageMemory;
 
 use crate::state::{MemoryObject, SparseBindEntry};
-
-pub enum SparseResourceKind {
-    Buffer,
-    Image { extent: [u32; 3] },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct SparseImageShape {
-    pub granularity: [u32; 3],
-    pub aspect_block_bytes: [u64; 3],
-}
-
-impl SparseImageShape {
-    fn block_bytes(&self, aspect: u32) -> u64 {
-        let index = match aspect {
-            2 => 1,
-            4 => 2,
-            _ => 0,
-        };
-        self.aspect_block_bytes[index].max(1)
-    }
-}
 
 fn overlay_interval(
     intervals: &mut Vec<(u64, u64, Option<ObjectId>, u64)>,
@@ -106,101 +84,32 @@ impl TexelBox {
         self.x1 <= self.x0 || self.y1 <= self.y0 || self.z1 <= self.z0
     }
 
-    fn intersection(self, other: Self) -> Self {
-        Self {
-            x0: self.x0.max(other.x0),
-            y0: self.y0.max(other.y0),
-            z0: self.z0.max(other.z0),
-            x1: self.x1.min(other.x1),
-            y1: self.y1.min(other.y1),
-            z1: self.z1.min(other.z1),
-        }
+    fn extent(self) -> [u32; 3] {
+        [self.x1 - self.x0, self.y1 - self.y0, self.z1 - self.z0]
     }
 
-    fn subtract(self, hole: Self) -> Vec<Self> {
-        let intersection = self.intersection(hole);
-        if intersection.empty() {
-            return vec![self];
-        }
-        let mut parts = Vec::with_capacity(6);
-        if intersection.x0 > self.x0 {
-            parts.push(Self {
-                x1: intersection.x0,
-                ..self
-            });
-        }
-        if intersection.x1 < self.x1 {
-            parts.push(Self {
-                x0: intersection.x1,
-                ..self
-            });
-        }
-        if intersection.y0 > self.y0 {
-            parts.push(Self {
-                x0: intersection.x0,
-                x1: intersection.x1,
-                y1: intersection.y0,
-                ..self
-            });
-        }
-        if intersection.y1 < self.y1 {
-            parts.push(Self {
-                x0: intersection.x0,
-                x1: intersection.x1,
-                y0: intersection.y1,
-                ..self
-            });
-        }
-        if intersection.z0 > self.z0 {
-            parts.push(Self {
-                x0: intersection.x0,
-                x1: intersection.x1,
-                y0: intersection.y0,
-                y1: intersection.y1,
-                z1: intersection.z0,
-                ..self
-            });
-        }
-        if intersection.z1 < self.z1 {
-            parts.push(Self {
-                x0: intersection.x0,
-                x1: intersection.x1,
-                y0: intersection.y0,
-                y1: intersection.y1,
-                z0: intersection.z1,
-                ..self
-            });
-        }
-        parts.retain(|part| !part.empty());
-        parts
+    fn contains(self, other: Self) -> bool {
+        other.x0 >= self.x0
+            && other.y0 >= self.y0
+            && other.z0 >= self.z0
+            && other.x1 <= self.x1
+            && other.y1 <= self.y1
+            && other.z1 <= self.z1
     }
 }
 
 fn fold_texel_binds(
     entries: &[SparseBindEntry],
-    shape: SparseImageShape,
-    extent: [u32; 3],
+    memory: SparseImageMemory,
     ranges: &mut BTreeMap<ObjectId, Vec<(u64, u64)>>,
 ) {
     struct PlacedBox {
         region: TexelBox,
-        mip_level: u32,
-        bytes_per_block: u64,
+        key: u32,
         memory: Option<ObjectId>,
         memory_offset: u64,
-        key: u32,
+        aspect: u32,
     }
-    let granularity = shape.granularity;
-    let unit_x = granularity[0].max(1);
-    let unit_y = granularity[1].max(1);
-    let unit_z = granularity[2].max(1);
-    let mip_extent = |mip_level: u32| -> [u32; 3] { lampas_image::mip_extent(extent, mip_level) };
-    let block_stride = |mip_level: u32, bytes_per_block: u64| -> (u64, u64) {
-        let mip = mip_extent(mip_level);
-        let row_blocks = u64::from(mip[0].div_ceil(unit_x));
-        let slice_blocks = row_blocks * u64::from(mip[1].div_ceil(unit_y));
-        (row_blocks * bytes_per_block, slice_blocks * bytes_per_block)
-    };
     let mut boxes: Vec<PlacedBox> = Vec::new();
     for entry in entries {
         let Some(texel) = entry.texel else {
@@ -223,76 +132,34 @@ fn fold_texel_binds(
         let key = texel.aspect | (texel.mip_level << 8) | (texel.array_layer << 20);
         let incoming = PlacedBox {
             region,
-            mip_level: texel.mip_level,
-            bytes_per_block: shape.block_bytes(texel.aspect),
+            key,
             memory: entry.memory,
             memory_offset: entry.memory_offset,
-            key,
+            aspect: texel.aspect,
         };
         let mut kept: Vec<PlacedBox> = Vec::with_capacity(boxes.len() + 1);
         for existing in boxes.drain(..) {
-            if existing.key != key {
+            if existing.key != key || !region.contains(existing.region) {
                 kept.push(existing);
-                continue;
-            }
-            let pieces = existing.region.subtract(region);
-            if pieces.len() == 1
-                && pieces[0].x0 == existing.region.x0
-                && pieces[0].x1 == existing.region.x1
-                && pieces[0].y0 == existing.region.y0
-                && pieces[0].y1 == existing.region.y1
-                && pieces[0].z0 == existing.region.z0
-                && pieces[0].z1 == existing.region.z1
-            {
-                kept.push(existing);
-                continue;
-            }
-            let (row_stride, slice_stride) =
-                block_stride(existing.mip_level, existing.bytes_per_block);
-            for piece in pieces {
-                let shift_blocks_x = u64::from(piece.x0 - existing.region.x0) / u64::from(unit_x);
-                let shift_blocks_y = u64::from(piece.y0 - existing.region.y0) / u64::from(unit_y);
-                let shift_blocks_z = u64::from(piece.z0 - existing.region.z0) / u64::from(unit_z);
-                let shift = shift_blocks_x * existing.bytes_per_block
-                    + shift_blocks_y * row_stride
-                    + shift_blocks_z * slice_stride;
-                kept.push(PlacedBox {
-                    region: piece,
-                    memory_offset: existing.memory_offset + shift,
-                    ..existing
-                });
             }
         }
         kept.push(incoming);
         boxes = kept;
     }
     for placed in boxes {
-        let Some(memory) = placed.memory else {
+        let Some(memory_id) = placed.memory else {
             continue;
         };
-        let (row_stride, slice_stride) = block_stride(placed.mip_level, placed.bytes_per_block);
-        let block_x0 = placed.region.x0 / unit_x;
-        let block_x1 = placed.region.x1.div_ceil(unit_x);
-        let block_y0 = placed.region.y0 / unit_y;
-        let block_y1 = placed.region.y1.div_ceil(unit_y);
-        let block_z0 = placed.region.z0 / unit_z;
-        let block_z1 = placed.region.z1.div_ceil(unit_z);
-        if block_x1 <= block_x0 || block_y1 <= block_y0 || block_z1 <= block_z0 {
+        let Some(span) = memory.span(placed.aspect, placed.region.extent()) else {
+            continue;
+        };
+        if span == 0 {
             continue;
         }
-        let width_bytes = u64::from(block_x1 - block_x0) * placed.bytes_per_block;
-        let base = placed.memory_offset;
-        for block_z in block_z0..block_z1 {
-            for block_y in block_y0..block_y1 {
-                let row_offset = base
-                    + u64::from(block_y - block_y0) * row_stride
-                    + u64::from(block_z - block_z0) * slice_stride;
-                ranges
-                    .entry(memory)
-                    .or_default()
-                    .push((row_offset, width_bytes));
-            }
-        }
+        ranges
+            .entry(memory_id)
+            .or_default()
+            .push((placed.memory_offset, span));
     }
 }
 
@@ -314,15 +181,11 @@ pub fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
 
 pub fn resident_ranges(
     table: &BTreeMap<ObjectId, Vec<SparseBindEntry>>,
-    sparse_resources: &BTreeMap<ObjectId, SparseResourceKind>,
-    shapes: &HashMap<ObjectId, SparseImageShape>,
+    images: &HashMap<ObjectId, SparseImageMemory>,
     memories: &HashMap<ObjectId, MemoryObject>,
 ) -> BTreeMap<usize, BTreeMap<ObjectId, Vec<(u64, u64)>>> {
     let mut per_device: BTreeMap<usize, BTreeMap<ObjectId, Vec<(u64, u64)>>> = BTreeMap::new();
     for (resource, entries) in table {
-        let Some(kind) = sparse_resources.get(resource) else {
-            continue;
-        };
         let mut memory_ranges: BTreeMap<ObjectId, Vec<(u64, u64)>> = BTreeMap::new();
         let mut intervals: Vec<(u64, u64, Option<ObjectId>, u64)> = Vec::new();
         for entry in entries {
@@ -337,10 +200,8 @@ pub fn resident_ranges(
             }
         }
         coalesce(intervals, &mut memory_ranges);
-        if let SparseResourceKind::Image { extent } = kind
-            && let Some(shape) = shapes.get(resource)
-        {
-            fold_texel_binds(entries, *shape, *extent, &mut memory_ranges);
+        if let Some(memory) = images.get(resource) {
+            fold_texel_binds(entries, memory.clone(), &mut memory_ranges);
         }
         for (memory, ranges) in memory_ranges {
             let Some(object) = memories.get(&memory) else {
@@ -362,82 +223,23 @@ pub fn resident_ranges(
     per_device
 }
 
-pub fn sparse_image_shape(
-    instance: crate::ffi::InstanceNext,
-    physical_device: vk::PhysicalDevice,
-    format: vk::Format,
-    samples: vk::SampleCountFlags,
-    usage: vk::ImageUsageFlags,
-    pixel_format: lampas_image::PixelFormat,
-) -> Option<SparseImageShape> {
-    let mut count = 0u32;
-    unsafe {
-        (instance.get_physical_device_sparse_image_format_properties)(
-            physical_device,
-            format,
-            vk::ImageType::TYPE_2D,
-            samples,
-            usage,
-            vk::ImageTiling::OPTIMAL,
-            &mut count,
-            std::ptr::null_mut(),
-        );
-    }
-    if count == 0 {
-        return None;
-    }
-    let mut properties = vec![vk::SparseImageFormatProperties::default(); count as usize];
-    unsafe {
-        (instance.get_physical_device_sparse_image_format_properties)(
-            physical_device,
-            format,
-            vk::ImageType::TYPE_2D,
-            samples,
-            usage,
-            vk::ImageTiling::OPTIMAL,
-            &mut count,
-            properties.as_mut_ptr(),
-        );
-    }
-    properties.truncate(count as usize);
-    let mut granularity = [0u32; 3];
-    let mut aspects = 0u32;
-    for property in &properties {
-        if property
-            .flags
-            .contains(vk::SparseImageFormatFlags::NONSTANDARD_BLOCK_SIZE)
-        {
-            return None;
-        }
-        granularity = [
-            property.image_granularity.width,
-            property.image_granularity.height,
-            property.image_granularity.depth,
-        ];
-        aspects |= property.aspect_mask.as_raw();
-    }
-    if granularity.contains(&0) {
-        return None;
-    }
-    let texel_units =
-        u64::from(granularity[0]) * u64::from(granularity[1]) * u64::from(granularity[2]);
-    let mut aspect_block_bytes = [0u64; 3];
-    for (index, bit, aspect) in [
-        (0usize, 1u32, lampas_image::ImageAspect::Color),
-        (1, 2, lampas_image::ImageAspect::Depth),
-        (2, 4, lampas_image::ImageAspect::Stencil),
-    ] {
-        if aspects & bit == 0 {
+pub fn uncovered_aspect(
+    table: &BTreeMap<ObjectId, Vec<SparseBindEntry>>,
+    images: &HashMap<ObjectId, SparseImageMemory>,
+) -> Vec<ObjectId> {
+    let mut uncovered = Vec::new();
+    for (resource, entries) in table {
+        let Some(memory) = images.get(resource) else {
             continue;
+        };
+        let missing = entries.iter().any(|entry| {
+            entry
+                .texel
+                .is_some_and(|texel| !texel.metadata && memory.matching(texel.aspect).is_empty())
+        });
+        if missing {
+            uncovered.push(*resource);
         }
-        let bytes = pixel_format.aspect_bytes(aspect)?;
-        aspect_block_bytes[index] = texel_units * u64::from(bytes);
     }
-    if aspect_block_bytes[0] == 0 && aspects & 1 != 0 {
-        return None;
-    }
-    Some(SparseImageShape {
-        granularity,
-        aspect_block_bytes,
-    })
+    uncovered
 }

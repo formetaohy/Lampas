@@ -7,8 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bcdec_rs = { workspace = true }
 exr = { workspace = true }
 png = { workspace = true }
+texture2ddecoder = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

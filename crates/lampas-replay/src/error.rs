@@ -167,6 +167,12 @@ pub enum Error {
     MultisampledReadback(ObjectId),
     #[error("image {0} cannot be read pixel by pixel")]
     UnreadablePixel(ObjectId),
+    #[error("image {id} cannot be read at this pixel: {source}")]
+    PixelWindow {
+        id: ObjectId,
+        #[source]
+        source: lampas_image::Error,
+    },
     #[error("pixel history failed: {0}")]
     History(#[from] lampas_frame::history::Error),
     #[error("multisample restore: {0}")]

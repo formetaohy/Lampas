@@ -21,7 +21,7 @@ pub struct Args {
 pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
     let model = lampas_frame::Frame::build(capture, args.frame)?;
     let plan = lampas_frame::history::plan(capture, &model, args.request, args.limit)?;
-    let initial = plan.initial(capture, args.frame);
+    let initial = plan.initial(capture, args.frame)?;
     let options = Options {
         compare: false,
         validate: args.validate,
@@ -49,7 +49,7 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
             .filter(|readings| !readings.is_empty());
         match readings {
             Some(readings) => {
-                let snapshot = snapshot_of(capture, &plan, writer, readings);
+                let snapshot = snapshot_of(capture, &plan, writer, readings)?;
                 observations.push((writer.clone(), snapshot, true));
             }
             None if plan.samples > 1 => {
@@ -123,7 +123,7 @@ fn snapshot_of(
     plan: &Plan,
     writer: &Writer,
     readings: &[probe::Reading],
-) -> Snapshot {
+) -> Result<Snapshot, Error> {
     let mut snapshot = Snapshot::default();
     let mut samples = Vec::new();
     for reading in readings {
@@ -138,13 +138,21 @@ fn snapshot_of(
         let Some(format) = image_format(capture, reading.source.image) else {
             continue;
         };
-        let decoded: Vec<Reading> = reading
+        let decoded = reading
             .samples
             .iter()
-            .filter_map(|bytes| Reading::of(bytes, format, reading.source.aspect))
-            .collect();
+            .map(|bytes| {
+                Reading::of(
+                    reading.source.image,
+                    bytes,
+                    format,
+                    reading.source.aspect,
+                    reading.window,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if reading.source.image == plan.image && reading.source.aspect == plan.aspect {
-            snapshot.value = decoded.first().cloned();
+            snapshot.value = decoded.first().copied();
             if decoded.len() > 1 {
                 samples = decoded;
             }
@@ -155,7 +163,7 @@ fn snapshot_of(
         }
     }
     snapshot.samples = samples;
-    snapshot
+    Ok(snapshot)
 }
 
 fn resample(
@@ -187,8 +195,15 @@ fn resample(
             aspect: plan.aspect,
         }],
     )?;
-    let reading = values
-        .first()
-        .and_then(|value| Reading::of(&value.bytes, plan.format, plan.aspect));
+    let reading = match values.first() {
+        Some(value) => Some(Reading::of(
+            plan.image,
+            &value.bytes,
+            plan.format,
+            plan.aspect,
+            value.window,
+        )?),
+        None => None,
+    };
     Ok(Snapshot::of(reading, Vec::new()))
 }

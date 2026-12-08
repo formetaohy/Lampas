@@ -238,6 +238,7 @@ pub struct PixelProbe {
 #[derive(Clone, Debug)]
 pub struct PixelValue {
     pub probe: PixelProbe,
+    pub window: lampas_image::TexelWindow,
     pub bytes: Vec<u8>,
 }
 
@@ -553,7 +554,6 @@ struct Replayer {
 }
 
 struct ProbeState {
-    origin: [u32; 2],
     schedule: BTreeMap<u32, usize>,
     slots: crate::probe::Slots,
     buffer: ReadbackBuffer,
@@ -591,7 +591,6 @@ impl ProbeState {
             )
         })?;
         Ok(Self {
-            origin: plan.origin,
             schedule: plan.schedule(),
             done: vec![false; plan.stops.len()],
             slots,
@@ -2536,13 +2535,13 @@ impl Replayer {
                             .layer_count(1),
                     )
                     .image_offset(vk::Offset3D {
-                        x: state.origin[0] as i32,
-                        y: state.origin[1] as i32,
+                        x: target.window.offset[0] as i32,
+                        y: target.window.offset[1] as i32,
                         z: 0,
                     })
                     .image_extent(vk::Extent3D {
-                        width: 1,
-                        height: 1,
+                        width: target.window.extent[0],
+                        height: target.window.extent[1],
                         depth: 1,
                     });
                 unsafe {
@@ -2659,9 +2658,9 @@ impl Replayer {
                 buffer,
                 set,
                 packing,
-                state.origin,
-                1,
-                1,
+                [target.window.offset[0], target.window.offset[1]],
+                target.window.extent[0],
+                target.window.extent[1],
                 sample,
                 target.offset + u64::from(sample) * stride,
             );
@@ -2713,7 +2712,7 @@ impl Replayer {
                         Some(packing) => packing.padded_plane_bytes(1, 1).max(4),
                         None => target.slot_bytes(),
                     };
-                    let texel = target.texel_bytes as usize;
+                    let texel = target.window.element_bytes as usize;
                     let mut samples = Vec::with_capacity(target.samples as usize);
                     for sample in 0..target.samples {
                         let start = target.offset + u64::from(sample) * stride;
@@ -2725,6 +2724,7 @@ impl Replayer {
                     }
                     readings.push(crate::probe::Reading {
                         source: target.source,
+                        window: target.window,
                         samples,
                     });
                 }
@@ -4933,10 +4933,14 @@ impl Replayer {
             };
             let format = PixelFormat::from_vulkan_code(image.format)
                 .ok_or(Error::UnreadablePixel(probe.image))?;
-            let texel = format
-                .aspect_bytes(probe.aspect)
+            let layout = format
+                .aspect_layout(probe.aspect)
                 .ok_or(Error::UnreadablePixel(probe.image))?;
-            let total = u64::from(texel);
+            let extent = lampas_image::mip_extent(image.extent, probe.mip_level);
+            let window = layout
+                .texel_window(probe.aspect, extent, probe.x, probe.y)
+                .ok_or(Error::UnreadablePixel(probe.image))?;
+            let total = window.bytes();
             let staging = create_readback_buffer(&self.context, total)?;
             let handle = self.scene.image(probe.image)?;
             let range = SubresourceRange {
@@ -4985,13 +4989,13 @@ impl Replayer {
                             .layer_count(1),
                     )
                     .image_offset(vk::Offset3D {
-                        x: probe.x as i32,
-                        y: probe.y as i32,
+                        x: window.offset[0] as i32,
+                        y: window.offset[1] as i32,
                         z: 0,
                     })
                     .image_extent(vk::Extent3D {
-                        width: 1,
-                        height: 1,
+                        width: window.extent[0],
+                        height: window.extent[1],
                         depth: 1,
                     });
                 unsafe {
@@ -5023,6 +5027,7 @@ impl Replayer {
             }
             values.push(PixelValue {
                 probe: *probe,
+                window,
                 bytes,
             });
         }

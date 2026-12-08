@@ -261,6 +261,8 @@ pub struct Capture {
     pub content_resources: BTreeSet<ObjectId>,
     pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
     pub linear_images: BTreeMap<ObjectId, lampas_model::vulkan::LinearImageMemory>,
+    pub sparse_images: BTreeMap<ObjectId, lampas_model::vulkan::SparseImageMemory>,
+    pub sparse_buffers: BTreeMap<ObjectId, lampas_model::vulkan::SparseBufferMemory>,
     pub query_results: Vec<crate::QueryResult>,
     pub query_clocks: Vec<crate::QueryClock>,
     pub query_index: BTreeMap<(ObjectId, u32), Vec<usize>>,
@@ -392,6 +394,8 @@ impl Capture {
             content_resources: BTreeSet::new(),
             image_layouts: BTreeMap::new(),
             linear_images: BTreeMap::new(),
+            sparse_images: BTreeMap::new(),
+            sparse_buffers: BTreeMap::new(),
             query_results: Vec::new(),
             query_clocks: Vec::new(),
             query_index: BTreeMap::new(),
@@ -463,6 +467,12 @@ impl Capture {
                 }
                 Record::LinearImageMemory(memory) => {
                     capture.linear_images.insert(memory.image, memory);
+                }
+                Record::SparseImageMemory(memory) => {
+                    capture.sparse_images.insert(memory.image, memory);
+                }
+                Record::SparseBufferMemory(memory) => {
+                    capture.sparse_buffers.insert(memory.buffer, memory);
                 }
                 Record::CaptureOverhead(overhead) => {
                     capture.overhead = Some(overhead);

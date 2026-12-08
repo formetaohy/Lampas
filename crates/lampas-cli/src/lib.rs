@@ -151,6 +151,9 @@ enum ImageAspectArg {
     Color,
     Depth,
     Stencil,
+    Plane0,
+    Plane1,
+    Plane2,
 }
 
 impl From<ImageAspectArg> for lampas_image::ImageAspect {
@@ -159,6 +162,9 @@ impl From<ImageAspectArg> for lampas_image::ImageAspect {
             ImageAspectArg::Color => Self::Color,
             ImageAspectArg::Depth => Self::Depth,
             ImageAspectArg::Stencil => Self::Stencil,
+            ImageAspectArg::Plane0 => Self::Plane0,
+            ImageAspectArg::Plane1 => Self::Plane1,
+            ImageAspectArg::Plane2 => Self::Plane2,
         }
     }
 }

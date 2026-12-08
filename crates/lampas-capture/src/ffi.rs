@@ -1031,6 +1031,16 @@ pub type FnGetImageSubresourceLayout = unsafe extern "system" fn(
     *const vk::ImageSubresource,
     *mut vk::SubresourceLayout,
 );
+pub type FnGetImageMemoryRequirements =
+    unsafe extern "system" fn(vk::Device, vk::Image, *mut vk::MemoryRequirements);
+pub type FnGetBufferMemoryRequirements =
+    unsafe extern "system" fn(vk::Device, vk::Buffer, *mut vk::MemoryRequirements);
+pub type FnGetImageSparseMemoryRequirements = unsafe extern "system" fn(
+    vk::Device,
+    vk::Image,
+    *mut u32,
+    *mut vk::SparseImageMemoryRequirements,
+);
 pub type FnGetCalibratedTimestamps = unsafe extern "system" fn(
     vk::Device,
     u32,
@@ -1611,6 +1621,9 @@ pub struct DeviceNext {
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
+    pub get_image_memory_requirements: Option<FnGetImageMemoryRequirements>,
+    pub get_buffer_memory_requirements: Option<FnGetBufferMemoryRequirements>,
+    pub get_image_sparse_memory_requirements: Option<FnGetImageSparseMemoryRequirements>,
     pub get_descriptor_set_layout_size: Option<FnGetDescriptorSetLayoutSize>,
     pub get_descriptor_set_layout_binding_offset: Option<FnGetDescriptorSetLayoutBindingOffset>,
     pub get_descriptor: Option<FnGetDescriptor>,
@@ -2068,6 +2081,11 @@ impl DeviceNext {
                     c"vkGetCalibratedTimestampsEXT"
                 ),
                 get_image_subresource_layout: load_optional!(c"vkGetImageSubresourceLayout"),
+                get_image_memory_requirements: load_optional!(c"vkGetImageMemoryRequirements"),
+                get_buffer_memory_requirements: load_optional!(c"vkGetBufferMemoryRequirements"),
+                get_image_sparse_memory_requirements: load_optional!(
+                    c"vkGetImageSparseMemoryRequirements"
+                ),
                 get_descriptor_set_layout_size: load_optional!(c"vkGetDescriptorSetLayoutSizeEXT"),
                 get_descriptor_set_layout_binding_offset: load_optional!(
                     c"vkGetDescriptorSetLayoutBindingOffsetEXT"

@@ -1,4 +1,4 @@
-use lampas_image::{ImageAspect, PixelFormat};
+use lampas_image::{ImageAspect, NumericKind, PixelFormat};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SamplePacking {
@@ -18,19 +18,19 @@ impl SamplePacking {
             ImageAspect::Color => Some(Self::Color {
                 texel_bytes: format.aspect_bytes(ImageAspect::Color)?,
             }),
-            ImageAspect::Depth => match format {
-                PixelFormat::Depth16Unorm | PixelFormat::Depth16UnormStencil8 => {
-                    Some(Self::Depth16)
+            ImageAspect::Depth => {
+                let channel = *format.aspect_channels(ImageAspect::Depth)?.first()?;
+                match (channel.kind, channel.bits) {
+                    (NumericKind::Unorm, 16) => Some(Self::Depth16),
+                    (NumericKind::Unorm, 24) => Some(Self::Depth24),
+                    (NumericKind::Float, 32) => Some(Self::Depth32Float),
+                    _ => None,
                 }
-                PixelFormat::Depth24UnormStencil8 | PixelFormat::X8D24UnormPack32 => {
-                    Some(Self::Depth24)
-                }
-                PixelFormat::Depth32Float | PixelFormat::Depth32FloatStencil8 => {
-                    Some(Self::Depth32Float)
-                }
-                _ => None,
-            },
-            ImageAspect::Stencil => Some(Self::Stencil8),
+            }
+            ImageAspect::Stencil => {
+                format.aspect_bytes(ImageAspect::Stencil)?;
+                Some(Self::Stencil8)
+            }
             ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => None,
         }
     }

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
+use lampas_image::{Channel, ImageAspect, PixelFormat};
 use lampas_model::vulkan::{DynamicState, Object, VertexAttribute};
 use thiserror::Error;
 
@@ -138,7 +139,9 @@ struct AttributePlan {
     location: u32,
     binding: u32,
     offset: u64,
-    format: ScalarFormat,
+    bytes: u32,
+    format: PixelFormat,
+    channels: &'static [Channel],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -477,9 +480,9 @@ impl Plan {
             .map(|attribute| Column {
                 location: attribute.location,
                 binding: attribute.binding,
-                format: attribute.format.code,
-                format_name: attribute.format.name,
-                components: attribute.format.components,
+                format: attribute.format.vulkan_code(),
+                format_name: attribute.format.name(),
+                components: component_count(attribute.channels),
             })
             .collect();
         let instance = draw.first_instance + selection.instance;
@@ -542,22 +545,22 @@ impl Plan {
                     .saturating_add(element.saturating_mul(binding.stride))
                     .saturating_add(attribute.offset);
                 let data = buffer(binding.buffer)?;
-                let end = offset.saturating_add(u64::from(attribute.format.bytes));
+                let size = attribute.bytes;
+                let end = offset.saturating_add(u64::from(size));
                 if end > data.len() as u64 {
                     return Err(Error::BufferOverrun {
                         buffer: binding.buffer.raw(),
                         vertex,
                         location: attribute.location,
                         offset,
-                        size: u64::from(attribute.format.bytes),
+                        size: u64::from(size),
                         limit: data.len() as u64,
                     });
                 }
-                values.push(
-                    attribute
-                        .format
-                        .decode(&data[offset as usize..end as usize]),
-                );
+                values.push(decode_attribute(
+                    attribute.channels,
+                    &data[offset as usize..end as usize],
+                ));
             }
             rows.push(Row {
                 index,
@@ -657,255 +660,38 @@ impl Plan {
 }
 
 fn attribute_plan(attribute: &VertexAttribute) -> Result<AttributePlan, Error> {
-    let format = ScalarFormat::of(attribute.format).ok_or(Error::UnsupportedVertexFormat {
+    let unsupported = || Error::UnsupportedVertexFormat {
         location: attribute.location,
         format: attribute.format,
-    })?;
+    };
+    let format = PixelFormat::from_vulkan_raw(attribute.format).ok_or_else(unsupported)?;
+    let channels = format
+        .aspect_channels(ImageAspect::Color)
+        .ok_or_else(unsupported)?;
     Ok(AttributePlan {
         location: attribute.location,
         binding: attribute.binding,
         offset: u64::from(attribute.offset),
+        bytes: format.block().bytes,
         format,
+        channels,
     })
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ScalarFormat {
-    code: u32,
-    bytes: u32,
-    components: u8,
-    kind: Kind,
-    layout: Layout,
-    name: &'static str,
+fn component_count(channels: &[Channel]) -> u8 {
+    channels
+        .iter()
+        .filter(|channel| !channel.role.is_padding())
+        .count() as u8
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Unorm,
-    Snorm,
-    Uscaled,
-    Sscaled,
-    Uint,
-    Sint,
-    Float,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layout {
-    Bytes,
-    Packed10,
-}
-
-impl ScalarFormat {
-    fn of(code: u32) -> Option<Self> {
-        let (bytes, components, kind, name) = match code {
-            9 => (1, 1, Kind::Unorm, "VK_FORMAT_R8_UNORM"),
-            10 => (1, 1, Kind::Snorm, "VK_FORMAT_R8_SNORM"),
-            11 => (1, 1, Kind::Uscaled, "VK_FORMAT_R8_USCALED"),
-            12 => (1, 1, Kind::Sscaled, "VK_FORMAT_R8_SSCALED"),
-            13 => (1, 1, Kind::Uint, "VK_FORMAT_R8_UINT"),
-            14 => (1, 1, Kind::Sint, "VK_FORMAT_R8_SINT"),
-            16 => (2, 2, Kind::Unorm, "VK_FORMAT_R8G8_UNORM"),
-            17 => (2, 2, Kind::Snorm, "VK_FORMAT_R8G8_SNORM"),
-            18 => (2, 2, Kind::Uscaled, "VK_FORMAT_R8G8_USCALED"),
-            19 => (2, 2, Kind::Sscaled, "VK_FORMAT_R8G8_SSCALED"),
-            20 => (2, 2, Kind::Uint, "VK_FORMAT_R8G8_UINT"),
-            21 => (2, 2, Kind::Sint, "VK_FORMAT_R8G8_SINT"),
-            23 => (3, 3, Kind::Unorm, "VK_FORMAT_R8G8B8_UNORM"),
-            24 => (3, 3, Kind::Snorm, "VK_FORMAT_R8G8B8_SNORM"),
-            25 => (3, 3, Kind::Uscaled, "VK_FORMAT_R8G8B8_USCALED"),
-            26 => (3, 3, Kind::Sscaled, "VK_FORMAT_R8G8B8_SSCALED"),
-            27 => (3, 3, Kind::Uint, "VK_FORMAT_R8G8B8_UINT"),
-            28 => (3, 3, Kind::Sint, "VK_FORMAT_R8G8B8_SINT"),
-            30 => (3, 3, Kind::Unorm, "VK_FORMAT_B8G8R8_UNORM"),
-            31 => (3, 3, Kind::Snorm, "VK_FORMAT_B8G8R8_SNORM"),
-            32 => (3, 3, Kind::Uscaled, "VK_FORMAT_B8G8R8_USCALED"),
-            33 => (3, 3, Kind::Sscaled, "VK_FORMAT_B8G8R8_SSCALED"),
-            34 => (3, 3, Kind::Uint, "VK_FORMAT_B8G8R8_UINT"),
-            35 => (3, 3, Kind::Sint, "VK_FORMAT_B8G8R8_SINT"),
-            37 => (4, 4, Kind::Unorm, "VK_FORMAT_R8G8B8A8_UNORM"),
-            38 => (4, 4, Kind::Snorm, "VK_FORMAT_R8G8B8A8_SNORM"),
-            39 => (4, 4, Kind::Uscaled, "VK_FORMAT_R8G8B8A8_USCALED"),
-            40 => (4, 4, Kind::Sscaled, "VK_FORMAT_R8G8B8A8_SSCALED"),
-            41 => (4, 4, Kind::Uint, "VK_FORMAT_R8G8B8A8_UINT"),
-            42 => (4, 4, Kind::Sint, "VK_FORMAT_R8G8B8A8_SINT"),
-            44 => (4, 4, Kind::Unorm, "VK_FORMAT_B8G8R8A8_UNORM"),
-            45 => (4, 4, Kind::Snorm, "VK_FORMAT_B8G8R8A8_SNORM"),
-            46 => (4, 4, Kind::Uscaled, "VK_FORMAT_B8G8R8A8_USCALED"),
-            47 => (4, 4, Kind::Sscaled, "VK_FORMAT_B8G8R8A8_SSCALED"),
-            48 => (4, 4, Kind::Uint, "VK_FORMAT_B8G8R8A8_UINT"),
-            49 => (4, 4, Kind::Sint, "VK_FORMAT_B8G8R8A8_SINT"),
-            51 => (4, 4, Kind::Unorm, "VK_FORMAT_A8B8G8R8_UNORM_PACK32"),
-            52 => (4, 4, Kind::Snorm, "VK_FORMAT_A8B8G8R8_SNORM_PACK32"),
-            53 => (4, 4, Kind::Uscaled, "VK_FORMAT_A8B8G8R8_USCALED_PACK32"),
-            54 => (4, 4, Kind::Sscaled, "VK_FORMAT_A8B8G8R8_SSCALED_PACK32"),
-            55 => (4, 4, Kind::Uint, "VK_FORMAT_A8B8G8R8_UINT_PACK32"),
-            56 => (4, 4, Kind::Sint, "VK_FORMAT_A8B8G8R8_SINT_PACK32"),
-            58 => (4, 4, Kind::Unorm, "VK_FORMAT_A2R10G10B10_UNORM_PACK32"),
-            59 => (4, 4, Kind::Snorm, "VK_FORMAT_A2R10G10B10_SNORM_PACK32"),
-            60 => (4, 4, Kind::Uscaled, "VK_FORMAT_A2R10G10B10_USCALED_PACK32"),
-            61 => (4, 4, Kind::Sscaled, "VK_FORMAT_A2R10G10B10_SSCALED_PACK32"),
-            62 => (4, 4, Kind::Uint, "VK_FORMAT_A2R10G10B10_UINT_PACK32"),
-            63 => (4, 4, Kind::Sint, "VK_FORMAT_A2R10G10B10_SINT_PACK32"),
-            64 => (4, 4, Kind::Unorm, "VK_FORMAT_A2B10G10R10_UNORM_PACK32"),
-            65 => (4, 4, Kind::Snorm, "VK_FORMAT_A2B10G10R10_SNORM_PACK32"),
-            66 => (4, 4, Kind::Uscaled, "VK_FORMAT_A2B10G10R10_USCALED_PACK32"),
-            67 => (4, 4, Kind::Sscaled, "VK_FORMAT_A2B10G10R10_SSCALED_PACK32"),
-            68 => (4, 4, Kind::Uint, "VK_FORMAT_A2B10G10R10_UINT_PACK32"),
-            69 => (4, 4, Kind::Sint, "VK_FORMAT_A2B10G10R10_SINT_PACK32"),
-            70 => (2, 1, Kind::Unorm, "VK_FORMAT_R16_UNORM"),
-            71 => (2, 1, Kind::Snorm, "VK_FORMAT_R16_SNORM"),
-            72 => (2, 1, Kind::Uscaled, "VK_FORMAT_R16_USCALED"),
-            73 => (2, 1, Kind::Sscaled, "VK_FORMAT_R16_SSCALED"),
-            74 => (2, 1, Kind::Uint, "VK_FORMAT_R16_UINT"),
-            75 => (2, 1, Kind::Sint, "VK_FORMAT_R16_SINT"),
-            76 => (2, 1, Kind::Float, "VK_FORMAT_R16_SFLOAT"),
-            77 => (4, 2, Kind::Unorm, "VK_FORMAT_R16G16_UNORM"),
-            78 => (4, 2, Kind::Snorm, "VK_FORMAT_R16G16_SNORM"),
-            79 => (4, 2, Kind::Uscaled, "VK_FORMAT_R16G16_USCALED"),
-            80 => (4, 2, Kind::Sscaled, "VK_FORMAT_R16G16_SSCALED"),
-            81 => (4, 2, Kind::Uint, "VK_FORMAT_R16G16_UINT"),
-            82 => (4, 2, Kind::Sint, "VK_FORMAT_R16G16_SINT"),
-            83 => (4, 2, Kind::Float, "VK_FORMAT_R16G16_SFLOAT"),
-            84 => (6, 3, Kind::Unorm, "VK_FORMAT_R16G16B16_UNORM"),
-            85 => (6, 3, Kind::Snorm, "VK_FORMAT_R16G16B16_SNORM"),
-            86 => (6, 3, Kind::Uscaled, "VK_FORMAT_R16G16B16_USCALED"),
-            87 => (6, 3, Kind::Sscaled, "VK_FORMAT_R16G16B16_SSCALED"),
-            88 => (6, 3, Kind::Uint, "VK_FORMAT_R16G16B16_UINT"),
-            89 => (6, 3, Kind::Sint, "VK_FORMAT_R16G16B16_SINT"),
-            90 => (6, 3, Kind::Float, "VK_FORMAT_R16G16B16_SFLOAT"),
-            91 => (8, 4, Kind::Unorm, "VK_FORMAT_R16G16B16A16_UNORM"),
-            92 => (8, 4, Kind::Snorm, "VK_FORMAT_R16G16B16A16_SNORM"),
-            93 => (8, 4, Kind::Uscaled, "VK_FORMAT_R16G16B16A16_USCALED"),
-            94 => (8, 4, Kind::Sscaled, "VK_FORMAT_R16G16B16A16_SSCALED"),
-            95 => (8, 4, Kind::Uint, "VK_FORMAT_R16G16B16A16_UINT"),
-            96 => (8, 4, Kind::Sint, "VK_FORMAT_R16G16B16A16_SINT"),
-            97 => (8, 4, Kind::Float, "VK_FORMAT_R16G16B16A16_SFLOAT"),
-            98 => (4, 1, Kind::Uint, "VK_FORMAT_R32_UINT"),
-            99 => (4, 1, Kind::Sint, "VK_FORMAT_R32_SINT"),
-            100 => (4, 1, Kind::Float, "VK_FORMAT_R32_SFLOAT"),
-            101 => (8, 2, Kind::Uint, "VK_FORMAT_R32G32_UINT"),
-            102 => (8, 2, Kind::Sint, "VK_FORMAT_R32G32_SINT"),
-            103 => (8, 2, Kind::Float, "VK_FORMAT_R32G32_SFLOAT"),
-            104 => (12, 3, Kind::Uint, "VK_FORMAT_R32G32B32_UINT"),
-            105 => (12, 3, Kind::Sint, "VK_FORMAT_R32G32B32_SINT"),
-            106 => (12, 3, Kind::Float, "VK_FORMAT_R32G32B32_SFLOAT"),
-            107 => (16, 4, Kind::Uint, "VK_FORMAT_R32G32B32A32_UINT"),
-            108 => (16, 4, Kind::Sint, "VK_FORMAT_R32G32B32A32_SINT"),
-            109 => (16, 4, Kind::Float, "VK_FORMAT_R32G32B32A32_SFLOAT"),
-            110 => (8, 1, Kind::Uint, "VK_FORMAT_R64_UINT"),
-            111 => (8, 1, Kind::Sint, "VK_FORMAT_R64_SINT"),
-            112 => (8, 1, Kind::Float, "VK_FORMAT_R64_SFLOAT"),
-            113 => (16, 2, Kind::Uint, "VK_FORMAT_R64G64_UINT"),
-            114 => (16, 2, Kind::Sint, "VK_FORMAT_R64G64_SINT"),
-            115 => (16, 2, Kind::Float, "VK_FORMAT_R64G64_SFLOAT"),
-            116 => (24, 3, Kind::Uint, "VK_FORMAT_R64G64B64_UINT"),
-            117 => (24, 3, Kind::Sint, "VK_FORMAT_R64G64B64_SINT"),
-            118 => (24, 3, Kind::Float, "VK_FORMAT_R64G64B64_SFLOAT"),
-            119 => (32, 4, Kind::Uint, "VK_FORMAT_R64G64B64A64_UINT"),
-            120 => (32, 4, Kind::Sint, "VK_FORMAT_R64G64B64A64_SINT"),
-            121 => (32, 4, Kind::Float, "VK_FORMAT_R64G64B64A64_SFLOAT"),
-            _ => return None,
-        };
-        let layout = match code {
-            58..=69 => Layout::Packed10,
-            _ => Layout::Bytes,
-        };
-        Some(Self {
-            code,
-            bytes,
-            components,
-            kind,
-            layout,
-            name,
-        })
-    }
-
-    fn decode(self, bytes: &[u8]) -> [f64; 4] {
-        let mut out = [0.0; 4];
-        match self.layout {
-            Layout::Bytes => {
-                let width = self.bytes / u32::from(self.components.max(1));
-                for (component, slot) in out.iter_mut().take(self.components as usize).enumerate() {
-                    let offset = component * width as usize;
-                    let slice = &bytes[offset..offset + width as usize];
-                    let raw = match width {
-                        1 => u64::from(slice[0]),
-                        2 => u64::from(u16::from_le_bytes(slice.try_into().expect("two bytes"))),
-                        4 => u64::from(u32::from_le_bytes(slice.try_into().expect("four bytes"))),
-                        8 => u64::from_le_bytes(slice.try_into().expect("eight bytes")),
-                        _ => 0,
-                    };
-                    *slot = match (self.kind, width) {
-                        (Kind::Float, 2) => f64::from(f16(slice.try_into().expect("two bytes"))),
-                        (Kind::Float, 4) => {
-                            f64::from(f32::from_le_bytes(slice.try_into().expect("four bytes")))
-                        }
-                        (Kind::Float, 8) => {
-                            f64::from_le_bytes(slice.try_into().expect("eight bytes"))
-                        }
-                        (Kind::Float, _) => 0.0,
-                        (kind, width) => convert(kind, raw, width * 8),
-                    };
-                }
-                if matches!(self.code, 30..=35 | 44..=49) {
-                    out.swap(0, 2);
-                }
-            }
-            Layout::Packed10 => {
-                let raw = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
-                let mut components = [
-                    raw & 0x3ff,
-                    (raw >> 10) & 0x3ff,
-                    (raw >> 20) & 0x3ff,
-                    (raw >> 30) & 0x3,
-                ];
-                if (64..=69).contains(&self.code) {
-                    components.swap(0, 2);
-                }
-                for (component, slot) in components.iter().enumerate() {
-                    let bits = if component == 3 { 2 } else { 10 };
-                    out[component] = convert(self.kind, u64::from(*slot), bits);
-                }
-            }
+fn decode_attribute(channels: &[Channel], pixel: &[u8]) -> [f64; 4] {
+    let mut out = [0f64; 4];
+    for channel in channels {
+        let value = channel.value(pixel);
+        for slot in channel.role.write_slots() {
+            out[*slot] = value;
         }
-        out
     }
-}
-
-fn convert(kind: Kind, raw: u64, bits: u32) -> f64 {
-    match kind {
-        Kind::Unorm => raw as f64 / ((1u64 << bits) as f64 - 1.0),
-        Kind::Snorm => {
-            let value = sign_extend(raw, bits) as f64;
-            (value / ((1u64 << (bits - 1)) as f64 - 1.0)).max(-1.0)
-        }
-        Kind::Uscaled | Kind::Uint => raw as f64,
-        Kind::Sscaled | Kind::Sint => sign_extend(raw, bits) as f64,
-        Kind::Float => raw as f64,
-    }
-}
-
-fn sign_extend(raw: u64, bits: u32) -> i64 {
-    let shift = 64 - bits;
-    ((raw << shift) as i64) >> shift
-}
-
-fn f16(bytes: [u8; 2]) -> f32 {
-    let raw = u16::from_le_bytes(bytes);
-    let sign = if raw & 0x8000 == 0 { 1.0 } else { -1.0 };
-    let exponent = ((raw >> 10) & 0x1f) as i32;
-    let mantissa = u32::from(raw & 0x3ff);
-    let value = if exponent == 0 {
-        mantissa as f32 * 2f32.powi(-24)
-    } else if exponent == 0x1f {
-        if mantissa == 0 {
-            f32::INFINITY
-        } else {
-            f32::NAN
-        }
-    } else {
-        (1.0 + mantissa as f32 / 1024.0) * 2f32.powi(exponent - 15)
-    };
-    sign * value
+    out
 }

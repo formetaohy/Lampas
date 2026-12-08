@@ -1350,7 +1350,7 @@ impl Snapshot {
             };
         }
         for placement in memories {
-            let Some(alias) = self.alias_buffer(
+            let Some((alias, head)) = self.alias_buffer(
                 device,
                 placement.request.memory,
                 placement.request.range_offset,
@@ -1360,8 +1360,6 @@ impl Snapshot {
             ) else {
                 continue;
             };
-            let requirements = unsafe { device.get_buffer_memory_requirements(alias) };
-            let head = placement.request.range_offset % requirements.alignment.max(1);
             let region = vk::BufferCopy::default()
                 .src_offset(head)
                 .dst_offset(placement.block_offset)
@@ -1425,7 +1423,7 @@ impl Snapshot {
         size: u64,
         slot: &mut Slot,
         warnings: &mut Vec<String>,
-    ) -> Option<vk::Buffer> {
+    ) -> Option<(vk::Buffer, u64)> {
         let object = {
             let ids = crate::state::tables().ids_read();
             let id = ids
@@ -1456,48 +1454,58 @@ impl Snapshot {
             );
             return None;
         }
-        let create_size = size;
-        let buffer_info = vk::BufferCreateInfo::default()
-            .size(create_size)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = match unsafe { device.create_buffer(&buffer_info, None) } {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                warnings.push(format!("sparse memory readback buffer failed: {error}"));
+        let mut create_size = size;
+        for _ in 0..2 {
+            let buffer_info = vk::BufferCreateInfo::default()
+                .size(create_size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = match unsafe { device.create_buffer(&buffer_info, None) } {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    warnings.push(format!("sparse memory readback buffer failed: {error}"));
+                    return None;
+                }
+            };
+            let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+            if requirements.memory_type_bits & (1 << object.memory_type_index) == 0 {
+                warnings.push(
+                    "sparse memory readback cannot alias memory whose type the transfer buffer rejects"
+                        .to_owned(),
+                );
+                unsafe { device.destroy_buffer(buffer, None) };
                 return None;
             }
-        };
-        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        if requirements.memory_type_bits & (1 << object.memory_type_index) == 0 {
-            warnings.push(
-                "sparse memory readback cannot alias memory whose type the transfer buffer rejects"
-                    .to_owned(),
-            );
-            unsafe { device.destroy_buffer(buffer, None) };
-            return None;
-        }
-        let alignment = requirements.alignment.max(1);
-        let bind_offset = range_offset - range_offset % alignment;
-        if bind_offset + requirements.size > object.size {
-            warnings.push(
-                "a sparse memory range cannot be read because its aligned alias exceeds the allocation"
-                    .to_owned(),
-            );
-            unsafe { device.destroy_buffer(buffer, None) };
-            return None;
-        }
-        match unsafe { device.bind_buffer_memory(buffer, memory, bind_offset) } {
-            Ok(()) => {
-                slot.pending_buffers.push(buffer);
-                Some(buffer)
-            }
-            Err(error) => {
-                warnings.push(format!("sparse memory readback bind failed: {error}"));
+            let alignment = requirements.alignment.max(1);
+            let bind_offset = range_offset - range_offset % alignment;
+            let head = range_offset - bind_offset;
+            let needed = head.saturating_add(size);
+            let available = object.size.saturating_sub(bind_offset);
+            if needed > create_size || create_size > available {
                 unsafe { device.destroy_buffer(buffer, None) };
-                None
+                if needed > available {
+                    warnings.push(
+                        "a sparse memory range cannot be read because its aligned alias exceeds the allocation"
+                            .to_owned(),
+                    );
+                    return None;
+                }
+                create_size = needed;
+                continue;
             }
+            return match unsafe { device.bind_buffer_memory(buffer, memory, bind_offset) } {
+                Ok(()) => {
+                    slot.pending_buffers.push(buffer);
+                    Some((buffer, head))
+                }
+                Err(error) => {
+                    warnings.push(format!("sparse memory readback bind failed: {error}"));
+                    unsafe { device.destroy_buffer(buffer, None) };
+                    None
+                }
+            };
         }
+        None
     }
 
     fn record_host_read_barrier(device: &ash::Device, command_buffer: vk::CommandBuffer) {

@@ -704,7 +704,8 @@ pub struct Tables {
     pub addresses: RwLock<AddressTable>,
     pub memory_maps: RwLock<MemoryMapTable>,
     pub sparse_binds: RwLock<BTreeMap<ObjectId, Vec<SparseBindEntry>>>,
-    pub sparse_shapes: RwLock<HashMap<ObjectId, crate::sparse::SparseImageShape>>,
+    pub sparse_images: RwLock<HashMap<ObjectId, lampas_model::vulkan::SparseImageMemory>>,
+    pub sparse_buffers: RwLock<HashMap<ObjectId, lampas_model::vulkan::SparseBufferMemory>>,
     pub memory_objects: RwLock<HashMap<ObjectId, MemoryObject>>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
@@ -768,7 +769,8 @@ impl Tables {
             addresses: RwLock::new(AddressTable::default()),
             memory_maps: RwLock::new(MemoryMapTable::default()),
             sparse_binds: RwLock::new(BTreeMap::new()),
-            sparse_shapes: RwLock::new(HashMap::new()),
+            sparse_images: RwLock::new(HashMap::new()),
+            sparse_buffers: RwLock::new(HashMap::new()),
             memory_objects: RwLock::new(HashMap::new()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
             update_templates: RwLock::new(HashMap::new()),
@@ -3704,6 +3706,120 @@ pub fn probe_image_subresource_layout_shared(
         .insert(id, Arc::new(memory.clone()));
     if tables().capturing() {
         tables().push_object_record_for(id, Record::LinearImageMemory(memory));
+    }
+}
+
+pub fn probe_sparse_image_shared(device: vk::Device, image: vk::Image) {
+    let Some(id) = tables()
+        .ids_read()
+        .object_ids
+        .get(&(ObjectKind::Image, image.as_raw() as usize))
+        .copied()
+    else {
+        return;
+    };
+    let Some(next) = device_next(device) else {
+        return;
+    };
+    let (Some(requirements_of), Some(sparse_of)) = (
+        next.get_image_memory_requirements,
+        next.get_image_sparse_memory_requirements,
+    ) else {
+        warning_now(format!(
+            "vk image #{id} is sparse but the driver below the layer exposes no sparse memory requirement entry point, so the capture cannot describe its blocks"
+        ));
+        return;
+    };
+    let mut requirements = vk::MemoryRequirements::default();
+    unsafe { requirements_of(device, image, &mut requirements) };
+    let mut count = 0u32;
+    unsafe { sparse_of(device, image, &mut count, std::ptr::null_mut()) };
+    if count == 0 {
+        return;
+    }
+    let mut sparse = vec![vk::SparseImageMemoryRequirements::default(); count as usize];
+    unsafe { sparse_of(device, image, &mut count, sparse.as_mut_ptr()) };
+    sparse.truncate(count as usize);
+    let mut aspects = Vec::with_capacity(sparse.len());
+    for requirement in &sparse {
+        let granularity = [
+            requirement.format_properties.image_granularity.width,
+            requirement.format_properties.image_granularity.height,
+            requirement.format_properties.image_granularity.depth,
+        ];
+        if granularity.contains(&0) {
+            warning_now(format!(
+                "vk image #{id} reports a sparse granularity of {granularity:?}, which cannot describe a block grid"
+            ));
+            return;
+        }
+        aspects.push(lampas_model::vulkan::SparseImageAspect {
+            aspect: requirement.format_properties.aspect_mask.as_raw(),
+            granularity,
+            flags: requirement.format_properties.flags.as_raw(),
+            mip_tail_first_lod: requirement.image_mip_tail_first_lod,
+            mip_tail_size: requirement.image_mip_tail_size,
+            mip_tail_offset: requirement.image_mip_tail_offset,
+            mip_tail_stride: requirement.image_mip_tail_stride,
+        });
+    }
+    let block_bytes = requirements.alignment;
+    if block_bytes == 0
+        || aspects
+            .iter()
+            .any(|aspect| aspect.mip_tail_size % block_bytes != 0)
+    {
+        warning_now(format!(
+            "vk image #{id} reports a sparse block of {block_bytes} bytes, which disagrees with its mip tail sizes"
+        ));
+        return;
+    }
+    let memory = lampas_model::vulkan::SparseImageMemory {
+        image: id,
+        block_bytes,
+        aspects,
+    };
+    tables()
+        .sparse_images
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, memory.clone());
+    if tables().capturing() {
+        tables().push_object_record_for(id, Record::SparseImageMemory(memory));
+    }
+}
+
+pub fn probe_sparse_buffer_shared(device: vk::Device, buffer: vk::Buffer) {
+    let Some(id) = tables()
+        .ids_read()
+        .object_ids
+        .get(&(ObjectKind::Buffer, buffer.as_raw() as usize))
+        .copied()
+    else {
+        return;
+    };
+    let Some(next) = device_next(device) else {
+        return;
+    };
+    let Some(query) = next.get_buffer_memory_requirements else {
+        warning_now(format!(
+            "vk buffer #{id} is sparse but the driver below the layer exposes no memory requirement entry point, so the capture cannot describe its pages"
+        ));
+        return;
+    };
+    let mut requirements = vk::MemoryRequirements::default();
+    unsafe { query(device, buffer, &mut requirements) };
+    let memory = lampas_model::vulkan::SparseBufferMemory {
+        buffer: id,
+        block_bytes: requirements.alignment,
+    };
+    tables()
+        .sparse_buffers
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, memory);
+    if tables().capturing() {
+        tables().push_object_record_for(id, Record::SparseBufferMemory(memory));
     }
 }
 

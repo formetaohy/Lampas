@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_image::{ImageAspect, PixelFormat};
+use lampas_image::{ImageAspect, PixelFormat, TexelWindow, mip_extent};
 use lampas_model::vulkan::Object;
 
 use crate::error::Error;
@@ -30,6 +30,7 @@ pub struct Plan {
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub source: Source,
+    pub window: TexelWindow,
     pub samples: Vec<Vec<u8>>,
 }
 
@@ -41,10 +42,10 @@ pub struct Values {
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
     pub source: Source,
+    pub window: TexelWindow,
     pub offset: u64,
     pub samples: u32,
     pub packing: Option<lampas_multisample::SamplePacking>,
-    pub texel_bytes: u32,
     pub view_format: u32,
 }
 
@@ -64,7 +65,7 @@ impl Target {
     pub fn slot_bytes(self) -> u64 {
         match self.packing {
             Some(packing) => packing.padded_plane_bytes(1, 1).max(4) * u64::from(self.samples),
-            None => u64::from(self.texel_bytes),
+            None => self.window.bytes(),
         }
     }
 }
@@ -104,13 +105,17 @@ impl Plan {
                         id: source.image,
                         format: "unknown",
                     })?;
-                let texel_bytes =
+                let layout =
                     format
-                        .aspect_bytes(source.aspect)
+                        .aspect_layout(source.aspect)
                         .ok_or(Error::UnreadableFormat {
                             id: source.image,
                             format: format.name(),
                         })?;
+                let extent = mip_extent(image.extent, source.mip_level);
+                let window = layout
+                    .texel_window(source.aspect, extent, self.origin[0], self.origin[1])
+                    .ok_or(Error::UnreadablePixel(source.image))?;
                 let packing = if image.samples > 1 {
                     Some(
                         lampas_multisample::SamplePacking::of(format, source.aspect).ok_or(
@@ -137,10 +142,10 @@ impl Plan {
                 };
                 targets.push(Target {
                     source: *source,
+                    window,
                     offset: slots.total,
                     samples: image.samples.max(1),
                     packing,
-                    texel_bytes,
                     view_format,
                 });
                 let last = targets.last().expect("lampas probe target was just pushed");

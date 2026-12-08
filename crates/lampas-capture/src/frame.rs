@@ -831,8 +831,7 @@ impl Layer {
     ) -> CaptureJob {
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
         let mut skipped_presented = false;
-        let mut sparse_resources: BTreeMap<ObjectId, crate::sparse::SparseResourceKind> =
-            BTreeMap::new();
+        let mut has_sparse = false;
         for id in targets {
             let owner = self.ownership(id);
             let family = owner.family();
@@ -846,7 +845,20 @@ impl Layer {
                     ..
                 }) => {
                     if sparse {
-                        sparse_resources.insert(id, crate::sparse::SparseResourceKind::Buffer);
+                        has_sparse = true;
+                        let known = tables()
+                            .sparse_buffers
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .contains_key(&id);
+                        if !known
+                            && let Some(handle) = tables().ids_read().handles.get(&id).copied()
+                        {
+                            crate::state::probe_sparse_buffer_shared(
+                                vk::Device::from_raw(device as u64),
+                                vk::Buffer::from_raw(handle as u64),
+                            );
+                        }
                         group_sparse(&mut grouped, device, family, owner, id);
                         continue;
                     }
@@ -880,7 +892,6 @@ impl Layer {
                     mip_levels,
                     array_layers,
                     samples,
-                    usage,
                     layouts,
                     sparse,
                     swapchain,
@@ -890,28 +901,19 @@ impl Layer {
                     ..
                 }) => {
                     if sparse {
-                        sparse_resources
-                            .insert(id, crate::sparse::SparseResourceKind::Image { extent });
-                        let cached = tables()
-                            .sparse_shapes
+                        has_sparse = true;
+                        let known = tables()
+                            .sparse_images
                             .read()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .contains_key(&id);
-                        if !cached {
-                            let shape = pixel_format.and_then(|format| {
-                                self.sparse_shape(device, vk_format, samples, usage, format)
-                            });
-                            if let Some(shape) = shape {
-                                tables()
-                                    .sparse_shapes
-                                    .write()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .insert(id, shape);
-                            } else {
-                                warnings.push(format!(
-                                    "image #{id} is sparse but its texel block shape is not available, so only its opaque bindings were captured"
-                                ));
-                            }
+                        if !known
+                            && let Some(handle) = tables().ids_read().handles.get(&id).copied()
+                        {
+                            crate::state::probe_sparse_image_shared(
+                                vk::Device::from_raw(device as u64),
+                                vk::Image::from_raw(handle as u64),
+                            );
                         }
                         group_sparse(&mut grouped, device, family, owner, id);
                         continue;
@@ -1014,7 +1016,7 @@ impl Layer {
         }
         const MEMORY_RANGE_CHUNK: u64 = 1 << 30;
         let mut folded = BTreeMap::new();
-        if !sparse_resources.is_empty() {
+        if has_sparse {
             let table = tables()
                 .sparse_binds
                 .read()
@@ -1031,17 +1033,22 @@ impl Layer {
                         .to_owned(),
                 );
             }
-            let shapes = tables()
-                .sparse_shapes
+            let images = tables()
+                .sparse_images
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
+            for id in crate::sparse::uncovered_aspect(&table, &images) {
+                warnings.push(format!(
+                    "image #{id} is sparse but the capture holds no memory requirement for one of its bound aspects, so that binding was not captured"
+                ));
+            }
             let memories = tables()
                 .memory_objects
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            folded = crate::sparse::resident_ranges(&table, &sparse_resources, &shapes, &memories);
+            folded = crate::sparse::resident_ranges(&table, &images, &memories);
         }
         let mut claimed_devices = std::collections::BTreeSet::new();
         let mut snapshots = Vec::new();
@@ -1231,26 +1238,6 @@ impl Layer {
     fn family_graphics(&self, device: usize, family: u32) -> bool {
         self.family_flags(device, family)
             .is_some_and(|flags| flags & vk::QueueFlags::GRAPHICS.as_raw() != 0)
-    }
-
-    fn sparse_shape(
-        &self,
-        device: usize,
-        vk_format: u32,
-        samples: u32,
-        usage: u32,
-        format: lampas_image::PixelFormat,
-    ) -> Option<crate::sparse::SparseImageShape> {
-        let registry = tables().registry_read();
-        let device_data = registry.devices.get(&device)?;
-        crate::sparse::sparse_image_shape(
-            device_data.instance,
-            device_data.physical_device,
-            vk::Format::from_raw(vk_format as i32),
-            vk::SampleCountFlags::from_raw(samples),
-            vk::ImageUsageFlags::from_raw(usage),
-            format,
-        )
     }
 
     fn buffer_is_bound(&self, id: ObjectId) -> bool {

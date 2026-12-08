@@ -1405,7 +1405,8 @@ impl Scene {
             .ok_or(Error::MissingObject(view.image.raw()))?;
         let format = vk::Format::from_raw(view.format as i32);
         let aspects = vk::ImageAspectFlags::from_raw(if view.aspects == 0 {
-            aspect_for_format(format).as_raw()
+            lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
+                .map_or(vk::ImageAspectFlags::COLOR.as_raw(), aspect_mask)
         } else {
             view.aspects
         });
@@ -2493,16 +2494,6 @@ impl Drop for Scene {
     fn drop(&mut self) {
         let device = self.device.clone();
         self.destroy(&device);
-    }
-}
-
-pub fn aspect_for_format(format: vk::Format) -> vk::ImageAspectFlags {
-    match format {
-        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
-        vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => {
-            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-        }
-        _ => vk::ImageAspectFlags::COLOR,
     }
 }
 

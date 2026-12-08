@@ -658,7 +658,17 @@ impl Builder<'_> {
                         });
                     }
                 }
-                Content::Memory { .. } => {}
+                Content::Memory { ranges, .. } => {
+                    for range in ranges {
+                        segments.push(ContentSegment {
+                            slot: ContentSlot::Memory {
+                                offset: range.offset,
+                            },
+                            bytes: range.data.len() as u64,
+                            hash: xxh3_64(&range.data),
+                        });
+                    }
+                }
             }
             digests.push(ContentDigest { stage, segments });
         }

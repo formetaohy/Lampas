@@ -111,15 +111,19 @@ pub unsafe extern "system" fn create_buffer(
     }
     let readable = used.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC);
     let created = unsafe { *buffer };
+    let sparse = used.flags.contains(vk::BufferCreateFlags::SPARSE_BINDING);
     let object = Object::Buffer(translate::buffer(&used));
     let entry = ResourceEntry::Buffer {
         device: device.as_raw() as usize,
         size: used.size,
-        sparse: used.flags.contains(vk::BufferCreateFlags::SPARSE_BINDING),
+        sparse,
         readable,
         owner: crate::state::Ownership::of(used.sharing_mode),
     };
     state::register_object_shared(ObjectKind::Buffer, handle_of(created), object, entry);
+    if sparse && created != vk::Buffer::null() {
+        state::probe_sparse_buffer_shared(device, created);
+    }
     if used
         .usage
         .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
@@ -193,6 +197,7 @@ pub unsafe extern "system" fn create_image(
     let joint = state::device_features_shared(device)
         .is_some_and(|features| !features.separate_depth_stencil_layouts)
         && pixel_format.is_some_and(lampas_image::PixelFormat::combines_depth_stencil);
+    let sparse = used.flags.contains(vk::ImageCreateFlags::SPARSE_BINDING);
     let entry = ResourceEntry::Image {
         device: device.as_raw() as usize,
         format: used.format.as_raw() as u32,
@@ -203,7 +208,7 @@ pub unsafe extern "system" fn create_image(
         samples: used.samples.as_raw(),
         usage: used.usage.as_raw(),
         linear: used.tiling == vk::ImageTiling::LINEAR,
-        sparse: used.flags.contains(vk::ImageCreateFlags::SPARSE_BINDING),
+        sparse,
         layouts: lampas_model::vulkan::SubresourceLayouts::new(
             used.mip_levels,
             used.array_layers,
@@ -223,6 +228,9 @@ pub unsafe extern "system" fn create_image(
         Object::Image(translate::image(&used)),
         entry,
     );
+    if sparse && created != vk::Image::null() {
+        state::probe_sparse_image_shared(device, created);
+    }
     result
 }
 

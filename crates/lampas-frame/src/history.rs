@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_image::ClearValue;
-use lampas_image::{ImageAspect, PixelFormat, mip_extent};
+use lampas_image::{ImageAspect, PixelFormat, TexelWindow, mip_extent};
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     ClearAttachment, Command, ContentStage, DynamicState, Object, SubresourceRange,
@@ -22,12 +22,20 @@ pub enum Error {
     NotImage(ObjectId),
     #[error("image {image} uses format {format}, which pixel history cannot read")]
     UnreadableFormat { image: ObjectId, format: u32 },
-    #[error(
-        "image {image} uses block compressed format {format}, whose texel blocks pixel history cannot address yet"
-    )]
-    CompressedFormat {
+    #[error("image {image} cannot be read at this pixel: {source}")]
+    Window {
         image: ObjectId,
-        format: &'static str,
+        #[source]
+        source: lampas_image::Error,
+    },
+    #[error(
+        "image {image} stored {pitch} bytes per row at mip {mip_level}, but its geometry needs {expected}"
+    )]
+    ContentRowPitch {
+        image: ObjectId,
+        mip_level: u32,
+        pitch: u32,
+        expected: u32,
     },
     #[error(
         "image {image} has extent {extent:?} at mip {mip_level}, which leaves no pixel {x},{y}"
@@ -154,27 +162,70 @@ pub struct Reading {
     bytes: [u8; 16],
     len: usize,
     value: [f64; 4],
+    channels: u8,
 }
 
 impl Reading {
-    pub fn of(bytes: &[u8], format: PixelFormat, aspect: ImageAspect) -> Option<Self> {
-        let mut storage = [0u8; 16];
-        if bytes.is_empty() || bytes.len() > storage.len() {
-            return None;
-        }
-        storage[..bytes.len()].copy_from_slice(bytes);
-        let view =
-            lampas_image::ImageView::new(format, aspect, [1, 1, 1], bytes.len() as u32, bytes)
-                .ok()?;
-        let image = view.to_rgba32f().ok()?;
+    pub fn of(
+        image: ObjectId,
+        bytes: &[u8],
+        format: PixelFormat,
+        aspect: ImageAspect,
+        window: TexelWindow,
+    ) -> Result<Self, Error> {
+        let decode = |source: lampas_image::Error| Error::Window { image, source };
+        let view = lampas_image::ImageView::new(
+            format,
+            aspect,
+            window.extent,
+            window.element_bytes,
+            bytes,
+        )
+        .map_err(decode)?;
+        let texel = view.texel_rgba32f(window.local).map_err(decode)?;
         let mut value = [0.0f64; 4];
-        for (slot, source) in value.iter_mut().zip(image.pixels.iter()) {
+        for (slot, source) in value.iter_mut().zip(texel.iter()) {
             *slot = f64::from(*source);
         }
-        Some(Self {
+        let mut channels = 0u8;
+        if let Some(plane) = format.plane_layout(aspect) {
+            channels = plane.channels as u8;
+            value = [0.0f64; 4];
+            for channel in 0..plane.channels as usize {
+                let source = plane.channel(bytes, channel * plane.channel_bytes as usize);
+                if channel < value.len() {
+                    value[channel] = f64::from(source);
+                }
+            }
+        }
+        let mut storage = [0u8; 16];
+        let len = match window.is_block() {
+            true => {
+                let identity = view.texel_rgba8(window.local).map_err(decode)?;
+                storage[..4].copy_from_slice(&identity);
+                4
+            }
+            false => {
+                let size = window.element_bytes as usize;
+                let element = bytes.get(..size).ok_or_else(|| {
+                    decode(lampas_image::Error::Truncated {
+                        format: format.name(),
+                        width: window.extent[0],
+                        height: window.extent[1],
+                        pitch: window.element_bytes,
+                        needed: window.bytes(),
+                        available: bytes.len() as u64,
+                    })
+                })?;
+                storage[..size].copy_from_slice(element);
+                size
+            }
+        };
+        Ok(Self {
             bytes: storage,
-            len: bytes.len(),
+            len,
             value,
+            channels,
         })
     }
 
@@ -184,6 +235,10 @@ impl Reading {
 
     pub fn value(&self) -> [f64; 4] {
         self.value
+    }
+
+    pub fn channels(&self) -> u8 {
+        self.channels
     }
 }
 
@@ -281,6 +336,7 @@ pub struct Plan {
     pub array_layers: u32,
     pub samples: u32,
     pub aspect: ImageAspect,
+    pub window: TexelWindow,
     pub x: u32,
     pub y: u32,
     pub mip_level: u32,
@@ -288,6 +344,20 @@ pub struct Plan {
     pub writers: Vec<Writer>,
     pub truncated: bool,
     pub notes: Vec<String>,
+}
+
+fn resolve_aspect(format: PixelFormat, aspect: ImageAspect) -> Option<ImageAspect> {
+    match format.is_multiplanar() {
+        true => match aspect {
+            ImageAspect::Color => Some(ImageAspect::Plane0),
+            ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => Some(aspect),
+            ImageAspect::Depth | ImageAspect::Stencil => None,
+        },
+        false => match aspect {
+            ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => None,
+            other => Some(other),
+        },
+    }
 }
 
 pub fn plan(
@@ -307,12 +377,6 @@ pub fn plan(
         image: request.image,
         format: image.format,
     })?;
-    if format.is_compressed() {
-        return Err(Error::CompressedFormat {
-            image: request.image,
-            format: format.name(),
-        });
-    }
     if request.mip_level >= image.mip_levels {
         return Err(Error::PixelOutside {
             image: request.image,
@@ -329,23 +393,27 @@ pub fn plan(
             layer: request.array_layer,
         });
     }
+    let aspect = resolve_aspect(format, request.aspect).ok_or(Error::MissingAspect {
+        image: request.image,
+        format: format.name(),
+        aspect: request.aspect.name(),
+    })?;
+    let layout = format.aspect_layout(aspect).ok_or(Error::MissingAspect {
+        image: request.image,
+        format: format.name(),
+        aspect: aspect.name(),
+    })?;
     let extent = mip_extent(image.extent, request.mip_level);
-    if request.x >= extent[0] || request.y >= extent[1] {
-        return Err(Error::PixelOutside {
+    let window = layout
+        .texel_window(aspect, extent, request.x, request.y)
+        .ok_or(Error::PixelOutside {
             image: request.image,
             extent,
             mip_level: request.mip_level,
             x: request.x,
             y: request.y,
-        });
-    }
-    if format.aspect_bytes(request.aspect).is_none() {
-        return Err(Error::MissingAspect {
-            image: request.image,
-            format: format.name(),
-            aspect: request.aspect.name(),
-        });
-    }
+        })?;
+    let request = Request { aspect, ..request };
     let traced = Probe {
         image: request.image,
         aspect: request.aspect,
@@ -383,7 +451,12 @@ pub fn plan(
             if let Some(depth_target) = event.depth_target
                 && depth_target != request.image
             {
-                related = aspect_probes(capture, depth_target, request.array_layer);
+                related = aspect_probes(
+                    capture,
+                    depth_target,
+                    request.array_layer,
+                    request.mip_level,
+                );
             }
             pass_depth = Some(event.depth);
         }
@@ -511,7 +584,7 @@ pub fn plan(
                 let ordinal = event.command_end.saturating_sub(1);
                 let covered = commands
                     .get(&ordinal)
-                    .map(|command| command_covers(command, event, request))
+                    .map(|command| command_covers(command, event, request, window))
                     .unwrap_or(Resolution::Unknown);
                 if covered == Resolution::Unknown {
                     continue;
@@ -569,7 +642,7 @@ pub fn plan(
                 let Some(host_image) = host_images.get(&event.submission) else {
                     continue;
                 };
-                if !host_image_writes(host_image, request) {
+                if !host_image_writes(host_image, request, window) {
                     continue;
                 }
                 writers.push(Writer {
@@ -609,6 +682,25 @@ pub fn plan(
             image.samples
         ));
     }
+    if window.is_block() {
+        notes.push(format!(
+            "the {}x{} block at {},{} holds this pixel, so every pixel in it reports the same value",
+            format.block().width,
+            format.block().height,
+            window.offset[0],
+            window.offset[1]
+        ));
+    }
+    if let Some(plane) = layout.plane() {
+        notes.push(format!(
+            "aspect {} holds {} channel(s) of {} bit(s) per {}x{} pixels, so neighbouring pixels above the chroma rate share this element",
+            aspect.name(),
+            plane.channels,
+            plane.channel_bits,
+            plane.subsample_width,
+            plane.subsample_height
+        ));
+    }
     let truncated = writers.len() > limit;
     writers.truncate(limit);
     let mut unique = BTreeSet::new();
@@ -620,7 +712,8 @@ pub fn plan(
         mip_levels: image.mip_levels,
         array_layers: image.array_layers,
         samples: image.samples,
-        aspect: request.aspect,
+        aspect,
+        window,
         x: request.x,
         y: request.y,
         mip_level: request.mip_level,
@@ -637,7 +730,12 @@ fn probes_of(traced: Probe, related: &[Probe]) -> Vec<Probe> {
     probes
 }
 
-fn aspect_probes(capture: &Capture, image: ObjectId, array_layer: u32) -> Vec<Probe> {
+fn aspect_probes(
+    capture: &Capture,
+    image: ObjectId,
+    array_layer: u32,
+    mip_level: u32,
+) -> Vec<Probe> {
     let Some(Object::Image(target)) = capture.objects.get(image).map(|entry| &entry.object) else {
         return Vec::new();
     };
@@ -649,13 +747,14 @@ fn aspect_probes(capture: &Capture, image: ObjectId, array_layer: u32) -> Vec<Pr
     } else {
         0
     };
+    let mip_level = mip_level.min(target.mip_levels.saturating_sub(1));
     let mut probes = Vec::new();
     for aspect in [ImageAspect::Depth, ImageAspect::Stencil] {
-        if format.aspect_bytes(aspect).is_some() {
+        if format.aspect_layout(aspect).is_some() {
             probes.push(Probe {
                 image,
                 aspect,
-                mip_level: 0,
+                mip_level,
                 array_layer: layer,
             });
         }
@@ -667,45 +766,98 @@ pub fn content_reading(
     capture: &Capture,
     frame: u32,
     image: ObjectId,
-    aspect: ImageAspect,
+    window: TexelWindow,
     mip_level: u32,
     array_layer: u32,
-    x: u32,
-    y: u32,
-) -> Option<Reading> {
-    let snapshot = capture.content_at(frame, image, ContentStage::Start)?;
-    let lampas_model::vulkan::Content::Image { format, layers, .. } = &snapshot.content else {
-        return None;
+) -> Result<Option<Reading>, Error> {
+    let Some(snapshot) = capture.content_at(frame, image, ContentStage::Start) else {
+        return Ok(None);
     };
-    let layer = layers.iter().find(|layer| {
-        layer.aspect == aspect
+    let lampas_model::vulkan::Content::Image {
+        format,
+        layers,
+        extent,
+        ..
+    } = &snapshot.content
+    else {
+        return Ok(None);
+    };
+    let Some(layer) = layers.iter().find(|layer| {
+        layer.aspect == window.aspect
             && layer.mip_level == mip_level
             && layer.array_layer == array_layer
             && layer.sample == 0
+    }) else {
+        return Ok(None);
+    };
+    let layout = format
+        .aspect_layout(window.aspect)
+        .ok_or(Error::MissingAspect {
+            image,
+            format: format.name(),
+            aspect: window.aspect.name(),
+        })?;
+    let geometry = layout.geometry(*extent, mip_level);
+    if layer.row_pitch != geometry.row_bytes {
+        return Err(Error::ContentRowPitch {
+            image,
+            mip_level,
+            pitch: layer.row_pitch,
+            expected: geometry.row_bytes,
+        });
+    }
+    let offset = window
+        .layer_offset(layer.row_pitch)
+        .ok_or(Error::PixelOutside {
+            image,
+            extent: geometry.copy_extent,
+            mip_level,
+            x: window.pixel[0],
+            y: window.pixel[1],
+        })?;
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let end = start
+        .checked_add(window.element_bytes as usize)
+        .ok_or(Error::PixelOutside {
+            image,
+            extent: geometry.copy_extent,
+            mip_level,
+            x: window.pixel[0],
+            y: window.pixel[1],
+        })?;
+    let bytes = layer.data.get(start..end).ok_or_else(|| Error::Window {
+        image,
+        source: lampas_image::Error::Truncated {
+            format: format.name(),
+            width: window.extent[0],
+            height: window.extent[1],
+            pitch: layer.row_pitch,
+            needed: end as u64,
+            available: layer.data.len() as u64,
+        },
     })?;
-    let texel = format.aspect_bytes(aspect)? as usize;
-    let offset = (y as usize)
-        .checked_mul(layer.row_pitch as usize)?
-        .checked_add(x as usize * texel)?;
-    let bytes = layer.data.get(offset..offset.checked_add(texel)?)?;
-    Reading::of(bytes, *format, aspect)
+    Ok(Some(Reading::of(
+        image,
+        bytes,
+        *format,
+        window.aspect,
+        window,
+    )?))
 }
 
 impl Plan {
-    pub fn initial(&self, capture: &Capture, frame: u32) -> Snapshot {
-        Snapshot::of(
+    pub fn initial(&self, capture: &Capture, frame: u32) -> Result<Snapshot, Error> {
+        Ok(Snapshot::of(
             content_reading(
                 capture,
                 frame,
                 self.image,
-                self.aspect,
+                self.window,
                 self.mip_level,
                 self.array_layer,
-                self.x,
-                self.y,
-            ),
+            )?,
             Vec::new(),
-        )
+        ))
     }
 
     pub fn traced_probe(&self) -> Probe {
@@ -780,39 +932,40 @@ fn writes_image(event: &Event, image: ObjectId) -> bool {
         .any(|edge| edge.resource == image && edge.access.writes())
 }
 
-fn host_image_writes(event: &lampas_model::vulkan::HostImageEvent, request: Request) -> bool {
+fn host_image_writes(
+    event: &lampas_model::vulkan::HostImageEvent,
+    request: Request,
+    window: TexelWindow,
+) -> bool {
     use lampas_model::vulkan::{HostImageOp, ImageWrite};
-    let covers = |write: &ImageWrite| {
-        write.image == request.image
-            && write.subresource.aspect & aspect_flag(request.aspect) != 0
-            && write.subresource.mip_level == request.mip_level
-            && request.array_layer >= write.subresource.base_array_layer
-            && request.array_layer
-                < write
-                    .subresource
-                    .base_array_layer
-                    .saturating_add(write.subresource.layer_count.max(1))
-            && offset_extent_contains(request.x, request.y, write.offset, write.extent)
+    let point = window.request_point();
+    let layers = |aspect: u32, mip: u32, base: u32, count: u32| {
+        aspect & aspect_flag(request.aspect) != 0
+            && mip == request.mip_level
+            && request.array_layer >= base
+            && request.array_layer < base.saturating_add(count.max(1))
     };
     match &event.op {
         HostImageOp::Transition(_) | HostImageOp::Download(_) => false,
-        HostImageOp::Upload(writes) => writes.iter().any(covers),
+        HostImageOp::Upload(writes) => writes.iter().any(|write: &ImageWrite| {
+            write.image == request.image
+                && layers(
+                    write.subresource.aspect,
+                    write.subresource.mip_level,
+                    write.subresource.base_array_layer,
+                    write.subresource.layer_count,
+                )
+                && offset_extent_contains(point, write.offset, write.extent)
+        }),
         HostImageOp::Copy(regions) => regions.iter().any(|region| {
             region.destination == request.image
-                && region.destination_subresource.aspect & aspect_flag(request.aspect) != 0
-                && region.destination_subresource.mip_level == request.mip_level
-                && request.array_layer >= region.destination_subresource.base_array_layer
-                && request.array_layer
-                    < region
-                        .destination_subresource
-                        .base_array_layer
-                        .saturating_add(region.destination_subresource.layer_count.max(1))
-                && offset_extent_contains(
-                    request.x,
-                    request.y,
-                    region.destination_offset,
-                    region.extent,
+                && layers(
+                    region.destination_subresource.aspect,
+                    region.destination_subresource.mip_level,
+                    region.destination_subresource.base_array_layer,
+                    region.destination_subresource.layer_count,
                 )
+                && offset_extent_contains(point, region.destination_offset, region.extent)
         }),
     }
 }
@@ -1100,7 +1253,13 @@ fn walk(
     Ok(())
 }
 
-fn command_covers(command: &Command, event: &Event, request: Request) -> Resolution {
+fn command_covers(
+    command: &Command,
+    event: &Event,
+    request: Request,
+    window: TexelWindow,
+) -> Resolution {
+    let point = window.request_point();
     let layers_match = |aspect: u32, mip: u32, base: u32, count: u32| {
         aspect & aspect_flag(request.aspect) != 0
             && mip == request.mip_level
@@ -1119,12 +1278,7 @@ fn command_covers(command: &Command, event: &Event, request: Request) -> Resolut
                 region.image_subresource.mip_level,
                 region.image_subresource.base_array_layer,
                 region.image_subresource.layer_count,
-            ) && offset_extent_contains(
-                request.x,
-                request.y,
-                region.image_offset,
-                region.image_extent,
-            )
+            ) && offset_extent_contains(point, region.image_offset, region.image_extent)
         }),
         Command::CopyImage {
             destination,
@@ -1136,12 +1290,7 @@ fn command_covers(command: &Command, event: &Event, request: Request) -> Resolut
                 region.destination_subresource.mip_level,
                 region.destination_subresource.base_array_layer,
                 region.destination_subresource.layer_count,
-            ) && offset_extent_contains(
-                request.x,
-                request.y,
-                region.destination_offset,
-                region.extent,
-            )
+            ) && offset_extent_contains(point, region.destination_offset, region.extent)
         }),
         Command::BlitImage {
             destination,
@@ -1157,7 +1306,7 @@ fn command_covers(command: &Command, event: &Event, request: Request) -> Resolut
                 region.destination_subresource.mip_level,
                 region.destination_subresource.base_array_layer,
                 region.destination_subresource.layer_count,
-            ) && offset_extent_contains(request.x, request.y, offset, extent)
+            ) && offset_extent_contains(point, offset, extent)
         }),
         Command::ResolveImage {
             destination,
@@ -1169,12 +1318,7 @@ fn command_covers(command: &Command, event: &Event, request: Request) -> Resolut
                 region.destination_subresource.mip_level,
                 region.destination_subresource.base_array_layer,
                 region.destination_subresource.layer_count,
-            ) && offset_extent_contains(
-                request.x,
-                request.y,
-                region.destination_offset,
-                region.extent,
-            )
+            ) && offset_extent_contains(point, region.destination_offset, region.extent)
         }),
         Command::ClearColorImage { image, ranges, .. }
         | Command::ClearDepthStencilImage { image, ranges, .. }
@@ -1213,12 +1357,12 @@ fn range_covers(range: &SubresourceRange, request: Request) -> bool {
                 .saturating_add(range.layer_count.max(1))
 }
 
-fn offset_extent_contains(x: u32, y: u32, offset: [i32; 3], extent: [u32; 3]) -> bool {
+fn offset_extent_contains(point: [u32; 2], offset: [i32; 3], extent: [u32; 3]) -> bool {
     if extent[0] == 0 || extent[1] == 0 {
         return false;
     }
-    let x = i64::from(x);
-    let y = i64::from(y);
+    let x = i64::from(point[0]);
+    let y = i64::from(point[1]);
     let left = i64::from(offset[0]);
     let top = i64::from(offset[1]);
     x >= left && x < left + i64::from(extent[0]) && y >= top && y < top + i64::from(extent[1])

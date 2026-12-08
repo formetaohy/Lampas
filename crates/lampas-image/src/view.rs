@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
-use crate::pixel::{self, AspectLayout, ImageAspect, PixelFormat};
+use crate::format::PixelFormat;
+use crate::pixel::{self, AspectLayout, ImageAspect};
 
 #[derive(Clone, Debug)]
 pub struct RgbaImage {
@@ -177,4 +178,32 @@ impl<'a> ImageView<'a> {
             self.row_pitch,
         )
     }
+
+    pub fn texel_rgba8(&self, local: [u32; 2]) -> Result<[u8; 4]> {
+        let image = self.to_rgba8()?;
+        let offset = texel_offset(image.width, image.height, local)?;
+        let mut pixel = [0u8; 4];
+        pixel.copy_from_slice(&image.pixels[offset..offset + 4]);
+        Ok(pixel)
+    }
+
+    pub fn texel_rgba32f(&self, local: [u32; 2]) -> Result<[f32; 4]> {
+        let image = self.to_rgba32f()?;
+        let offset = texel_offset(image.width, image.height, local)?;
+        let mut pixel = [0.0f32; 4];
+        pixel.copy_from_slice(&image.pixels[offset..offset + 4]);
+        Ok(pixel)
+    }
+}
+
+fn texel_offset(width: u32, height: u32, local: [u32; 2]) -> Result<usize> {
+    if local[0] >= width || local[1] >= height {
+        return Err(Error::OutsideWindow {
+            x: local[0],
+            y: local[1],
+            width,
+            height,
+        });
+    }
+    Ok(((local[1] * width + local[0]) * 4) as usize)
 }

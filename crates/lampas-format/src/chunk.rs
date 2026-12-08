@@ -75,11 +75,13 @@ pub mod ids {
     pub const REPLAY_BLOCKER: ChunkId = chunk_id(b"BLKR");
     pub const COMMAND_INDEX: ChunkId = chunk_id(b"RIDX");
     pub const SPARSE_BIND: ChunkId = chunk_id(b"SPRS");
+    pub const SPARSE_IMAGE_MEMORY: ChunkId = chunk_id(b"SPIM");
+    pub const SPARSE_BUFFER_MEMORY: ChunkId = chunk_id(b"SPBM");
     pub const HOST_IMAGE: ChunkId = chunk_id(b"HIMG");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 37] = [
+    pub const KNOWN: [ChunkId; 39] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -114,6 +116,8 @@ pub mod ids {
         REPLAY_BLOCKER,
         COMMAND_INDEX,
         SPARSE_BIND,
+        SPARSE_IMAGE_MEMORY,
+        SPARSE_BUFFER_MEMORY,
         HOST_IMAGE,
         SECTION_DIRECTORY,
         END,

@@ -1240,6 +1240,44 @@ pub fn layout_summary(capture: &Capture, id: lampas_core::ObjectId) -> String {
     }
 }
 
+fn sparse_aspect_name(mask: u32) -> String {
+    let mut parts = Vec::new();
+    for (bit, name) in [
+        (1u32, "color"),
+        (2, "depth"),
+        (4, "stencil"),
+        (8, "metadata"),
+        (16, "plane0"),
+        (32, "plane1"),
+        (64, "plane2"),
+    ] {
+        if mask & bit != 0 {
+            parts.push(name);
+        }
+    }
+    match parts.is_empty() {
+        true => format!("{mask:#x}"),
+        false => parts.join("+"),
+    }
+}
+
+fn sparse_image_detail(memory: &lampas_model::vulkan::SparseImageMemory) -> String {
+    let mut text = format!(" sparseBlock={}", bytes(memory.block_bytes));
+    for aspect in &memory.aspects {
+        let name = sparse_aspect_name(aspect.aspect);
+        text.push_str(&format!(
+            " {name}Block={}x{}x{}@{} mipTail={}..{}",
+            aspect.granularity[0],
+            aspect.granularity[1],
+            aspect.granularity[2],
+            bytes(memory.block_bytes),
+            aspect.mip_tail_first_lod,
+            bytes(aspect.mip_tail_size)
+        ));
+    }
+    text
+}
+
 pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
     let filter = filter.to_lowercase();
     let kind = entry.object.kind().name().to_lowercase();
@@ -1291,12 +1329,18 @@ fn memory_label(capture: &Capture, binding: &MemoryBinding) -> String {
 
 pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
     match &entry.object {
-        Object::Buffer(buffer) => format!(
-            "size={} usage={} mem={}",
-            bytes(buffer.size),
-            names::buffer_usage(buffer.usage),
-            memory_label(capture, &buffer.memory)
-        ),
+        Object::Buffer(buffer) => {
+            let mut text = format!(
+                "size={} usage={} mem={}",
+                bytes(buffer.size),
+                names::buffer_usage(buffer.usage),
+                memory_label(capture, &buffer.memory)
+            );
+            if let Some(memory) = capture.sparse_buffers.get(&entry.id) {
+                text.push_str(&format!(" sparsePage={}", bytes(memory.block_bytes)));
+            }
+            text
+        }
         Object::BufferView(view) => format!(
             "buffer={} format={} offset={} size={}",
             label(capture, view.buffer),
@@ -1333,6 +1377,9 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                     first.offset,
                     bytes(first.size)
                 ));
+            }
+            if let Some(memory) = capture.sparse_images.get(&entry.id) {
+                text.push_str(&sparse_image_detail(memory));
             }
             text
         }
@@ -2527,7 +2574,14 @@ fn history_value(
         }
         lampas_image::ImageAspect::Plane0
         | lampas_image::ImageAspect::Plane1
-        | lampas_image::ImageAspect::Plane2 => short(value[0]),
+        | lampas_image::ImageAspect::Plane2 => {
+            let channels = usize::from(reading.channels()).max(1);
+            let parts: Vec<String> = value[..channels.min(4)]
+                .iter()
+                .map(|channel| short(*channel))
+                .collect();
+            format!("({})", parts.join(","))
+        }
     }
 }
 
@@ -2631,13 +2685,29 @@ pub fn history(history: &lampas_frame::history::History) -> String {
         plan.y
     );
     out.push_str(&format!(
-        "mip={} layer={} aspect={} samples={} writers={}\n",
+        "mip={} layer={} aspect={} samples={} writers={}",
         plan.mip_level,
         plan.array_layer,
         aspect.name(),
         plan.samples,
         plan.writers.len()
     ));
+    if plan.window.is_plane() {
+        out.push_str(&format!(
+            " element={},{} elementBytes={}",
+            plan.window.element[0], plan.window.element[1], plan.window.element_bytes
+        ));
+    } else if plan.window.is_block() {
+        out.push_str(&format!(
+            " block={},{} texel={},{} blockBytes={}",
+            plan.window.offset[0],
+            plan.window.offset[1],
+            plan.window.local[0],
+            plan.window.local[1],
+            plan.window.element_bytes
+        ));
+    }
+    out.push('\n');
     out.push_str(&format!(
         "initial {}\n",
         history_snapshot(&history.initial, aspect)

@@ -31,6 +31,13 @@ pub enum Error {
     EmptyExtent(u32, u32),
     #[error("image holds {depth} depth plane(s), so plane {index} does not exist")]
     OutOfDepth { index: u32, depth: u32 },
+    #[error("texel {x},{y} lies outside the {width}x{height} decoded window")]
+    OutsideWindow {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
     #[error("ycbcr conversion value {value} is not modeled")]
     UnsupportedYcbcr { value: u32 },
     #[error("png: {0}")]

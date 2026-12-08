@@ -176,6 +176,8 @@ pub enum Record {
     },
     ImageLayout(ImageLayout),
     LinearImageMemory(crate::vulkan::layout::LinearImageMemory),
+    SparseImageMemory(crate::vulkan::SparseImageMemory),
+    SparseBufferMemory(crate::vulkan::SparseBufferMemory),
     Content(ContentSnapshot),
     ContentHeader {
         resource: ObjectId,
@@ -241,6 +243,8 @@ impl Record {
             Self::DescriptorBufferSet { .. } => ids::DESCRIPTOR_BUFFER_SET,
             Self::ImageLayout(_) => ids::IMAGE_STATE,
             Self::LinearImageMemory(_) => ids::IMAGE_MEMORY,
+            Self::SparseImageMemory(_) => ids::SPARSE_IMAGE_MEMORY,
+            Self::SparseBufferMemory(_) => ids::SPARSE_BUFFER_MEMORY,
             Self::Content(_) => ids::CONTENT,
             Self::ContentHeader { .. } => ids::CONTENT_HEADER,
             Self::ContentSummary { .. } => ids::CONTENT_SUMMARY,
@@ -321,6 +325,8 @@ impl Record {
             }
             Self::ImageLayout(layout) => layout.encode(&mut writer)?,
             Self::LinearImageMemory(memory) => memory.encode(&mut writer)?,
+            Self::SparseImageMemory(memory) => memory.encode(&mut writer)?,
+            Self::SparseBufferMemory(memory) => memory.encode(&mut writer),
             Self::Content(content) => content.encode_into(&mut writer)?,
             Self::ContentHeader {
                 resource,
@@ -446,6 +452,10 @@ impl Record {
             Self::LinearImageMemory(crate::vulkan::layout::LinearImageMemory::decode(
                 &mut reader,
             )?)
+        } else if id == ids::SPARSE_IMAGE_MEMORY {
+            Self::SparseImageMemory(crate::vulkan::SparseImageMemory::decode(&mut reader)?)
+        } else if id == ids::SPARSE_BUFFER_MEMORY {
+            Self::SparseBufferMemory(crate::vulkan::SparseBufferMemory::decode(&mut reader)?)
         } else if id == ids::CONTENT {
             Self::Content(ContentSnapshot::decode(&mut reader)?)
         } else if id == ids::CONTENT_HEADER {

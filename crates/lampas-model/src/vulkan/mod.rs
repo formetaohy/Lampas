@@ -6,6 +6,7 @@ pub mod metadata;
 pub mod names;
 pub mod object;
 pub mod query;
+pub mod sparse;
 pub mod state;
 pub mod stats;
 pub mod submit;
@@ -52,6 +53,7 @@ pub use query::{
     EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,
     QueryResult, TimeDomain, statistics_names,
 };
+pub use sparse::{SparseBufferMemory, SparseImageAspect, SparseImageMemory};
 pub use state::{
     CoarseSampleLocation, CoarseSampleOrder, ColorBlendAdvanced, ColorBlendAttachment,
     ColorBlendEquation, DynamicKind, DynamicState, SampleLocation, StencilOpState,
