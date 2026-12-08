@@ -1226,6 +1226,33 @@ pub type FnCmdTraceRays = for<'a> unsafe extern "system" fn(
     u32,
     u32,
 );
+pub type FnCmdBuildAccelerationStructureNv = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::AccelerationStructureInfoNV<'_>,
+    vk::Buffer,
+    vk::DeviceSize,
+    vk::Bool32,
+    vk::AccelerationStructureNV,
+    vk::AccelerationStructureNV,
+    vk::Buffer,
+    vk::DeviceSize,
+);
+pub type FnCmdCopyAccelerationStructureNv = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::AccelerationStructureNV,
+    vk::AccelerationStructureNV,
+    vk::CopyAccelerationStructureModeKHR,
+);
+pub type FnCmdWriteAccelerationStructuresPropertiesNv = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::AccelerationStructureNV,
+    vk::QueryType,
+    vk::QueryPool,
+    u32,
+);
+pub type FnCmdBindPipelineShaderGroupNv =
+    unsafe extern "system" fn(vk::CommandBuffer, vk::PipelineBindPoint, vk::Pipeline, u32);
 pub type FnCmdTraceRaysNv = unsafe extern "system" fn(
     vk::CommandBuffer,
     vk::Buffer,
@@ -1563,6 +1590,11 @@ pub struct DeviceNext {
     pub cmd_bind_descriptor_sets2: Option<FnCmdBindDescriptorSets2>,
     pub cmd_trace_rays: Option<FnCmdTraceRays>,
     pub cmd_trace_rays_nv: Option<FnCmdTraceRaysNv>,
+    pub cmd_build_acceleration_structure_nv: Option<FnCmdBuildAccelerationStructureNv>,
+    pub cmd_copy_acceleration_structure_nv: Option<FnCmdCopyAccelerationStructureNv>,
+    pub cmd_write_acceleration_structures_properties_nv:
+        Option<FnCmdWriteAccelerationStructuresPropertiesNv>,
+    pub cmd_bind_pipeline_shader_group_nv: Option<FnCmdBindPipelineShaderGroupNv>,
     pub cmd_trace_rays_indirect: Option<FnCmdTraceRaysIndirect>,
     pub cmd_trace_rays_indirect2: Option<FnCmdTraceRaysIndirect2>,
     pub cmd_build_acceleration_structures: Option<FnCmdBuildAccelerationStructures>,
@@ -1973,6 +2005,18 @@ impl DeviceNext {
                 ),
                 cmd_trace_rays: load_optional!(c"vkCmdTraceRaysKHR"),
                 cmd_trace_rays_nv: load_optional!(c"vkCmdTraceRaysNV"),
+                cmd_build_acceleration_structure_nv: load_optional!(
+                    c"vkCmdBuildAccelerationStructureNV"
+                ),
+                cmd_copy_acceleration_structure_nv: load_optional!(
+                    c"vkCmdCopyAccelerationStructureNV"
+                ),
+                cmd_write_acceleration_structures_properties_nv: load_optional!(
+                    c"vkCmdWriteAccelerationStructuresPropertiesNV"
+                ),
+                cmd_bind_pipeline_shader_group_nv: load_optional!(
+                    c"vkCmdBindPipelineShaderGroupNV"
+                ),
                 cmd_trace_rays_indirect: load_optional!(c"vkCmdTraceRaysIndirectKHR"),
                 cmd_trace_rays_indirect2: load_optional!(c"vkCmdTraceRaysIndirect2KHR"),
                 cmd_build_acceleration_structures: load_optional!(

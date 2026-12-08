@@ -5116,7 +5116,10 @@ impl Replayer {
                 .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
         })?;
         for (index, offset) in &placed {
-            let data = &writes[*index].data;
+            let write = &writes[*index];
+            let mut data = write.data.clone();
+            self.patcher
+                .patch_bytes(write.resource, write.offset, &mut data)?;
             let Ok(offset) = usize::try_from(*offset) else {
                 continue;
             };

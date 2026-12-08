@@ -359,6 +359,8 @@ pub struct ResolvedBinding {
     pub secondary: Option<ObjectId>,
     pub offset: u64,
     pub size: Option<u64>,
+    pub view: Option<ObjectId>,
+    pub kind: lampas_model::vulkan::DescriptorKind,
     pub label: String,
 }
 
@@ -426,8 +428,8 @@ impl DrawState {
         for slot in slots {
             for entry in slot.entries(capture, sequence) {
                 let dynamic = self.dynamic_offset(slot, capture, entry.binding, entry.array_index);
-                let (resource, secondary, offset, size) = match &entry.content {
-                    DescriptorContent::Unused => (None, None, 0, None),
+                let (resource, secondary, offset, size, view) = match &entry.content {
+                    DescriptorContent::Unused => (None, None, 0, None, None),
                     DescriptorContent::Buffer {
                         buffer,
                         offset,
@@ -437,6 +439,7 @@ impl DrawState {
                         None,
                         offset + u64::from(dynamic.unwrap_or(0)),
                         (*size != 0 && *size != u64::MAX).then_some(*size),
+                        None,
                     ),
                     DescriptorContent::Image { view, sampler, .. } => (
                         capture
@@ -445,6 +448,7 @@ impl DrawState {
                         *sampler,
                         0,
                         None,
+                        (!view.is_none()).then_some(*view),
                     ),
                     DescriptorContent::TexelBuffer { view } => (
                         capture
@@ -453,6 +457,7 @@ impl DrawState {
                         None,
                         0,
                         None,
+                        (!view.is_none()).then_some(*view),
                     ),
                     DescriptorContent::TexelBufferRange {
                         buffer,
@@ -464,6 +469,7 @@ impl DrawState {
                         None,
                         *offset,
                         (*size != 0 && *size != u64::MAX).then_some(*size),
+                        None,
                     ),
                     DescriptorContent::AccelerationStructure {
                         acceleration_structure,
@@ -472,8 +478,9 @@ impl DrawState {
                         None,
                         0,
                         None,
+                        None,
                     ),
-                    DescriptorContent::InlineUniform { .. } => (None, None, 0, None),
+                    DescriptorContent::InlineUniform { .. } => (None, None, 0, None, None),
                 };
                 resolved.push(ResolvedBinding {
                     slot: slot.slot,
@@ -483,6 +490,8 @@ impl DrawState {
                     secondary,
                     offset,
                     size,
+                    view,
+                    kind: entry.descriptor_type,
                     label: capture.descriptor_content_label(&entry.content, dynamic),
                 });
             }
@@ -1605,6 +1614,9 @@ struct Walker<'a> {
     queues: Vec<QueueTree>,
     command_ordinal: Option<u32>,
     ordinal_count: u32,
+    recording: u32,
+    recording_index: u32,
+    command_key: Option<(u32, u32)>,
     budget: Option<CommandBudget>,
     capture_frame: u32,
     warnings: Vec<String>,
@@ -1643,6 +1655,9 @@ impl<'a> Walker<'a> {
             queues: Vec::new(),
             command_ordinal: None,
             ordinal_count: 0,
+            recording: 0,
+            recording_index: 0,
+            command_key: None,
             budget: None,
             capture_frame: 0,
             warnings: Vec::new(),
@@ -1905,6 +1920,10 @@ impl<'a> Walker<'a> {
         }
         let mut stream = self.capture.command_stream(recording)?;
         self.visiting.push(recording);
+        let recording_before = self.recording;
+        let index_before = self.recording_index;
+        self.recording = recording;
+        self.recording_index = 0;
         for command in stream.by_ref() {
             if self.ordinal_count >= MAX_EXECUTED_COMMANDS {
                 self.budget = Some(CommandBudget {
@@ -1916,13 +1935,18 @@ impl<'a> Walker<'a> {
             let command = command?;
             self.walk_command(&command)?;
         }
+        self.recording = recording_before;
+        self.recording_index = index_before;
         self.visiting.pop();
         self.command_ordinal = None;
+        self.command_key = None;
         Ok(())
     }
 
     fn walk_command(&mut self, command: &Command) -> Result<(), crate::Error> {
         self.command_ordinal = Some(self.ordinal_count);
+        self.command_key = Some((self.recording, self.recording_index));
+        self.recording_index = self.recording_index.saturating_add(1);
         self.ordinal_count = self.ordinal_count.saturating_add(1);
         if mutates_state(command) {
             self.state_serial = self.state_serial.wrapping_add(1);
@@ -2756,14 +2780,33 @@ impl<'a> Walker<'a> {
                         buffer_span(self.capture, dispatch.buffer, dispatch.offset, None),
                     ));
                 }
-                let index = self.push_leaf_at(
-                    EventKind::Dispatch,
-                    format!(
-                        "TraceRaysIndirect2(#{}, +{})",
-                        dispatch.buffer, dispatch.offset
-                    ),
-                    RAY_TRACING_BIND_POINT,
+                let declaration = self
+                    .command_key
+                    .and_then(|key| self.capture.indirect2_layouts.get(&key));
+                let mut label = format!(
+                    "TraceRaysIndirect2(#{}, +{})",
+                    dispatch.buffer, dispatch.offset
                 );
+                if let Some(declaration) = declaration {
+                    label = format!(
+                        "TraceRaysIndirect2({} x {} x {})",
+                        declaration.width, declaration.height, declaration.depth
+                    );
+                    for region in declaration.regions() {
+                        if !region.buffer.is_none() {
+                            edges.push(ResourceEdge::read_span(
+                                region.buffer,
+                                buffer_span(
+                                    self.capture,
+                                    region.buffer,
+                                    region.offset,
+                                    Some(region.size),
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let index = self.push_leaf_at(EventKind::Dispatch, label, RAY_TRACING_BIND_POINT);
                 self.events[index].edges = merge_edges(edges);
             }
             Command::BuildAccelerationStructures { builds } => {

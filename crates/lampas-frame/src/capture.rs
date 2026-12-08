@@ -282,6 +282,7 @@ pub struct Capture {
     pub shader_group_handles: BTreeMap<ObjectId, BTreeMap<u32, (u32, Vec<u8>)>>,
     pub acceleration_builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
+    pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
     pub blockers: Vec<String>,
 }
 
@@ -416,6 +417,7 @@ impl Capture {
             shader_group_handles: BTreeMap::new(),
             acceleration_builds: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
+            indirect2_layouts: BTreeMap::new(),
             blockers: Vec::new(),
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
@@ -570,6 +572,15 @@ impl Capture {
                 }
                 Record::BufferAddress { buffer, address } => {
                     capture.buffer_addresses.insert(buffer, address);
+                }
+                Record::Indirect2Layout {
+                    recording,
+                    command,
+                    dispatch,
+                } => {
+                    capture
+                        .indirect2_layouts
+                        .insert((recording, command), dispatch);
                 }
                 Record::ReplayBlocker(reason) => {
                     capture.warnings.push(reason.clone());

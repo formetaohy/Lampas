@@ -533,6 +533,10 @@ pub struct RecordingBuffer {
     pub descriptor_sets: BTreeSet<ObjectId>,
     pub descriptor_buffers: BTreeSet<(ObjectId, u64, ObjectId)>,
     pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
+    pub indirect2: Vec<(u32, lampas_model::vulkan::BufferSlice)>,
+    pub range_arrays: Vec<(lampas_core::ObjectId, u64, u64)>,
+    pub transfer_writes: Vec<(ObjectId, u64, u64)>,
+    pub shader_writes: bool,
     pub submitted: bool,
 }
 
@@ -1748,6 +1752,29 @@ pub fn buffer_at_address(address: u64) -> Option<(ObjectId, u64)> {
     Some((id, offset))
 }
 
+pub fn buffer_span_at_address(address: u64, size: u64) -> Option<(ObjectId, u64)> {
+    let (id, offset) = buffer_at_address(address)?;
+    let bound = match tables().resources_read().get(&id) {
+        Some(ResourceEntry::Buffer { size: total, .. }) => *total,
+        _ => 0,
+    };
+    if offset.saturating_add(size) > bound {
+        return None;
+    }
+    Some((id, offset))
+}
+
+pub fn buffer_of_view(view: ObjectId) -> Option<ObjectId> {
+    match tables()
+        .pending_read()
+        .get(&view)
+        .map(|entry| &entry.object)
+    {
+        Some(Object::BufferView(object)) => Some(object.buffer),
+        _ => None,
+    }
+}
+
 pub fn acceleration_structure_at_address(address: u64) -> Option<ObjectId> {
     let id = tables()
         .addresses_read()
@@ -2147,6 +2174,8 @@ pub struct Layer {
     pub dirty_queues: BTreeSet<usize>,
     pub sparse_seed_done: bool,
     pub host_versions: HashMap<ObjectId, Vec<u8>>,
+    pub indirect2_declared: BTreeSet<(u32, u32)>,
+    pub indirect_blocked: BTreeSet<u32>,
 }
 
 impl Layer {
@@ -2196,6 +2225,8 @@ impl Layer {
             dirty_queues: BTreeSet::new(),
             sparse_seed_done: false,
             host_versions: HashMap::new(),
+            indirect2_declared: BTreeSet::new(),
+            indirect_blocked: BTreeSet::new(),
         }
     }
 
@@ -4205,6 +4236,10 @@ pub fn detach_capture(
                     descriptor_sets: BTreeSet::new(),
                     descriptor_buffers: BTreeSet::new(),
                     queries: BTreeMap::new(),
+                    indirect2: Vec::new(),
+                    range_arrays: Vec::new(),
+                    transfer_writes: Vec::new(),
+                    shader_writes: false,
                     submitted: buffer.submitted,
                 }
             })

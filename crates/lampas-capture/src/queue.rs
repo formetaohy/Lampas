@@ -217,6 +217,39 @@ fn stage_job(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
     state::layer().stage_job(job, warnings)
 }
 
+fn complete_indirect(plan: &mut crate::frame::SubmitPlan, queue: vk::Queue) {
+    let crate::frame::SubmitPlan::Reserved(reserve) = plan else {
+        return;
+    };
+    if reserve
+        .indirect
+        .iter()
+        .all(|scan| scan.dispatches.is_empty())
+    {
+        state::layer().complete_submit(plan, queue);
+        return;
+    }
+    let scans = std::mem::take(&mut reserve.indirect);
+    let devices: BTreeSet<usize> = scans
+        .iter()
+        .flat_map(|scan| scan.dispatches.iter())
+        .filter_map(|(_, slice)| crate::indirect::device_of_slice(slice))
+        .collect();
+    let triggers: BTreeSet<usize> = devices
+        .iter()
+        .flat_map(|device| crate::indirect::queues_of_device(*device))
+        .map(|handle| handle.as_raw() as usize)
+        .collect();
+    let waits = state::layer().drain_queues(&triggers);
+    let _warnings = drain_queues(waits);
+    let readback = crate::indirect::read_structs(scans, queue);
+    let mut layer = state::layer();
+    if let crate::frame::SubmitPlan::Reserved(reserve) = plan {
+        reserve.indirect = readback;
+    }
+    layer.complete_submit(plan, queue);
+}
+
 pub unsafe extern "system" fn submit(
     queue: vk::Queue,
     submit_count: u32,
@@ -242,6 +275,7 @@ pub unsafe extern "system" fn submit(
     let Some((ticket, mut plan, captures)) = prepared else {
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     };
+    complete_indirect(&mut plan, queue);
     let staged = stage_job(plan.take_job());
     let result = unsafe {
         let _call = crate::gate::driver().enter(queue);
@@ -294,6 +328,7 @@ pub unsafe extern "system" fn submit2(
     let Some((ticket, mut plan, captures)) = prepared else {
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     };
+    complete_indirect(&mut plan, queue);
     let staged = stage_job(plan.take_job());
     let result = unsafe {
         let _call = crate::gate::driver().enter(queue);

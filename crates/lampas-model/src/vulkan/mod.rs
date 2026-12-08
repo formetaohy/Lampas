@@ -14,11 +14,11 @@ pub mod submit;
 pub use command::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
     BufferSlice, BuildGeometry, BuildRange, BuildRanges, ClearAttachment, ClearRect, Command,
-    DescriptorBufferBinding, DescriptorBufferSet, EventDependency, ImageBarrier, ImageBlit,
-    ImageCopy, ImageResolve, IndirectBuild, MemoryBarrier, MultiDraw, MultiDrawIndexed,
-    PassSampleLocations, RENDERING_RESUMING, RENDERING_SUSPENDING, RateAttachment, Rect, SbtRegion,
-    ShaderBinding, ShadingRateAttachment, SubresourceLayers, SubresourceRange, VertexBufferBinding,
-    Viewport,
+    DescriptorBufferBinding, DescriptorBufferSet, EventDependency, INDIRECT2_BYTES, ImageBarrier,
+    ImageBlit, ImageCopy, ImageResolve, Indirect2Dispatch, IndirectBuild, MemoryBarrier, MultiDraw,
+    MultiDrawIndexed, PassSampleLocations, RENDERING_RESUMING, RENDERING_SUSPENDING,
+    RateAttachment, Rect, SbtRegion, ShaderBinding, ShadingRateAttachment, SubresourceLayers,
+    SubresourceRange, VertexBufferBinding, Viewport,
 };
 pub use content::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,

@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
-use lampas_frame::Capture;
-use lampas_model::vulkan::{BufferSlice, BuildGeometry, Command, Content, Object, SbtRegion};
+use lampas_frame::{Capture, FrameOp};
+use lampas_model::vulkan::{BuildGeometry, BuildRanges, Command, Content, Object, SbtRegion};
 
 use crate::error::Error;
 use crate::object::Scene;
@@ -10,39 +10,10 @@ use crate::object::Scene;
 const INSTANCE_BYTES: u64 = 64;
 const INSTANCE_REFERENCE_OFFSET: u64 = 56;
 const INSTANCE_REFERENCE_BYTES: u64 = 8;
-const TOKEN_PREFIX_BYTES: usize = 8;
 const DEVICE_ADDRESS_BYTES: u64 = 8;
-const INDIRECT2_BYTES: u64 = 100;
 
-#[derive(Clone, Copy)]
-struct RegionField {
-    address: u64,
-    size: u64,
-    stride: Option<u64>,
-}
-
-const INDIRECT2_REGIONS: [RegionField; 4] = [
-    RegionField {
-        address: 0,
-        size: 8,
-        stride: None,
-    },
-    RegionField {
-        address: 16,
-        size: 24,
-        stride: Some(32),
-    },
-    RegionField {
-        address: 40,
-        size: 48,
-        stride: Some(56),
-    },
-    RegionField {
-        address: 64,
-        size: 72,
-        stride: Some(80),
-    },
-];
+const INDIRECT2_REGION_ADDRESSES: [u64; 4] = [0, 16, 40, 64];
+const BUILD_RANGE_BYTES: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -124,13 +95,11 @@ impl AddressSpace {
 
 pub struct Patcher {
     tokens: BTreeMap<Vec<u8>, Vec<u8>>,
-    prefixes: HashMap<u64, Vec<Vec<u8>>>,
     handle_size: usize,
     positions: BTreeMap<ObjectId, Vec<PatchPosition>>,
     references: BTreeMap<u64, u64>,
-    reference_buffers: BTreeSet<ObjectId>,
     addresses: AddressSpace,
-    relocated: BTreeMap<ObjectId, Vec<Span>>,
+    spans: BTreeMap<ObjectId, Vec<Span>>,
 }
 
 impl Patcher {
@@ -161,14 +130,6 @@ impl Patcher {
                 tokens.insert(shot.to_vec(), replay.to_vec());
             }
         }
-        let mut prefixes: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
-        for shot in tokens.keys() {
-            let Some(prefix) = shot.get(..TOKEN_PREFIX_BYTES) else {
-                continue;
-            };
-            let prefix = u64::from_le_bytes(prefix.try_into().expect("eight bytes"));
-            prefixes.entry(prefix).or_default().push(shot.clone());
-        }
         let mut references = BTreeMap::new();
         for (id, structure) in &scene.acceleration_structures {
             let Some(Object::AccelerationStructure(captured)) =
@@ -182,97 +143,76 @@ impl Patcher {
         }
         let addresses = AddressSpace::of(capture, scene);
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::new();
-        let mut reference_buffers: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut memory: VirtualMemory = VirtualMemory::new(capture, frame);
         for recording in recordings {
             if !capture.recordings.contains_key(recording) {
                 continue;
             }
-            for command in capture.command_stream(*recording)? {
+            for (ordinal, command) in capture.command_stream(*recording)?.enumerate() {
                 let command = command?;
-                if let Some(regions) = command.sbt_regions() {
-                    for region in regions {
-                        let Some(table) = table_positions(region) else {
-                            continue;
-                        };
-                        positions
-                            .entry(region.buffer)
-                            .or_default()
-                            .extend(table.into_iter().map(|offset| PatchPosition {
-                                offset,
-                                kind: PatchKind::Handle,
-                            }));
-                    }
-                    continue;
-                }
-                match &command {
-                    Command::BuildAccelerationStructures { builds } => {
-                        for build in builds {
-                            instance_positions(build, &mut positions, &mut reference_buffers);
-                        }
-                    }
-                    Command::TraceRaysIndirect2 { dispatch } => {
-                        indirect2_positions(capture, frame, dispatch, &addresses, &mut positions)?;
-                    }
-                    _ => {}
-                }
+                declare_positions(
+                    capture,
+                    *recording,
+                    ordinal as u32,
+                    &command,
+                    &mut memory,
+                    &mut positions,
+                )?;
             }
         }
         for chain in capture.acceleration_builds.values() {
             for build in chain {
-                instance_positions(build, &mut positions, &mut reference_buffers);
+                direct_instance_positions(build, &mut positions);
+                indirect_instance_positions(&mut memory, build, &mut positions)?;
             }
         }
         propagate_copies(capture, recordings, &mut positions)?;
         verify_contents(capture, frame, &positions, handle_size)?;
+        let mut spans: BTreeMap<ObjectId, Vec<Span>> = BTreeMap::new();
+        for (buffer, entries) in &positions {
+            if handle_size == 0
+                && entries
+                    .iter()
+                    .all(|position| matches!(position.kind, PatchKind::Handle))
+            {
+                continue;
+            }
+            let mut widths: Vec<Span> = entries
+                .iter()
+                .map(|position| Span {
+                    offset: position.offset,
+                    width: position.width(handle_size),
+                })
+                .collect();
+            widths.sort_unstable_by_key(|span| span.offset);
+            widths.dedup();
+            spans.insert(*buffer, widths);
+        }
         Ok(Self {
             tokens,
-            prefixes,
             handle_size,
             positions,
             references,
-            reference_buffers,
             addresses,
-            relocated: BTreeMap::new(),
+            spans,
         })
     }
 
     pub fn patch(&mut self, buffer: ObjectId, base: u64, data: &mut [u8]) -> Result<(), Error> {
-        let Self {
-            tokens,
-            prefixes,
-            handle_size,
-            positions,
-            references,
-            reference_buffers,
-            addresses,
-            relocated,
-        } = self;
-        let mut spans: Vec<Span> = Vec::new();
-        if let Some(entries) = positions.get(&buffer) {
-            for position in entries {
-                apply(
-                    *position,
-                    *handle_size,
-                    tokens,
-                    references,
-                    addresses,
-                    base,
-                    buffer,
-                    data,
-                    &mut spans,
-                )?;
-            }
-        }
-        if reference_buffers.contains(&buffer) {
-            relocate_references(references, base, data, &mut spans);
-        }
-        if *handle_size != 0 {
-            relocate_tokens(*handle_size, tokens, prefixes, base, data, &mut spans);
-        }
-        if spans.is_empty() {
+        let Some(entries) = self.positions.get(&buffer) else {
             return Ok(());
+        };
+        for position in entries {
+            apply(
+                *position,
+                self.handle_size,
+                &self.tokens,
+                &self.references,
+                &self.addresses,
+                base,
+                data,
+            )?;
         }
-        merged(relocated.entry(buffer).or_default(), spans);
         Ok(())
     }
 
@@ -286,18 +226,239 @@ impl Patcher {
     }
 
     pub fn relocated(&self) -> &BTreeMap<ObjectId, Vec<Span>> {
-        &self.relocated
+        &self.spans
     }
 }
 
-fn merged(existing: &mut Vec<Span>, spans: Vec<Span>) {
-    for span in spans {
-        if existing.contains(&span) {
-            continue;
+struct VirtualMemory<'a> {
+    capture: &'a Capture,
+    frame: u32,
+    buffers: BTreeMap<ObjectId, Option<Vec<u8>>>,
+}
+
+impl<'a> VirtualMemory<'a> {
+    fn new(capture: &'a Capture, frame: u32) -> Self {
+        Self {
+            capture,
+            frame,
+            buffers: BTreeMap::new(),
         }
-        existing.push(span);
     }
-    existing.sort_unstable_by_key(|span| span.offset);
+
+    fn bytes(&mut self, buffer: ObjectId) -> Result<Option<&[u8]>, Error> {
+        if !self.buffers.contains_key(&buffer) {
+            let content = self.reconstruct(buffer)?;
+            self.buffers.insert(buffer, content);
+        }
+        Ok(self
+            .buffers
+            .get(&buffer)
+            .and_then(|content| content.as_deref()))
+    }
+
+    fn reconstruct(&self, buffer: ObjectId) -> Result<Option<Vec<u8>>, Error> {
+        let snapshot = self
+            .capture
+            .resource_content(self.frame, buffer)
+            .and_then(|content| content.start.as_ref());
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        if !snapshot.is_complete() {
+            return Err(Error::IncompleteContent(buffer));
+        }
+        let Content::Buffer { data, .. } = &snapshot.content else {
+            return Ok(None);
+        };
+        let mut content = data.clone();
+        for operation in self.capture.frame_ops_for(self.frame) {
+            let FrameOp::HostWrite(write) = operation else {
+                continue;
+            };
+            if write.resource != buffer {
+                continue;
+            }
+            let Ok(start) = usize::try_from(write.offset) else {
+                continue;
+            };
+            let end = start.saturating_add(write.data.len());
+            if end > content.len() {
+                continue;
+            }
+            content[start..end].copy_from_slice(&write.data);
+        }
+        Ok(Some(content))
+    }
+}
+
+fn declare_positions(
+    capture: &Capture,
+    recording: u32,
+    ordinal: u32,
+    command: &Command,
+    memory: &mut VirtualMemory,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    if let Some(regions) = command.sbt_regions() {
+        for region in regions {
+            table_positions(region, positions);
+        }
+        return Ok(());
+    }
+    match command {
+        Command::BuildAccelerationStructures { builds } => {
+            for build in builds {
+                direct_instance_positions(build, positions);
+                indirect_instance_positions(memory, build, positions)?;
+            }
+        }
+        Command::TraceRaysIndirect2 { dispatch } => {
+            let key = (recording, ordinal);
+            let Some(declaration) = capture.indirect2_layouts.get(&key) else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "recording {recording} command {ordinal} traces rays through vkCmdTraceRaysIndirect2KHR, but the capture declares no indirect structure layout for it, so the shader binding tables cannot be rebuilt"
+                )));
+            };
+            for (index, region) in declaration.regions().iter().enumerate() {
+                positions
+                    .entry(dispatch.buffer)
+                    .or_default()
+                    .push(PatchPosition {
+                        offset: dispatch.offset + INDIRECT2_REGION_ADDRESSES[index],
+                        kind: PatchKind::Address,
+                    });
+                table_positions(region, positions);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn table_positions(region: &SbtRegion, positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>) {
+    if region.buffer.is_none() || region.size == 0 {
+        return;
+    }
+    if region.stride == 0 {
+        positions
+            .entry(region.buffer)
+            .or_default()
+            .push(PatchPosition {
+                offset: region.offset,
+                kind: PatchKind::Handle,
+            });
+        return;
+    }
+    let count = region.size / region.stride;
+    positions
+        .entry(region.buffer)
+        .or_default()
+        .extend((0..count).map(|index| PatchPosition {
+            offset: region.offset + index * region.stride,
+            kind: PatchKind::Handle,
+        }));
+}
+
+fn direct_instance_positions(
+    build: &lampas_model::vulkan::AccelerationStructureBuild,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) {
+    for (index, geometry) in build.geometries.iter().enumerate() {
+        let BuildGeometry::Instances { instances, .. } = geometry else {
+            continue;
+        };
+        let Some(range) = build.ranges.range(index) else {
+            continue;
+        };
+        instance_span(
+            instances.buffer,
+            instances.offset,
+            u64::from(range.primitive_offset),
+            u64::from(range.primitive_count),
+            positions,
+        );
+    }
+}
+
+fn indirect_instance_positions(
+    memory: &mut VirtualMemory,
+    build: &lampas_model::vulkan::AccelerationStructureBuild,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    let BuildRanges::Indirect { indirect, .. } = &build.ranges else {
+        return Ok(());
+    };
+    let instances: Vec<(usize, lampas_model::vulkan::BufferSlice)> = build
+        .geometries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, geometry)| match geometry {
+            BuildGeometry::Instances { instances, .. } if !instances.buffer.is_none() => {
+                Some((index, *instances))
+            }
+            _ => None,
+        })
+        .collect();
+    if instances.is_empty() {
+        return Ok(());
+    }
+    let Some(content) = memory.bytes(indirect.address.buffer)? else {
+        return Err(Error::UnsupportedCapture(format!(
+            "buffer #{} holds indirect build ranges with no captured content, so acceleration structure instances cannot be rebuilt",
+            indirect.address.buffer
+        )));
+    };
+    let content = content.to_vec();
+    for (index, instance) in instances {
+        let base = indirect
+            .address
+            .offset
+            .saturating_add(index as u64 * u64::from(indirect.stride));
+        let Ok(start) = usize::try_from(base) else {
+            continue;
+        };
+        if start.saturating_add(BUILD_RANGE_BYTES as usize) > content.len() {
+            return Err(Error::UnsupportedCapture(format!(
+                "buffer #{} holds indirect build ranges shorter than geometry {index} of a ray tracing build, so acceleration structure instances cannot be rebuilt",
+                indirect.address.buffer
+            )));
+        }
+        let primitive_count =
+            u32::from_le_bytes(content[start..start + 4].try_into().expect("four bytes"));
+        let primitive_offset = u32::from_le_bytes(
+            content[start + 4..start + 8]
+                .try_into()
+                .expect("four bytes"),
+        );
+        instance_span(
+            instance.buffer,
+            instance.offset,
+            u64::from(primitive_offset),
+            u64::from(primitive_count),
+            positions,
+        );
+    }
+    Ok(())
+}
+
+fn instance_span(
+    buffer: ObjectId,
+    offset: u64,
+    primitive_offset: u64,
+    primitive_count: u64,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) {
+    if buffer.is_none() {
+        return;
+    }
+    let base = offset.saturating_add(primitive_offset);
+    positions
+        .entry(buffer)
+        .or_default()
+        .extend((0..primitive_count).map(|index| PatchPosition {
+            offset: base + index * INSTANCE_BYTES + INSTANCE_REFERENCE_OFFSET,
+            kind: PatchKind::Reference,
+        }));
 }
 
 fn apply(
@@ -307,9 +468,7 @@ fn apply(
     references: &BTreeMap<u64, u64>,
     addresses: &AddressSpace,
     base: u64,
-    buffer: ObjectId,
     data: &mut [u8],
-    spans: &mut Vec<Span>,
 ) -> Result<(), Error> {
     let Some(relative) = position.offset.checked_sub(base) else {
         return Ok(());
@@ -330,13 +489,7 @@ fn apply(
     match position.kind {
         PatchKind::Handle => {
             let Some(replacement) = tokens.get(slice) else {
-                if slice.iter().all(|byte| *byte == 0) {
-                    return Ok(());
-                }
-                return Err(Error::UnpatchedShaderGroupHandle {
-                    buffer,
-                    offset: position.offset,
-                });
+                return Ok(());
             };
             slice.copy_from_slice(replacement);
         }
@@ -353,209 +506,13 @@ fn apply(
                 return Ok(());
             }
             let Some((target, offset)) = addresses.locate(captured) else {
-                return Err(Error::UnresolvedBufferAddress {
-                    buffer,
-                    address: captured,
-                });
+                return Ok(());
             };
             let address = addresses.replay_address(target)?.saturating_add(offset);
             slice.copy_from_slice(&address.to_le_bytes());
         }
     }
-    spans.push(Span {
-        offset: position.offset,
-        width,
-    });
     Ok(())
-}
-
-fn relocate_tokens(
-    handle_size: usize,
-    tokens: &BTreeMap<Vec<u8>, Vec<u8>>,
-    prefixes: &HashMap<u64, Vec<Vec<u8>>>,
-    base: u64,
-    data: &mut [u8],
-    spans: &mut Vec<Span>,
-) {
-    if prefixes.is_empty() || data.len() < handle_size {
-        return;
-    }
-    let mut offset = 0usize;
-    while offset + handle_size <= data.len() {
-        let mut word = [0u8; TOKEN_PREFIX_BYTES];
-        word.copy_from_slice(&data[offset..offset + TOKEN_PREFIX_BYTES]);
-        let found = prefixes
-            .get(&u64::from_le_bytes(word))
-            .and_then(|candidates| {
-                candidates
-                    .iter()
-                    .find(|captured| data[offset..offset + handle_size] == captured[..])
-            })
-            .and_then(|captured| tokens.get(captured).map(|replay| (captured, replay)));
-        let Some((captured, replay)) = found else {
-            offset += 4;
-            continue;
-        };
-        let width = captured.len();
-        data[offset..offset + width].copy_from_slice(replay);
-        spans.push(Span {
-            offset: base.saturating_add(offset as u64),
-            width: width as u64,
-        });
-        offset += width;
-    }
-}
-
-fn instance_positions(
-    build: &lampas_model::vulkan::AccelerationStructureBuild,
-    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
-    reference_buffers: &mut BTreeSet<ObjectId>,
-) {
-    for (index, geometry) in build.geometries.iter().enumerate() {
-        let BuildGeometry::Instances { instances, .. } = geometry else {
-            continue;
-        };
-        let Some(range) = build.ranges.range(index) else {
-            if !instances.buffer.is_none() {
-                reference_buffers.insert(instances.buffer);
-            }
-            continue;
-        };
-        let base = instances.offset + u64::from(range.primitive_offset);
-        positions.entry(instances.buffer).or_default().extend(
-            (0..u64::from(range.primitive_count)).map(|index| PatchPosition {
-                offset: base + index * INSTANCE_BYTES + INSTANCE_REFERENCE_OFFSET,
-                kind: PatchKind::Reference,
-            }),
-        );
-    }
-}
-
-fn relocate_references(
-    references: &BTreeMap<u64, u64>,
-    base: u64,
-    data: &mut [u8],
-    spans: &mut Vec<Span>,
-) {
-    if references.is_empty() || data.len() < INSTANCE_REFERENCE_BYTES as usize {
-        return;
-    }
-    let mut offset = 0usize;
-    while offset + INSTANCE_REFERENCE_BYTES as usize <= data.len() {
-        let mut word = [0u8; INSTANCE_REFERENCE_BYTES as usize];
-        word.copy_from_slice(&data[offset..offset + INSTANCE_REFERENCE_BYTES as usize]);
-        let value = u64::from_le_bytes(word);
-        let Some(replacement) = references.get(&value) else {
-            offset += INSTANCE_REFERENCE_BYTES as usize;
-            continue;
-        };
-        data[offset..offset + INSTANCE_REFERENCE_BYTES as usize]
-            .copy_from_slice(&replacement.to_le_bytes());
-        spans.push(Span {
-            offset: base.saturating_add(offset as u64),
-            width: INSTANCE_REFERENCE_BYTES,
-        });
-        offset += INSTANCE_REFERENCE_BYTES as usize;
-    }
-}
-
-fn table_positions(region: &SbtRegion) -> Option<Vec<u64>> {
-    if region.buffer.is_none() || region.size == 0 {
-        return None;
-    }
-    match region.stride {
-        0 => Some(vec![region.offset]),
-        stride => {
-            let count = region.size / stride;
-            Some(
-                (0..count)
-                    .map(|index| region.offset + index * stride)
-                    .collect(),
-            )
-        }
-    }
-}
-
-fn indirect2_positions(
-    capture: &Capture,
-    frame: u32,
-    dispatch: &BufferSlice,
-    addresses: &AddressSpace,
-    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
-) -> Result<(), Error> {
-    let data = start_buffer(capture, frame, dispatch.buffer)?;
-    let start = usize::try_from(dispatch.offset).map_err(|_| Error::Indirect2Overflow {
-        buffer: dispatch.buffer,
-        offset: dispatch.offset,
-    })?;
-    let end = start
-        .checked_add(INDIRECT2_BYTES as usize)
-        .ok_or(Error::Indirect2Overflow {
-            buffer: dispatch.buffer,
-            offset: dispatch.offset,
-        })?;
-    if end > data.len() {
-        return Err(Error::Indirect2Short {
-            buffer: dispatch.buffer,
-            offset: dispatch.offset,
-            needed: INDIRECT2_BYTES,
-            available: data.len() as u64,
-        });
-    }
-    for field in INDIRECT2_REGIONS {
-        let read = |offset: u64| -> u64 {
-            let start = start + offset as usize;
-            u64::from_le_bytes(data[start..start + 8].try_into().expect("eight bytes"))
-        };
-        let address = read(field.address);
-        let size = read(field.size);
-        if address == 0 || size == 0 {
-            continue;
-        }
-        let Some((buffer, offset)) = addresses.locate(address) else {
-            return Err(Error::UnresolvedBufferAddress {
-                buffer: dispatch.buffer,
-                address,
-            });
-        };
-        positions
-            .entry(dispatch.buffer)
-            .or_default()
-            .push(PatchPosition {
-                offset: dispatch.offset + field.address,
-                kind: PatchKind::Address,
-            });
-        let region = SbtRegion {
-            buffer,
-            offset,
-            stride: field.stride.map(read).unwrap_or(size),
-            size,
-        };
-        if let Some(table) = table_positions(&region) {
-            positions
-                .entry(buffer)
-                .or_default()
-                .extend(table.into_iter().map(|offset| PatchPosition {
-                    offset,
-                    kind: PatchKind::Handle,
-                }));
-        }
-    }
-    Ok(())
-}
-
-fn start_buffer(capture: &Capture, frame: u32, buffer: ObjectId) -> Result<&[u8], Error> {
-    let snapshot = capture
-        .resource_content(frame, buffer)
-        .and_then(|content| content.start.as_ref())
-        .ok_or(Error::MissingContent(buffer))?;
-    if !snapshot.is_complete() {
-        return Err(Error::IncompleteContent(buffer));
-    }
-    let Content::Buffer { data, .. } = &snapshot.content else {
-        return Err(Error::MissingContent(buffer));
-    };
-    Ok(data.as_slice())
 }
 
 fn verify_contents(

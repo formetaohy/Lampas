@@ -14,6 +14,7 @@ mod gate;
 pub mod host;
 mod hostimage;
 mod hostwrite;
+mod indirect;
 mod io;
 mod memory;
 mod object;

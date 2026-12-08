@@ -227,6 +227,11 @@ pub enum Record {
     SparseBind(crate::vulkan::SparseBind),
     HostImage(crate::vulkan::HostImageEvent),
     HostWrite(crate::vulkan::HostWrite),
+    Indirect2Layout {
+        recording: u32,
+        command: u32,
+        dispatch: crate::vulkan::Indirect2Dispatch,
+    },
     ReplayBlocker(String),
     CaptureOverhead(crate::vulkan::CaptureOverhead),
     Warning(String),
@@ -270,6 +275,7 @@ impl Record {
             Self::SparseBind(_) => ids::SPARSE_BIND,
             Self::HostImage(_) => ids::HOST_IMAGE,
             Self::HostWrite(_) => ids::HOST_WRITE,
+            Self::Indirect2Layout { .. } => ids::INDIRECT2_LAYOUT,
             Self::ReplayBlocker(_) => ids::REPLAY_BLOCKER,
             Self::CaptureOverhead(_) => ids::CAPTURE_OVERHEAD,
             Self::Warning(_) => ids::WARNING,
@@ -407,6 +413,15 @@ impl Record {
             Self::SparseBind(bind) => bind.encode(&mut writer)?,
             Self::HostImage(event) => event.encode(&mut writer)?,
             Self::HostWrite(write) => write.encode(&mut writer)?,
+            Self::Indirect2Layout {
+                recording,
+                command,
+                dispatch,
+            } => {
+                writer.u32(*recording);
+                writer.u32(*command);
+                crate::vulkan::command::put_indirect2(&mut writer, dispatch);
+            }
             Self::ReplayBlocker(reason) => writer.string(reason)?,
             Self::CaptureOverhead(overhead) => overhead.encode(&mut writer),
             Self::Warning(message) => writer.string(message)?,
@@ -542,6 +557,12 @@ impl Record {
             Self::HostImage(crate::vulkan::HostImageEvent::decode(&mut reader)?)
         } else if id == ids::HOST_WRITE {
             Self::HostWrite(crate::vulkan::HostWrite::decode(&mut reader)?)
+        } else if id == ids::INDIRECT2_LAYOUT {
+            Self::Indirect2Layout {
+                recording: reader.u32()?,
+                command: reader.u32()?,
+                dispatch: crate::vulkan::command::get_indirect2(&mut reader)?,
+            }
         } else if id == ids::REPLAY_BLOCKER {
             Self::ReplayBlocker(reader.string()?)
         } else if id == ids::CAPTURE_OVERHEAD {

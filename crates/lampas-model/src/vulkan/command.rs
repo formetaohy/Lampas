@@ -176,6 +176,36 @@ pub struct SbtRegion {
     pub size: u64,
 }
 
+pub const INDIRECT2_BYTES: u64 = 100;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Indirect2Dispatch {
+    pub raygen: SbtRegion,
+    pub miss: SbtRegion,
+    pub hit: SbtRegion,
+    pub callable: SbtRegion,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+impl Indirect2Dispatch {
+    pub fn regions(&self) -> [SbtRegion; 4] {
+        [self.raygen, self.miss, self.hit, self.callable]
+    }
+}
+
+impl Default for SbtRegion {
+    fn default() -> Self {
+        Self {
+            buffer: ObjectId::NONE,
+            offset: 0,
+            stride: 0,
+            size: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VertexBufferBinding {
     pub buffer: ObjectId,
@@ -1126,6 +1156,28 @@ fn get_sbt_region(reader: &mut Reader<'_>) -> Result<SbtRegion> {
         offset: reader.u64()?,
         stride: reader.u64()?,
         size: reader.u64()?,
+    })
+}
+
+pub fn put_indirect2(writer: &mut Writer, dispatch: &Indirect2Dispatch) {
+    put_sbt_region(writer, &dispatch.raygen);
+    put_sbt_region(writer, &dispatch.miss);
+    put_sbt_region(writer, &dispatch.hit);
+    put_sbt_region(writer, &dispatch.callable);
+    writer.u32(dispatch.width);
+    writer.u32(dispatch.height);
+    writer.u32(dispatch.depth);
+}
+
+pub fn get_indirect2(reader: &mut Reader<'_>) -> Result<Indirect2Dispatch> {
+    Ok(Indirect2Dispatch {
+        raygen: get_sbt_region(reader)?,
+        miss: get_sbt_region(reader)?,
+        hit: get_sbt_region(reader)?,
+        callable: get_sbt_region(reader)?,
+        width: reader.u32()?,
+        height: reader.u32()?,
+        depth: reader.u32()?,
     })
 }
 

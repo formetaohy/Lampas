@@ -2263,6 +2263,203 @@ impl Snapshot {
         };
         properties
     }
+
+    pub fn read_ranges(
+        &self,
+        ranges: &[(vk::Buffer, u64, u64)],
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Some(Vec::new());
+        }
+        let device = &*self.ash;
+        let mut total = 0u64;
+        let mut spans = Vec::with_capacity(ranges.len());
+        for &(_, _, size) in ranges {
+            spans.push(total);
+            total = align(total.saturating_add(size));
+        }
+        let staging = Staging::create(device, self, total, warnings)?;
+        let outcome = self.record_ranges(device, &staging, ranges, &spans, warnings);
+        let result = outcome.and_then(|(pool, fence)| {
+            let collected = self.collect_ranges(device, &staging, fence, ranges, &spans, warnings);
+            unsafe { device.destroy_command_pool(pool, None) };
+            collected
+        });
+        unsafe {
+            device.destroy_buffer(staging.buffer, None);
+            device.free_memory(staging.memory, None);
+        }
+        result
+    }
+
+    fn record_ranges(
+        &self,
+        device: &ash::Device,
+        staging: &Staging,
+        ranges: &[(vk::Buffer, u64, u64)],
+        spans: &[u64],
+        warnings: &mut Vec<String>,
+    ) -> Option<(vk::CommandPool, vk::Fence)> {
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        let pool = match unsafe { device.create_command_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(error) => {
+                warnings.push(format!("indirect readback command pool failed: {error}"));
+                return None;
+            }
+        };
+        let result = self.record_ranges_inner(device, pool, staging, ranges, spans, warnings);
+        if result.is_none() {
+            unsafe { device.destroy_command_pool(pool, None) };
+            return None;
+        }
+        result.map(|fence| (pool, fence))
+    }
+
+    fn record_ranges_inner(
+        &self,
+        device: &ash::Device,
+        pool: vk::CommandPool,
+        staging: &Staging,
+        ranges: &[(vk::Buffer, u64, u64)],
+        spans: &[u64],
+        warnings: &mut Vec<String>,
+    ) -> Option<vk::Fence> {
+        let allocate_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let buffers = match unsafe { device.allocate_command_buffers(&allocate_info) } {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                warnings.push(format!("indirect readback command buffer failed: {error}"));
+                return None;
+            }
+        };
+        let command_buffer = buffers[0];
+        let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                warnings.push(format!("indirect readback fence failed: {error}"));
+                unsafe { device.free_command_buffers(pool, &buffers) };
+                return None;
+            }
+        };
+        let mut failed = false;
+        if !self.adopt_dispatch(command_buffer, warnings) {
+            failed = true;
+        }
+        if !failed {
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            if unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_err() {
+                warnings.push("indirect readback command buffer could not be recorded".to_owned());
+                failed = true;
+            }
+        }
+        if !failed {
+            Snapshot::record_availability(device, command_buffer);
+            for (index, &(source, source_offset, size)) in ranges.iter().enumerate() {
+                let region = vk::BufferCopy::default()
+                    .src_offset(source_offset)
+                    .dst_offset(spans[index])
+                    .size(size);
+                unsafe {
+                    device.cmd_copy_buffer(command_buffer, source, staging.buffer, &[region])
+                };
+            }
+            Snapshot::record_host_read_barrier(device, command_buffer);
+            if unsafe { device.end_command_buffer(command_buffer) }.is_err() {
+                warnings.push("indirect readback command buffer could not be recorded".to_owned());
+                failed = true;
+            }
+        }
+        if !failed && unsafe { device.reset_fences(&[fence]) }.is_err() {
+            warnings.push("indirect readback fence could not be reset".to_owned());
+            failed = true;
+        }
+        if !failed {
+            let command_buffers = [command_buffer];
+            let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+            if unsafe {
+                let _call = crate::gate::driver().enter(self.queue);
+                device.queue_submit(self.queue, &submits, fence)
+            }
+            .is_err()
+            {
+                warnings.push("indirect readback could not be submitted".to_owned());
+                failed = true;
+            }
+        }
+        if failed {
+            unsafe {
+                device.destroy_fence(fence, None);
+                device.free_command_buffers(pool, &buffers);
+            }
+            return None;
+        }
+        Some(fence)
+    }
+
+    fn collect_ranges(
+        &self,
+        device: &ash::Device,
+        staging: &Staging,
+        fence: vk::Fence,
+        ranges: &[(vk::Buffer, u64, u64)],
+        spans: &[u64],
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let status = unsafe { device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NANOSECONDS) };
+        unsafe { device.destroy_fence(fence, None) };
+        if status.is_err() {
+            warnings.push(
+                "indirect readback is still executing after its timeout and was abandoned"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let pointer = match unsafe {
+            device.map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
+        } {
+            Ok(pointer) => pointer.cast::<u8>(),
+            Err(error) => {
+                warnings.push(format!("indirect readback staging map failed: {error}"));
+                return None;
+            }
+        };
+        if !staging.host_coherent {
+            let range = vk::MappedMemoryRange::default()
+                .memory(staging.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            if let Err(error) = unsafe { device.invalidate_mapped_memory_ranges(&[range]) } {
+                warnings.push(format!(
+                    "indirect readback staging invalidate failed: {error}"
+                ));
+            }
+        }
+        let mut output = Vec::with_capacity(ranges.len());
+        for (index, &(_, _, size)) in ranges.iter().enumerate() {
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            let start = usize::try_from(spans[index]).unwrap_or(usize::MAX);
+            if start.saturating_add(size) > staging.size as usize {
+                unsafe { device.unmap_memory(staging.memory) };
+                warnings.push("indirect readback staging overflowed its mapping".to_owned());
+                return None;
+            }
+            let mut bytes = vec![0u8; size];
+            unsafe {
+                std::ptr::copy_nonoverlapping(pointer.add(start), bytes.as_mut_ptr(), size);
+            }
+            output.push(bytes);
+        }
+        unsafe { device.unmap_memory(staging.memory) };
+        Some(output)
+    }
 }
 
 fn group_images<'a>(

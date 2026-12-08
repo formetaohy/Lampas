@@ -737,7 +737,7 @@ pub fn plan(
                             .as_ref()
                             .is_none_or(|state| covered_by_raster(state, request))
                 });
-                if !raster && !descriptor_writes(event, capture, request.image) {
+                if !raster && !descriptor_writes(event, capture, request) {
                     continue;
                 }
                 let probes = probes_of(traced, &related);
@@ -769,7 +769,7 @@ pub fn plan(
                 });
             }
             EventKind::Dispatch => {
-                if !descriptor_writes(event, capture, request.image) {
+                if !descriptor_writes(event, capture, request) {
                     continue;
                 }
                 writers.push(Writer {
@@ -1265,25 +1265,54 @@ fn inside_render_area(request: Request, event: &Event) -> bool {
     inside_x && inside_y
 }
 
-fn descriptor_writes(event: &Event, capture: &Capture, image: ObjectId) -> bool {
+fn descriptor_writes(event: &Event, capture: &Capture, request: Request) -> bool {
     let Some(state) = event.state.as_ref() else {
         return false;
     };
     let slots = state.slots_at(event.bind_point);
     event.descriptors(capture).iter().any(|binding| {
-        if binding.resource != Some(image) {
+        if binding.resource != Some(request.image) {
             return false;
         }
-        let Some(slot) = slots.iter().find(|slot| slot.slot == binding.slot) else {
-            return false;
+        let storage = match binding.kind {
+            lampas_model::vulkan::DescriptorKind::StorageImage => true,
+            lampas_model::vulkan::DescriptorKind::Mutable => {
+                let Some(slot) = slots.iter().find(|slot| slot.slot == binding.slot) else {
+                    return false;
+                };
+                let Some(layout) = descriptor_layout(capture, slot) else {
+                    return false;
+                };
+                layout.bindings.iter().any(|declared| {
+                    declared.binding == binding.binding
+                        && declared.mutable_types.contains(&STORAGE_IMAGE)
+                })
+            }
+            _ => false,
         };
-        let Some(layout) = descriptor_layout(capture, slot) else {
+        if !storage {
             return false;
-        };
-        layout.bindings.iter().any(|declared| {
-            declared.binding == binding.binding && declared.descriptor_type == STORAGE_IMAGE
-        })
+        }
+        view_covers(capture, binding.view, request)
     })
+}
+
+fn view_covers(capture: &Capture, view: Option<ObjectId>, request: Request) -> bool {
+    let Some(view) = view else {
+        return true;
+    };
+    let Some(Object::ImageView(object)) = capture.objects.get(view).map(|entry| &entry.object)
+    else {
+        return true;
+    };
+    let range = SubresourceRange {
+        aspect: object.aspects,
+        base_mip_level: object.base_mip_level,
+        level_count: object.level_count,
+        base_array_layer: object.base_array_layer,
+        layer_count: object.layer_count,
+    };
+    subresource_covers(Some(range), request)
 }
 
 fn descriptor_layout<'a>(

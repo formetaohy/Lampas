@@ -331,6 +331,18 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdTraceRaysIndirect2KHR" => entry(crate::command::trace_rays_indirect2 as *const ()),
         b"vkCmdTraceRaysKHR" => entry(crate::command::trace_rays as *const ()),
         b"vkCmdTraceRaysNV" => entry(crate::command::trace_rays_nv as *const ()),
+        b"vkCmdBuildAccelerationStructureNV" => {
+            entry(crate::command::build_acceleration_structure_nv as *const ())
+        }
+        b"vkCmdCopyAccelerationStructureNV" => {
+            entry(crate::command::copy_acceleration_structure_nv as *const ())
+        }
+        b"vkCmdWriteAccelerationStructuresPropertiesNV" => {
+            entry(crate::command::write_acceleration_structures_properties_nv as *const ())
+        }
+        b"vkCmdBindPipelineShaderGroupNV" => {
+            entry(crate::command::bind_pipeline_shader_group_nv as *const ())
+        }
         b"vkCreateCommandPool" => entry(crate::object::create_command_pool as *const ()),
         b"vkDestroyCommandPool" => entry(crate::object::destroy_command_pool as *const ()),
         b"vkCreateQueryPool" => entry(crate::object::create_query_pool as *const ()),

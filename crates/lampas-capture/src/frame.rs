@@ -127,38 +127,43 @@ pub struct SubmitCapture {
     pub kind: SubmissionKind,
 }
 
+pub struct SubmitReserve {
+    pub sequences: Vec<u64>,
+    pub queue: u32,
+    pub queue_handle: usize,
+    pub family: Option<u32>,
+    pub descriptor_sequence: u64,
+    pub resources: BTreeSet<ObjectId>,
+    pub targets: BTreeSet<ObjectId>,
+    pub indirect: Vec<crate::indirect::IndirectScan>,
+    pub batch: BTreeSet<u32>,
+    pub job: Option<CaptureJob>,
+}
+
 pub enum SubmitPlan {
     Absent,
-    Reserved {
-        sequences: Vec<u64>,
-        queue: u32,
-        queue_handle: usize,
-        family: Option<u32>,
-        descriptor_sequence: u64,
-        resources: BTreeSet<ObjectId>,
-        job: Option<CaptureJob>,
-    },
+    Reserved(Box<SubmitReserve>),
 }
 
 impl SubmitPlan {
     pub fn sequences(&self) -> &[u64] {
         match self {
             Self::Absent => &[],
-            Self::Reserved { sequences, .. } => sequences,
+            Self::Reserved(reserve) => &reserve.sequences,
         }
     }
 
     pub fn take_job(&mut self) -> Option<CaptureJob> {
         match self {
             Self::Absent => None,
-            Self::Reserved { job, .. } => job.take(),
+            Self::Reserved(reserve) => reserve.job.take(),
         }
     }
 
     fn take_resources(&mut self) -> BTreeSet<ObjectId> {
         match self {
             Self::Absent => BTreeSet::new(),
-            Self::Reserved { resources, .. } => std::mem::take(resources),
+            Self::Reserved(reserve) => std::mem::take(&mut reserve.resources),
         }
     }
 }
@@ -489,27 +494,86 @@ impl Layer {
             sequences.push(self.next_sequence());
         }
         let family = queue_data.as_ref().map(|data| data.info.family);
-        let job = snapshot_targets
-            .filter(|targets| !targets.is_empty())
-            .map(|targets| {
-                self.snapshot_job(
-                    targets,
-                    Some(queue),
-                    ContentStage::Start,
-                    Vec::new(),
-                    false,
-                    self.frame_index,
-                )
-            });
-        SubmitPlan::Reserved {
+        let indirect = if captures_frame {
+            crate::indirect::scan(&recordings, &self.indirect2_declared)
+        } else {
+            Vec::new()
+        };
+        SubmitPlan::Reserved(Box::new(SubmitReserve {
             sequences,
             queue: queue_id,
             queue_handle: queue.as_raw() as usize,
             family,
             descriptor_sequence,
             resources,
-            job,
+            targets: snapshot_targets.unwrap_or_default(),
+            indirect,
+            batch: recordings.clone(),
+            job: None,
+        }))
+    }
+
+    pub fn complete_submit(&mut self, plan: &mut SubmitPlan, trigger: vk::Queue) {
+        let SubmitPlan::Reserved(reserve) = plan else {
+            return;
+        };
+        let batch = reserve.batch.clone();
+        let mut target_set = std::mem::take(&mut reserve.targets);
+        for scan in &reserve.indirect {
+            let mut blockers = Vec::new();
+            let declarations = crate::indirect::resolve_scan(scan, &mut blockers);
+            let mut regions = Vec::new();
+            for declaration in &declarations {
+                for region in declaration.dispatch.regions() {
+                    if !region.buffer.is_none() {
+                        regions.push((
+                            region.buffer,
+                            region.offset,
+                            region.offset.saturating_add(region.size),
+                        ));
+                    }
+                }
+            }
+            if !self.indirect_blocked.contains(&scan.recording) {
+                blockers.extend(crate::indirect::check_structure_writes(
+                    scan,
+                    &regions,
+                    &batch,
+                    &self.submitted_recordings,
+                ));
+                if !blockers.is_empty() {
+                    self.indirect_blocked.insert(scan.recording);
+                }
+            }
+            for message in blockers {
+                self.blocker(message);
+            }
+            for declaration in declarations {
+                for region in declaration.dispatch.regions() {
+                    if !region.buffer.is_none() && self.frame.insert(region.buffer) {
+                        target_set.insert(region.buffer);
+                    }
+                }
+                self.indirect2_declared
+                    .insert((scan.recording, declaration.command));
+                self.extend_frame_stream(Record::Indirect2Layout {
+                    recording: scan.recording,
+                    command: declaration.command,
+                    dispatch: declaration.dispatch,
+                });
+            }
         }
+        if target_set.is_empty() {
+            return;
+        }
+        reserve.job = Some(self.snapshot_job(
+            target_set,
+            Some(trigger),
+            ContentStage::Start,
+            Vec::new(),
+            false,
+            self.frame_index,
+        ));
     }
 
     pub fn record_sparse_bind(
@@ -591,17 +655,14 @@ impl Layer {
         fence: ObjectId,
     ) {
         let resources = plan.take_resources();
-        let SubmitPlan::Reserved {
-            sequences,
-            queue,
-            queue_handle,
-            family,
-            descriptor_sequence,
-            ..
-        } = plan
-        else {
+        let SubmitPlan::Reserved(reserve) = plan else {
             return;
         };
+        let sequences = reserve.sequences.clone();
+        let queue = reserve.queue;
+        let queue_handle = reserve.queue_handle;
+        let family = reserve.family;
+        let descriptor_sequence = reserve.descriptor_sequence;
         if !tables().capturing() {
             return;
         }
@@ -622,9 +683,9 @@ impl Layer {
             recordings.extend(submit.recordings.iter().copied());
             self.extend_frame_stream(Record::Submit(Submission {
                 sequence,
-                queue: *queue,
+                queue,
                 frame_index: self.frame_index,
-                descriptor_sequence: *descriptor_sequence,
+                descriptor_sequence,
                 kind: submit.kind,
                 command_buffers: submit.recordings,
                 waits: submit.waits,
@@ -640,7 +701,7 @@ impl Layer {
         for recording in &recordings {
             reachable.extend(crate::state::reachable_recordings(recording.recording));
         }
-        self.commit_submit(&reachable, &resources, *family, *queue_handle);
+        self.commit_submit(&reachable, &resources, family, queue_handle);
         for recording in &recordings {
             let entry = tables()
                 .recordings_read()
@@ -1583,6 +1644,8 @@ impl Layer {
         self.dirty_queues.clear();
         *tables().memory_maps_write() = crate::state::MemoryMapTable::default();
         self.content_sequence = 0;
+        self.indirect2_declared.clear();
+        self.indirect_blocked.clear();
     }
 }
 
@@ -1872,6 +1935,100 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
         }
         _ => {}
     }
+    match command {
+        Command::TraceRaysIndirect2 { dispatch } if !dispatch.buffer.is_none() => {
+            buffer.indirect2.push((buffer.commands, *dispatch));
+        }
+        Command::BuildAccelerationStructures { builds } => {
+            for build in builds {
+                if let Some((indirect, _)) = build.ranges.indirect()
+                    && !indirect.address.buffer.is_none()
+                {
+                    let size = u64::from(indirect.geometry_count)
+                        .saturating_mul(u64::from(indirect.stride));
+                    buffer.range_arrays.push((
+                        indirect.address.buffer,
+                        indirect.address.offset,
+                        size,
+                    ));
+                }
+            }
+        }
+        Command::CopyBuffer {
+            destination,
+            regions,
+            ..
+        } if !destination.is_none() => {
+            for region in regions {
+                buffer.transfer_writes.push((
+                    *destination,
+                    region.destination_offset,
+                    region.destination_offset.saturating_add(region.size),
+                ));
+            }
+        }
+        Command::CopyBufferImage {
+            buffer: target,
+            to_image: false,
+            ..
+        } if !target.is_none() => {
+            buffer.transfer_writes.push((*target, 0, u64::MAX));
+        }
+        Command::FillBuffer {
+            buffer: target,
+            offset,
+            size,
+            ..
+        } if !target.is_none() => {
+            buffer
+                .transfer_writes
+                .push((*target, *offset, offset.saturating_add(*size)));
+        }
+        Command::UpdateBuffer {
+            buffer: target,
+            offset,
+            data,
+        } if !target.is_none() => {
+            buffer.transfer_writes.push((
+                *target,
+                *offset,
+                offset.saturating_add(data.len() as u64),
+            ));
+        }
+        Command::CopyQueryPoolResults {
+            destination,
+            offset,
+            count,
+            stride,
+            ..
+        } if !destination.is_none() => {
+            let bytes = u64::from(count.saturating_sub(1))
+                .saturating_mul(*stride)
+                .saturating_add(8);
+            buffer
+                .transfer_writes
+                .push((*destination, *offset, offset.saturating_add(bytes)));
+        }
+        Command::Draw { .. }
+        | Command::DrawIndexed { .. }
+        | Command::DrawIndirect { .. }
+        | Command::DrawIndirectCount { .. }
+        | Command::DrawMeshTasks { .. }
+        | Command::DrawMeshTasksNv { .. }
+        | Command::DrawMeshTasksIndirect { .. }
+        | Command::DrawMeshTasksIndirectCount { .. }
+        | Command::DrawMulti { .. }
+        | Command::DrawMultiIndexed { .. }
+        | Command::Dispatch { .. }
+        | Command::DispatchIndirect { .. }
+        | Command::DispatchBase { .. }
+        | Command::TraceRays { .. }
+        | Command::TraceRaysIndirect { .. }
+        | Command::TraceRaysIndirect2 { .. } => {
+            buffer.shader_writes = true;
+        }
+        _ => {}
+    }
     buffer.updates.extend(updates);
     aggregate_resources(buffer, command);
     aggregate_queries(buffer, command);
@@ -2053,6 +2210,10 @@ pub fn begin_recording_shared(
         descriptor_sets: BTreeSet::new(),
         descriptor_buffers: BTreeSet::new(),
         queries: BTreeMap::new(),
+        indirect2: Vec::new(),
+        range_arrays: Vec::new(),
+        transfer_writes: Vec::new(),
+        shader_writes: false,
         submitted: false,
     }));
     tables().recordings_write().insert(recording, entry.clone());

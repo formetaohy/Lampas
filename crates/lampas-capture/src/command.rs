@@ -4299,6 +4299,134 @@ pub unsafe extern "system" fn trace_rays_nv(
     );
 }
 
+pub unsafe extern "system" fn build_acceleration_structure_nv(
+    command_buffer: vk::CommandBuffer,
+    info: *const vk::AccelerationStructureInfoNV<'_>,
+    instance_data: vk::Buffer,
+    instance_offset: vk::DeviceSize,
+    update: vk::Bool32,
+    destination: vk::AccelerationStructureNV,
+    source: vk::AccelerationStructureNV,
+    scratch: vk::Buffer,
+    scratch_offset: vk::DeviceSize,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(build) = state::next_function(
+        next.cmd_build_acceleration_structure_nv,
+        "vkCmdBuildAccelerationStructureNV",
+    ) else {
+        return;
+    };
+    unsafe {
+        build(
+            command_buffer,
+            info,
+            instance_data,
+            instance_offset,
+            update,
+            destination,
+            source,
+            scratch,
+            scratch_offset,
+        )
+    };
+    if !state::tables().capturing() {
+        return;
+    }
+    state::blocker_now(
+        "vkCmdBuildAccelerationStructureNV builds acceleration structures through the NVIDIA extension, which lampas does not model"
+            .to_owned(),
+    );
+}
+
+pub unsafe extern "system" fn copy_acceleration_structure_nv(
+    command_buffer: vk::CommandBuffer,
+    destination: vk::AccelerationStructureNV,
+    source: vk::AccelerationStructureNV,
+    mode: vk::CopyAccelerationStructureModeKHR,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(copy) = state::next_function(
+        next.cmd_copy_acceleration_structure_nv,
+        "vkCmdCopyAccelerationStructureNV",
+    ) else {
+        return;
+    };
+    unsafe { copy(command_buffer, destination, source, mode) };
+    if !state::tables().capturing() {
+        return;
+    }
+    state::blocker_now(
+        "vkCmdCopyAccelerationStructureNV copies acceleration structures through the NVIDIA extension, which lampas does not model"
+            .to_owned(),
+    );
+}
+
+pub unsafe extern "system" fn write_acceleration_structures_properties_nv(
+    command_buffer: vk::CommandBuffer,
+    count: u32,
+    structures: *const vk::AccelerationStructureNV,
+    query_type: vk::QueryType,
+    query_pool: vk::QueryPool,
+    first_query: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(write) = state::next_function(
+        next.cmd_write_acceleration_structures_properties_nv,
+        "vkCmdWriteAccelerationStructuresPropertiesNV",
+    ) else {
+        return;
+    };
+    unsafe {
+        write(
+            command_buffer,
+            count,
+            structures,
+            query_type,
+            query_pool,
+            first_query,
+        )
+    };
+    if !state::tables().capturing() {
+        return;
+    }
+    state::blocker_now(
+        "vkCmdWriteAccelerationStructuresPropertiesNV reads acceleration structure sizes through the NVIDIA extension, which lampas does not model"
+            .to_owned(),
+    );
+}
+
+pub unsafe extern "system" fn bind_pipeline_shader_group_nv(
+    command_buffer: vk::CommandBuffer,
+    bind_point: vk::PipelineBindPoint,
+    pipeline: vk::Pipeline,
+    group: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(bind) = state::next_function(
+        next.cmd_bind_pipeline_shader_group_nv,
+        "vkCmdBindPipelineShaderGroupNV",
+    ) else {
+        return;
+    };
+    unsafe { bind(command_buffer, bind_point, pipeline, group) };
+    if !state::tables().capturing() {
+        return;
+    }
+    state::blocker_now(
+        "vkCmdBindPipelineShaderGroupNV binds shader groups through the NVIDIA extension, which lampas does not model"
+            .to_owned(),
+    );
+}
+
 pub unsafe extern "system" fn pipeline_barrier(
     command_buffer: vk::CommandBuffer,
     source_stage: vk::PipelineStageFlags,
