@@ -591,9 +591,6 @@ pub unsafe extern "system" fn create_device(
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*original_info });
-    if state::tables().capturing() {
-        crate::coverage::reject_unmodeled(&extensions);
-    }
     let features_chain = crate::feature::FeatureChain::read(unsafe { &*original_info });
     let known = state::physical_device_data(physical_device);
     let needs_properties = known.as_ref().is_none_or(|data| data.name.is_empty());

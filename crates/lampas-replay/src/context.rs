@@ -78,6 +78,9 @@ pub struct OptionalCommands {
     pub create_shaders: Option<FnCreateShaders>,
     pub destroy_shader: Option<FnDestroyShader>,
     pub bind_shaders: Option<FnCmdBindShaders>,
+    pub set_ray_tracing_pipeline_stack_size: Option<FnCmdSetRayTracingPipelineStackSize>,
+    pub write_acceleration_structures_properties:
+        Option<FnCmdWriteAccelerationStructuresProperties>,
 }
 
 pub type FnCmdDrawMeshTasks = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
@@ -227,6 +230,15 @@ pub type FnCmdSetCoverageModulationMode =
     unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageModulationModeNV);
 pub type FnCmdSetCoverageReductionMode =
     unsafe extern "system" fn(vk::CommandBuffer, vk::CoverageReductionModeNV);
+pub type FnCmdSetRayTracingPipelineStackSize = unsafe extern "system" fn(vk::CommandBuffer, u32);
+pub type FnCmdWriteAccelerationStructuresProperties = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::AccelerationStructureKHR,
+    vk::QueryType,
+    vk::QueryPool,
+    u32,
+);
 
 pub struct Context {
     entry: ash::Entry,
@@ -655,6 +667,8 @@ impl Context {
             create_shaders: None,
             destroy_shader: None,
             bind_shaders: None,
+            set_ray_tracing_pipeline_stack_size: None,
+            write_acceleration_structures_properties: None,
         };
         macro_rules! extended {
             ($field:ident, $name:literal) => {
@@ -776,6 +790,14 @@ impl Context {
         extended!(
             set_coverage_reduction_mode,
             c"vkCmdSetCoverageReductionModeNV"
+        );
+        extended!(
+            set_ray_tracing_pipeline_stack_size,
+            c"vkCmdSetRayTracingPipelineStackSizeKHR"
+        );
+        extended!(
+            write_acceleration_structures_properties,
+            c"vkCmdWriteAccelerationStructuresPropertiesKHR"
         );
         optional.set_viewport_with_count =
             command_pointer(&instance, handle, c"vkCmdSetViewportWithCount")

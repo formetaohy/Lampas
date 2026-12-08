@@ -1017,6 +1017,15 @@ pub type FnCmdSetFragmentShadingRate = unsafe extern "system" fn(
     *const [vk::FragmentShadingRateCombinerOpKHR; 2],
 );
 pub type FnCmdSetDeviceMask = unsafe extern "system" fn(vk::CommandBuffer, u32);
+pub type FnCmdSetRayTracingPipelineStackSize = unsafe extern "system" fn(vk::CommandBuffer, u32);
+pub type FnCmdWriteAccelerationStructuresProperties = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::AccelerationStructureKHR,
+    vk::QueryType,
+    vk::QueryPool,
+    u32,
+);
 pub type FnEnumerateDeviceExtensionProperties = for<'a> unsafe extern "system" fn(
     vk::PhysicalDevice,
     *const c_char,
@@ -1606,6 +1615,9 @@ pub struct DeviceNext {
     pub cmd_set_color_blend_advanced: Option<FnCmdSetColorBlendAdvanced>,
     pub cmd_set_fragment_shading_rate: Option<FnCmdSetFragmentShadingRate>,
     pub cmd_set_device_mask: Option<FnCmdSetDeviceMask>,
+    pub cmd_set_ray_tracing_pipeline_stack_size: Option<FnCmdSetRayTracingPipelineStackSize>,
+    pub cmd_write_acceleration_structures_properties:
+        Option<FnCmdWriteAccelerationStructuresProperties>,
     pub cmd_set_discard_rectangle: Option<FnCmdSetDiscardRectangle>,
     pub cmd_set_discard_rectangle_enable: Option<FnCmdSetBool>,
     pub cmd_set_discard_rectangle_mode: Option<FnCmdSetDiscardRectangleMode>,
@@ -2052,6 +2064,12 @@ impl DeviceNext {
                 cmd_set_color_blend_advanced: load_optional!(c"vkCmdSetColorBlendAdvancedEXT"),
                 cmd_set_fragment_shading_rate: load_optional!(c"vkCmdSetFragmentShadingRateKHR"),
                 cmd_set_device_mask: load_alias!(c"vkCmdSetDeviceMask", c"vkCmdSetDeviceMaskKHR"),
+                cmd_set_ray_tracing_pipeline_stack_size: load_optional!(
+                    c"vkCmdSetRayTracingPipelineStackSizeKHR"
+                ),
+                cmd_write_acceleration_structures_properties: load_optional!(
+                    c"vkCmdWriteAccelerationStructuresPropertiesKHR"
+                ),
                 cmd_set_discard_rectangle: load_optional!(c"vkCmdSetDiscardRectangleEXT"),
                 cmd_set_discard_rectangle_enable: load_optional!(
                     c"vkCmdSetDiscardRectangleEnableEXT"

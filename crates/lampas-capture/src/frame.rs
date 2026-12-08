@@ -2236,6 +2236,13 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
         Command::CopyQueryPoolResults { destination, .. } => {
             used.insert(*destination);
         }
+        Command::WriteAccelerationStructuresProperties {
+            structures, pool, ..
+        } => {
+            used.extend(structures.iter().copied().filter(|id| !id.is_none()));
+            used.insert(*pool);
+        }
+        Command::SetRayTracingPipelineStackSize { .. } => {}
         Command::ConditionalRenderingBegin { buffer, .. } => {
             used.insert(*buffer);
         }

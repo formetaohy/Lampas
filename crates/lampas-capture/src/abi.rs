@@ -311,6 +311,10 @@ pub fn verify() {
             same(crate::command::set_coverage_modulation_table_enable);
         let _: vk::PFN_vkCmdSetCoverageReductionModeNV =
             same(crate::command::set_coverage_reduction_mode);
+        let _: vk::PFN_vkCmdSetRayTracingPipelineStackSizeKHR =
+            same(crate::command::set_ray_tracing_pipeline_stack_size);
+        let _: vk::PFN_vkCmdWriteAccelerationStructuresPropertiesKHR =
+            same(crate::command::write_acceleration_structures_properties);
 
         let _: vk::PFN_vkQueueSubmit = same(crate::queue::submit);
         let _: vk::PFN_vkQueueSubmit2 = same(crate::queue::submit2);

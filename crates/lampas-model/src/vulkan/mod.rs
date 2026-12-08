@@ -16,8 +16,8 @@ pub use command::{
     BufferSlice, BuildGeometry, BuildRange, ClearAttachment, ClearRect, Command,
     DescriptorBufferBinding, DescriptorBufferSet, EventDependency, ImageBarrier, ImageBlit,
     ImageCopy, ImageResolve, MemoryBarrier, MultiDraw, MultiDrawIndexed, PassSampleLocations,
-    RateAttachment, Rect, SbtRegion, ShaderBinding, ShadingRateAttachment, SubresourceLayers,
-    SubresourceRange, Viewport,
+    RENDERING_RESUMING, RENDERING_SUSPENDING, RateAttachment, Rect, SbtRegion, ShaderBinding,
+    ShadingRateAttachment, SubresourceLayers, SubresourceRange, Viewport,
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,

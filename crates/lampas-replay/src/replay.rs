@@ -387,9 +387,11 @@ fn execute(
         command_buffer_count: 0,
         descriptor_sequence: 0,
         remaining,
+        truncated: false,
         patcher,
         active_attachments: BTreeSet::new(),
         in_rendering: false,
+        suspended: None,
         open_queries: Vec::new(),
         skipped_query_commands: 0,
         builds: collect_builds(capture, &scan)?,
@@ -536,9 +538,11 @@ struct Replayer {
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
+    truncated: bool,
     patcher: crate::patch::Patcher,
     active_attachments: BTreeSet<ObjectId>,
     in_rendering: bool,
+    suspended: Option<SuspendedInstance>,
     open_queries: Vec<(vk::QueryPool, u32)>,
     skipped_query_commands: usize,
     builds: HashMap<ObjectId, AccelerationStructureBuild>,
@@ -551,6 +555,10 @@ struct Replayer {
     profile_data: Option<crate::profile::ProfileData>,
     probe: Option<ProbeState>,
     discarded: BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+}
+
+struct SuspendedInstance {
+    begin: Box<Command>,
 }
 
 struct ProbeState {
@@ -734,7 +742,9 @@ impl Replayer {
         let begin = capture.recording_begin(recording).unwrap_or_default();
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::from_raw(begin.usage));
-        self.active_attachments.clear();
+        if self.suspended.is_none() {
+            self.active_attachments.clear();
+        }
         self.scratch_mark = self.scene.scratch_mark();
         check("vkBeginCommandBuffer", unsafe {
             self.context
@@ -825,6 +835,9 @@ impl Replayer {
                 .remaining
                 .is_some_and(|remaining| remaining.commands == 0)
         {
+            if cut {
+                self.truncated = true;
+            }
             if secondary {
                 while self.open_queries.len() > query_mark {
                     if let Some((pool, query)) = self.open_queries.pop() {
@@ -833,7 +846,10 @@ impl Replayer {
                 }
                 passes.clear();
             } else {
-                self.close_passes(capture, &buffer, passes);
+                if self.suspended.is_some() {
+                    return Err(Error::SuspendedBoundary);
+                }
+                self.close_passes(capture, &buffer, passes)?;
             }
         }
         visited.remove(&recording);
@@ -845,7 +861,7 @@ impl Replayer {
         capture: &Capture,
         buffer: &vk::CommandBuffer,
         passes: &mut Vec<PassState>,
-    ) {
+    ) -> Result<(), Error> {
         for (pool, query) in std::mem::take(&mut self.open_queries) {
             unsafe { self.context.device.cmd_end_query(*buffer, pool, query) };
         }
@@ -860,12 +876,16 @@ impl Replayer {
                     unsafe { self.context.device.cmd_end_render_pass(*buffer) };
                     self.finish_render_pass_layouts(capture, render_pass_id, &views);
                 }
-                PassState::DynamicRendering { .. } => unsafe {
-                    self.context.device.cmd_end_rendering(*buffer)
-                },
+                PassState::DynamicRendering { flags, .. } => {
+                    if flags.contains(vk::RenderingFlags::SUSPENDING) {
+                        return Err(Error::SuspendedBoundary);
+                    }
+                    unsafe { self.context.device.cmd_end_rendering(*buffer) };
+                }
             }
             self.end_profile(*buffer, mark);
         }
+        Ok(())
     }
 
     fn end_profile(&self, buffer: vk::CommandBuffer, mark: Option<crate::profile::Mark>) {
@@ -1066,6 +1086,15 @@ impl Replayer {
         passes: &mut Vec<PassState>,
         family: u32,
     ) -> Result<(), Error> {
+        if self.suspended.is_some()
+            && !matches!(
+                command,
+                Command::BeginRendering { flags, .. }
+                    if vk::RenderingFlags::from_raw(*flags).contains(vk::RenderingFlags::RESUMING)
+            )
+        {
+            return Err(Error::SuspendedSequence);
+        }
         match command {
             Command::BeginRenderPass { .. } => {
                 self.begin_render_pass(capture, buffer, command, passes, None)?;
@@ -1109,16 +1138,39 @@ impl Replayer {
                     self.end_profile(buffer, mark);
                 }
             }
-            Command::BeginRendering { .. } => {
-                self.begin_rendering(buffer, command, passes, false)?;
+            Command::BeginRendering { flags, .. } => {
+                let flags = vk::RenderingFlags::from_raw(*flags);
+                if let Some(suspended) = self.suspended.take() {
+                    if !same_rendering_instance(&suspended.begin, command) {
+                        return Err(Error::RenderingMismatch);
+                    }
+                    self.begin_rendering(buffer, command, passes, false)?;
+                } else if flags.contains(vk::RenderingFlags::RESUMING) {
+                    return Err(Error::ResumeWithoutSuspension);
+                } else {
+                    if flags.contains(vk::RenderingFlags::SUSPENDING) && self.profile.is_some() {
+                        return Err(Error::ProfileUnsupported(
+                            "the frame suspends a render pass instance, and profiling cannot place a timestamp between a suspended and a resumed instance"
+                                .to_owned(),
+                        ));
+                    }
+                    self.begin_rendering(buffer, command, passes, false)?;
+                }
             }
             Command::EndRendering => {
                 unsafe { self.context.device.cmd_end_rendering(buffer) };
+                let state = passes.pop();
+                if let Some(state) = state {
+                    self.end_profile(buffer, state.profile());
+                    if let PassState::DynamicRendering { flags, begin, .. } = state
+                        && flags.contains(vk::RenderingFlags::SUSPENDING)
+                    {
+                        self.suspended = Some(SuspendedInstance { begin });
+                        return Ok(());
+                    }
+                }
                 self.in_rendering = false;
                 self.active_attachments.clear();
-                if let Some(state) = passes.pop() {
-                    self.end_profile(buffer, state.profile());
-                }
             }
             Command::BindPipeline {
                 bind_point,
@@ -2046,6 +2098,49 @@ impl Replayer {
                     self.build_acceleration_structure(buffer, capture, build)?;
                 }
             }
+            Command::SetRayTracingPipelineStackSize { size } => {
+                let Some(set) = self.context.optional.set_ray_tracing_pipeline_stack_size else {
+                    return Err(Error::UnsupportedCommand("ray tracing pipeline stack size"));
+                };
+                unsafe { set(buffer, *size) };
+            }
+            Command::WriteAccelerationStructuresProperties {
+                structures,
+                query_type,
+                pool,
+                first,
+            } => {
+                let Some(write) = self
+                    .context
+                    .optional
+                    .write_acceleration_structures_properties
+                else {
+                    return Err(Error::UnsupportedCommand(
+                        "acceleration structure property query",
+                    ));
+                };
+                if let Some(query_pool) = self.scene.query_pool(*pool)? {
+                    let handles = structures
+                        .iter()
+                        .map(|structure| self.scene.acceleration_structure(*structure))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .into_iter()
+                        .map(|structure| structure.handle)
+                        .collect::<Vec<_>>();
+                    unsafe {
+                        write(
+                            buffer,
+                            handles.len() as u32,
+                            handles.as_ptr(),
+                            vk::QueryType::from_raw(*query_type as i32),
+                            query_pool,
+                            *first,
+                        )
+                    };
+                } else {
+                    self.skipped_query_commands += 1;
+                }
+            }
             Command::CopyAccelerationStructure {
                 source,
                 destination,
@@ -2422,12 +2517,22 @@ impl Replayer {
         passes: &mut Vec<PassState>,
         index: usize,
     ) -> Result<(), Error> {
+        if self.suspended.is_some() {
+            return Err(Error::SuspendedBoundary);
+        }
         let Some(mut state) = self.probe.take() else {
             return Ok(());
         };
         state.done[index] = true;
         let targets = state.slots.stops.get(index).cloned().unwrap_or_default();
         let suspended = std::mem::take(passes);
+        for pass in &suspended {
+            if let PassState::DynamicRendering { flags, .. } = pass
+                && flags.contains(vk::RenderingFlags::SUSPENDING)
+            {
+                return Err(Error::SuspendedBoundary);
+            }
+        }
         for pass in suspended.iter().rev() {
             self.end_pass(capture, buffer, pass);
         }
@@ -4378,6 +4483,9 @@ impl Replayer {
             for (buffer, recording) in buffers.iter().zip(submission.command_buffers.iter()) {
                 self.record_primary(capture, *buffer, recording.recording, family)?;
             }
+            if self.suspended.is_some() {
+                return Err(Error::UnresumedRendering);
+            }
             recorded.push(Some(Recorded {
                 submission,
                 pool,
@@ -4650,6 +4758,18 @@ impl Replayer {
 
     fn verify_queries(&mut self, capture: &Capture, frame: u32) -> Result<QueryComparison, Error> {
         let mut comparison = QueryComparison::default();
+        if self.truncated {
+            for result in &capture.query_results {
+                if result.frame_index == frame {
+                    comparison.not_reproducible += result.count as usize;
+                }
+            }
+            self.warnings.push(
+                "the replay stopped at a boundary before the frame finished, so replay did not reproduce the queries the capture read and left them unproven"
+                    .to_owned(),
+            );
+            return Ok(comparison);
+        }
         let latest = latest_query_results(capture, frame);
         for result in &capture.query_results {
             if result.frame_index != frame {
@@ -6272,4 +6392,67 @@ fn verify_acceleration_structures(
         }
     }
     Ok(())
+}
+
+fn same_rendering_instance(a: &Command, b: &Command) -> bool {
+    let (
+        Command::BeginRendering {
+            layer_count: a_layers,
+            area: a_area,
+            view_mask: a_views,
+            colors: a_colors,
+            depth: a_depth,
+            stencil: a_stencil,
+            shading_rate: a_rate,
+            density_map: a_density,
+            ..
+        },
+        Command::BeginRendering {
+            layer_count: b_layers,
+            area: b_area,
+            view_mask: b_views,
+            colors: b_colors,
+            depth: b_depth,
+            stencil: b_stencil,
+            shading_rate: b_rate,
+            density_map: b_density,
+            ..
+        },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    *a_layers == *b_layers
+        && a_area.offset == b_area.offset
+        && a_area.extent == b_area.extent
+        && *a_views == *b_views
+        && a_colors.len() == b_colors.len()
+        && a_colors
+            .iter()
+            .zip(b_colors.iter())
+            .all(|(left, right)| same_attachment(left, right))
+        && a_depth.is_some() == b_depth.is_some()
+        && a_stencil.is_some() == b_stencil.is_some()
+        && a_depth
+            .as_ref()
+            .zip(b_depth.as_ref())
+            .is_none_or(|(left, right)| same_attachment(left, right))
+        && a_stencil
+            .as_ref()
+            .zip(b_stencil.as_ref())
+            .is_none_or(|(left, right)| same_attachment(left, right))
+        && a_rate.map(|rate| (rate.view, rate.layout, rate.texel_size))
+            == b_rate.map(|rate| (rate.view, rate.layout, rate.texel_size))
+        && a_density.map(|rate| (rate.view, rate.layout))
+            == b_density.map(|rate| (rate.view, rate.layout))
+}
+
+fn same_attachment(a: &Attachment, b: &Attachment) -> bool {
+    a.view == b.view
+        && a.resolve_view == b.resolve_view
+        && a.resolve_mode == b.resolve_mode
+        && a.resolve_layout == b.resolve_layout
+        && a.layout == b.layout
+        && a.load_op == b.load_op
+        && a.store_op == b.store_op
 }

@@ -6351,3 +6351,79 @@ pub unsafe extern "system" fn set_coverage_reduction_mode(
         lampas_model::vulkan::DynamicState::CoverageReductionMode(mode.as_raw() as u32),
     );
 }
+
+pub unsafe extern "system" fn set_ray_tracing_pipeline_stack_size(
+    command_buffer: vk::CommandBuffer,
+    size: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(set) = state::next_function(
+        next.cmd_set_ray_tracing_pipeline_stack_size,
+        "vkCmdSetRayTracingPipelineStackSizeKHR",
+    ) else {
+        return;
+    };
+    unsafe { set(command_buffer, size) };
+    if !state::tables().capturing() {
+        return;
+    }
+    crate::frame::record_command(
+        command_buffer,
+        Command::SetRayTracingPipelineStackSize { size },
+    );
+}
+
+pub unsafe extern "system" fn write_acceleration_structures_properties(
+    command_buffer: vk::CommandBuffer,
+    count: u32,
+    structures: *const vk::AccelerationStructureKHR,
+    query_type: vk::QueryType,
+    query_pool: vk::QueryPool,
+    first: u32,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(write) = state::next_function(
+        next.cmd_write_acceleration_structures_properties,
+        "vkCmdWriteAccelerationStructuresPropertiesKHR",
+    ) else {
+        return;
+    };
+    unsafe {
+        write(
+            command_buffer,
+            count,
+            structures,
+            query_type,
+            query_pool,
+            first,
+        )
+    };
+    if !state::tables().capturing() {
+        return;
+    }
+    let handles = if structures.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(structures, count as usize) }
+    };
+    let structures = handles
+        .iter()
+        .map(|structure| {
+            state::object_id_of(ObjectKind::AccelerationStructure, handle_of(*structure))
+        })
+        .collect();
+    let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+    crate::frame::record_command(
+        command_buffer,
+        Command::WriteAccelerationStructuresProperties {
+            structures,
+            query_type: query_type.as_raw() as u32,
+            pool,
+            first,
+        },
+    );
+}

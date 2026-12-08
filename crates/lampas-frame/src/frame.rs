@@ -1740,7 +1740,7 @@ impl<'a> Walker<'a> {
                 self.clear_pass();
             }
             Command::BeginRendering {
-                flags: _,
+                flags,
                 layer_count,
                 area,
                 view_mask,
@@ -1815,7 +1815,13 @@ impl<'a> Walker<'a> {
                 ];
                 self.collect_targets();
                 let edges = self.attachment_edges();
-                let label = format!("RenderPass ({})", self.target_labels());
+                let mut label = format!("RenderPass ({})", self.target_labels());
+                if *flags & lampas_model::vulkan::RENDERING_SUSPENDING != 0 {
+                    label.push_str(" suspended");
+                }
+                if *flags & lampas_model::vulkan::RENDERING_RESUMING != 0 {
+                    label.push_str(" resumed");
+                }
                 self.open_with(EventKind::Pass, label, edges);
             }
             Command::EndRendering => {
@@ -2413,6 +2419,26 @@ impl<'a> Walker<'a> {
                         ResourceEdge::write(*destination),
                     ],
                 );
+            }
+            Command::SetRayTracingPipelineStackSize { .. } => {}
+            Command::WriteAccelerationStructuresProperties {
+                structures,
+                query_type,
+                pool,
+                first,
+            } => {
+                let mut edges = Vec::new();
+                for structure in structures {
+                    if !structure.is_none() {
+                        edges.push(ResourceEdge::read(*structure));
+                    }
+                }
+                let label = format!(
+                    "WriteAccelerationStructuresProperties({} structures, type {query_type}, {} from {first})",
+                    structures.len(),
+                    self.capture.object_label(*pool)
+                );
+                self.push_leaf_with(EventKind::Query, label, merge_edges(edges));
             }
             Command::CopyBuffer {
                 source,

@@ -10,6 +10,10 @@ use crate::error::{Error, Result};
 use crate::vulkan::state::{DynamicState, SampleLocation};
 use crate::vulkan::submit::Recording;
 
+pub const RENDERING_SUSPENDING: u32 = 0x0000_0002;
+
+pub const RENDERING_RESUMING: u32 = 0x0000_0004;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClearAttachment {
     pub aspect: u32,
@@ -573,6 +577,15 @@ pub enum Command {
     BindShaders {
         stages: Vec<u32>,
         shaders: Vec<ObjectId>,
+    },
+    SetRayTracingPipelineStackSize {
+        size: u32,
+    },
+    WriteAccelerationStructuresProperties {
+        structures: Vec<ObjectId>,
+        query_type: u32,
+        pool: ObjectId,
+        first: u32,
     },
 }
 
@@ -1945,6 +1958,25 @@ impl Command {
                     Ok(())
                 })?;
             }
+            Self::SetRayTracingPipelineStackSize { size } => {
+                writer.u8(61);
+                writer.u32(*size);
+            }
+            Self::WriteAccelerationStructuresProperties {
+                structures,
+                query_type,
+                pool,
+                first,
+            } => {
+                writer.u8(62);
+                put_vec(writer, structures, |writer, structure| {
+                    writer.u32(structure.raw());
+                    Ok(())
+                })?;
+                writer.u32(*query_type);
+                put_object(writer, *pool);
+                writer.u32(*first);
+            }
         }
         Ok(())
     }
@@ -2328,6 +2360,15 @@ impl Command {
             60 => Self::BindShaders {
                 stages: get_vec(reader, |reader| Ok(reader.u32()?))?,
                 shaders: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            },
+            61 => Self::SetRayTracingPipelineStackSize {
+                size: reader.u32()?,
+            },
+            62 => Self::WriteAccelerationStructuresProperties {
+                structures: get_vec(reader, get_object)?,
+                query_type: reader.u32()?,
+                pool: get_object(reader)?,
+                first: reader.u32()?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -2828,6 +2869,19 @@ impl std::fmt::Display for Command {
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
+            ),
+            Self::SetRayTracingPipelineStackSize { size } => {
+                write!(formatter, "SetRayTracingPipelineStackSize({size})")
+            }
+            Self::WriteAccelerationStructuresProperties {
+                structures,
+                query_type,
+                pool,
+                first,
+            } => write!(
+                formatter,
+                "WriteAccelerationStructuresProperties({} structures, type {query_type}, #{pool} from {first})",
+                structures.len()
             ),
         }
     }

@@ -437,6 +437,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetDeviceMask" | b"vkCmdSetDeviceMaskKHR" => {
             entry(crate::command::set_device_mask as *const ())
         }
+        b"vkCmdSetRayTracingPipelineStackSizeKHR" => {
+            entry(crate::command::set_ray_tracing_pipeline_stack_size as *const ())
+        }
+        b"vkCmdWriteAccelerationStructuresPropertiesKHR" => {
+            entry(crate::command::write_acceleration_structures_properties as *const ())
+        }
         b"vkCmdBeginConditionalRenderingEXT" => {
             entry(crate::command::begin_conditional_rendering as *const ())
         }
@@ -508,7 +514,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkDebugMarkerSetObjectNameEXT" => {
             entry(crate::object::debug_marker_set_object_name as *const ())
         }
-        _ => None,
+        _ => crate::coverage::trap(name.to_bytes()),
     }
 }
 

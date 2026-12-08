@@ -187,6 +187,36 @@ pub enum Error {
     RenderingLayout { image: u32, layout: u32 },
     #[error("replay cannot emulate push descriptors because descriptor set {0} is missing")]
     MissingPushDescriptorSet(u32),
+    #[error(
+        "the capture records a command between a suspended and a resumed render pass instance, which Vulkan forbids"
+    )]
+    SuspendedSequence,
+    #[error(
+        "the capture suspends a render pass instance and does not resume it within its submission, which Vulkan forbids"
+    )]
+    UnresumedRendering,
+    #[error("the capture resumes a render pass instance that it never suspended")]
+    ResumeWithoutSuspension,
+    #[error(
+        "the capture resumes a render pass instance with attachments or state the suspended instance does not carry, which Vulkan forbids"
+    )]
+    RenderingMismatch,
+    #[error(
+        "the boundary lies between a suspended and a resumed render pass instance, where Vulkan forbids every command, so no readback exists there"
+    )]
+    SuspendedBoundary,
+    #[error(
+        "sparse image {image} needs {replay}, but the capture recorded {captured}; replay would bind blocks of a different geometry"
+    )]
+    SparseGeometry {
+        image: ObjectId,
+        captured: String,
+        replay: String,
+    },
+    #[error(
+        "sparse image {0} carries no captured block geometry, so no device can be proven to reproduce it"
+    )]
+    MissingSparseGeometry(ObjectId),
     #[error("semaphore {semaphore} waited by submission {sequence} has no producer in the capture")]
     MissingSemaphoreProducer { semaphore: u32, sequence: u64 },
     #[error("the captured submissions wait on each other in a cycle")]

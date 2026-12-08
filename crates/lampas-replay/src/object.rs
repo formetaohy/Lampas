@@ -469,6 +469,7 @@ impl Scene {
                 _ => {}
             }
         }
+        scene.validate_sparse_images(context, capture)?;
         let mut device_address_memories: std::collections::BTreeSet<ObjectId> =
             std::collections::BTreeSet::new();
         for entry in capture.objects.iter() {
@@ -642,6 +643,55 @@ impl Scene {
             );
             if let Some(memory) = binding.memory {
                 self.memory_resources.entry(memory).or_default().push(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_sparse_images(&self, context: &Context, capture: &Capture) -> Result<(), Error> {
+        for entry in capture.objects.iter() {
+            let Object::Image(image) = &entry.object else {
+                continue;
+            };
+            if !image.sparse() {
+                continue;
+            }
+            let captured = capture
+                .sparse_images
+                .get(&entry.id)
+                .ok_or(Error::MissingSparseGeometry(entry.id))?;
+            let handle = self.image(entry.id)?;
+            let requirements = unsafe { context.device.get_image_memory_requirements(handle) };
+            let replay = unsafe { context.device.get_image_sparse_memory_requirements(handle) };
+            let block_bytes = requirements.alignment;
+            let same = block_bytes == captured.block_bytes
+                && replay.len() == captured.aspects.len()
+                && captured.aspects.iter().all(|aspect| {
+                    replay
+                        .iter()
+                        .find(|candidate| {
+                            candidate.format_properties.aspect_mask.as_raw() == aspect.aspect
+                        })
+                        .is_some_and(|candidate| {
+                            candidate.format_properties.image_granularity.width
+                                == aspect.granularity[0]
+                                && candidate.format_properties.image_granularity.height
+                                    == aspect.granularity[1]
+                                && candidate.format_properties.image_granularity.depth
+                                    == aspect.granularity[2]
+                                && candidate.format_properties.flags.as_raw() == aspect.flags
+                                && candidate.image_mip_tail_first_lod == aspect.mip_tail_first_lod
+                                && candidate.image_mip_tail_size == aspect.mip_tail_size
+                                && candidate.image_mip_tail_offset == aspect.mip_tail_offset
+                                && candidate.image_mip_tail_stride == aspect.mip_tail_stride
+                        })
+                });
+            if !same {
+                return Err(Error::SparseGeometry {
+                    image: entry.id,
+                    captured: captured_sparse_geometry(captured),
+                    replay: replay_sparse_geometry(block_bytes, &replay),
+                });
             }
         }
         Ok(())
@@ -2544,6 +2594,52 @@ fn capture_acceleration_structure_kind(
         ),
         _ => Err(Error::MissingObject(id.raw())),
     }
+}
+
+fn captured_sparse_geometry(memory: &lampas_model::vulkan::SparseImageMemory) -> String {
+    let aspects = memory
+        .aspects
+        .iter()
+        .map(|aspect| {
+            format!(
+                "0x{:x} {}x{}x{}, mip tail lod {} size {} offset {} stride {}",
+                aspect.aspect,
+                aspect.granularity[0],
+                aspect.granularity[1],
+                aspect.granularity[2],
+                aspect.mip_tail_first_lod,
+                aspect.mip_tail_size,
+                aspect.mip_tail_offset,
+                aspect.mip_tail_stride
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("blocks of {} bytes ({aspects})", memory.block_bytes)
+}
+
+fn replay_sparse_geometry(
+    block_bytes: u64,
+    requirements: &[vk::SparseImageMemoryRequirements],
+) -> String {
+    let aspects = requirements
+        .iter()
+        .map(|requirement| {
+            format!(
+                "0x{:x} {}x{}x{}, mip tail lod {} size {} offset {} stride {}",
+                requirement.format_properties.aspect_mask.as_raw(),
+                requirement.format_properties.image_granularity.width,
+                requirement.format_properties.image_granularity.height,
+                requirement.format_properties.image_granularity.depth,
+                requirement.image_mip_tail_first_lod,
+                requirement.image_mip_tail_size,
+                requirement.image_mip_tail_offset,
+                requirement.image_mip_tail_stride
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("blocks of {block_bytes} bytes ({aspects})")
 }
 
 #[derive(Clone, Debug)]
