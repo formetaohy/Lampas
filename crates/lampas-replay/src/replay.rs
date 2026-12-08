@@ -1425,23 +1425,24 @@ impl Replayer {
         if ordinal == variant.start
             && let Some(pipeline) = self.bound_pipelines.get(&buffer).copied()
         {
-            let handle = self.scene.create_graphics_pipeline_variant(
+            if let Some(handle) = self.scene.create_graphics_pipeline_variant(
                 &self.context,
                 capture,
                 pipeline,
                 variant.kind,
-            )?;
-            unsafe {
-                self.context.device.cmd_bind_pipeline(
-                    buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    handle,
-                )
-            };
-            self.variant = Some(VariantWindow {
-                bound: Some(pipeline),
-                ..variant
-            });
+            )? {
+                unsafe {
+                    self.context.device.cmd_bind_pipeline(
+                        buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        handle,
+                    )
+                };
+                self.variant = Some(VariantWindow {
+                    bound: Some(pipeline),
+                    ..variant
+                });
+            }
             return Ok(());
         }
         if ordinal == variant.end
@@ -1480,12 +1481,15 @@ impl Replayer {
         if ordinal < variant.start || ordinal >= variant.end {
             return Ok(None);
         }
-        let handle = self.scene.create_graphics_pipeline_variant(
+        let Some(handle) = self.scene.create_graphics_pipeline_variant(
             &self.context,
             capture,
             pipeline,
             variant.kind,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         self.variant = Some(VariantWindow {
             bound: Some(pipeline),
             ..variant
@@ -2380,7 +2384,7 @@ impl Replayer {
                 }
             }
             Command::SetDynamic(state) => {
-                self.record_dynamic(buffer, state.clone())?;
+                self.record_dynamic(buffer, state.clone(), ordinal)?;
             }
             Command::ClearAttachments { attachments, rects } => {
                 let attachments: Vec<vk::ClearAttachment> = attachments
@@ -3747,12 +3751,23 @@ impl Replayer {
         )
     }
 
-    fn record_dynamic(&self, buffer: vk::CommandBuffer, state: DynamicState) -> Result<(), Error> {
+    fn record_dynamic(
+        &self,
+        buffer: vk::CommandBuffer,
+        state: DynamicState,
+        ordinal: u32,
+    ) -> Result<(), Error> {
+        let mut state = state;
         if let Some(variant) = self.variant
-            && variant.bound.is_some()
-            && variant.kind.suppresses(&state)
+            && ordinal >= variant.start
+            && ordinal < variant.end
         {
-            return Ok(());
+            if variant.kind.suppresses(&state) {
+                return Ok(());
+            }
+            if let Some(rewritten) = variant.kind.rewrites(&state) {
+                state = rewritten;
+            }
         }
         let device = &self.context.device;
         unsafe {

@@ -2825,14 +2825,26 @@ fn history_tests(tests: &lampas_frame::history::Tests) -> String {
         .color_write_mask
         .map(|mask| format!("{mask:#x}"))
         .unwrap_or_else(|| "-".to_owned());
+    let write_enable = tests
+        .color_write_enable
+        .map(|enable| if enable { "on" } else { "off" })
+        .unwrap_or("-");
+    let logic = match tests.logic_op_enable {
+        true => lampas_model::vulkan::names::logic_op(tests.logic_op).unwrap_or("?"),
+        false => "off",
+    };
     let mut text = format!(
-        "depthTest={} depthWrite={} depthCompare={compare} stencilTest={} cull={cull} topology={topology} writeMask={mask} blend={} rasterizerDiscard={} sampleMask={:#x} discardRectangles={} exclusiveScissors={}",
+        "depthTest={} depthWrite={} depthCompare={compare} stencilTest={} cull={cull} topology={topology} writeMask={mask} writeEnable={write_enable} blend={} logicOp={logic} channels={:#x} rasterizerDiscard={} sampleMask={:#x}/{:#x} depthReadOnly={} stencilReadOnly={} discardRectangles={} exclusiveScissors={}",
         flag(tests.depth_test),
         flag(tests.depth_write),
         flag(tests.stencil_test),
         flag(tests.blend),
+        tests.channels,
         flag(tests.rasterizer_discard),
-        tests.sample_mask,
+        tests.sample_mask[0],
+        tests.sample_mask[1],
+        flag(tests.depth_read_only),
+        flag(tests.stencil_read_only),
         match &tests.discard_rectangles {
             Some(discard) => format!(
                 "{}:{}",

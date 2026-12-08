@@ -136,6 +136,7 @@ pub struct SubmitReserve {
     pub resources: BTreeSet<ObjectId>,
     pub targets: BTreeSet<ObjectId>,
     pub batch: BTreeSet<u32>,
+    pub journal_writes: Vec<(lampas_core::ObjectId, u64, u64)>,
     pub job: Option<CaptureJob>,
 }
 
@@ -276,6 +277,24 @@ impl Layer {
     }
 
     pub fn record_host_wait(&mut self, kind: lampas_model::vulkan::HostEventKind) {
+        match &kind {
+            lampas_model::vulkan::HostEventKind::FenceWait { fences, all } => {
+                if *all || fences.len() == 1 {
+                    for fence in fences {
+                        crate::journal::retire_fence(*fence);
+                    }
+                }
+            }
+            lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
+                for (semaphore, value) in semaphores {
+                    crate::journal::retire_signal(*semaphore, *value);
+                }
+            }
+            lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
+                crate::journal::retire_queue(*queue);
+            }
+            lampas_model::vulkan::HostEventKind::Event { .. } => {}
+        }
         if !self.capturing() || self.boundary_taken {
             return;
         }
@@ -529,6 +548,7 @@ impl Layer {
             resources: scan.resources,
             targets: target_set,
             batch: scan.batch,
+            journal_writes: scan.journal_writes,
             job: None,
         });
         if !reserve.targets.is_empty() {
@@ -612,6 +632,7 @@ impl Layer {
         images: Vec<lampas_model::vulkan::SparseImageBatch>,
         waits: Vec<SemaphoreSignal>,
         signals: Vec<SemaphoreSignal>,
+        fence: ObjectId,
     ) {
         if !self.capturing() || self.boundary_taken {
             return;
@@ -621,6 +642,47 @@ impl Layer {
         self.seed_sparse_binds(queue);
         let sequence = self.next_sequence();
         let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        let mut journal_ranges = Vec::new();
+        for batch in buffers.iter().chain(opaque_images.iter()) {
+            for bind in &batch.binds {
+                let Some(memory) = bind.memory else {
+                    continue;
+                };
+                if bind.size == 0 {
+                    continue;
+                }
+                journal_ranges.push((
+                    memory,
+                    bind.memory_offset,
+                    bind.memory_offset.saturating_add(bind.size),
+                ));
+            }
+        }
+        for batch in &images {
+            for bind in &batch.binds {
+                let Some(memory) = bind.memory else {
+                    continue;
+                };
+                let Some(allocation) = crate::hostwrite::journal_allocation_size(memory) else {
+                    continue;
+                };
+                if bind.memory_offset >= allocation {
+                    continue;
+                }
+                journal_ranges.push((memory, bind.memory_offset, allocation));
+            }
+        }
+        crate::journal::record_submission(sequence, queue_id, journal_ranges);
+        for signal in &signals {
+            let timeline = matches!(
+                crate::state::object_clone_of(signal.semaphore),
+                Some(Object::Semaphore(semaphore)) if semaphore.timeline
+            );
+            if timeline {
+                crate::journal::associate_signal(signal.semaphore, signal.value, sequence);
+            }
+        }
+        crate::journal::associate_fence(fence, &[sequence]);
         {
             let mut table = tables()
                 .sparse_binds
@@ -692,6 +754,7 @@ impl Layer {
         let family = reserve.family;
         let descriptor_sequence = reserve.descriptor_sequence;
         let batch = reserve.batch.clone();
+        let journal_writes = reserve.journal_writes.clone();
         if !tables().capturing() {
             return;
         }
@@ -702,6 +765,18 @@ impl Layer {
             );
             return;
         }
+        let memory_writes: Vec<(ObjectId, u64, u64)> = journal_writes
+            .iter()
+            .filter_map(|(resource, start, end)| {
+                crate::hostwrite::memory_write(*resource, *start, *end)
+            })
+            .collect();
+        let timeline_of = |semaphore: ObjectId| {
+            matches!(
+                crate::state::object_clone_of(semaphore),
+                Some(Object::Semaphore(semaphore)) if semaphore.timeline
+            )
+        };
         let last = sequences.len().saturating_sub(1);
         let mut recordings = Vec::new();
         for (position, (submit, sequence)) in submits
@@ -710,6 +785,12 @@ impl Layer {
             .enumerate()
         {
             recordings.extend(submit.recordings.iter().copied());
+            crate::journal::record_submission(sequence, queue, memory_writes.clone());
+            for signal in &submit.signals {
+                if timeline_of(signal.semaphore) {
+                    crate::journal::associate_signal(signal.semaphore, signal.value, sequence);
+                }
+            }
             self.extend_frame_stream(Record::Submit(Submission {
                 sequence,
                 queue,
@@ -726,6 +807,7 @@ impl Layer {
                 },
             }));
         }
+        crate::journal::associate_fence(fence, &sequences);
         self.commit_submit(&batch, &resources, family, queue_handle);
         for recording in &recordings {
             let entry = tables()
@@ -1997,10 +2079,38 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
         }
         Command::CopyBufferImage {
             buffer: target,
-            to_image: false,
+            image,
+            to_image,
+            ..
+        } => {
+            if *to_image {
+                if !image.is_none() {
+                    buffer.transfer_writes.push((*image, 0, u64::MAX));
+                }
+            } else if !target.is_none() {
+                buffer.transfer_writes.push((*target, 0, u64::MAX));
+            }
+        }
+        Command::CopyImage { destination, .. }
+        | Command::BlitImage { destination, .. }
+        | Command::ResolveImage { destination, .. }
+            if !destination.is_none() =>
+        {
+            buffer.transfer_writes.push((*destination, 0, u64::MAX));
+        }
+        Command::ClearColorImage { image, .. } | Command::ClearDepthStencilImage { image, .. }
+            if !image.is_none() =>
+        {
+            buffer.transfer_writes.push((*image, 0, u64::MAX));
+        }
+        Command::WriteBufferMarker {
+            buffer: target,
+            offset,
             ..
         } if !target.is_none() => {
-            buffer.transfer_writes.push((*target, 0, u64::MAX));
+            buffer
+                .transfer_writes
+                .push((*target, *offset, offset.saturating_add(4)));
         }
         Command::FillBuffer {
             buffer: target,
@@ -2024,15 +2134,37 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
             ));
         }
         Command::CopyQueryPoolResults {
+            pool,
             destination,
             offset,
             count,
             stride,
+            flags,
             ..
         } if !destination.is_none() => {
-            let bytes = u64::from(count.saturating_sub(1))
-                .saturating_mul(*stride)
-                .saturating_add(8);
+            let flags = vk::QueryResultFlags::from_raw(*flags);
+            let width = if flags.contains(vk::QueryResultFlags::TYPE_64) {
+                8u64
+            } else {
+                4u64
+            };
+            let counters = match crate::state::object_clone_of(*pool) {
+                Some(Object::QueryPool(pool)) => Some(u64::from(pool.counters())),
+                _ => None,
+            };
+            let bytes = match counters {
+                Some(counters) if counters != 0 => {
+                    let availability = flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR)
+                        || flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
+                    let slot = width * counters + if availability { width } else { 0 };
+                    u64::from(count.saturating_sub(1))
+                        .saturating_mul(*stride)
+                        .saturating_add(slot)
+                }
+                _ => u64::from(count.saturating_sub(1))
+                    .saturating_mul(*stride)
+                    .saturating_add(8),
+            };
             buffer
                 .transfer_writes
                 .push((*destination, *offset, offset.saturating_add(bytes)));

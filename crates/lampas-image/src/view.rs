@@ -48,37 +48,11 @@ impl<'a> ImageView<'a> {
         row_pitch: u32,
         data: &'a [u8],
     ) -> Result<Self> {
-        if extent[0] == 0 || extent[1] == 0 || extent[2] == 0 {
-            return Err(Error::EmptyExtent(extent[0], extent[1]));
-        }
         let layout = format.aspect_layout(aspect).ok_or(Error::MissingAspect {
             format: format.name(),
             aspect: aspect.name(),
         })?;
-        let row_bytes = layout.row_bytes(extent);
-        if row_pitch < row_bytes {
-            return Err(Error::RowPitch {
-                format: format.name(),
-                width: extent[0],
-                pitch: row_pitch,
-                minimum: row_bytes,
-            });
-        }
-        let rows = layout.element_rows(extent);
-        let needed = u64::from(row_pitch)
-            .saturating_mul(u64::from(rows.saturating_sub(1)))
-            .saturating_add(u64::from(row_bytes));
-        let available = data.len() as u64;
-        if available < needed {
-            return Err(Error::Truncated {
-                format: format.name(),
-                width: extent[0],
-                height: extent[1],
-                pitch: row_pitch,
-                needed,
-                available,
-            });
-        }
+        layout.validate_surface(format, extent, row_pitch, data)?;
         Ok(Self {
             format,
             aspect,
@@ -160,13 +134,7 @@ impl<'a> ImageView<'a> {
     }
 
     pub fn to_rgba8(&self) -> Result<RgbaImage> {
-        pixel::decode_rgba8(
-            self.format,
-            self.aspect,
-            self.data,
-            self.extent,
-            self.row_pitch,
-        )
+        Ok(pixel::quantize_rgba8(&self.to_rgba32f()?))
     }
 
     pub fn to_rgba32f(&self) -> Result<FloatImage> {

@@ -542,9 +542,18 @@ pub unsafe extern "system" fn bind_sparse(
     let Some(records) = records else {
         return result;
     };
+    let fence_id = crate::state::object_id_of(ObjectKind::Fence, fence.as_raw() as usize);
     let mut layer = state::layer();
     for (buffers, opaque_images, images, waits, signals) in records {
-        layer.record_sparse_bind(queue, buffers, opaque_images, images, waits, signals);
+        layer.record_sparse_bind(
+            queue,
+            buffers,
+            opaque_images,
+            images,
+            waits,
+            signals,
+            fence_id,
+        );
     }
     result
 }

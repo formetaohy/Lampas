@@ -899,7 +899,17 @@ fn resource_bytes(capture: &Capture, id: ObjectId) -> u64 {
         Some(lampas_model::vulkan::Object::Buffer(buffer)) => buffer.size,
         Some(lampas_model::vulkan::Object::Image(image)) => {
             PixelFormat::from_vulkan_raw(image.format).map_or(0, |format| {
-                format.size_of_extent(image.extent, image.mip_levels, image.array_layers)
+                let mut total: u64 = 0;
+                for aspect in ImageAspect::ALL {
+                    if let Some(layout) = format.aspect_layout(aspect) {
+                        total = total.saturating_add(layout.size_of_extent(
+                            image.extent,
+                            image.mip_levels,
+                            image.array_layers,
+                        ));
+                    }
+                }
+                total
             })
         }
         _ => 0,

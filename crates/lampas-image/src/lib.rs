@@ -9,7 +9,7 @@ pub mod recombine;
 pub mod view;
 pub mod window;
 
-pub use block::BlockCodec;
+pub use block::{BlockCodec, GridCodec, SurfaceCodec, VolumeCodec};
 pub use clear::ClearValue;
 pub use encode::{encode_exr, encode_png};
 pub use error::{Error, Result};

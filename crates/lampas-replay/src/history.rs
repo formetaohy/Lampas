@@ -36,7 +36,7 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
         frame: Some(args.frame),
         variant: None,
     };
-    let (probes, stops) = schedule(&plan, &model);
+    let (probes, stops) = schedule(&plan);
     let values = match probes.stops.is_empty() {
         true => None,
         false => Some(replay::probe_stops(capture, &options, &probes)?),
@@ -116,7 +116,6 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
                     && entry.probed
                     && !entry.changed
                     && entry.writer.blockers.is_empty()
-                    && !entry.writer.probes.is_empty()
             })
             .map(|(index, _)| index)
             .collect(),
@@ -159,6 +158,18 @@ fn writes_with_variant(
         event: writer.event,
         kind,
     };
+    let probes: Vec<PixelProbe> = writer
+        .probes
+        .iter()
+        .map(|probe| PixelProbe {
+            image: probe.image,
+            x: plan.x,
+            y: plan.y,
+            mip_level: probe.mip_level,
+            array_layer: probe.array_layer,
+            aspect: probe.aspect,
+        })
+        .collect();
     let values = replay::read_pixels(
         capture,
         &Options {
@@ -174,32 +185,42 @@ fn writes_with_variant(
             frame: options.frame,
             variant: Some(variant),
         },
-        &[PixelProbe {
-            image: plan.image,
-            x: plan.x,
-            y: plan.y,
-            mip_level: plan.mip_level,
-            array_layer: plan.array_layer,
-            aspect: plan.aspect,
-        }],
+        &probes,
     )?;
-    let Some(value) = values.first() else {
-        return Ok(false);
+    let mut traced = Snapshot::default();
+    for (probe, value) in probes.iter().zip(values.iter()) {
+        let format = match image_format(capture, probe.image) {
+            Some(format) => format,
+            None => continue,
+        };
+        let reading = Reading::of(
+            probe.image,
+            &value.bytes,
+            format,
+            probe.aspect,
+            value.window,
+        )?;
+        if probe.image == plan.image && probe.aspect == plan.aspect {
+            traced.value = Some(reading);
+        } else if probe.aspect == ImageAspect::Depth {
+            traced.depth = vec![reading];
+        } else if probe.aspect == ImageAspect::Stencil {
+            traced.stencil = vec![reading];
+        }
+    }
+    let mut changed = Snapshot::of(traced.value, Vec::new());
+    changed.depth = match traced.depth.is_empty() {
+        true => after.depth.clone(),
+        false => traced.depth,
     };
-    let reading = Reading::of(
-        plan.image,
-        &value.bytes,
-        plan.format,
-        plan.aspect,
-        value.window,
-    )?;
-    let mut changed = Snapshot::of(Some(reading), Vec::new());
-    changed.depth = after.depth.clone();
-    changed.stencil = after.stencil.clone();
+    changed.stencil = match traced.stencil.is_empty() {
+        true => after.stencil.clone(),
+        false => traced.stencil,
+    };
     Ok(changed.differs(after))
 }
 
-fn schedule(plan: &Plan, model: &lampas_frame::Frame) -> (probe::Plan, Vec<Option<usize>>) {
+fn schedule(plan: &Plan) -> (probe::Plan, Vec<Option<usize>>) {
     let mut ordinal_stop: BTreeMap<u32, usize> = BTreeMap::new();
     let mut stops: Vec<probe::Stop> = Vec::new();
     let mut writer_stop = Vec::with_capacity(plan.writers.len());
@@ -208,11 +229,7 @@ fn schedule(plan: &Plan, model: &lampas_frame::Frame) -> (probe::Plan, Vec<Optio
             writer_stop.push(None);
             continue;
         }
-        let ordinal = model
-            .events
-            .get(writer.index)
-            .map(|event| event.command_end)
-            .unwrap_or(0);
+        let ordinal = writer.probe;
         let stop = *ordinal_stop.entry(ordinal).or_insert_with(|| {
             stops.push(probe::Stop {
                 ordinal,

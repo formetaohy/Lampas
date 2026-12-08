@@ -131,20 +131,6 @@ impl PlaneLayout {
         ]
     }
 
-    pub fn size_of_extent(self, pixel_extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
-        let mut level_bytes: u64 = 0;
-        for mip in 0..mip_levels {
-            let extent = self.extent(mip_extent(pixel_extent, mip));
-            level_bytes = level_bytes.saturating_add(
-                u64::from(extent[0])
-                    .saturating_mul(u64::from(extent[1]))
-                    .saturating_mul(u64::from(extent[2]))
-                    .saturating_mul(u64::from(self.element_bytes)),
-            );
-        }
-        level_bytes.saturating_mul(u64::from(array_layers))
-    }
-
     pub fn channel(self, bytes: &[u8], offset: usize) -> f32 {
         let limit = offset.saturating_add(self.channel_bytes as usize);
         if limit > bytes.len() {
@@ -176,16 +162,13 @@ impl AspectLayout {
         let element_bytes = format.element_bytes(aspect)?;
         let block = format.block();
         let compressed = aspect == ImageAspect::Color && format.is_compressed();
-        let pvrtc1 = matches!(
-            format.codec(),
-            Some(crate::block::BlockCodec::Pvrtc12Bpp | crate::block::BlockCodec::Pvrtc14Bpp)
-        );
+        let surface = matches!(format.codec(), Some(crate::block::BlockCodec::Surface(_)));
         Some(Self {
             subsample_width: if compressed { block.width } else { 1 },
             subsample_height: if compressed { block.height } else { 1 },
             element_bytes,
             element_depth: block.depth,
-            grid_minimum: if compressed && pvrtc1 { 2 } else { 0 },
+            grid_minimum: if compressed && surface { 2 } else { 0 },
             plane: None,
         })
     }
@@ -224,6 +207,55 @@ impl AspectLayout {
         self.extent(pixel_extent)[1]
     }
 
+    pub fn surface_bytes(self, pixel_extent: [u32; 3], row_pitch: u32) -> u64 {
+        let element = self.extent(pixel_extent);
+        let row_bytes = u64::from(element[0].saturating_mul(self.element_bytes));
+        let rows = u64::from(element[1]);
+        let slices = u64::from(element[2]);
+        u64::from(row_pitch)
+            .saturating_mul(rows)
+            .saturating_mul(slices.saturating_sub(1))
+            .saturating_add(
+                u64::from(row_pitch)
+                    .saturating_mul(rows.saturating_sub(1))
+                    .saturating_add(row_bytes),
+            )
+    }
+
+    pub fn validate_surface(
+        self,
+        format: PixelFormat,
+        pixel_extent: [u32; 3],
+        row_pitch: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        if pixel_extent[0] == 0 || pixel_extent[1] == 0 || pixel_extent[2] == 0 {
+            return Err(Error::EmptyExtent(pixel_extent[0], pixel_extent[1]));
+        }
+        let row_bytes = self.row_bytes(pixel_extent);
+        if row_pitch < row_bytes {
+            return Err(Error::RowPitch {
+                format: format.name(),
+                width: pixel_extent[0],
+                pitch: row_pitch,
+                minimum: row_bytes,
+            });
+        }
+        let needed = self.surface_bytes(pixel_extent, row_pitch);
+        let available = data.len() as u64;
+        if available < needed {
+            return Err(Error::Truncated {
+                format: format.name(),
+                width: pixel_extent[0],
+                height: pixel_extent[1],
+                pitch: row_pitch,
+                needed,
+                available,
+            });
+        }
+        Ok(())
+    }
+
     pub fn geometry(self, pixel_extent: [u32; 3], mip_level: u32) -> SubresourceGeometry {
         let extent = mip_extent(pixel_extent, mip_level);
         let element = self.extent(extent);
@@ -253,38 +285,6 @@ impl PixelFormat {
     pub fn aspect_layout(self, aspect: ImageAspect) -> Option<AspectLayout> {
         AspectLayout::of(self, aspect)
     }
-
-    pub fn size_of_extent(self, extent: [u32; 3], mip_levels: u32, array_layers: u32) -> u64 {
-        let block = self.block();
-        let block_width = u64::from(block.width);
-        let block_height = u64::from(block.height);
-        let block_depth = u64::from(block.depth);
-        let block_bytes = u64::from(block.bytes);
-        let grid_minimum = u64::from(match self.codec() {
-            Some(crate::block::BlockCodec::Pvrtc12Bpp | crate::block::BlockCodec::Pvrtc14Bpp) => {
-                2u32
-            }
-            _ => 1u32,
-        });
-        let mut level_bytes: u64 = 0;
-
-        for mip in 0..mip_levels {
-            let extent = mip_extent(extent, mip);
-            let mip_bytes = u64::from(extent[0])
-                .div_ceil(block_width)
-                .max(grid_minimum)
-                .saturating_mul(
-                    u64::from(extent[1])
-                        .div_ceil(block_height)
-                        .max(grid_minimum),
-                )
-                .saturating_mul(u64::from(extent[2]).div_ceil(block_depth))
-                .saturating_mul(block_bytes);
-            level_bytes = level_bytes.saturating_add(mip_bytes);
-        }
-
-        level_bytes.saturating_mul(u64::from(array_layers))
-    }
 }
 
 impl std::fmt::Display for PixelFormat {
@@ -299,67 +299,6 @@ impl std::fmt::Debug for PixelFormat {
     }
 }
 
-pub(crate) fn decode_rgba8(
-    format: PixelFormat,
-    aspect: ImageAspect,
-    data: &[u8],
-    extent: [u32; 3],
-    row_pitch: u32,
-) -> Result<crate::view::RgbaImage> {
-    if aspect == ImageAspect::Color && format.is_compressed() {
-        let pixels = block::to_rgba8(format, data, extent, row_pitch)?;
-        return Ok(crate::view::RgbaImage {
-            width: extent[0],
-            height: extent[1] * extent[2],
-            pixels,
-        });
-    }
-    if aspect == ImageAspect::Color
-        && let Some(kind) = format.packed()
-    {
-        let layout = layout_of(format, aspect)?;
-        let element = layout.extent(extent);
-        let pixels = decode_elements(
-            data,
-            element,
-            layout.element_bytes,
-            row_pitch,
-            move |pixel| packed_rgba8(kind, pixel),
-        );
-        return Ok(crate::view::RgbaImage {
-            width: element[0],
-            height: element[1],
-            pixels,
-        });
-    }
-    let layout = layout_of(format, aspect)?;
-    let element = layout.extent(extent);
-    let pixels = match layout.plane() {
-        Some(plane) => decode_elements(
-            data,
-            element,
-            layout.element_bytes,
-            row_pitch,
-            move |pixel| plane_rgba8(plane, pixel),
-        ),
-        None => {
-            let channels = channels_of(format, aspect)?;
-            decode_elements(
-                data,
-                element,
-                layout.element_bytes,
-                row_pitch,
-                move |pixel| channel_rgba8(channels, pixel),
-            )
-        }
-    };
-    Ok(crate::view::RgbaImage {
-        width: element[0],
-        height: element[1],
-        pixels,
-    })
-}
-
 pub(crate) fn decode_rgba32f(
     format: PixelFormat,
     aspect: ImageAspect,
@@ -368,58 +307,76 @@ pub(crate) fn decode_rgba32f(
     row_pitch: u32,
 ) -> Result<crate::view::FloatImage> {
     if aspect == ImageAspect::Color && format.is_compressed() {
-        let pixels = block::to_rgba32f(format, data, extent, row_pitch)?;
+        let pixels = match format.codec() {
+            Some(crate::block::BlockCodec::Surface(_)) => {
+                block::decode_surface(format, data, extent[0], extent[1])?
+            }
+            Some(crate::block::BlockCodec::Grid(_)) | Some(crate::block::BlockCodec::Volume(_)) => {
+                block::decode_grid(format, data, extent, row_pitch)
+            }
+            None => {
+                return Err(Error::MissingDecoder {
+                    format: format.name(),
+                });
+            }
+        };
         return Ok(crate::view::FloatImage {
             width: extent[0],
             height: extent[1] * extent[2],
             pixels,
         });
     }
-    if aspect == ImageAspect::Color
-        && let Some(kind) = format.packed()
-    {
-        let layout = layout_of(format, aspect)?;
-        let element = layout.extent(extent);
-        let pixels = decode_elements(
-            data,
-            element,
-            layout.element_bytes,
-            row_pitch,
-            move |pixel| packed_rgba32f(kind, pixel),
-        );
-        return Ok(crate::view::FloatImage {
-            width: element[0],
-            height: element[1],
-            pixels,
-        });
-    }
     let layout = layout_of(format, aspect)?;
     let element = layout.extent(extent);
-    let pixels = match layout.plane() {
-        Some(plane) => decode_elements(
-            data,
-            element,
-            layout.element_bytes,
-            row_pitch,
-            move |pixel| plane_rgba32f(plane, pixel),
-        ),
+    let sampler = match layout.plane() {
+        Some(plane) => Sampler::Plane(plane),
         None => {
-            let channels = channels_of(format, aspect)?;
-            let srgb = format.is_srgb();
-            decode_elements(
-                data,
-                element,
-                layout.element_bytes,
-                row_pitch,
-                move |pixel| channel_rgba32f(channels, srgb, pixel),
-            )
+            if aspect == ImageAspect::Color
+                && let Some(kind) = format.packed()
+            {
+                Sampler::Packed(kind)
+            } else {
+                Sampler::Channel {
+                    channels: channels_of(format, aspect)?,
+                    srgb: format.is_srgb(),
+                }
+            }
         }
     };
+    let pixels = decode_elements(data, element, layout.element_bytes, row_pitch, &sampler);
     Ok(crate::view::FloatImage {
         width: element[0],
-        height: element[1],
+        height: element[1] * element[2],
         pixels,
     })
+}
+
+enum Sampler<'a> {
+    Plane(PlaneLayout),
+    Packed(crate::format::PackedKind),
+    Channel { channels: &'a [Channel], srgb: bool },
+}
+
+impl Sampler<'_> {
+    fn rgba32f(&self, pixel: &[u8]) -> [f32; 4] {
+        match self {
+            Self::Plane(plane) => plane_rgba32f(*plane, pixel),
+            Self::Packed(kind) => packed_value(*kind, pixel),
+            Self::Channel { channels, srgb } => channel_rgba32f(channels, *srgb, pixel),
+        }
+    }
+}
+
+pub(crate) fn quantize_rgba8(image: &crate::view::FloatImage) -> crate::view::RgbaImage {
+    crate::view::RgbaImage {
+        width: image.width,
+        height: image.height,
+        pixels: image.pixels.iter().map(|value| unorm8(*value)).collect(),
+    }
+}
+
+pub(crate) fn unorm8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn layout_of(format: PixelFormat, aspect: ImageAspect) -> Result<AspectLayout> {
@@ -435,35 +392,35 @@ fn channels_of(format: PixelFormat, aspect: ImageAspect) -> Result<&'static [Cha
     })
 }
 
-fn decode_elements<T: Copy>(
+fn decode_elements(
     data: &[u8],
     element: [u32; 3],
     element_bytes: u32,
     row_pitch: u32,
-    sample: impl Fn(&[u8]) -> [T; 4],
-) -> Vec<T> {
+    sampler: &Sampler<'_>,
+) -> Vec<f32> {
     let columns = element[0] as usize;
     let rows = element[1] as usize;
+    let slices = element[2].max(1) as usize;
     let bytes = element_bytes as usize;
     let stride = row_pitch as usize;
-    let mut pixels = Vec::with_capacity(columns.saturating_mul(rows).saturating_mul(4));
-    for row in data.chunks(stride).take(rows) {
-        for pixel in row.chunks_exact(bytes).take(columns) {
-            pixels.extend_from_slice(&sample(pixel));
+    let mut pixels = Vec::with_capacity(
+        columns
+            .saturating_mul(rows)
+            .saturating_mul(slices)
+            .saturating_mul(4),
+    );
+    for slice in 0..slices {
+        let base = slice * rows * stride;
+        for row in 0..rows {
+            let start = base + row * stride;
+            let end = start + columns * bytes;
+            for pixel in data[start..end].chunks_exact(bytes).take(columns) {
+                pixels.extend_from_slice(&sampler.rgba32f(pixel));
+            }
         }
     }
     pixels
-}
-
-fn channel_rgba8(channels: &[Channel], pixel: &[u8]) -> [u8; 4] {
-    let mut out = [0u8, 0, 0, 255];
-    for channel in channels {
-        let value = channel.quantized(pixel);
-        for slot in channel.role.write_slots() {
-            out[*slot] = value;
-        }
-    }
-    out
 }
 
 fn channel_rgba32f(channels: &[Channel], srgb: bool, pixel: &[u8]) -> [f32; 4] {
@@ -487,20 +444,6 @@ fn is_srgb8(channel: &Channel) -> bool {
     channel.kind == crate::format::NumericKind::Unorm && channel.bits == 8
 }
 
-fn packed_rgba8(kind: crate::format::PackedKind, pixel: &[u8]) -> [u8; 4] {
-    let value = packed_value(kind, pixel);
-    [
-        crate::format::unorm8(f64::from(value[0])),
-        crate::format::unorm8(f64::from(value[1])),
-        crate::format::unorm8(f64::from(value[2])),
-        crate::format::unorm8(f64::from(value[3])),
-    ]
-}
-
-fn packed_rgba32f(kind: crate::format::PackedKind, pixel: &[u8]) -> [f32; 4] {
-    packed_value(kind, pixel)
-}
-
 fn packed_value(kind: crate::format::PackedKind, pixel: &[u8]) -> [f32; 4] {
     match kind {
         crate::format::PackedKind::Ufloat9E5 => {
@@ -520,21 +463,6 @@ fn packed_value(kind: crate::format::PackedKind, pixel: &[u8]) -> [f32; 4] {
                 1.0,
             ]
         }
-    }
-}
-
-fn plane_rgba8(plane: PlaneLayout, pixel: &[u8]) -> [u8; 4] {
-    let first = crate::format::unorm8(f64::from(plane.channel(pixel, 0)));
-    match plane.channels {
-        2 => [
-            first,
-            crate::format::unorm8(f64::from(
-                plane.channel(pixel, plane.channel_bytes as usize),
-            )),
-            0,
-            255,
-        ],
-        _ => [first, first, first, 255],
     }
 }
 

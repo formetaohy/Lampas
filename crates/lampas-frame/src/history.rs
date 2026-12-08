@@ -134,9 +134,17 @@ pub struct Tests {
     pub front_face: u32,
     pub topology: u32,
     pub color_write_mask: Option<u32>,
+    pub color_write_enable: Option<bool>,
     pub blend: bool,
+    pub logic_op_enable: bool,
+    pub logic_op: u32,
+    pub channels: u8,
+    pub stencil_front_write_mask: u32,
+    pub stencil_back_write_mask: u32,
+    pub depth_read_only: bool,
+    pub stencil_read_only: bool,
     pub rasterizer_discard: bool,
-    pub sample_mask: u32,
+    pub sample_mask: [u32; 2],
     pub discard_rectangles: Option<DiscardRectangles>,
     pub exclusive_scissors: Vec<lampas_model::vulkan::Rect>,
     pub viewport_known: bool,
@@ -149,7 +157,7 @@ impl Tests {
         if self.rasterizer_discard {
             blockers.push("rasterization discard");
         }
-        if self.sample_mask == 0 {
+        if self.sample_mask.iter().all(|mask| *mask == 0) {
             blockers.push("sample mask");
         }
         match aspect {
@@ -160,15 +168,37 @@ impl Tests {
                 if self.color_write_mask == Some(0) {
                     blockers.push("color write mask");
                 }
+                if self.color_write_enable == Some(false) {
+                    blockers.push("color write enable");
+                }
+                if self.channels == 0 {
+                    if self.logic_op_enable && self.logic_op == LOGIC_OP_NO_OP {
+                        blockers.push("logic op keeps destination");
+                    } else if self.blend {
+                        blockers.push("blend keeps destination");
+                    }
+                }
             }
             ImageAspect::Depth => {
                 if !self.depth_test {
                     blockers.push("depth test");
                 }
+                if !self.depth_write {
+                    blockers.push("depth write");
+                }
+                if self.depth_read_only {
+                    blockers.push("depth read-only layout");
+                }
             }
             ImageAspect::Stencil => {
                 if !self.stencil_test {
                     blockers.push("stencil test");
+                }
+                if self.stencil_front_write_mask == 0 && self.stencil_back_write_mask == 0 {
+                    blockers.push("stencil write mask");
+                }
+                if self.stencil_read_only {
+                    blockers.push("stencil read-only layout");
                 }
             }
         }
@@ -193,6 +223,73 @@ impl Tests {
         }
         blockers
     }
+
+    pub fn sample_masked(&self, index: u32) -> bool {
+        let word = self.sample_mask[(index / 32).min(1) as usize];
+        index < 64 && word & (1 << (index % 32)) != 0
+    }
+}
+
+const LOGIC_OP_NO_OP: u32 = 5;
+const LOGIC_OP_CLEAR: u32 = 0;
+const LOGIC_OP_COPY: u32 = 3;
+
+const BLEND_FACTOR_ZERO: u32 = 0;
+const BLEND_FACTOR_ONE: u32 = 1;
+
+const BLEND_OP_ADD: u32 = 0;
+const BLEND_OP_REVERSE_SUBTRACT: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlendEffect {
+    SourceIdentity,
+    Composite,
+    KeepsDestination,
+}
+
+fn blend_effect(op: u32, source: u32, destination: u32) -> BlendEffect {
+    match op {
+        BLEND_OP_ADD => {
+            if source == BLEND_FACTOR_ZERO && destination == BLEND_FACTOR_ONE {
+                BlendEffect::KeepsDestination
+            } else if source == BLEND_FACTOR_ONE && destination == BLEND_FACTOR_ZERO {
+                BlendEffect::SourceIdentity
+            } else {
+                BlendEffect::Composite
+            }
+        }
+        BLEND_OP_REVERSE_SUBTRACT => {
+            if source == BLEND_FACTOR_ZERO && destination == BLEND_FACTOR_ONE {
+                BlendEffect::KeepsDestination
+            } else {
+                BlendEffect::Composite
+            }
+        }
+        _ => BlendEffect::Composite,
+    }
+}
+
+fn blend_channel_writable(color: BlendEffect, alpha: BlendEffect, write_mask: u32) -> u8 {
+    let mut channels = 0u8;
+    match color {
+        BlendEffect::SourceIdentity | BlendEffect::Composite => {
+            channels |= (write_mask & 0x7) as u8;
+        }
+        BlendEffect::KeepsDestination => {}
+    }
+    match alpha {
+        BlendEffect::SourceIdentity | BlendEffect::Composite => {
+            if write_mask & 0x8 != 0 {
+                channels |= 0x8;
+            }
+        }
+        BlendEffect::KeepsDestination => {}
+    }
+    channels
+}
+
+fn logic_op_identity(op: u32) -> bool {
+    op == LOGIC_OP_COPY || op == LOGIC_OP_CLEAR
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -201,6 +298,8 @@ pub enum VariantKind {
     StencilTestDisabled,
     CullingDisabled,
     RasterizerDiscardDisabled,
+    WriteMaskDisabled { slot: u32 },
+    BlendDisabled { slot: u32 },
 }
 
 impl VariantKind {
@@ -210,6 +309,8 @@ impl VariantKind {
             Self::StencilTestDisabled => "stencilTestDisabled",
             Self::CullingDisabled => "cullingDisabled",
             Self::RasterizerDiscardDisabled => "rasterizerDiscardDisabled",
+            Self::WriteMaskDisabled { .. } => "writeMaskDisabled",
+            Self::BlendDisabled { .. } => "blendDisabled",
         }
     }
 
@@ -219,6 +320,8 @@ impl VariantKind {
             Self::StencilTestDisabled => "stencil test",
             Self::CullingDisabled => "face culling",
             Self::RasterizerDiscardDisabled => "rasterization discard",
+            Self::WriteMaskDisabled { .. } => "color write mask",
+            Self::BlendDisabled { .. } => "blend",
         }
     }
 
@@ -235,6 +338,39 @@ impl VariantKind {
             Self::RasterizerDiscardDisabled => {
                 matches!(state, DynamicState::RasterizerDiscardEnable(_))
             }
+            Self::WriteMaskDisabled { .. } | Self::BlendDisabled { .. } => false,
+        }
+    }
+
+    pub fn rewrites(self, state: &DynamicState) -> Option<DynamicState> {
+        match self {
+            Self::WriteMaskDisabled { slot } => match state {
+                DynamicState::ColorWriteMask { first, masks } => {
+                    let index = slot.checked_sub(*first)? as usize;
+                    let mut masks = masks.clone();
+                    let current = masks.get_mut(index)?;
+                    *current = 0xF;
+                    Some(DynamicState::ColorWriteMask {
+                        first: *first,
+                        masks,
+                    })
+                }
+                _ => None,
+            },
+            Self::BlendDisabled { slot } => match state {
+                DynamicState::ColorBlendEnable { first, masks } => {
+                    let index = slot.checked_sub(*first)? as usize;
+                    let mut masks = masks.clone();
+                    let current = masks.get_mut(index)?;
+                    *current = 0;
+                    Some(DynamicState::ColorBlendEnable {
+                        first: *first,
+                        masks,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -262,6 +398,14 @@ pub fn candidate_variants(writer: &Writer) -> Vec<VariantKind> {
     if tests.rasterizer_discard {
         variants.push(VariantKind::RasterizerDiscardDisabled);
     }
+    if let Some(slot) = writer.color_slot {
+        if tests.color_write_mask.is_some_and(|mask| mask != 0xF) {
+            variants.push(VariantKind::WriteMaskDisabled { slot });
+        }
+        if tests.blend {
+            variants.push(VariantKind::BlendDisabled { slot });
+        }
+    }
     variants
 }
 
@@ -282,6 +426,8 @@ pub struct Writer {
     pub label: String,
     pub pipeline: Option<ObjectId>,
     pub attachment: Option<usize>,
+    pub color_slot: Option<u32>,
+    pub probe: u32,
     pub resolution: Resolution,
     pub tests: Option<Tests>,
     pub blockers: Vec<&'static str>,
@@ -418,22 +564,37 @@ impl Snapshot {
     }
 
     pub fn change(&self, other: &Self) -> SampleChange {
+        self.masked_change(other, None)
+    }
+
+    pub fn masked_change(&self, other: &Self, mask: Option<&[bool]>) -> SampleChange {
         let before = self.sample_values();
         let after = other.sample_values();
         if before.is_empty() || after.is_empty() {
             return SampleChange::default();
         }
+        let differs = |left: &[u8], right: &[u8]| match mask {
+            None => left != right,
+            Some(mask) => {
+                left.iter()
+                    .zip(right.iter())
+                    .enumerate()
+                    .any(|(index, (left, right))| {
+                        mask.get(index).copied().unwrap_or(true) && left != right
+                    })
+            }
+        };
         let samples = before.len().max(after.len()) as u32;
         let mut written = 0u64;
         if before.len() == 1 {
             for (index, candidate) in after.iter().enumerate() {
-                if before[0].bytes() != candidate.bytes() {
+                if differs(before[0].bytes(), candidate.bytes()) {
                     written |= 1u64 << (index.min(63) as u32);
                 }
             }
         } else {
             for (index, pair) in before.iter().zip(after.iter()).enumerate() {
-                if pair.0.bytes() != pair.1.bytes() {
+                if differs(pair.0.bytes(), pair.1.bytes()) {
                     written |= 1u64 << (index.min(63) as u32);
                 }
             }
@@ -627,7 +788,6 @@ pub fn plan(
         .collect();
     let mut writers = Vec::new();
     let mut notes = Vec::new();
-    let mut discards: Vec<(usize, Writer)> = Vec::new();
     let mut related: Vec<Probe> = Vec::new();
     let mut pass_depth: Option<u32> = None;
     for (index, event) in frame.events.iter().enumerate() {
@@ -652,11 +812,34 @@ pub fn plan(
         }
         match event.kind {
             EventKind::Pass => {
-                let mut loaded = false;
+                if !inside_render_area(request, event) {
+                    continue;
+                }
+                let subpasses: Vec<&Event> = frame
+                    .events
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.parent == Some(index) && candidate.kind == EventKind::Subpass
+                    })
+                    .collect();
+                let subpass_event =
+                    |subpass: u32| -> Option<&Event> { subpasses.get(subpass as usize).copied() };
+                let load_probe = |attachment: &EventAttachment| {
+                    subpass_event(attachment.first_use)
+                        .map(|subpass| subpass.command_end)
+                        .unwrap_or(event.command_end)
+                };
+                let close_probe = |subpass: Option<u32>| {
+                    subpass
+                        .and_then(subpass_event)
+                        .map(|subpass| subpass.close_command_end)
+                        .unwrap_or(event.close_command_end)
+                };
+                let mut resolved = false;
                 for (attachment_index, attachment) in event.attachments.iter().enumerate() {
                     if resolve_covers(attachment, request) {
-                        if !loaded && inside_render_area(request, event) {
-                            loaded = true;
+                        if !resolved {
+                            resolved = true;
                             writers.push(Writer {
                                 event: event.id.raw(),
                                 index,
@@ -665,6 +848,8 @@ pub fn plan(
                                 label: event.label.clone(),
                                 pipeline: None,
                                 attachment: None,
+                                color_slot: None,
+                                probe: close_probe(attachment.resolve_use),
                                 resolution: Resolution::Exact,
                                 tests: None,
                                 blockers: Vec::new(),
@@ -674,11 +859,10 @@ pub fn plan(
                         }
                         continue;
                     }
-                    if attachment.image != request.image || !attachment_covers(attachment, request)
+                    if attachment.image != request.image
+                        || !subresource_covers(attachment.subresource, request)
+                        || attachment.first_use == u32::MAX
                     {
-                        continue;
-                    }
-                    if !inside_render_area(request, event) {
                         continue;
                     }
                     let (load_op, store_op) = match request.aspect {
@@ -687,8 +871,7 @@ pub fn plan(
                         }
                         _ => (attachment.load_op, attachment.store_op),
                     };
-                    if load_op == ATTACHMENT_LOAD_CLEAR && !loaded {
-                        loaded = true;
+                    if load_op == ATTACHMENT_LOAD_CLEAR {
                         writers.push(Writer {
                             event: event.id.raw(),
                             index,
@@ -697,6 +880,8 @@ pub fn plan(
                             label: event.label.clone(),
                             pipeline: None,
                             attachment: Some(attachment_index),
+                            color_slot: attachment.color_index,
+                            probe: load_probe(attachment),
                             resolution: Resolution::Exact,
                             tests: None,
                             blockers: Vec::new(),
@@ -705,28 +890,27 @@ pub fn plan(
                         });
                     }
                     if store_op == ATTACHMENT_STORE_DONT_CARE {
-                        discards.push((
+                        writers.push(Writer {
+                            event: event.id.raw(),
                             index,
-                            Writer {
-                                event: event.id.raw(),
-                                index,
-                                depth: event.depth,
-                                kind: WriterKind::StoreDiscard,
-                                label: event.label.clone(),
-                                pipeline: None,
-                                attachment: Some(attachment_index),
-                                resolution: Resolution::Exact,
-                                tests: None,
-                                blockers: Vec::new(),
-                                clear: None,
-                                probes: probes_of(traced, &related),
-                            },
-                        ));
+                            depth: event.depth,
+                            kind: WriterKind::StoreDiscard,
+                            label: event.label.clone(),
+                            pipeline: None,
+                            attachment: Some(attachment_index),
+                            color_slot: attachment.color_index,
+                            probe: close_probe(Some(attachment.last_use)),
+                            resolution: Resolution::Exact,
+                            tests: None,
+                            blockers: Vec::new(),
+                            clear: None,
+                            probes: probes_of(traced, &related),
+                        });
                     }
                 }
             }
             EventKind::Draw => {
-                let attached = attachment_of(event, request.image);
+                let attached = attachment_of(event, request.image, request.aspect);
                 let raster = attached.is_some_and(|index| {
                     let attachment = &event.attachments[index];
                     attachment_covers(attachment, request)
@@ -761,6 +945,8 @@ pub fn plan(
                     label: event.label.clone(),
                     pipeline: event.pipeline,
                     attachment: attached,
+                    color_slot: attached.and_then(|index| event.attachments[index].color_index),
+                    probe: event.command_end,
                     resolution: Resolution::Unknown,
                     tests,
                     blockers,
@@ -780,6 +966,8 @@ pub fn plan(
                     label: event.label.clone(),
                     pipeline: event.pipeline,
                     attachment: None,
+                    color_slot: None,
+                    probe: event.command_end,
                     resolution: Resolution::Unknown,
                     tests: None,
                     blockers: Vec::new(),
@@ -826,7 +1014,10 @@ pub fn plan(
                     },
                     label: event.label.clone(),
                     pipeline: None,
-                    attachment: attachment_of(event, request.image),
+                    attachment: attachment_of(event, request.image, request.aspect),
+                    color_slot: attachment_of(event, request.image, request.aspect)
+                        .and_then(|index| event.attachments[index].color_index),
+                    probe: event.command_end,
                     resolution: covered,
                     tests: None,
                     blockers: Vec::new(),
@@ -843,6 +1034,8 @@ pub fn plan(
                     label: event.label.clone(),
                     pipeline: None,
                     attachment: None,
+                    color_slot: None,
+                    probe: event.command_end,
                     resolution: Resolution::Exact,
                     tests: None,
                     blockers: Vec::new(),
@@ -865,6 +1058,8 @@ pub fn plan(
                     label: event.label.clone(),
                     pipeline: None,
                     attachment: None,
+                    color_slot: None,
+                    probe: event.command_end,
                     resolution: Resolution::Exact,
                     tests: None,
                     blockers: Vec::new(),
@@ -875,19 +1070,7 @@ pub fn plan(
             _ => {}
         }
     }
-    for (index, writer) in discards {
-        let position = frame.events[index..]
-            .iter()
-            .position(|event| event.depth <= writer.depth)
-            .map(|offset| {
-                writers
-                    .iter()
-                    .position(|candidate| candidate.index >= index + offset)
-                    .unwrap_or(writers.len())
-            })
-            .unwrap_or(writers.len());
-        writers.insert(position, writer);
-    }
+    writers.sort_by_key(|writer| writer.probe);
     if image.samples > 1 {
         notes.push(format!(
             "image #{} carries {} samples, so every writer reports one value per sample",
@@ -914,10 +1097,10 @@ pub fn plan(
             plane.subsample_height
         ));
     }
+    let mut unique = BTreeSet::new();
+    writers.retain(|writer| unique.insert((writer.probe, writer.kind, writer.attachment)));
     let truncated = writers.len() > limit;
     writers.truncate(limit);
-    let mut unique = BTreeSet::new();
-    writers.retain(|writer| unique.insert((writer.event, writer.kind)));
     Ok(Plan {
         image: request.image,
         format,
@@ -1092,6 +1275,45 @@ impl Plan {
     }
 }
 
+fn byte_mask(format: PixelFormat, aspect: ImageAspect, channels: u8) -> Option<Vec<bool>> {
+    if channels == 0xF {
+        return None;
+    }
+    let channel_layout = format.aspect_channels(aspect)?;
+    let len = usize::try_from(format.aspect_bytes(aspect)?).ok()?;
+    let mut mask = vec![false; len];
+    let mut covered = false;
+    for channel in channel_layout {
+        if channel.role.is_padding() {
+            continue;
+        }
+        if !channel.role.is_color() && !matches!(channel.role, lampas_image::Role::Alpha) {
+            return None;
+        }
+        let writable = match channel.role.write_slots().first() {
+            Some(slot) if *slot < 4 => channels & (1 << slot) != 0,
+            _ => return None,
+        };
+        if !writable {
+            continue;
+        }
+        covered = true;
+        let byte = usize::from(channel.offset / 8);
+        let span = usize::from((channel.offset % 8 + u16::from(channel.bits)).div_ceil(8));
+        for entry in mask
+            .iter_mut()
+            .take(byte.saturating_add(span).min(len))
+            .skip(byte)
+        {
+            *entry = true;
+        }
+    }
+    if !covered || mask.iter().all(|entry| *entry) {
+        return None;
+    }
+    Some(mask)
+}
+
 impl History {
     pub fn build(plan: Plan, initial: Snapshot, observations: Vec<Observation>) -> Self {
         let mut entries = Vec::with_capacity(observations.len());
@@ -1120,7 +1342,21 @@ impl History {
                 true => after,
                 false => before.clone(),
             };
-            let mut change = before.change(&after);
+            let mask = writer
+                .tests
+                .as_ref()
+                .filter(|_| writer.color_slot.is_some())
+                .filter(|_| {
+                    matches!(
+                        plan.aspect,
+                        ImageAspect::Color
+                            | ImageAspect::Plane0
+                            | ImageAspect::Plane1
+                            | ImageAspect::Plane2
+                    )
+                })
+                .and_then(|tests| byte_mask(plan.format, plan.aspect, tests.channels));
+            let mut change = before.masked_change(&after, mask.as_deref());
             if change.samples == 0 {
                 change.samples = plan.samples.max(1);
             }
@@ -1248,17 +1484,16 @@ fn host_image_writes(
     }
 }
 
-fn attachment_of(event: &Event, image: ObjectId) -> Option<usize> {
-    event
-        .attachments
-        .iter()
-        .position(|attachment| attachment.image == image)
+fn attachment_of(event: &Event, image: ObjectId, aspect: ImageAspect) -> Option<usize> {
+    event.attachments.iter().position(|attachment| {
+        attachment.image == image && attachment_aspect_covers(attachment, aspect)
+    })
 }
 
 fn inside_render_area(request: Request, event: &Event) -> bool {
     let [x, y, width, height] = event.render_area;
     if width == 0 || height == 0 {
-        return true;
+        return false;
     }
     let inside_x = request.x >= x && u64::from(request.x) < u64::from(x) + u64::from(width);
     let inside_y = request.y >= y && u64::from(request.y) < u64::from(y) + u64::from(height);
@@ -1396,12 +1631,29 @@ fn latest(state: &DrawState, wants: fn(&DynamicState) -> bool) -> Option<&Dynami
         .find(|candidate| wants(candidate))
 }
 
+fn dynamic_gated<'a>(
+    state: &'a DrawState,
+    pipeline: &lampas_model::vulkan::GraphicsPipeline,
+    kind: lampas_model::vulkan::DynamicKind,
+) -> Option<&'a DynamicState> {
+    let vulkan = kind.vulkan()?;
+    if !pipeline.dynamic_states.contains(&vulkan) {
+        return None;
+    }
+    state
+        .dynamic
+        .iter()
+        .rev()
+        .find(|candidate| candidate.kind() == kind)
+}
+
 fn tests(
     capture: &Capture,
     id: Option<ObjectId>,
     state: &DrawState,
     attachment: Option<&EventAttachment>,
 ) -> Option<Tests> {
+    use lampas_model::vulkan::DynamicKind;
     let id = id?;
     let Some(Object::GraphicsPipeline(pipeline)) =
         capture.objects.get(id).map(|entry| &entry.object)
@@ -1411,77 +1663,146 @@ fn tests(
     let color = attachment
         .and_then(|attachment| attachment.color_index)
         .unwrap_or(0) as usize;
-    let depth_test = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::DepthTestEnable(_))
-    }) {
-        Some(DynamicState::DepthTestEnable(value)) => *value,
-        _ => pipeline.depth_test,
+    let dynamic = |kind: DynamicKind| dynamic_gated(state, pipeline, kind);
+    let flag = |kind: DynamicKind| match dynamic(kind) {
+        Some(
+            DynamicState::DepthTestEnable(value)
+            | DynamicState::DepthWriteEnable(value)
+            | DynamicState::StencilTestEnable(value)
+            | DynamicState::RasterizerDiscardEnable(value)
+            | DynamicState::LogicOpEnable(value),
+        ) => Some(*value),
+        _ => None,
     };
-    let depth_write = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::DepthWriteEnable(_))
-    }) {
-        Some(DynamicState::DepthWriteEnable(value)) => *value,
-        _ => pipeline.depth_write,
-    };
-    let depth_compare = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::DepthCompareOp(_))
-    }) {
+    let has_depth_stencil = pipeline.has_state(lampas_model::vulkan::pipeline_state::DEPTH_STENCIL);
+    let depth_test =
+        has_depth_stencil && flag(DynamicKind::DepthTestEnable).unwrap_or(pipeline.depth_test);
+    let depth_write =
+        has_depth_stencil && flag(DynamicKind::DepthWriteEnable).unwrap_or(pipeline.depth_write);
+    let depth_compare = match dynamic(DynamicKind::DepthCompareOp) {
         Some(DynamicState::DepthCompareOp(value)) => *value,
         _ => pipeline.depth_compare,
     };
-    let stencil_test = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::StencilTestEnable(_))
-    }) {
-        Some(DynamicState::StencilTestEnable(value)) => *value,
-        _ => pipeline.stencil_test,
-    };
-    let cull_mode = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::CullMode(_))
-    }) {
+    let stencil_test =
+        has_depth_stencil && flag(DynamicKind::StencilTestEnable).unwrap_or(pipeline.stencil_test);
+    let has_rasterization = pipeline.has_state(lampas_model::vulkan::pipeline_state::RASTERIZATION);
+    let cull_mode = match dynamic(DynamicKind::CullMode) {
         Some(DynamicState::CullMode(value)) => *value,
-        _ => pipeline.cull_mode,
+        _ if has_rasterization => pipeline.cull_mode,
+        _ => 0,
     };
-    let topology = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::PrimitiveTopology(_))
-    }) {
+    let topology = match dynamic(DynamicKind::PrimitiveTopology) {
         Some(DynamicState::PrimitiveTopology(value)) => *value,
         _ => pipeline.topology,
     };
-    let rasterizer_discard = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::RasterizerDiscardEnable(_))
-    }) {
-        Some(DynamicState::RasterizerDiscardEnable(value)) => *value,
-        _ => pipeline.rasterizer_discard,
+    let rasterizer_discard = has_rasterization
+        && flag(DynamicKind::RasterizerDiscardEnable).unwrap_or(pipeline.rasterizer_discard);
+    let logic_op_enable = flag(DynamicKind::LogicOpEnable).unwrap_or(pipeline.logic_op_enable);
+    let logic_op = match dynamic(DynamicKind::LogicOp) {
+        Some(DynamicState::LogicOp(value)) => *value,
+        _ => pipeline.logic_op,
     };
-    let color_write_mask = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::ColorWriteMask { .. })
-    }) {
+    let recorded = pipeline.color_attachments.get(color);
+    let slot = |first: u32, masks: &[u32]| -> Option<u32> {
+        (color as u32)
+            .checked_sub(first)
+            .and_then(|offset| masks.get(offset as usize))
+            .copied()
+    };
+    let color_write_mask = match dynamic(DynamicKind::ColorWriteMask) {
         Some(DynamicState::ColorWriteMask { first, masks }) => {
-            masks.get(color.saturating_sub(*first as usize)).copied()
+            slot(*first, masks).or_else(|| recorded.map(|attachment| attachment.write_mask))
         }
-        _ => pipeline
-            .color_attachments
-            .get(color)
-            .map(|attachment| attachment.write_mask),
+        _ => recorded.map(|attachment| attachment.write_mask),
     };
-    let blend = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::ColorBlendEnable { .. })
-    }) {
-        Some(DynamicState::ColorBlendEnable { first, masks }) => masks
-            .get(color.saturating_sub(*first as usize))
-            .is_some_and(|mask| *mask != 0),
-        _ => pipeline
-            .color_attachments
-            .get(color)
-            .is_some_and(|attachment| attachment.blend_enable),
+    let color_write_enable = match dynamic(DynamicKind::ColorWriteEnable) {
+        Some(DynamicState::ColorWriteEnable { enables }) => {
+            enables.get(color).map(|enable| *enable != 0)
+        }
+        _ => None,
     };
-    let sample_mask = match latest(state, |candidate| {
-        matches!(candidate, DynamicState::SampleMask { .. })
-    }) {
+    let blend = match dynamic(DynamicKind::ColorBlendEnable) {
+        Some(DynamicState::ColorBlendEnable { first, masks }) => slot(*first, masks)
+            .map(|mask| mask != 0)
+            .unwrap_or_else(|| recorded.is_some_and(|attachment| attachment.blend_enable)),
+        _ => recorded.is_some_and(|attachment| attachment.blend_enable),
+    };
+    let equation = match dynamic(DynamicKind::ColorBlendEquation) {
+        Some(DynamicState::ColorBlendEquation { first, equations }) => (color as u32)
+            .checked_sub(*first)
+            .and_then(|offset| equations.get(offset as usize))
+            .map(|equation| {
+                (
+                    equation.source_color,
+                    equation.destination_color,
+                    equation.color_op,
+                    equation.source_alpha,
+                    equation.destination_alpha,
+                    equation.alpha_op,
+                )
+            }),
+        _ => recorded.map(|attachment| {
+            (
+                attachment.source_color,
+                attachment.destination_color,
+                attachment.color_op,
+                attachment.source_alpha,
+                attachment.destination_alpha,
+                attachment.alpha_op,
+            )
+        }),
+    };
+    let write_mask = color_write_mask.unwrap_or(0xF);
+    let channels = match logic_op_enable {
+        true => match logic_op_identity(logic_op) {
+            true => (write_mask & 0xF) as u8,
+            false if logic_op == LOGIC_OP_NO_OP => 0,
+            false => (write_mask & 0xF) as u8,
+        },
+        false if blend => match equation {
+            Some((sc, dc, cop, sa, da, aop)) => blend_channel_writable(
+                blend_effect(cop, sc, dc),
+                blend_effect(aop, sa, da),
+                write_mask,
+            ),
+            None => (write_mask & 0xF) as u8,
+        },
+        false => (write_mask & 0xF) as u8,
+    };
+    let face_mask = |front: bool| -> u32 {
+        const FACE_FRONT: u32 = 1;
+        const FACE_BACK: u32 = 2;
+        let face = if front { FACE_FRONT } else { FACE_BACK };
+        let declared = DynamicKind::StencilWriteMask
+            .vulkan()
+            .is_some_and(|vulkan| pipeline.dynamic_states.contains(&vulkan));
+        let mut dynamic_mask = None;
+        if declared {
+            for candidate in state.dynamic.iter().rev() {
+                if let DynamicState::StencilWriteMask { faces, mask } = candidate
+                    && faces & face != 0
+                {
+                    dynamic_mask = Some(*mask);
+                    break;
+                }
+            }
+        }
+        let fallback = if front {
+            pipeline.stencil_front.write_mask
+        } else {
+            pipeline.stencil_back.write_mask
+        };
+        dynamic_mask.unwrap_or(fallback)
+    };
+    let sample_mask = match dynamic(DynamicKind::SampleMask) {
         Some(DynamicState::SampleMask { masks, .. }) => {
-            masks.first().copied().unwrap_or(pipeline.sample_mask[0])
+            let mut pair = pipeline.sample_mask;
+            for (slot, value) in pair.iter_mut().zip(masks.iter()) {
+                *slot = *value;
+            }
+            pair
         }
-        _ => pipeline.sample_mask[0],
+        _ => pipeline.sample_mask,
     };
     let discard_rectangles = match latest(state, |candidate| {
         matches!(candidate, DynamicState::DiscardRectangle { .. })
@@ -1557,7 +1878,17 @@ fn tests(
         front_face: pipeline.front_face,
         topology,
         color_write_mask,
+        color_write_enable,
         blend,
+        logic_op_enable,
+        logic_op,
+        channels,
+        stencil_front_write_mask: face_mask(true),
+        stencil_back_write_mask: face_mask(false),
+        depth_read_only: attachment
+            .is_some_and(|attachment| depth_read_only_layout(attachment.layout)),
+        stencil_read_only: attachment
+            .is_some_and(|attachment| stencil_read_only_layout(attachment.layout)),
         rasterizer_discard,
         sample_mask,
         discard_rectangles,
@@ -1565,6 +1896,25 @@ fn tests(
         viewport_known: state.viewport_source != StateSource::Absent,
         scissor_known: state.scissor_source != StateSource::Absent,
     })
+}
+
+const LAYOUT_DEPTH_STENCIL_READ_ONLY: u32 = 4;
+const LAYOUT_DEPTH_READ_ONLY: u32 = 1_000_241_001;
+const LAYOUT_STENCIL_READ_ONLY: u32 = 1_000_241_003;
+const LAYOUT_READ_ONLY: u32 = 1_000_314_000;
+
+fn depth_read_only_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_DEPTH_STENCIL_READ_ONLY | LAYOUT_DEPTH_READ_ONLY | LAYOUT_READ_ONLY
+    )
+}
+
+fn stencil_read_only_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_DEPTH_STENCIL_READ_ONLY | LAYOUT_STENCIL_READ_ONLY | LAYOUT_READ_ONLY
+    )
 }
 
 fn commands_at(

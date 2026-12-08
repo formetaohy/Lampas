@@ -187,6 +187,9 @@ pub struct EventAttachment {
     pub stencil_load_op: u32,
     pub stencil_store_op: u32,
     pub clear: lampas_image::ClearValue,
+    pub first_use: u32,
+    pub last_use: u32,
+    pub resolve_use: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -758,6 +761,7 @@ pub struct Event {
     pub query: Option<QueryAnnotation>,
     pub draw: Option<DrawCall>,
     pub command_end: u32,
+    pub close_command_end: u32,
     pub in_secondary: bool,
 }
 
@@ -1724,6 +1728,9 @@ impl<'a> Walker<'a> {
             Some(_) => self.stack.len() as u32 + 1,
         };
         let index = self.events.len();
+        let command_end = self
+            .command_ordinal
+            .map_or(self.ordinal_count, |ordinal| ordinal.saturating_add(1));
         self.events.push(Event {
             id: EventId::from_raw(self.next_event),
             parent,
@@ -1765,9 +1772,8 @@ impl<'a> Walker<'a> {
             state: None,
             query: None,
             draw: None,
-            command_end: self
-                .command_ordinal
-                .map_or(self.ordinal_count, |ordinal| ordinal.saturating_add(1)),
+            command_end,
+            close_command_end: command_end,
             in_secondary: self.secondary_depth > 0,
         });
         self.next_event += 1;
@@ -1888,13 +1894,29 @@ impl<'a> Walker<'a> {
                         kind_name = kind.name()
                     ));
                 }
-                self.stack.truncate(position);
+                let closed: Vec<usize> = self
+                    .stack
+                    .drain(position..)
+                    .map(|(index, _)| index)
+                    .collect();
+                self.stamp_close(closed);
             }
             None => {
                 self.push_leaf(
                     EventKind::Label,
                     format!("unbalanced {} end with no matching begin", kind.name()),
                 );
+            }
+        }
+    }
+
+    fn stamp_close(&mut self, closed: impl IntoIterator<Item = usize>) {
+        let ordinal = self
+            .command_ordinal
+            .map_or(self.ordinal_count, |ordinal| ordinal.saturating_add(1));
+        for index in closed {
+            if let Some(event) = self.events.get_mut(index) {
+                event.close_command_end = ordinal;
             }
         }
     }
@@ -4236,6 +4258,7 @@ impl<'a> Walker<'a> {
                 });
                 let resolve = resolve_view
                     .and_then(|view| self.capture.image_of_view(view));
+                let (first_use, last_use, resolve_use) = pass_attachment_usage(pass, index);
                 EventAttachment {
                     index,
                     color_index,
@@ -4265,6 +4288,9 @@ impl<'a> Walker<'a> {
                         .get(index as usize)
                         .copied()
                         .unwrap_or(lampas_image::ClearValue::ZERO),
+                    first_use,
+                    last_use,
+                    resolve_use,
                 }
             })
             .collect();
@@ -4343,6 +4369,12 @@ fn rendering_attachment(
         stencil_load_op: attachment.load_op,
         stencil_store_op: attachment.store_op,
         clear: attachment.clear,
+        first_use: 0,
+        last_use: 0,
+        resolve_use: attachment
+            .resolve_view
+            .filter(|view| attachment.resolve_mode != 0 && !view.is_none())
+            .map(|_| 0),
     }
 }
 
@@ -4377,6 +4409,9 @@ fn rate_attachment(
         stencil_load_op: ATTACHMENT_LOAD_DONT_CARE,
         stencil_store_op: ATTACHMENT_STORE_DONT_CARE,
         clear: lampas_image::ClearValue::ZERO,
+        first_use: 0,
+        last_use: 0,
+        resolve_use: None,
     }
 }
 
@@ -4482,6 +4517,37 @@ fn viewport_range(first: u32, count: usize) -> Option<(usize, usize)> {
     let start = usize::try_from(first).ok()?;
     let end = start.checked_add(count)?;
     (end <= MAX_VIEWPORT_SLOTS).then_some((start, end))
+}
+
+fn pass_attachment_usage(
+    pass: &lampas_model::vulkan::RenderPass,
+    attachment: u32,
+) -> (u32, u32, Option<u32>) {
+    let mut first = u32::MAX;
+    let mut last = 0u32;
+    let mut resolve = None;
+    for (position, subpass) in pass.subpasses.iter().enumerate() {
+        let ordinal = position as u32;
+        let uses = subpass
+            .input
+            .iter()
+            .any(|reference| reference.attachment == attachment)
+            || subpass
+                .colors
+                .iter()
+                .any(|reference| reference.attachment == attachment)
+            || subpass
+                .depth_stencil
+                .is_some_and(|reference| reference.attachment == attachment);
+        if uses {
+            first = first.min(ordinal);
+            last = last.max(ordinal);
+        }
+        if resolve_attachment(subpass, attachment).is_some() {
+            resolve = Some(ordinal);
+        }
+    }
+    (first, last, resolve)
 }
 
 fn resolve_attachment(subpass: &RenderPassSubpass, attachment: u32) -> Option<AttachmentReference> {

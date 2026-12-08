@@ -2,31 +2,22 @@ use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
 use lampas_model::vulkan::{HostWrite, Object};
 
-use crate::state::{self, Layer, MemoryMapTable, MemoryOwnerKind, tables};
+use crate::state::{self, Layer, MemoryMapTable, MemoryOwnerKind, ResourceEntry, tables};
 
 const WRITE_ALIGNMENT: u64 = 4;
 
-#[derive(Clone, Copy, Debug)]
-struct BufferBinding {
+#[derive(Clone, Copy)]
+struct ResourceSpan {
     memory: ObjectId,
-    offset: u64,
-    size: u64,
+    bind: u64,
+    lower: u64,
+    upper: u64,
 }
 
-fn buffer_binding(buffer: ObjectId) -> Option<BufferBinding> {
-    let object = state::object_clone_of(buffer)?;
-    let Object::Buffer(recorded) = object else {
-        return None;
-    };
-    let memory = recorded.memory.memory?;
-    if recorded.sparse() {
-        return None;
+impl ResourceSpan {
+    fn size(&self) -> u64 {
+        self.upper.saturating_sub(self.lower)
     }
-    Some(BufferBinding {
-        memory,
-        offset: recorded.memory.offset,
-        size: recorded.size,
-    })
 }
 
 fn host_flags(memory: ObjectId) -> Option<vk::MemoryPropertyFlags> {
@@ -52,109 +43,88 @@ fn coherent(memory: ObjectId) -> bool {
     })
 }
 
-fn coherent_of_buffer(buffer: ObjectId) -> bool {
-    buffer_binding(buffer).is_some_and(|binding| coherent(binding.memory))
+fn host_visible(memory: ObjectId) -> bool {
+    host_flags(memory).is_some_and(|flags| flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
 }
 
-fn image_footprint(
+fn linear_memory_of(
     image: ObjectId,
-) -> Option<(
-    std::sync::Arc<lampas_model::vulkan::LinearImageMemory>,
-    u64,
-    u64,
-)> {
+) -> Option<std::sync::Arc<lampas_model::vulkan::LinearImageMemory>> {
     let entry = tables().resources_read().get(&image).cloned()?;
-    let crate::state::ResourceEntry::Image { linear, sparse, .. } = entry else {
+    let ResourceEntry::Image { linear, sparse, .. } = entry else {
         return None;
     };
     if !linear || sparse {
         return None;
     }
-    let memory = tables()
+    tables()
         .linear_memory
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&image)
-        .cloned()?;
+        .cloned()
+}
+
+fn footprint_union(image: ObjectId) -> Option<(u64, u64)> {
+    let memory = linear_memory_of(image)?;
     let mut lower = u64::MAX;
     let mut upper = 0u64;
     for subresource in &memory.subresources {
         lower = lower.min(subresource.offset);
         upper = upper.max(subresource.offset.saturating_add(subresource.size));
     }
-    (upper > lower).then_some((memory, lower, upper))
+    (upper > lower).then_some((lower, upper))
 }
 
-fn image_binding(image: ObjectId) -> Option<BufferBinding> {
-    let object = state::object_clone_of(image)?;
-    let Object::Image(recorded) = object else {
-        return None;
-    };
-    let memory = recorded.memory.memory?;
-    let (_, lower, upper) = image_footprint(image)?;
-    Some(BufferBinding {
-        memory,
-        offset: recorded.memory.offset.saturating_add(lower),
-        size: upper.saturating_sub(lower),
-    })
-}
-
-fn eligible_image(image: ObjectId) -> Option<BufferBinding> {
-    let binding = image_binding(image)?;
-    if !coherent(binding.memory) {
-        return None;
+fn resource_span(resource: ObjectId) -> Option<ResourceSpan> {
+    let object = state::object_clone_of(resource)?;
+    match object {
+        Object::Buffer(buffer) => {
+            if buffer.sparse() {
+                return None;
+            }
+            let memory = buffer.memory.memory?;
+            Some(ResourceSpan {
+                memory,
+                bind: buffer.memory.offset,
+                lower: 0,
+                upper: buffer.size,
+            })
+        }
+        Object::Image(image) => {
+            if image.sparse() {
+                return None;
+            }
+            let memory = image.memory.memory?;
+            let (lower, upper) = footprint_union(resource)?;
+            Some(ResourceSpan {
+                memory,
+                bind: image.memory.offset,
+                lower,
+                upper,
+            })
+        }
+        _ => None,
     }
-    Some(binding)
 }
 
-pub fn texel_alignment_of(resource: ObjectId) -> u64 {
-    let Some(entry) = tables().resources_read().get(&resource).cloned() else {
-        return WRITE_ALIGNMENT;
-    };
-    let crate::state::ResourceEntry::Image {
-        pixel_format: Some(format),
-        ..
-    } = entry
-    else {
-        return WRITE_ALIGNMENT;
-    };
-    let mut alignment = WRITE_ALIGNMENT;
-    for aspect in [
-        lampas_image::ImageAspect::Color,
-        lampas_image::ImageAspect::Depth,
-        lampas_image::ImageAspect::Stencil,
-        lampas_image::ImageAspect::Plane0,
-        lampas_image::ImageAspect::Plane1,
-        lampas_image::ImageAspect::Plane2,
-    ] {
-        let Some(bytes) = format.aspect_bytes(aspect) else {
-            continue;
-        };
-        alignment = lcm(alignment, u64::from(bytes));
-    }
-    alignment
+fn coherent_span(resource: ObjectId) -> Option<ResourceSpan> {
+    let span = resource_span(resource)?;
+    coherent(span.memory).then_some(span)
 }
 
-fn lcm(first: u64, second: u64) -> u64 {
-    if first == 0 || second == 0 {
-        return first.max(second);
-    }
-    let mut a = first;
-    let mut b = second;
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    first / a * second
-}
-
-fn eligible(buffer: ObjectId) -> Option<BufferBinding> {
-    let binding = buffer_binding(buffer)?;
-    if !coherent(binding.memory) {
+pub fn memory_write(resource: ObjectId, start: u64, end: u64) -> Option<(ObjectId, u64, u64)> {
+    let span = resource_span(resource)?;
+    let first = start.max(span.lower);
+    let last = end.min(span.upper);
+    if last <= first {
         return None;
     }
-    Some(binding)
+    Some((
+        span.memory,
+        span.bind.saturating_add(first),
+        span.bind.saturating_add(last),
+    ))
 }
 
 fn copy_mapped(
@@ -180,23 +150,16 @@ fn copy_mapped(
 }
 
 pub fn read_resource_while_mapped(table: &MemoryMapTable, resource: ObjectId) -> Option<Vec<u8>> {
-    let buffer = eligible(resource);
-    let image = eligible_image(resource);
-    let binding = buffer.or(image)?;
-    copy_mapped(table, binding.memory, binding.offset, binding.size)
+    let span = coherent_span(resource)?;
+    copy_mapped(
+        table,
+        span.memory,
+        span.bind.saturating_add(span.lower),
+        span.size(),
+    )
 }
 
-fn align_to(granularity: u64, start: u64, length: u64, limit: u64) -> Option<(u64, u64)> {
-    let aligned_start = start - start % granularity;
-    let aligned_end = (start.saturating_add(length))
-        .div_ceil(granularity)
-        .saturating_mul(granularity)
-        .min(limit);
-    (aligned_end > aligned_start).then_some((aligned_start, aligned_end))
-}
-
-fn changed_runs(previous: &[u8], current: &[u8], granularity: u64) -> Vec<(u64, u64)> {
-    let limit = current.len() as u64;
+fn changed_spans(previous: &[u8], current: &[u8]) -> Vec<(u64, u64)> {
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut index = 0usize;
     while index < current.len() {
@@ -208,50 +171,327 @@ fn changed_runs(previous: &[u8], current: &[u8], granularity: u64) -> Vec<(u64, 
         while index < current.len() && previous[index] != current[index] {
             index = index.saturating_add(1);
         }
-        let Some((start, end)) = align_to(granularity, start as u64, (index - start) as u64, limit)
-        else {
-            continue;
-        };
-        match runs.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => runs.push((start, end)),
-        }
+        runs.push((start as u64, index as u64));
     }
     runs
 }
 
-fn allocation_size(memory: ObjectId) -> u64 {
+fn allocation_size(memory: ObjectId) -> Option<u64> {
     tables()
         .memory_objects
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&memory)
         .map(|object| object.size)
-        .unwrap_or(u64::MAX)
 }
 
-fn image_span(image: ObjectId) -> Option<(u64, u64)> {
-    let memory = tables()
-        .linear_memory
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let memory = memory.get(&image)?;
-    let mut lower = u64::MAX;
-    let mut upper = 0u64;
+pub fn journal_allocation_size(memory: ObjectId) -> Option<u64> {
+    allocation_size(memory)
+}
+
+fn aspect_of_flag(flag: u32) -> Option<lampas_image::ImageAspect> {
+    [
+        lampas_image::ImageAspect::Color,
+        lampas_image::ImageAspect::Depth,
+        lampas_image::ImageAspect::Stencil,
+        lampas_image::ImageAspect::Plane0,
+        lampas_image::ImageAspect::Plane1,
+        lampas_image::ImageAspect::Plane2,
+    ]
+    .into_iter()
+    .find(|aspect| flag & lampas_model::vulkan::layout::aspect_flag(*aspect) != 0)
+}
+
+#[derive(Clone, Copy)]
+struct ImageRow {
+    start: u64,
+    end: u64,
+    unit: u64,
+}
+
+fn image_rows(image: ObjectId) -> Option<Vec<ImageRow>> {
+    let (format, extent) = match tables().resources_read().get(&image) {
+        Some(ResourceEntry::Image {
+            pixel_format: Some(format),
+            extent,
+            ..
+        }) => (*format, *extent),
+        _ => return None,
+    };
+    let memory = linear_memory_of(image)?;
+    let mut rows = Vec::new();
     for subresource in &memory.subresources {
-        lower = lower.min(subresource.offset);
-        upper = upper.max(subresource.offset.saturating_add(subresource.size));
+        let Some(aspect) = aspect_of_flag(subresource.aspect) else {
+            continue;
+        };
+        let Some(layout) = format.aspect_layout(aspect) else {
+            continue;
+        };
+        let geometry = layout.geometry(extent, subresource.mip_level);
+        let unit = u64::from(layout.element_bytes);
+        if unit == 0 {
+            continue;
+        }
+        let compressed = aspect == lampas_image::ImageAspect::Color && format.is_compressed();
+        let block = format.block();
+        let (unit_width, unit_height) = if compressed {
+            (block.width.max(1), block.height.max(1))
+        } else {
+            (1, 1)
+        };
+        let row_content =
+            u64::from(geometry.copy_extent[0].div_ceil(unit_width).max(1)).saturating_mul(unit);
+        let block_rows = geometry.copy_extent[1].div_ceil(unit_height).max(1);
+        if row_content == 0 {
+            continue;
+        }
+        let row_pitch = subresource.row_pitch.max(row_content);
+        let fallback_depth_pitch = row_pitch.saturating_mul(u64::from(block_rows));
+        let depth_pitch = match subresource.depth_pitch {
+            0 => fallback_depth_pitch,
+            pitch => pitch,
+        };
+        for slice in 0..geometry.copy_extent[2] {
+            let slice_start = subresource
+                .offset
+                .saturating_add(u64::from(slice).saturating_mul(depth_pitch));
+            for row in 0..block_rows {
+                let start = slice_start.saturating_add(u64::from(row).saturating_mul(row_pitch));
+                rows.push(ImageRow {
+                    start,
+                    end: start.saturating_add(row_content),
+                    unit,
+                });
+            }
+        }
     }
-    (upper > lower).then_some((lower, upper))
+    rows.sort_unstable_by_key(|row| row.start);
+    Some(rows)
+}
+
+fn merge_rows(rows: Vec<ImageRow>) -> Vec<ImageRow> {
+    let mut merged: Vec<ImageRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.end <= row.start {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last)
+                if last.unit == row.unit
+                    && row.start == last.end
+                    && (row.start - last.start) % row.unit == 0 =>
+            {
+                last.end = row.end;
+            }
+            _ => merged.push(row),
+        }
+    }
+    merged
+}
+
+fn expand_aligned(runs: &[(u64, u64)], window: (u64, u64)) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for (start, end) in runs {
+        let first = (start - start % WRITE_ALIGNMENT).max(window.0);
+        let last = end
+            .div_ceil(WRITE_ALIGNMENT)
+            .saturating_mul(WRITE_ALIGNMENT)
+            .min(window.1);
+        if last <= first {
+            continue;
+        }
+        match spans.last_mut() {
+            Some((_, tail)) if first <= *tail => *tail = (*tail).max(last),
+            _ => spans.push((first, last)),
+        }
+    }
+    spans
+}
+
+fn expand_in_rows(rows: &[ImageRow], runs: &[(u64, u64)], window: (u64, u64)) -> Vec<ImageRow> {
+    let mut fragments = Vec::new();
+    for (start, end) in runs {
+        for row in rows {
+            if row.end <= *start || *end <= row.start {
+                continue;
+            }
+            let first_dirty = (*start).max(row.start);
+            let last_dirty = (*end).min(row.end);
+            let first = row
+                .start
+                .saturating_add((first_dirty - row.start) / row.unit * row.unit)
+                .max(window.0);
+            let last = row
+                .start
+                .saturating_add((last_dirty - row.start).div_ceil(row.unit) * row.unit)
+                .min(row.end)
+                .min(window.1);
+            if last <= first {
+                continue;
+            }
+            fragments.push(ImageRow {
+                start: first,
+                end: last,
+                unit: row.unit,
+            });
+        }
+    }
+    fragments.sort_unstable_by_key(|row| row.start);
+    merge_rows(fragments)
+}
+
+fn shrink_inward(start: u64, end: u64, unit: u64, base: u64) -> Option<(u64, u64)> {
+    if end <= start || unit == 0 || start < base {
+        return None;
+    }
+    let first = base.saturating_add((start - base).div_ceil(unit) * unit);
+    let last = base.saturating_add((end - base) / unit * unit);
+    (last > first).then_some((first, last))
+}
+
+struct WindowWrite {
+    offset: u64,
+    data: Vec<u8>,
+}
+
+fn subtract_journal(
+    journal: &[(ObjectId, u64, u64)],
+    span: &ResourceSpan,
+    fragments: &[ImageRow],
+) -> Vec<ImageRow> {
+    let mut survivors = Vec::new();
+    for fragment in fragments {
+        let memory_start = span.bind.saturating_add(fragment.start);
+        let memory_end = span.bind.saturating_add(fragment.end);
+        for (first, last) in
+            crate::journal::uncovered(journal, span.memory, memory_start, memory_end)
+        {
+            let start = first.saturating_sub(span.bind);
+            let end = last.saturating_sub(span.bind);
+            let Some((start, end)) = shrink_inward(start, end, fragment.unit, fragment.start)
+            else {
+                continue;
+            };
+            survivors.push(ImageRow {
+                start,
+                end,
+                unit: fragment.unit,
+            });
+        }
+    }
+    survivors.sort_unstable_by_key(|row| row.start);
+    merge_rows(survivors)
+}
+
+fn plan_window(
+    journal: &[(ObjectId, u64, u64)],
+    baseline: Option<&[u8]>,
+    zero_fill: bool,
+    span: &ResourceSpan,
+    window: (u64, u64),
+    bytes: &[u8],
+    rows: Option<&[ImageRow]>,
+) -> Vec<WindowWrite> {
+    let length = (window.1 - window.0) as usize;
+    if bytes.len() != length {
+        return Vec::new();
+    }
+    let zeroes;
+    let previous = match baseline {
+        Some(baseline) if baseline.len() == length => baseline,
+        _ if zero_fill => {
+            zeroes = vec![0u8; length];
+            &zeroes
+        }
+        _ => return Vec::new(),
+    };
+    let runs = changed_spans(previous, bytes);
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let runs: Vec<(u64, u64)> = runs
+        .into_iter()
+        .map(|(start, end)| (start + window.0, end + window.0))
+        .collect();
+    let fragments = match rows {
+        Some(rows) => expand_in_rows(rows, &runs, window),
+        None => expand_aligned(&runs, window)
+            .into_iter()
+            .map(|(start, end)| ImageRow {
+                start,
+                end,
+                unit: 1,
+            })
+            .collect(),
+    };
+    let survivors = subtract_journal(journal, span, &fragments);
+    let mut writes = Vec::new();
+    for fragment in survivors {
+        let lower = usize::try_from(fragment.start - window.0).unwrap_or(0);
+        let upper = usize::try_from(fragment.end - window.0).unwrap_or(0);
+        if upper <= lower || upper > bytes.len() {
+            continue;
+        }
+        writes.push(WindowWrite {
+            offset: fragment.start,
+            data: bytes[lower..upper].to_vec(),
+        });
+    }
+    writes
+}
+
+fn image_of_resource(resource: ObjectId) -> bool {
+    matches!(
+        tables().resources_read().get(&resource),
+        Some(ResourceEntry::Image { .. })
+    )
+}
+
+fn rows_of_resource(resource: ObjectId) -> Option<Vec<ImageRow>> {
+    if !image_of_resource(resource) {
+        return None;
+    }
+    Some(image_rows(resource).unwrap_or_default())
+}
+
+fn memory_mapped(memory: ObjectId) -> bool {
+    let Some(handle) = tables().handles().handle(memory) else {
+        return false;
+    };
+    tables()
+        .memory_maps_read()
+        .memory_maps
+        .contains_key(&handle)
+}
+
+fn unscanable_host_image(resource: ObjectId) -> bool {
+    let entry = tables().resources_read().get(&resource).cloned();
+    if !matches!(
+        entry,
+        Some(ResourceEntry::Image {
+            linear: false,
+            sparse: false,
+            ..
+        })
+    ) {
+        return false;
+    }
+    let object = state::object_clone_of(resource);
+    let Some(Object::Image(image)) = object else {
+        return false;
+    };
+    let Some(memory) = image.memory.memory else {
+        return false;
+    };
+    coherent(memory) && host_visible(memory) && memory_mapped(memory)
 }
 
 pub struct FlushedCopy {
-    pub memory: ObjectId,
     pub owner: state::MemoryOwner,
-    pub resource_offset: u64,
     pub start: u64,
     pub end: u64,
     pub bytes: Option<Vec<u8>>,
+    pub journal: crate::journal::Snapshot,
 }
 
 impl Layer {
@@ -261,23 +501,41 @@ impl Layer {
         }
         for copy in copies {
             let Some(bytes) = copy.bytes else {
+                if unscanable_host_image(copy.resource) {
+                    self.blocker(format!(
+                        "image #{} uses optimal tiling in host visible coherent memory, so the capture cannot scan its content and host writes to it are unreproducible",
+                        copy.resource
+                    ));
+                }
                 continue;
             };
-            let resource = copy.resource;
-            let granularity = texel_alignment_of(resource);
-            let previous = self.host_versions.get(&resource);
-            let runs = match previous {
-                Some(previous) if previous.len() == bytes.len() => {
-                    changed_runs(previous, &bytes, granularity)
-                }
-                _ => Vec::new(),
+            let Some(span) = resource_span(copy.resource) else {
+                continue;
             };
-            let base = image_footprint(resource).map_or(0, |(_, lower, _)| lower);
-            for (start, end) in runs {
-                let data = bytes[start as usize..end as usize].to_vec();
-                self.record_host_write(resource, base + start, data);
+            if bytes.len() as u64 != span.size() {
+                continue;
             }
-            self.host_versions.insert(resource, bytes);
+            let rows = rows_of_resource(copy.resource);
+            let records = {
+                let baseline = self.host_versions.get(&copy.resource);
+                let baseline = baseline.and_then(|baseline| {
+                    let length = usize::try_from(span.size()).ok()?;
+                    (baseline.len() == length).then_some(&baseline[..])
+                });
+                plan_window(
+                    &copy.journal,
+                    baseline,
+                    false,
+                    &span,
+                    (span.lower, span.upper),
+                    &bytes,
+                    rows.as_deref(),
+                )
+            };
+            self.host_versions.insert(copy.resource, bytes);
+            for write in records {
+                self.record_host_write(copy.resource, write.offset, write.data);
+            }
         }
     }
 
@@ -306,74 +564,93 @@ impl Layer {
             return;
         }
         for copy in copies {
-            match copy.owner.kind {
-                MemoryOwnerKind::Buffer => self.commit_flushed_buffer(&copy),
-                MemoryOwnerKind::Image => self.commit_flushed_image(&copy),
-            }
+            self.commit_flushed_copy(&copy);
         }
     }
 
-    fn commit_flushed_buffer(&mut self, copy: &FlushedCopy) {
+    fn commit_flushed_copy(&mut self, copy: &FlushedCopy) {
+        let resource = copy.owner.resource;
+        if copy.owner.kind == MemoryOwnerKind::Image && footprint_union(resource).is_none() {
+            self.blocker(format!(
+                "the application flushed {} byte(s) of mapped memory that backs image #{resource}, whose tiling is not host linear, so the capture cannot reproduce what that image held",
+                copy.end - copy.start
+            ));
+            return;
+        }
         let Some(bytes) = copy.bytes.as_ref() else {
             self.warning(format!(
-                "the application flushed {} byte(s) of mapped memory that backs buffer #{} but the capture no longer sees a mapping there, so those bytes are unrecorded",
-                copy.end - copy.start,
-                copy.owner.resource
+                "the application flushed {} byte(s) of mapped memory that backs resource #{resource} but the capture no longer sees a mapping there, so those bytes are unrecorded",
+                copy.end - copy.start
             ));
             return;
         };
-        self.record_host_write(copy.owner.resource, copy.resource_offset, bytes.clone());
-        self.refresh_host_version(copy, bytes);
-    }
-
-    fn refresh_host_version(&mut self, copy: &FlushedCopy, bytes: &[u8]) {
-        let binding = match copy.owner.kind {
-            MemoryOwnerKind::Buffer => {
-                if !coherent_of_buffer(copy.owner.resource) {
-                    return;
-                }
-                buffer_binding(copy.owner.resource)
-            }
-            MemoryOwnerKind::Image => eligible_image(copy.owner.resource),
-        };
-        let Some(binding) = binding else {
+        let Some(span) = resource_span(resource) else {
             return;
         };
-        let size = binding.size as usize;
-        let lower = copy.start.saturating_sub(binding.offset) as usize;
-        let upper = copy.end.saturating_sub(binding.offset) as usize;
-        if upper > size || lower >= upper {
+        let window = (
+            copy.start.saturating_sub(copy.owner.offset),
+            copy.end.saturating_sub(copy.owner.offset),
+        );
+        if window.1 <= window.0 || window.0 < span.lower || window.1 > span.upper {
+            return;
+        }
+        if bytes.len() as u64 != window.1 - window.0 {
+            return;
+        }
+        let rows = rows_of_resource(resource);
+        let records = {
+            let baseline = self.host_versions.get(&resource).and_then(|baseline| {
+                let length = usize::try_from(span.size()).ok()?;
+                if baseline.len() != length {
+                    return None;
+                }
+                let lower = usize::try_from(window.0 - span.lower).ok()?;
+                let upper = usize::try_from(window.1 - span.lower).ok()?;
+                (upper <= length).then_some(&baseline[lower..upper])
+            });
+            plan_window(
+                &copy.journal,
+                baseline,
+                true,
+                &span,
+                window,
+                bytes,
+                rows.as_deref(),
+            )
+        };
+        self.splice_host_version(resource, &span, window, bytes);
+        for write in records {
+            self.record_host_write(resource, write.offset, write.data);
+        }
+    }
+
+    fn splice_host_version(
+        &mut self,
+        resource: ObjectId,
+        span: &ResourceSpan,
+        window: (u64, u64),
+        bytes: &[u8],
+    ) {
+        let Ok(size) = usize::try_from(span.size()) else {
+            return;
+        };
+        let (Ok(lower), Ok(upper)) = (
+            usize::try_from(window.0 - span.lower),
+            usize::try_from(window.1 - span.lower),
+        ) else {
+            return;
+        };
+        if upper > size || lower >= upper || upper - lower != bytes.len() {
             return;
         }
         let slot = self
             .host_versions
-            .entry(copy.owner.resource)
+            .entry(resource)
             .or_insert_with(|| vec![0u8; size]);
         if slot.len() != size {
             return;
         }
-        slot[lower..upper].copy_from_slice(&bytes[..upper - lower]);
-    }
-
-    fn commit_flushed_image(&mut self, copy: &FlushedCopy) {
-        if image_footprint(copy.owner.resource).is_none() {
-            self.blocker(format!(
-                "the application flushed {} byte(s) of mapped memory that backs image #{}, whose tiling is not host linear, so the capture cannot reproduce what that image held",
-                copy.end - copy.start,
-                copy.owner.resource
-            ));
-            return;
-        }
-        let Some(bytes) = copy.bytes.as_ref() else {
-            self.warning(format!(
-                "the application flushed {} byte(s) of mapped memory that backs image #{} but the capture no longer sees a mapping there, so those bytes are unrecorded",
-                copy.end - copy.start,
-                copy.owner.resource
-            ));
-            return;
-        };
-        self.record_host_write(copy.owner.resource, copy.resource_offset, bytes.clone());
-        self.refresh_host_version(copy, bytes);
+        slot[lower..upper].copy_from_slice(bytes);
     }
 }
 
@@ -387,34 +664,24 @@ pub fn scan_unmapped_memory(memory: ObjectId) -> Vec<crate::scan::HostCopy> {
     if owners.is_empty() {
         return copies;
     }
-    let allocation = allocation_size(memory);
+    let journal = crate::journal::snapshot();
     let table = tables().memory_maps_read();
     for owner in owners {
-        let (offset, size) = match owner.kind {
-            MemoryOwnerKind::Buffer => {
-                if !coherent_of_buffer(owner.resource) {
-                    continue;
-                }
-                (
-                    owner.offset,
-                    owner
-                        .size
-                        .unwrap_or(allocation.saturating_sub(owner.offset)),
-                )
-            }
-            MemoryOwnerKind::Image => {
-                let Some(binding) = eligible_image(owner.resource) else {
-                    continue;
-                };
-                if binding.memory != memory {
-                    continue;
-                }
-                (binding.offset, binding.size)
-            }
+        let Some(span) = coherent_span(owner.resource) else {
+            continue;
         };
+        if span.memory != memory {
+            continue;
+        }
         copies.push(crate::scan::HostCopy {
             resource: owner.resource,
-            bytes: copy_mapped(&table, memory, offset, size),
+            bytes: copy_mapped(
+                &table,
+                memory,
+                span.bind.saturating_add(span.lower),
+                span.size(),
+            ),
+            journal: std::sync::Arc::clone(&journal),
         });
     }
     copies
@@ -422,6 +689,7 @@ pub fn scan_unmapped_memory(memory: ObjectId) -> Vec<crate::scan::HostCopy> {
 
 pub fn scan_flushed_ranges(flushed: &[(vk::DeviceMemory, u64, u64)]) -> Vec<FlushedCopy> {
     let mut copies = Vec::new();
+    let journal = crate::journal::snapshot();
     let table = tables().memory_maps_read();
     for (handle, start, size) in flushed {
         let Some(memory) = tables()
@@ -438,7 +706,9 @@ pub fn scan_flushed_ranges(flushed: &[(vk::DeviceMemory, u64, u64)]) -> Vec<Flus
         if owners.is_empty() {
             continue;
         }
-        let allocation = allocation_size(memory);
+        let Some(allocation) = allocation_size(memory) else {
+            continue;
+        };
         let (start, size) = if *size == u64::MAX {
             (0u64, allocation)
         } else {
@@ -446,51 +716,97 @@ pub fn scan_flushed_ranges(flushed: &[(vk::DeviceMemory, u64, u64)]) -> Vec<Flus
         };
         let end = start.saturating_add(size);
         for owner in owners {
-            let span = match owner.kind {
-                MemoryOwnerKind::Buffer => (
-                    owner.offset,
-                    owner.end(allocation).min(allocation).max(owner.offset),
-                ),
-                MemoryOwnerKind::Image => {
-                    let (first, last) = image_span(owner.resource)
-                        .unwrap_or((0, allocation.saturating_sub(owner.offset)));
-                    (
-                        owner.offset.saturating_add(first),
-                        owner.offset.saturating_add(last),
-                    )
-                }
-            };
-            let lower = start.max(span.0);
-            let upper = end.min(span.1);
-            if upper <= lower {
-                continue;
-            }
-            let limit = allocation.max(span.1);
-            let granularity = match owner.kind {
-                MemoryOwnerKind::Image => texel_alignment_of(owner.resource),
-                MemoryOwnerKind::Buffer => WRITE_ALIGNMENT,
-            };
-            let Some((aligned_start, aligned_end)) =
-                align_to(granularity, lower, upper - lower, limit)
-            else {
-                continue;
-            };
-            let bytes = copy_mapped(
+            scan_flushed_owner(
                 &table,
                 memory,
-                aligned_start,
-                aligned_end.saturating_sub(aligned_start),
-            );
-            let resource_offset = aligned_start.saturating_sub(owner.offset);
-            copies.push(FlushedCopy {
-                memory,
+                allocation,
+                (start, end),
                 owner,
-                resource_offset,
-                start: aligned_start,
-                end: aligned_end,
-                bytes,
-            });
+                &journal,
+                &mut copies,
+            );
         }
     }
     copies
+}
+
+fn scan_flushed_owner(
+    table: &MemoryMapTable,
+    memory: ObjectId,
+    allocation: u64,
+    window: (u64, u64),
+    owner: state::MemoryOwner,
+    journal: &crate::journal::Snapshot,
+    copies: &mut Vec<FlushedCopy>,
+) {
+    match owner.kind {
+        MemoryOwnerKind::Buffer => {
+            let span = (
+                owner.offset,
+                owner.end(allocation).min(allocation).max(owner.offset),
+            );
+            let lower = window.0.max(span.0);
+            let upper = window.1.min(span.1);
+            if upper <= lower {
+                return;
+            }
+            let first = lower - (lower - span.0) % WRITE_ALIGNMENT;
+            let last = upper
+                .saturating_add(
+                    (WRITE_ALIGNMENT - (upper - span.0) % WRITE_ALIGNMENT) % WRITE_ALIGNMENT,
+                )
+                .min(span.1);
+            if last <= first {
+                return;
+            }
+            let bytes = copy_mapped(table, memory, first, last - first);
+            copies.push(FlushedCopy {
+                owner,
+                start: first,
+                end: last,
+                bytes,
+                journal: std::sync::Arc::clone(journal),
+            });
+        }
+        MemoryOwnerKind::Image => {
+            let Some(rows) = image_rows(owner.resource) else {
+                if footprint_union(owner.resource).is_some() {
+                    return;
+                }
+                let lower = window.0.max(owner.offset);
+                let upper = window.1.min(allocation);
+                if upper <= lower {
+                    return;
+                }
+                copies.push(FlushedCopy {
+                    owner,
+                    start: lower,
+                    end: upper,
+                    bytes: copy_mapped(table, memory, lower, upper - lower),
+                    journal: std::sync::Arc::clone(journal),
+                });
+                return;
+            };
+            let run = (
+                window.0.saturating_sub(owner.offset),
+                window.1.saturating_sub(owner.offset),
+            );
+            if run.1 <= run.0 {
+                return;
+            }
+            let fragments = expand_in_rows(&rows, &[run], (0, u64::MAX));
+            for fragment in fragments {
+                let start = owner.offset.saturating_add(fragment.start);
+                let end = owner.offset.saturating_add(fragment.end);
+                let bytes = copy_mapped(table, memory, start, end - start);
+                copies.push(FlushedCopy {
+                    owner,
+                    start,
+                    end,
+                    bytes,
+                    journal: std::sync::Arc::clone(journal),
+                });
+            }
+        }
+    }
 }

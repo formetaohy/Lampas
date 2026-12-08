@@ -205,9 +205,9 @@ impl Scene {
         capture: &lampas_frame::Capture,
         id: ObjectId,
         variant: lampas_frame::history::VariantKind,
-    ) -> Result<vk::Pipeline, Error> {
+    ) -> Result<Option<vk::Pipeline>, Error> {
         if let Some(handle) = self.graphics_pipeline_variants.get(&(id, variant)) {
-            return Ok(*handle);
+            return Ok(Some(*handle));
         }
         let Some(entry) = capture.objects.get(id) else {
             return Err(Error::MissingObject(id.raw()));
@@ -215,10 +215,27 @@ impl Scene {
         let Object::GraphicsPipeline(pipeline) = &entry.object else {
             return Err(Error::MissingObject(id.raw()));
         };
+        let state = match variant {
+            lampas_frame::history::VariantKind::DepthTestDisabled
+            | lampas_frame::history::VariantKind::StencilTestDisabled => {
+                pipeline_state::DEPTH_STENCIL
+            }
+            lampas_frame::history::VariantKind::CullingDisabled
+            | lampas_frame::history::VariantKind::RasterizerDiscardDisabled => {
+                pipeline_state::RASTERIZATION
+            }
+            lampas_frame::history::VariantKind::WriteMaskDisabled { .. }
+            | lampas_frame::history::VariantKind::BlendDisabled { .. } => {
+                pipeline_state::COLOR_BLEND
+            }
+        };
+        if !pipeline.has_state(state) {
+            return Ok(None);
+        }
         let handle = self.build_graphics_pipeline(context, id, pipeline, Some(variant))?;
         self.graphics_pipeline_variants
             .insert((id, variant), handle);
-        Ok(handle)
+        Ok(Some(handle))
     }
 
     fn build_graphics_pipeline(
@@ -555,11 +572,9 @@ impl Scene {
                         VariantKind::StencilTestDisabled => {
                             depth_stencil.stencil_test_enable(false)
                         }
-                        VariantKind::CullingDisabled | VariantKind::RasterizerDiscardDisabled => {
-                            unreachable!(
-                                "lampas only derives depth variants from depth and stencil variants"
-                            )
-                        }
+                        _ => unreachable!(
+                            "lampas only derives depth variants from depth and stencil variants"
+                        ),
                     };
                 }
                 VariantKind::CullingDisabled | VariantKind::RasterizerDiscardDisabled => {
@@ -576,21 +591,34 @@ impl Scene {
                         VariantKind::RasterizerDiscardDisabled => {
                             rasterization.rasterizer_discard_enable(false)
                         }
-                        VariantKind::DepthTestDisabled | VariantKind::StencilTestDisabled => {
-                            unreachable!(
-                                "lampas only derives rasterization variants from rasterization overrides"
-                            )
-                        }
+                        _ => unreachable!(
+                            "lampas only derives rasterization variants from rasterization overrides"
+                        ),
                     };
                 }
+                VariantKind::WriteMaskDisabled { .. } | VariantKind::BlendDisabled { .. } => {}
             }
         }
         let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = pipeline
             .color_attachments
             .iter()
-            .map(|attachment| {
+            .enumerate()
+            .map(|(index, attachment)| {
+                let (blend_enable, write_mask) = match variant {
+                    Some(lampas_frame::history::VariantKind::WriteMaskDisabled { slot })
+                        if slot as usize == index =>
+                    {
+                        (attachment.blend_enable, 0xF)
+                    }
+                    Some(lampas_frame::history::VariantKind::BlendDisabled { slot })
+                        if slot as usize == index =>
+                    {
+                        (false, attachment.write_mask)
+                    }
+                    _ => (attachment.blend_enable, attachment.write_mask),
+                };
                 vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(attachment.blend_enable)
+                    .blend_enable(blend_enable)
                     .src_color_blend_factor(vk::BlendFactor::from_raw(
                         attachment.source_color as i32,
                     ))
@@ -605,7 +633,7 @@ impl Scene {
                         attachment.destination_alpha as i32,
                     ))
                     .alpha_blend_op(vk::BlendOp::from_raw(attachment.alpha_op as i32))
-                    .color_write_mask(vk::ColorComponentFlags::from_raw(attachment.write_mask))
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(write_mask))
             })
             .collect();
         let color_blend = vk::PipelineColorBlendStateCreateInfo::default()

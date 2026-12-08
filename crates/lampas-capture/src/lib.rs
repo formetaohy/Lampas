@@ -16,6 +16,7 @@ mod hostimage;
 mod hostwrite;
 mod indirect;
 mod io;
+mod journal;
 mod memory;
 mod object;
 mod order;
