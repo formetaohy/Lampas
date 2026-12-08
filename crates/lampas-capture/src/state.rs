@@ -2543,6 +2543,7 @@ impl Layer {
         let result = match QueryResult::new(
             pool,
             index,
+            self.frame_index,
             first,
             count,
             counters,

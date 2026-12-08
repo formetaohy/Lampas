@@ -262,6 +262,24 @@ impl Layer {
         }));
     }
 
+    pub fn record_query_pool_reset(&mut self, pool: ObjectId, first: u32, count: u32) {
+        if !self.capturing() || self.boundary_taken {
+            return;
+        }
+        self.ensure_frame_open();
+        tables().referenced.insert(pool);
+        let sequence = self.next_sequence();
+        self.extend_frame_stream(Record::QueryPoolReset(
+            lampas_model::vulkan::QueryPoolReset {
+                sequence,
+                pool,
+                frame_index: self.frame_index,
+                first,
+                count,
+            },
+        ));
+    }
+
     fn commit_submit(&mut self, recordings: &[Recording], family: Option<u32>, queue: usize) {
         let mut visited = BTreeSet::new();
         let mut updates = Vec::new();

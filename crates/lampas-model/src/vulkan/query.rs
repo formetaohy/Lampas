@@ -177,6 +177,7 @@ impl QueryOrigin {
 pub struct QueryResult {
     pub pool: ObjectId,
     pub device: u32,
+    pub frame_index: u32,
     pub first: u32,
     pub count: u32,
     pub counters: u32,
@@ -192,6 +193,7 @@ impl QueryResult {
     pub fn new(
         pool: ObjectId,
         device: u32,
+        frame_index: u32,
         first: u32,
         count: u32,
         counters: u32,
@@ -206,6 +208,7 @@ impl QueryResult {
         Ok(Self {
             pool,
             device,
+            frame_index,
             first,
             count,
             counters,
@@ -306,6 +309,7 @@ impl QueryResult {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.pool.raw());
         writer.u32(self.device);
+        writer.u32(self.frame_index);
         writer.u32(self.first);
         writer.u32(self.count);
         writer.u32(self.counters);
@@ -333,6 +337,7 @@ impl QueryResult {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let pool = ObjectId::from_raw(reader.u32()?);
         let device = reader.u32()?;
+        let frame_index = reader.u32()?;
         let first = reader.u32()?;
         let count = reader.u32()?;
         let counters = reader.u32()?;
@@ -359,6 +364,7 @@ impl QueryResult {
         Ok(Self {
             pool,
             device,
+            frame_index,
             first,
             count,
             counters,

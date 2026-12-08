@@ -212,6 +212,7 @@ pub enum FrameOp {
     Acquire(Acquire),
     Present(Present),
     HostEvent(HostEvent),
+    QueryPoolReset(lampas_model::vulkan::QueryPoolReset),
     SparseBind(lampas_model::vulkan::SparseBind),
 }
 
@@ -222,6 +223,7 @@ impl FrameOp {
             Self::Acquire(acquire) => acquire.sequence,
             Self::Present(present) => present.sequence,
             Self::HostEvent(event) => event.sequence,
+            Self::QueryPoolReset(reset) => reset.sequence,
             Self::SparseBind(bind) => bind.sequence,
         }
     }
@@ -232,6 +234,7 @@ impl FrameOp {
             Self::Acquire(acquire) => acquire.frame_index,
             Self::Present(present) => present.frame_index,
             Self::HostEvent(event) => event.frame_index,
+            Self::QueryPoolReset(reset) => reset.frame_index,
             Self::SparseBind(bind) => bind.frame_index,
         }
     }
@@ -524,6 +527,9 @@ impl Capture {
                 Record::HostEvent(event) => {
                     capture.frame_ops.push(FrameOp::HostEvent(event));
                 }
+                Record::QueryPoolReset(reset) => {
+                    capture.frame_ops.push(FrameOp::QueryPoolReset(reset));
+                }
                 Record::SparseBind(bind) => {
                     capture.frame_ops.push(FrameOp::SparseBind(bind));
                 }
@@ -674,6 +680,7 @@ impl Capture {
                 FrameOp::Submit(submission) => submission.frame_index == frame,
                 FrameOp::Present(present) => present.frame_index == frame,
                 FrameOp::HostEvent(event) => event.frame_index == frame,
+                FrameOp::QueryPoolReset(reset) => reset.frame_index == frame,
                 FrameOp::SparseBind(bind) => bind.frame_index <= frame,
             })
     }
@@ -687,6 +694,7 @@ impl Capture {
                 | FrameOp::Acquire(_)
                 | FrameOp::Present(_)
                 | FrameOp::HostEvent(_)
+                | FrameOp::QueryPoolReset(_)
                 | FrameOp::SparseBind(_) => None,
             })
             .next_back()

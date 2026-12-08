@@ -75,6 +75,7 @@ pub struct QueryComparison {
     pub verified: usize,
     pub mismatched: usize,
     pub unavailable: usize,
+    pub skipped_commands: usize,
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
@@ -141,6 +142,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         active_attachments: BTreeSet::new(),
         in_rendering: false,
         open_queries: Vec::new(),
+        skipped_query_commands: 0,
         builds: collect_builds(capture, frame)?,
         scratch_mark: 0,
         pending_host_images,
@@ -153,7 +155,8 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     trace("execute");
     replayer.execute(capture, frame, &sparse_binds)?;
     trace("queries");
-    let queries = replayer.verify_queries(capture)?;
+    let mut queries = replayer.verify_queries(capture, frame)?;
+    queries.skipped_commands = replayer.skipped_query_commands;
     trace("readback");
     let target = options
         .target
@@ -235,6 +238,7 @@ struct Replayer {
     active_attachments: BTreeSet<ObjectId>,
     in_rendering: bool,
     open_queries: Vec<(vk::QueryPool, u32)>,
+    skipped_query_commands: usize,
     builds: HashMap<ObjectId, AccelerationStructureBuild>,
     scratch_mark: u64,
     pending_host_images: Vec<lampas_model::vulkan::HostImageEvent>,
@@ -1803,6 +1807,7 @@ impl Replayer {
             }
             Command::ResetQueryPool { pool, first, count } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
+                    self.skipped_query_commands += 1;
                     return Ok(());
                 };
                 unsafe {
@@ -1818,6 +1823,7 @@ impl Replayer {
                 index,
             } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
+                    self.skipped_query_commands += 1;
                     return Ok(());
                 };
                 let flags = vk::QueryControlFlags::from_raw(*flags);
@@ -1837,6 +1843,7 @@ impl Replayer {
             }
             Command::EndQuery { pool, query, index } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
+                    self.skipped_query_commands += 1;
                     return Ok(());
                 };
                 if *index == 0 {
@@ -1857,6 +1864,7 @@ impl Replayer {
             }
             Command::WriteTimestamp { stage, pool, query } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
+                    self.skipped_query_commands += 1;
                     return Ok(());
                 };
                 unsafe {
@@ -1878,6 +1886,7 @@ impl Replayer {
                 flags,
             } => {
                 let Some(handle) = self.scene.query_pool(*pool)? else {
+                    self.skipped_query_commands += 1;
                     return Ok(());
                 };
                 let target = *self
@@ -3306,6 +3315,28 @@ impl Replayer {
         Ok(())
     }
 
+    fn apply_host_op(&self, operation: &HostOp) -> Result<(), Error> {
+        match operation {
+            HostOp::Event(event) => self.apply_host_event(event),
+            HostOp::QueryReset(reset) => self.apply_query_pool_reset(reset),
+        }
+    }
+
+    fn apply_query_pool_reset(
+        &self,
+        reset: &lampas_model::vulkan::QueryPoolReset,
+    ) -> Result<(), Error> {
+        let Some(handle) = self.scene.query_pool(reset.pool)? else {
+            return Ok(());
+        };
+        unsafe {
+            self.context
+                .device
+                .reset_query_pool(handle, reset.first, reset.count)
+        };
+        Ok(())
+    }
+
     fn execute_prestate(
         &mut self,
         capture: &Capture,
@@ -3409,22 +3440,23 @@ impl Replayer {
             }));
             trace(&format!("recorded {count} command buffers"));
         }
-        let mut host_events: Vec<lampas_model::vulkan::HostEvent> = capture
+        let mut host_ops: Vec<HostOp> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
-                lampas_frame::FrameOp::HostEvent(event) => Some(*event),
+                lampas_frame::FrameOp::HostEvent(event) => Some(HostOp::Event(*event)),
+                lampas_frame::FrameOp::QueryPoolReset(reset) => Some(HostOp::QueryReset(*reset)),
                 _ => None,
             })
             .collect();
-        host_events.sort_by_key(|event| event.sequence);
-        let mut pending_host_events = host_events.as_slice();
+        host_ops.sort_by_key(HostOp::sequence);
+        let mut pending_host_ops = host_ops.as_slice();
         for index in &plan.order {
             let sequence = operations[*index].sequence();
-            while let Some((event, rest)) = pending_host_events.split_first()
-                && event.sequence < sequence
+            while let Some((operation, rest)) = pending_host_ops.split_first()
+                && operation.sequence() < sequence
             {
-                self.apply_host_event(event)?;
-                pending_host_events = rest;
+                self.apply_host_op(operation)?;
+                pending_host_ops = rest;
             }
             while let Some((event, rest)) = self.pending_host_images.split_first()
                 && event.sequence < sequence
@@ -3445,8 +3477,8 @@ impl Replayer {
                 }
             }
         }
-        for event in pending_host_events {
-            self.apply_host_event(event)?;
+        for operation in pending_host_ops {
+            self.apply_host_op(operation)?;
         }
         for event in std::mem::take(&mut self.pending_host_images) {
             self.apply_host_image(&event)?;
@@ -3661,10 +3693,13 @@ impl Replayer {
             .ok_or(Error::MissingObject(signal.semaphore.raw()))
     }
 
-    fn verify_queries(&mut self, capture: &Capture) -> Result<QueryComparison, Error> {
+    fn verify_queries(&mut self, capture: &Capture, frame: u32) -> Result<QueryComparison, Error> {
         let mut comparison = QueryComparison::default();
-        let latest = latest_query_results(capture);
+        let latest = latest_query_results(capture, frame);
         for result in &capture.query_results {
+            if result.frame_index != frame {
+                continue;
+            }
             let Some(entry) = capture.objects.get(result.pool) else {
                 continue;
             };
@@ -3678,6 +3713,16 @@ impl Replayer {
                     | lampas_model::vulkan::QueryKind::PipelineStatistics
             );
             if !comparable {
+                for offset in 0..result.count {
+                    let query = result.first + offset;
+                    if !result.available(query) {
+                        continue;
+                    }
+                    if latest.get(&(result.pool, query)).copied() != Some(result.sequence) {
+                        continue;
+                    }
+                    comparison.unavailable += 1;
+                }
                 continue;
             }
             let Some(handle) = self.scene.query_pool(result.pool)? else {
@@ -4328,6 +4373,20 @@ fn create_extraction_buffer(context: &Context, size: u64) -> Result<ReadbackBuff
     Ok(ReadbackBuffer { buffer, memory })
 }
 
+enum HostOp {
+    Event(lampas_model::vulkan::HostEvent),
+    QueryReset(lampas_model::vulkan::QueryPoolReset),
+}
+
+impl HostOp {
+    fn sequence(&self) -> u64 {
+        match self {
+            Self::Event(event) => event.sequence,
+            Self::QueryReset(reset) => reset.sequence,
+        }
+    }
+}
+
 struct Recorded<'a> {
     submission: &'a Submission,
     pool: vk::CommandPool,
@@ -4558,10 +4617,16 @@ fn align(value: u64) -> u64 {
     value.div_ceil(16) * 16
 }
 
-fn latest_query_results(capture: &Capture) -> std::collections::BTreeMap<(ObjectId, u32), u64> {
+fn latest_query_results(
+    capture: &Capture,
+    frame: u32,
+) -> std::collections::BTreeMap<(ObjectId, u32), u64> {
     let mut latest: std::collections::BTreeMap<(ObjectId, u32), u64> =
         std::collections::BTreeMap::new();
     for result in &capture.query_results {
+        if result.frame_index != frame {
+            continue;
+        }
         for offset in 0..result.count {
             let query = result.first + offset;
             if !result.available(query) {

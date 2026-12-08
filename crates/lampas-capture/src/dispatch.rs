@@ -330,6 +330,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateQueryPool" => entry(crate::object::create_query_pool as *const ()),
         b"vkDestroyQueryPool" => entry(crate::object::destroy_query_pool as *const ()),
         b"vkGetQueryPoolResults" => entry(crate::object::get_query_pool_results as *const ()),
+        b"vkResetQueryPool" | b"vkResetQueryPoolEXT" => {
+            entry(crate::event::reset_query_pool as *const ())
+        }
         b"vkCmdResetQueryPool" => entry(crate::command::reset_query_pool as *const ()),
         b"vkCmdBeginQuery" => entry(crate::command::begin_query as *const ()),
         b"vkCmdBeginQueryIndexedEXT" => entry(crate::command::begin_query_indexed as *const ()),

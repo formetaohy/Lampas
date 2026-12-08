@@ -492,3 +492,32 @@ impl HostEvent {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryPoolReset {
+    pub sequence: u64,
+    pub pool: ObjectId,
+    pub frame_index: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+impl QueryPoolReset {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.sequence);
+        writer.u32(self.pool.raw());
+        writer.u32(self.frame_index);
+        writer.u32(self.first);
+        writer.u32(self.count);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sequence: reader.u64()?,
+            pool: ObjectId::from_raw(reader.u32()?),
+            frame_index: reader.u32()?,
+            first: reader.u32()?,
+            count: reader.u32()?,
+        })
+    }
+}

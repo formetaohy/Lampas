@@ -705,7 +705,10 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
                     ));
                 }
             }
-            FrameOp::Present(_) | FrameOp::HostEvent(_) | FrameOp::SparseBind(_) => {}
+            FrameOp::Present(_)
+            | FrameOp::HostEvent(_)
+            | FrameOp::QueryPoolReset(_)
+            | FrameOp::SparseBind(_) => {}
         }
     }
     for candidates in producers.values_mut() {
@@ -724,7 +727,10 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
                     consumers.push((present.sequence, present.queue, wait));
                 }
             }
-            FrameOp::Acquire(_) | FrameOp::HostEvent(_) | FrameOp::SparseBind(_) => {}
+            FrameOp::Acquire(_)
+            | FrameOp::HostEvent(_)
+            | FrameOp::QueryPoolReset(_)
+            | FrameOp::SparseBind(_) => {}
         }
     }
     consumers.sort_by_key(|(sequence, _, _)| *sequence);
@@ -793,6 +799,7 @@ impl Frame {
                 FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
                 FrameOp::Present(present) => (present.queue, present.sequence),
                 FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
+                FrameOp::QueryPoolReset(reset) => (HOST_QUEUE, reset.sequence),
                 FrameOp::SparseBind(bind) => (bind.queue, bind.sequence),
             };
             walker.command_ordinal = None;
@@ -844,6 +851,15 @@ impl Frame {
                     let label =
                         format!("{action} {} on the host", capture.object_label(event.event));
                     walker.push_leaf_with(EventKind::Event, label, Vec::new());
+                }
+                FrameOp::QueryPoolReset(reset) => {
+                    walker.begin_command_buffer();
+                    let label = format!(
+                        "Reset {} queries of {} on the host",
+                        reset.count,
+                        capture.object_label(reset.pool)
+                    );
+                    walker.push_leaf_with(EventKind::Query, label, Vec::new());
                 }
                 FrameOp::SparseBind(bind) => {
                     walker.begin_command_buffer();

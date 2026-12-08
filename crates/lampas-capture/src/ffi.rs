@@ -915,6 +915,7 @@ pub type FnDestroyEvent =
     unsafe extern "system" fn(vk::Device, vk::Event, *const vk::AllocationCallbacks<'_>);
 pub type FnSetEvent = unsafe extern "system" fn(vk::Device, vk::Event) -> vk::Result;
 pub type FnResetEvent = unsafe extern "system" fn(vk::Device, vk::Event) -> vk::Result;
+pub type FnResetQueryPool = unsafe extern "system" fn(vk::Device, vk::QueryPool, u32, u32);
 pub type FnCmdSetDepthBias2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::DepthBiasInfoEXT<'a>);
 pub type FnCmdSetBool = unsafe extern "system" fn(vk::CommandBuffer, vk::Bool32);
@@ -1542,6 +1543,7 @@ pub struct DeviceNext {
     pub destroy_event: FnDestroyEvent,
     pub set_event: FnSetEvent,
     pub reset_event: FnResetEvent,
+    pub reset_query_pool: FnResetQueryPool,
     pub cmd_set_depth_bias2: Option<FnCmdSetDepthBias2>,
     pub cmd_set_alpha_to_coverage_enable: Option<FnCmdSetBool>,
     pub cmd_set_color_blend_enable: Option<FnCmdSetColorBlendEnable>,
@@ -1958,6 +1960,7 @@ impl DeviceNext {
                 destroy_event: load!(c"vkDestroyEvent"),
                 set_event: load!(c"vkSetEvent"),
                 reset_event: load!(c"vkResetEvent"),
+                reset_query_pool: load!(c"vkResetQueryPool"),
                 cmd_set_depth_bias2: load_optional!(c"vkCmdSetDepthBias2EXT"),
                 cmd_set_alpha_to_coverage_enable: load_optional!(
                     c"vkCmdSetAlphaToCoverageEnableEXT"

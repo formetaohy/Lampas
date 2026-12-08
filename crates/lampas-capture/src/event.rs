@@ -33,3 +33,21 @@ pub unsafe extern "system" fn reset_event(device: vk::Device, event: vk::Event) 
     }
     result
 }
+
+pub unsafe extern "system" fn reset_query_pool(
+    device: vk::Device,
+    query_pool: vk::QueryPool,
+    first: u32,
+    count: u32,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    unsafe { (next.reset_query_pool)(device, query_pool, first, count) };
+    let mut layer = state::layer();
+    if !layer.capturing() {
+        return;
+    }
+    let pool = layer.object_id(ObjectKind::QueryPool, query_pool.as_raw() as usize);
+    layer.record_query_pool_reset(pool, first, count);
+}

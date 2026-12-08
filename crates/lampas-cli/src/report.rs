@@ -1777,6 +1777,16 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 ));
                 rows += 1;
             }
+            FrameOp::QueryPoolReset(reset) => {
+                out.push_str(&format!(
+                    "{} host reset-queries {} first={} count={}\n",
+                    reset.sequence,
+                    label(capture, reset.pool),
+                    reset.first,
+                    reset.count
+                ));
+                rows += 1;
+            }
             FrameOp::Acquire(acquire) => {
                 out.push_str(&format!(
                     "{} acquire {} {} {} image={} sem={}\n",
@@ -2264,10 +2274,10 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
         out.push_str(&format!("boundary {boundary}\n"));
     }
     let queries = report.queries;
-    if queries.verified + queries.mismatched + queries.unavailable > 0 {
+    if queries.verified + queries.mismatched + queries.unavailable + queries.skipped_commands > 0 {
         out.push_str(&format!(
-            "queries verified={} unavailable={} mismatched={}\n",
-            queries.verified, queries.unavailable, queries.mismatched
+            "queries verified={} unavailable={} mismatched={} skipped_commands={}\n",
+            queries.verified, queries.unavailable, queries.mismatched, queries.skipped_commands
         ));
     }
     if let Some(path) = output {
