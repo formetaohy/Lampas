@@ -1457,6 +1457,8 @@ pub struct AccelerationStructure {
     pub flags: u32,
     pub size: u64,
     pub device_address: u64,
+    pub backing: Option<ObjectId>,
+    pub backing_offset: u64,
 }
 
 impl AccelerationStructure {
@@ -1465,6 +1467,8 @@ impl AccelerationStructure {
         writer.u32(self.flags);
         writer.u64(self.size);
         writer.u64(self.device_address);
+        put_option_u32(writer, self.backing.map(|id| id.raw()));
+        writer.u64(self.backing_offset);
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -1473,6 +1477,8 @@ impl AccelerationStructure {
             flags: reader.u32()?,
             size: reader.u64()?,
             device_address: reader.u64()?,
+            backing: get_option_u32(reader)?.map(ObjectId::from_raw),
+            backing_offset: reader.u64()?,
         })
     }
 }

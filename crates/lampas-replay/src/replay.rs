@@ -695,22 +695,27 @@ fn align_host_write(offset: u64) -> u64 {
 
 fn record_host_write_copies(
     device: &ash::Device,
-    scene: &Scene,
+    scene: &mut Scene,
     command_buffer: vk::CommandBuffer,
     staging: &HostWriteStaging,
+    capture: &Capture,
 ) -> Result<(), Error> {
     if staging.placements.is_empty() {
         return Ok(());
     }
     for placement in &staging.placements {
-        let target = scene.buffer(placement.target)?;
-        let copy = vk::BufferCopy::default()
-            .src_offset(placement.staged_offset)
-            .dst_offset(placement.offset)
-            .size(placement.size);
-        unsafe {
-            device.cmd_copy_buffer(command_buffer, staging.buffer, target, &[copy]);
+        if scene.buffer(placement.target).is_ok() {
+            let target = scene.buffer(placement.target)?;
+            let copy = vk::BufferCopy::default()
+                .src_offset(placement.staged_offset)
+                .dst_offset(placement.offset)
+                .size(placement.size);
+            unsafe {
+                device.cmd_copy_buffer(command_buffer, staging.buffer, target, &[copy]);
+            }
+            continue;
         }
+        record_host_write_image(device, scene, command_buffer, staging, placement, capture)?;
     }
     let barrier = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -725,6 +730,62 @@ fn record_host_write_copies(
             &[],
             &[],
         );
+    }
+    Ok(())
+}
+
+fn record_host_write_image(
+    device: &ash::Device,
+    scene: &mut Scene,
+    command_buffer: vk::CommandBuffer,
+    staging: &HostWriteStaging,
+    placement: &HostWritePlacement,
+    capture: &Capture,
+) -> Result<(), Error> {
+    let Some(footprint) = crate::hostwrite::lookup(capture, placement.target) else {
+        return Err(Error::MissingObject(placement.target.raw()));
+    };
+    let start = placement.offset;
+    let end = placement.offset.saturating_add(placement.size);
+    let regions = crate::hostwrite::decompose(&footprint, start, end)?;
+    if regions.is_empty() {
+        return Ok(());
+    }
+    let handle = scene.image(placement.target)?;
+    let scopes = crate::hostwrite::scope(&regions);
+    let previous: Vec<(lampas_model::vulkan::SubresourceRange, u32)> = scopes
+        .iter()
+        .map(|range| (*range, scene.layout_of(placement.target, range)))
+        .collect();
+    for range in &scopes {
+        scene.ensure_layout(
+            device,
+            command_buffer,
+            placement.target,
+            range,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        )?;
+    }
+    for region in &regions {
+        let copy = crate::hostwrite::copy_region(region, placement.staged_offset);
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                command_buffer,
+                staging.buffer,
+                handle,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[copy],
+            );
+        }
+    }
+    for (range, layout) in &previous {
+        scene.ensure_layout(
+            device,
+            command_buffer,
+            placement.target,
+            range,
+            crate::context::image_layout(*layout),
+        )?;
     }
     Ok(())
 }
@@ -4982,7 +5043,13 @@ impl Replayer {
                         .device
                         .begin_command_buffer(buffers[0], &begin_info)
                 })?;
-                record_host_write_copies(&self.context.device, &self.scene, buffers[0], copies)?;
+                record_host_write_copies(
+                    &self.context.device,
+                    &mut self.scene,
+                    buffers[0],
+                    copies,
+                    capture,
+                )?;
                 check("vkEndCommandBuffer", unsafe {
                     self.context.device.end_command_buffer(buffers[0])
                 })?;
@@ -5162,9 +5229,9 @@ impl Replayer {
         let (queue, family) = self.context.upload_queue(capture, frame)?;
         let staging = &self.host_write_staging[index];
         let device = &self.context.device;
-        let scene = &self.scene;
+        let scene = &mut self.scene;
         self.context.one_shot(queue, family, |command_buffer| {
-            record_host_write_copies(device, scene, command_buffer, staging)
+            record_host_write_copies(device, scene, command_buffer, staging, capture)
         })??;
         Ok(())
     }
@@ -6735,7 +6802,7 @@ fn record_acceleration_build(
     Ok(())
 }
 
-fn build_scratch_size(
+pub(crate) fn build_scratch_size(
     scene: &Scene,
     context: &Context,
     capture: &Capture,

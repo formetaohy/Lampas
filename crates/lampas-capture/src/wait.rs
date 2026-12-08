@@ -67,6 +67,7 @@ pub unsafe extern "system" fn queue_wait_idle(deviceless: vk::Queue) -> vk::Resu
     if result != vk::Result::SUCCESS {
         return result;
     }
+    let _order = crate::order::submission_order();
     state::layer().record_host_wait(HostEventKind::QueueIdle {
         queue: data.info.id,
     });
@@ -88,6 +89,7 @@ pub unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result
         .filter(|data| data.device == device.as_raw() as usize)
         .map(|data| data.info.id)
         .collect();
+    let _order = crate::order::submission_order();
     let mut layer = state::layer();
     for queue in queues {
         layer.record_host_wait(HostEventKind::QueueIdle { queue });
@@ -128,6 +130,7 @@ pub unsafe extern "system" fn wait_for_fences(
     if ids.len() != handles.len() || ids.is_empty() {
         return result;
     }
+    let _order = crate::order::submission_order();
     state::layer().record_host_wait(HostEventKind::FenceWait { fences: ids, all });
     result
 }
@@ -182,6 +185,7 @@ pub unsafe extern "system" fn wait_semaphores(
     if pairs.is_empty() {
         return result;
     }
+    let _order = crate::order::submission_order();
     state::layer().record_host_wait(HostEventKind::SemaphoreWait { semaphores: pairs });
     result
 }

@@ -720,16 +720,18 @@ pub unsafe extern "system" fn destroy_device(
             .queue_for_device(device.as_raw() as usize, None)
             .map(|entry| entry.0)
     };
-    let job = state::layer().prepare_flush(queue);
-    if let Some(job) = job {
-        let triggers: std::collections::BTreeSet<usize> = job
-            .snapshots
-            .iter()
-            .map(|snapshot| snapshot.queue.as_raw() as usize)
-            .collect();
-        let waits = state::layer().drain_queues(&triggers);
-        let warnings = crate::queue::drain_queues(waits);
-        state::layer().stage_job(job, warnings);
+    let flushed = {
+        let _order = crate::order::submission_order();
+        let job = state::layer().prepare_flush(queue, Vec::new());
+        match job {
+            Some(job) => {
+                crate::queue::ordered_stage(Some(job));
+                true
+            }
+            None => false,
+        }
+    };
+    if flushed {
         state::complete_capture();
     }
     unsafe { (next.destroy_device)(device, allocator) };

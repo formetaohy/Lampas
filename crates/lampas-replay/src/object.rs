@@ -2325,6 +2325,22 @@ impl Scene {
         Ok(layouts.transitions(range, layout.as_raw() as u32)?)
     }
 
+    pub fn layout_of(&self, image: ObjectId, range: &SubresourceRange) -> u32 {
+        let Some(layouts) = self.layouts.get(&image) else {
+            return vk::ImageLayout::UNDEFINED.as_raw() as u32;
+        };
+        layouts
+            .ranges()
+            .iter()
+            .find(|entry| {
+                entry.range.aspect & range.aspect != 0
+                    && entry.range.base_mip_level == range.base_mip_level
+                    && entry.range.base_array_layer == range.base_array_layer
+            })
+            .map(|entry| entry.layout)
+            .unwrap_or(vk::ImageLayout::UNDEFINED.as_raw() as u32)
+    }
+
     pub fn set_layout(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
         let Some(layouts) = self.layouts.get_mut(&image) else {
             return;

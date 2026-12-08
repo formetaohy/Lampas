@@ -19,6 +19,7 @@ use lampas_model::vulkan::{
 use crate::ffi::{DeviceNext, InstanceNext};
 use crate::memory::HostMemory;
 use crate::state::DeviceFeatures;
+use crate::state::tables;
 
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
 const STAGING_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
@@ -219,6 +220,224 @@ impl Slot {
                 .zip(sizes)
                 .all(|(staging, size)| staging.size >= *size)
     }
+}
+
+pub struct Domain {
+    pools: HashMap<(usize, u32), Pool>,
+    executor: Option<crate::executor::Executor>,
+    pub contents: ChunkSpool,
+    content_sequence: u64,
+    discarded: BTreeSet<u64>,
+    content_snapshots: u64,
+    readback_bytes: u64,
+    content_nanos: u64,
+}
+
+impl Domain {
+    pub fn new() -> Self {
+        Self {
+            pools: HashMap::new(),
+            executor: None,
+            contents: ChunkSpool::new(&tables().spool),
+            content_sequence: 0,
+            discarded: BTreeSet::new(),
+            content_snapshots: 0,
+            readback_bytes: 0,
+            content_nanos: 0,
+        }
+    }
+
+    fn account(&mut self, elapsed: std::time::Duration) {
+        self.content_nanos = self
+            .content_nanos
+            .saturating_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
+    }
+
+    pub fn counters(&self) -> (u64, u64, u64) {
+        (
+            self.content_snapshots,
+            self.readback_bytes,
+            self.content_nanos,
+        )
+    }
+
+    pub fn discard(&mut self, sequence: u64) {
+        self.discarded.insert(sequence);
+    }
+
+    pub fn in_flight_resources(&self) -> BTreeSet<ObjectId> {
+        match self.executor.as_ref() {
+            Some(executor) => executor.in_flight_resources(),
+            None => BTreeSet::new(),
+        }
+    }
+
+    pub fn stage_job(&mut self, job: CaptureJob, warnings: Vec<String>) -> Option<u64> {
+        let started = std::time::Instant::now();
+        self.drain_content();
+        let stage = job.stage;
+        let mut pending = Pending::new(stage, job.frame_index, &tables().spool);
+        let mut messages = job.warnings;
+        messages.extend(warnings);
+        let memory_maps = tables().memory_maps_read();
+        for snapshot in &job.snapshots {
+            let key = (snapshot.device.as_raw() as usize, snapshot.family);
+            loop {
+                let busy = self
+                    .pools
+                    .values()
+                    .map(Pool::busy_bytes)
+                    .fold(0u64, u64::saturating_add);
+                let pool = self.pools.entry(key).or_default();
+                match snapshot.stage(
+                    pool,
+                    &memory_maps.memory_maps,
+                    stage,
+                    job.frame_index,
+                    &mut messages,
+                    busy,
+                ) {
+                    Staged::Ready(staged) => {
+                        pending.merge(staged);
+                        break;
+                    }
+                    Staged::Deferred => {
+                        if !self.content_in_flight() {
+                            messages.push(format!(
+                                "content snapshot on vk device 0x{:x} needed more than the {} MiB staging budget in one frame, so the capture exceeded it instead of waiting for readbacks that were not in flight",
+                                snapshot.device.as_raw(),
+                                STAGING_BUDGET_MEGABYTES
+                            ));
+                            let pool = self.pools.entry(key).or_default();
+                            let Staged::Ready(staged) = snapshot.stage(
+                                pool,
+                                &memory_maps.memory_maps,
+                                stage,
+                                job.frame_index,
+                                &mut messages,
+                                0,
+                            ) else {
+                                unreachable!("lampas staging without a budget always proceeds");
+                            };
+                            pending.merge(staged);
+                            break;
+                        }
+                        self.join_content();
+                    }
+                }
+            }
+        }
+        drop(memory_maps);
+        pending.warnings = messages;
+        let executor = self
+            .executor
+            .get_or_insert_with(|| crate::executor::Executor::new(tables().spool.clone()));
+        let sequence = executor.submit(pending);
+        self.account(started.elapsed());
+        Some(sequence)
+    }
+
+    fn content_in_flight(&self) -> bool {
+        self.executor
+            .as_ref()
+            .is_some_and(|executor| executor.next_sequence() > self.content_sequence)
+    }
+
+    pub fn drain_content(&mut self) {
+        let started = std::time::Instant::now();
+        let mut drained = 0usize;
+        loop {
+            let sequence = self.content_sequence;
+            let Some(executor) = self.executor.as_mut() else {
+                break;
+            };
+            let Some(resolved) = executor.take(sequence) else {
+                break;
+            };
+            self.content_sequence = sequence.saturating_add(1);
+            self.append_resolved(resolved);
+            drained = drained.saturating_add(1);
+        }
+        if drained > 0 {
+            self.account(started.elapsed());
+        }
+    }
+
+    pub fn join_content(&mut self) {
+        let last = match self.executor.as_ref() {
+            Some(executor) => executor.next_sequence(),
+            None => return,
+        };
+        while self.content_sequence < last {
+            let sequence = self.content_sequence;
+            let Some(executor) = self.executor.as_mut() else {
+                break;
+            };
+            let Some(resolved) = executor.wait(sequence) else {
+                break;
+            };
+            self.content_sequence = sequence.saturating_add(1);
+            self.append_resolved(resolved);
+        }
+        self.drain_content();
+    }
+
+    fn append_resolved(&mut self, resolved: crate::executor::Resolved) {
+        let crate::executor::Resolved {
+            sequence,
+            stream,
+            warnings,
+            slots,
+            poisoned,
+            bytes,
+            ..
+        } = resolved;
+        for slot in &slots {
+            if let Some(pool) = self.pools.get_mut(&(slot.device, slot.family)) {
+                pool.release(slot.index);
+            }
+        }
+        for slot in &poisoned {
+            if let Some(pool) = self.pools.get_mut(&(slot.device, slot.family)) {
+                pool.poison(slot.index);
+            }
+        }
+        let discarded = self.discarded.remove(&sequence);
+        for message in warnings {
+            crate::state::warning_now(message);
+        }
+        if discarded || bytes == 0 {
+            return;
+        }
+        self.content_snapshots = self.content_snapshots.saturating_add(1);
+        self.readback_bytes = self.readback_bytes.saturating_add(bytes);
+        self.contents
+            .merge(stream)
+            .expect("lampas content stream append must succeed");
+    }
+
+    pub fn take_contents(&mut self) -> ChunkSpool {
+        std::mem::replace(&mut self.contents, ChunkSpool::new(&tables().spool))
+    }
+
+    pub fn release(&mut self) {
+        let registry = tables().registry_read();
+        for ((device, _), pool) in std::mem::take(&mut self.pools) {
+            if let Some(data) = registry.devices.get(&device) {
+                pool.destroy(&data.ash);
+            }
+        }
+        drop(registry);
+        self.executor = None;
+    }
+}
+
+pub fn readback() -> std::sync::MutexGuard<'static, Domain> {
+    static DOMAIN: std::sync::OnceLock<std::sync::Mutex<Domain>> = std::sync::OnceLock::new();
+    DOMAIN
+        .get_or_init(|| std::sync::Mutex::new(Domain::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Default)]

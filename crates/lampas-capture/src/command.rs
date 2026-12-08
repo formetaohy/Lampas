@@ -3930,6 +3930,14 @@ fn acceleration_structure_build(
             build_geometry(geometry)
         })
         .collect();
+    let scratch = buffer_slice(
+        unsafe { info.scratch_data.device_address },
+        "acceleration structure build scratch memory",
+    )
+    .unwrap_or(BufferSlice {
+        buffer: lampas_core::ObjectId::NONE,
+        offset: 0,
+    });
     AccelerationStructureBuild {
         destination,
         source,
@@ -3937,6 +3945,7 @@ fn acceleration_structure_build(
         mode: info.mode.as_raw() as u32,
         geometries,
         ranges: BuildRanges::Direct(Vec::new()),
+        scratch,
     }
 }
 

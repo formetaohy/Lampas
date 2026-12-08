@@ -25,7 +25,7 @@ pub struct IndirectDeclaration {
     pub dispatch: Indirect2Dispatch,
 }
 
-pub fn scan(recordings: &BTreeSet<u32>, declared: &BTreeSet<(u32, u32)>) -> Vec<IndirectScan> {
+pub fn scan_all(recordings: &BTreeSet<u32>) -> Vec<IndirectScan> {
     let table = tables().recordings_read();
     let mut scans = Vec::new();
     for recording in recordings {
@@ -33,12 +33,7 @@ pub fn scan(recordings: &BTreeSet<u32>, declared: &BTreeSet<(u32, u32)>) -> Vec<
             continue;
         };
         let buffer = crate::state::lock_recording(entry);
-        let dispatches: Vec<(u32, BufferSlice)> = buffer
-            .indirect2
-            .iter()
-            .filter(|(ordinal, _)| !declared.contains(&(*recording, *ordinal)))
-            .copied()
-            .collect();
+        let dispatches: Vec<(u32, BufferSlice)> = buffer.indirect2.to_vec();
         let mut range_arrays: Vec<(lampas_core::ObjectId, u64, u64)> = buffer
             .range_arrays
             .iter()

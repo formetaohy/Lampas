@@ -29,6 +29,12 @@ pub enum Error {
     },
     #[error("image extent {0}x{1} is empty")]
     EmptyExtent(u32, u32),
+    #[error("{format} requires power of two dimensions, got {width}x{height}")]
+    NonPowerOfTwo {
+        format: &'static str,
+        width: u32,
+        height: u32,
+    },
     #[error("image holds {depth} depth plane(s), so plane {index} does not exist")]
     OutOfDepth { index: u32, depth: u32 },
     #[error("texel {x},{y} lies outside the {width}x{height} decoded window")]

@@ -10,6 +10,7 @@ repository.workspace = true
 bcdec_rs = { workspace = true }
 exr = { workspace = true }
 png = { workspace = true }
+rusty_dds = { workspace = true }
 texture2ddecoder = { workspace = true }
 thiserror = { workspace = true }
 

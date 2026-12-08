@@ -311,6 +311,7 @@ pub struct AccelerationStructureBuild {
     pub mode: u32,
     pub geometries: Vec<BuildGeometry>,
     pub ranges: BuildRanges,
+    pub scratch: BufferSlice,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1322,6 +1323,7 @@ pub(crate) fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild)
         put_geometry(writer, geometry);
         Ok(())
     })?;
+    put_buffer_slice(writer, &build.scratch);
     put_build_ranges(writer, &build.ranges)
 }
 
@@ -1378,6 +1380,7 @@ pub(crate) fn get_build(reader: &mut Reader<'_>) -> Result<AccelerationStructure
         flags: reader.u32()?,
         mode: reader.u32()?,
         geometries: get_vec(reader, get_geometry)?,
+        scratch: get_buffer_slice(reader)?,
         ranges: get_build_ranges(reader)?,
     })
 }

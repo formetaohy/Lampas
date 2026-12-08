@@ -744,6 +744,31 @@ pub fn run(
     for span in unproven {
         spans.entry(span.resource).or_default().push(span.span);
     }
+    let mut opaque: std::collections::BTreeMap<ObjectId, Vec<Span>> = nondeterministic.clone();
+    for (structure, builds) in &capture.acceleration_builds {
+        if let Some(entry) = capture.objects.get(*structure)
+            && let lampas_model::vulkan::Object::AccelerationStructure(object) = &entry.object
+            && let Some(backing) = object.backing.filter(|id| !id.is_none())
+        {
+            opaque.entry(backing).or_default().push(Span {
+                offset: object.backing_offset,
+                width: object.size.max(1),
+            });
+        }
+        for build in builds {
+            if build.scratch.buffer.is_none() {
+                continue;
+            }
+            let width = crate::replay::build_scratch_size(scene, context, capture, build)
+                .unwrap_or(0)
+                .max(1);
+            opaque.entry(build.scratch.buffer).or_default().push(Span {
+                offset: build.scratch.offset,
+                width,
+            });
+        }
+    }
+    let nondeterministic = &opaque;
     let mut ids: std::collections::BTreeSet<ObjectId> = capture
         .contents
         .keys()

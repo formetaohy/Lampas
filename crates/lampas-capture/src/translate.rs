@@ -2010,6 +2010,15 @@ pub fn acceleration_structure(
         size: info.size,
         flags: info.create_flags.as_raw(),
         device_address: 0,
+        backing: if info.buffer.is_null() {
+            None
+        } else {
+            Some(crate::state::object_id_of(
+                ObjectKind::Buffer,
+                info.buffer.as_raw() as usize,
+            ))
+        },
+        backing_offset: info.offset,
     }
 }
 

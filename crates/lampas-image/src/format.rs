@@ -235,11 +235,22 @@ const fn block(
     srgb: bool,
     codec: Option<BlockCodec>,
 ) -> FormatKind {
+    block3(width, height, 1, bytes, srgb, codec)
+}
+
+const fn block3(
+    width: u32,
+    height: u32,
+    depth: u32,
+    bytes: u32,
+    srgb: bool,
+    codec: Option<BlockCodec>,
+) -> FormatKind {
     FormatKind::Block(BlockFormat {
         block: BlockSize {
             width,
             height,
-            depth: 1,
+            depth,
             bytes,
         },
         srgb,
@@ -611,30 +622,30 @@ formats! {
     ASTC12X10SrgbBlock = 182, "ASTC_12x10_SRGB_BLOCK", block(12, 10, 16, true, Some(BlockCodec::Astc));
     ASTC12X12UnormBlock = 183, "ASTC_12x12_UNORM_BLOCK", block(12, 12, 16, false, Some(BlockCodec::Astc));
     ASTC12X12SrgbBlock = 184, "ASTC_12x12_SRGB_BLOCK", block(12, 12, 16, true, Some(BlockCodec::Astc));
-    PVRTC12BppUnormBlockImg = 1000054000, "PVRTC1_2BPP_UNORM_BLOCK_IMG", block(8, 4, 8, false, None);
-    PVRTC14BppUnormBlockImg = 1000054001, "PVRTC1_4BPP_UNORM_BLOCK_IMG", block(4, 4, 8, false, None);
+    PVRTC12BppUnormBlockImg = 1000054000, "PVRTC1_2BPP_UNORM_BLOCK_IMG", block(8, 4, 8, false, Some(BlockCodec::Pvrtc12Bpp));
+    PVRTC14BppUnormBlockImg = 1000054001, "PVRTC1_4BPP_UNORM_BLOCK_IMG", block(4, 4, 8, false, Some(BlockCodec::Pvrtc14Bpp));
     PVRTC22BppUnormBlockImg = 1000054002, "PVRTC2_2BPP_UNORM_BLOCK_IMG", block(8, 4, 8, false, None);
     PVRTC24BppUnormBlockImg = 1000054003, "PVRTC2_4BPP_UNORM_BLOCK_IMG", block(4, 4, 8, false, None);
-    PVRTC12BppSrgbBlockImg = 1000054004, "PVRTC1_2BPP_SRGB_BLOCK_IMG", block(8, 4, 8, true, None);
-    PVRTC14BppSrgbBlockImg = 1000054005, "PVRTC1_4BPP_SRGB_BLOCK_IMG", block(4, 4, 8, true, None);
+    PVRTC12BppSrgbBlockImg = 1000054004, "PVRTC1_2BPP_SRGB_BLOCK_IMG", block(8, 4, 8, true, Some(BlockCodec::Pvrtc12Bpp));
+    PVRTC14BppSrgbBlockImg = 1000054005, "PVRTC1_4BPP_SRGB_BLOCK_IMG", block(4, 4, 8, true, Some(BlockCodec::Pvrtc14Bpp));
     PVRTC22BppSrgbBlockImg = 1000054006, "PVRTC2_2BPP_SRGB_BLOCK_IMG", block(8, 4, 8, true, None);
     PVRTC24BppSrgbBlockImg = 1000054007, "PVRTC2_4BPP_SRGB_BLOCK_IMG", block(4, 4, 8, true, None);
-    ASTC4X4SfloatBlock = 1000066000, "ASTC_4x4_SFLOAT_BLOCK", block(4, 4, 16, false, None);
-    ASTC5X4SfloatBlock = 1000066001, "ASTC_5x4_SFLOAT_BLOCK", block(5, 4, 16, false, None);
-    ASTC5X5SfloatBlock = 1000066002, "ASTC_5x5_SFLOAT_BLOCK", block(5, 5, 16, false, None);
-    ASTC6X5SfloatBlock = 1000066003, "ASTC_6x5_SFLOAT_BLOCK", block(6, 5, 16, false, None);
-    ASTC6X6SfloatBlock = 1000066004, "ASTC_6x6_SFLOAT_BLOCK", block(6, 6, 16, false, None);
-    ASTC8X5SfloatBlock = 1000066005, "ASTC_8x5_SFLOAT_BLOCK", block(8, 5, 16, false, None);
-    ASTC8X6SfloatBlock = 1000066006, "ASTC_8x6_SFLOAT_BLOCK", block(8, 6, 16, false, None);
-    ASTC8X8SfloatBlock = 1000066007, "ASTC_8x8_SFLOAT_BLOCK", block(8, 8, 16, false, None);
-    ASTC10X5SfloatBlock = 1000066008, "ASTC_10x5_SFLOAT_BLOCK", block(10, 5, 16, false, None);
-    ASTC10X6SfloatBlock = 1000066009, "ASTC_10x6_SFLOAT_BLOCK", block(10, 6, 16, false, None);
-    ASTC10X8SfloatBlock = 1000066010, "ASTC_10x8_SFLOAT_BLOCK", block(10, 8, 16, false, None);
-    ASTC10X10SfloatBlock = 1000066011, "ASTC_10x10_SFLOAT_BLOCK", block(10, 10, 16, false, None);
-    ASTC12X10SfloatBlock = 1000066012, "ASTC_12x10_SFLOAT_BLOCK", block(12, 10, 16, false, None);
-    ASTC12X12SfloatBlock = 1000066013, "ASTC_12x12_SFLOAT_BLOCK", block(12, 12, 16, false, None);
-    G8B8G8R8422Unorm = 1000156000, "G8B8G8R8_422_UNORM", block(2, 1, 4, false, None);
-    B8G8R8G8422Unorm = 1000156001, "B8G8R8G8_422_UNORM", block(2, 1, 4, false, None);
+    ASTC4X4SfloatBlock = 1000066000, "ASTC_4x4_SFLOAT_BLOCK", block(4, 4, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC5X4SfloatBlock = 1000066001, "ASTC_5x4_SFLOAT_BLOCK", block(5, 4, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC5X5SfloatBlock = 1000066002, "ASTC_5x5_SFLOAT_BLOCK", block(5, 5, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC6X5SfloatBlock = 1000066003, "ASTC_6x5_SFLOAT_BLOCK", block(6, 5, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC6X6SfloatBlock = 1000066004, "ASTC_6x6_SFLOAT_BLOCK", block(6, 6, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC8X5SfloatBlock = 1000066005, "ASTC_8x5_SFLOAT_BLOCK", block(8, 5, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC8X6SfloatBlock = 1000066006, "ASTC_8x6_SFLOAT_BLOCK", block(8, 6, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC8X8SfloatBlock = 1000066007, "ASTC_8x8_SFLOAT_BLOCK", block(8, 8, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC10X5SfloatBlock = 1000066008, "ASTC_10x5_SFLOAT_BLOCK", block(10, 5, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC10X6SfloatBlock = 1000066009, "ASTC_10x6_SFLOAT_BLOCK", block(10, 6, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC10X8SfloatBlock = 1000066010, "ASTC_10x8_SFLOAT_BLOCK", block(10, 8, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC10X10SfloatBlock = 1000066011, "ASTC_10x10_SFLOAT_BLOCK", block(10, 10, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC12X10SfloatBlock = 1000066012, "ASTC_12x10_SFLOAT_BLOCK", block(12, 10, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC12X12SfloatBlock = 1000066013, "ASTC_12x12_SFLOAT_BLOCK", block(12, 12, 16, false, Some(BlockCodec::AstcSfloat));
+    G8B8G8R8422Unorm = 1000156000, "G8B8G8R8_422_UNORM", block(2, 1, 4, false, Some(BlockCodec::Deinterleave422 { blue_first: false, bits: 8 }));
+    B8G8R8G8422Unorm = 1000156001, "B8G8R8G8_422_UNORM", block(2, 1, 4, false, Some(BlockCodec::Deinterleave422 { blue_first: true, bits: 8 }));
     G8B8R83Plane420Unorm = 1000156002, "G8_B8_R8_3PLANE_420_UNORM", planar(3, 2, 2, 8, 0, 1);
     G8B8R82Plane420Unorm = 1000156003, "G8_B8R8_2PLANE_420_UNORM", planar(2, 2, 2, 8, 0, 1);
     G8B8R83Plane422Unorm = 1000156004, "G8_B8_R8_3PLANE_422_UNORM", planar(3, 2, 1, 8, 0, 1);
@@ -643,8 +654,8 @@ formats! {
     R10X6UnormPack16 = 1000156007, "R10X6_UNORM_PACK16", color(2, false, &[ch(Red, Unorm, 10, 6), ch(X, Unorm, 6, 0)]);
     R10X6G10X6Unorm2Pack16 = 1000156008, "R10X6G10X6_UNORM_2PACK16", color(4, false, &[ch(Red, Unorm, 10, 6), ch(X, Unorm, 6, 0), ch(Green, Unorm, 10, 22), ch(X, Unorm, 6, 16)]);
     R10X6G10X6B10X6A10X6Unorm4Pack16 = 1000156009, "R10X6G10X6B10X6A10X6_UNORM_4PACK16", color(8, false, &[ch(Red, Unorm, 10, 6), ch(X, Unorm, 6, 0), ch(Green, Unorm, 10, 22), ch(X, Unorm, 6, 16), ch(Blue, Unorm, 10, 38), ch(X, Unorm, 6, 32), ch(Alpha, Unorm, 10, 54), ch(X, Unorm, 6, 48)]);
-    G10X6B10X6G10X6R10X6422Unorm4Pack16 = 1000156010, "G10X6B10X6G10X6R10X6_422_UNORM_4PACK16", block(2, 1, 8, false, None);
-    B10X6G10X6R10X6G10X6422Unorm4Pack16 = 1000156011, "B10X6G10X6R10X6G10X6_422_UNORM_4PACK16", block(2, 1, 8, false, None);
+    G10X6B10X6G10X6R10X6422Unorm4Pack16 = 1000156010, "G10X6B10X6G10X6R10X6_422_UNORM_4PACK16", block(2, 1, 8, false, Some(BlockCodec::Deinterleave422 { blue_first: false, bits: 10 }));
+    B10X6G10X6R10X6G10X6422Unorm4Pack16 = 1000156011, "B10X6G10X6R10X6G10X6_422_UNORM_4PACK16", block(2, 1, 8, false, Some(BlockCodec::Deinterleave422 { blue_first: true, bits: 10 }));
     G10X6B10X6R10X63Plane420Unorm3Pack16 = 1000156012, "G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16", planar(3, 2, 2, 10, 6, 2);
     G10X6B10X6R10X62Plane420Unorm3Pack16 = 1000156013, "G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16", planar(2, 2, 2, 10, 6, 2);
     G10X6B10X6R10X63Plane422Unorm3Pack16 = 1000156014, "G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16", planar(3, 2, 1, 10, 6, 2);
@@ -653,20 +664,50 @@ formats! {
     R12X4UnormPack16 = 1000156017, "R12X4_UNORM_PACK16", color(2, false, &[ch(Red, Unorm, 12, 4), ch(X, Unorm, 4, 0)]);
     R12X4G12X4Unorm2Pack16 = 1000156018, "R12X4G12X4_UNORM_2PACK16", color(4, false, &[ch(Red, Unorm, 12, 4), ch(X, Unorm, 4, 0), ch(Green, Unorm, 12, 20), ch(X, Unorm, 4, 16)]);
     R12X4G12X4B12X4A12X4Unorm4Pack16 = 1000156019, "R12X4G12X4B12X4A12X4_UNORM_4PACK16", color(8, false, &[ch(Red, Unorm, 12, 4), ch(X, Unorm, 4, 0), ch(Green, Unorm, 12, 20), ch(X, Unorm, 4, 16), ch(Blue, Unorm, 12, 36), ch(X, Unorm, 4, 32), ch(Alpha, Unorm, 12, 52), ch(X, Unorm, 4, 48)]);
-    G12X4B12X4G12X4R12X4422Unorm4Pack16 = 1000156020, "G12X4B12X4G12X4R12X4_422_UNORM_4PACK16", block(2, 1, 8, false, None);
-    B12X4G12X4R12X4G12X4422Unorm4Pack16 = 1000156021, "B12X4G12X4R12X4G12X4_422_UNORM_4PACK16", block(2, 1, 8, false, None);
+    G12X4B12X4G12X4R12X4422Unorm4Pack16 = 1000156020, "G12X4B12X4G12X4R12X4_422_UNORM_4PACK16", block(2, 1, 8, false, Some(BlockCodec::Deinterleave422 { blue_first: false, bits: 12 }));
+    B12X4G12X4R12X4G12X4422Unorm4Pack16 = 1000156021, "B12X4G12X4R12X4G12X4_422_UNORM_4PACK16", block(2, 1, 8, false, Some(BlockCodec::Deinterleave422 { blue_first: true, bits: 12 }));
     G12X4B12X4R12X43Plane420Unorm3Pack16 = 1000156022, "G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16", planar(3, 2, 2, 12, 4, 2);
     G12X4B12X4R12X42Plane420Unorm3Pack16 = 1000156023, "G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16", planar(2, 2, 2, 12, 4, 2);
     G12X4B12X4R12X43Plane422Unorm3Pack16 = 1000156024, "G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16", planar(3, 2, 1, 12, 4, 2);
     G12X4B12X4R12X42Plane422Unorm3Pack16 = 1000156025, "G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16", planar(2, 2, 1, 12, 4, 2);
     G12X4B12X4R12X43Plane444Unorm3Pack16 = 1000156026, "G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16", planar(3, 1, 1, 12, 4, 2);
-    G16B16G16R16422Unorm = 1000156027, "G16B16G16R16_422_UNORM", block(2, 1, 8, false, None);
-    B16G16R16G16422Unorm = 1000156028, "B16G16R16G16_422_UNORM", block(2, 1, 8, false, None);
+    G16B16G16R16422Unorm = 1000156027, "G16B16G16R16_422_UNORM", block(2, 1, 8, false, Some(BlockCodec::Deinterleave422 { blue_first: false, bits: 16 }));
+    B16G16R16G16422Unorm = 1000156028, "B16G16R16G16_422_UNORM", block(2, 1, 8, false, Some(BlockCodec::Deinterleave422 { blue_first: true, bits: 16 }));
     G16B16R163Plane420Unorm = 1000156029, "G16_B16_R16_3PLANE_420_UNORM", planar(3, 2, 2, 16, 0, 2);
     G16B16R162Plane420Unorm = 1000156030, "G16_B16R16_2PLANE_420_UNORM", planar(2, 2, 2, 16, 0, 2);
     G16B16R163Plane422Unorm = 1000156031, "G16_B16_R16_3PLANE_422_UNORM", planar(3, 2, 1, 16, 0, 2);
     G16B16R162Plane422Unorm = 1000156032, "G16_B16R16_2PLANE_422_UNORM", planar(2, 2, 1, 16, 0, 2);
     G16B16R163Plane444Unorm = 1000156033, "G16_B16_R16_3PLANE_444_UNORM", planar(3, 1, 1, 16, 0, 2);
+    ASTC4X4X4UnormBlockExt = 1000288000, "ASTC_4x4x4_UNORM_BLOCK_EXT", block3(4, 4, 4, 16, false, Some(BlockCodec::Astc));
+    ASTC4X4X4SrgbBlockExt = 1000288001, "ASTC_4x4x4_SRGB_BLOCK_EXT", block3(4, 4, 4, 16, true, Some(BlockCodec::Astc));
+    ASTC4X3X3UnormBlockExt = 1000288002, "ASTC_4x3x3_UNORM_BLOCK_EXT", block3(4, 3, 3, 16, false, Some(BlockCodec::Astc));
+    ASTC4X3X3SrgbBlockExt = 1000288003, "ASTC_4x3x3_SRGB_BLOCK_EXT", block3(4, 3, 3, 16, true, Some(BlockCodec::Astc));
+    ASTC4X4X3UnormBlockExt = 1000288004, "ASTC_4x4x3_UNORM_BLOCK_EXT", block3(4, 4, 3, 16, false, Some(BlockCodec::Astc));
+    ASTC4X4X3SrgbBlockExt = 1000288005, "ASTC_4x4x3_SRGB_BLOCK_EXT", block3(4, 4, 3, 16, true, Some(BlockCodec::Astc));
+    ASTC5X4X4UnormBlockExt = 1000288006, "ASTC_5x4x4_UNORM_BLOCK_EXT", block3(5, 4, 4, 16, false, Some(BlockCodec::Astc));
+    ASTC5X4X4SrgbBlockExt = 1000288007, "ASTC_5x4x4_SRGB_BLOCK_EXT", block3(5, 4, 4, 16, true, Some(BlockCodec::Astc));
+    ASTC5X5X4UnormBlockExt = 1000288008, "ASTC_5x5x4_UNORM_BLOCK_EXT", block3(5, 5, 4, 16, false, Some(BlockCodec::Astc));
+    ASTC5X5X4SrgbBlockExt = 1000288009, "ASTC_5x5x4_SRGB_BLOCK_EXT", block3(5, 5, 4, 16, true, Some(BlockCodec::Astc));
+    ASTC5X5X5UnormBlockExt = 1000288010, "ASTC_5x5x5_UNORM_BLOCK_EXT", block3(5, 5, 5, 16, false, Some(BlockCodec::Astc));
+    ASTC5X5X5SrgbBlockExt = 1000288011, "ASTC_5x5x5_SRGB_BLOCK_EXT", block3(5, 5, 5, 16, true, Some(BlockCodec::Astc));
+    ASTC6X5X5UnormBlockExt = 1000288012, "ASTC_6x5x5_UNORM_BLOCK_EXT", block3(6, 5, 5, 16, false, Some(BlockCodec::Astc));
+    ASTC6X5X5SrgbBlockExt = 1000288013, "ASTC_6x5x5_SRGB_BLOCK_EXT", block3(6, 5, 5, 16, true, Some(BlockCodec::Astc));
+    ASTC6X6X5UnormBlockExt = 1000288014, "ASTC_6x6x5_UNORM_BLOCK_EXT", block3(6, 6, 5, 16, false, Some(BlockCodec::Astc));
+    ASTC6X6X5SrgbBlockExt = 1000288015, "ASTC_6x6x5_SRGB_BLOCK_EXT", block3(6, 6, 5, 16, true, Some(BlockCodec::Astc));
+    ASTC6X6X6UnormBlockExt = 1000288016, "ASTC_6x6x6_UNORM_BLOCK_EXT", block3(6, 6, 6, 16, false, Some(BlockCodec::Astc));
+    ASTC6X6X6SrgbBlockExt = 1000288017, "ASTC_6x6x6_SRGB_BLOCK_EXT", block3(6, 6, 6, 16, true, Some(BlockCodec::Astc));
+    ASTC3X3X3UnormBlockExt = 1000288018, "ASTC_3x3x3_UNORM_BLOCK_EXT", block3(3, 3, 3, 16, false, Some(BlockCodec::Astc));
+    ASTC3X3X3SrgbBlockExt = 1000288019, "ASTC_3x3x3_SRGB_BLOCK_EXT", block3(3, 3, 3, 16, true, Some(BlockCodec::Astc));
+    ASTC4X4X4SfloatBlockExt = 1000288020, "ASTC_4x4x4_SFLOAT_BLOCK_EXT", block3(4, 4, 4, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC4X3X3SfloatBlockExt = 1000288021, "ASTC_4x3x3_SFLOAT_BLOCK_EXT", block3(4, 3, 3, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC4X4X3SfloatBlockExt = 1000288022, "ASTC_4x4x3_SFLOAT_BLOCK_EXT", block3(4, 4, 3, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC5X4X4SfloatBlockExt = 1000288023, "ASTC_5x4x4_SFLOAT_BLOCK_EXT", block3(5, 4, 4, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC5X5X4SfloatBlockExt = 1000288024, "ASTC_5x5x4_SFLOAT_BLOCK_EXT", block3(5, 5, 4, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC5X5X5SfloatBlockExt = 1000288025, "ASTC_5x5x5_SFLOAT_BLOCK_EXT", block3(5, 5, 5, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC6X5X5SfloatBlockExt = 1000288026, "ASTC_6x5x5_SFLOAT_BLOCK_EXT", block3(6, 5, 5, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC6X6X5SfloatBlockExt = 1000288027, "ASTC_6x6x5_SFLOAT_BLOCK_EXT", block3(6, 6, 5, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC6X6X6SfloatBlockExt = 1000288028, "ASTC_6x6x6_SFLOAT_BLOCK_EXT", block3(6, 6, 6, 16, false, Some(BlockCodec::AstcSfloat));
+    ASTC3X3X3SfloatBlockExt = 1000288029, "ASTC_3x3x3_SFLOAT_BLOCK_EXT", block3(3, 3, 3, 16, false, Some(BlockCodec::AstcSfloat));
     G8B8R82Plane444Unorm = 1000330000, "G8_B8R8_2PLANE_444_UNORM", planar(2, 1, 1, 8, 0, 1);
     G10X6B10X6R10X62Plane444Unorm3Pack16 = 1000330001, "G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16", planar(2, 1, 1, 10, 6, 2);
     G12X4B12X4R12X42Plane444Unorm3Pack16 = 1000330002, "G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16", planar(2, 1, 1, 12, 4, 2);
@@ -836,7 +877,7 @@ fn ufloat_value(raw: u64, bits: u8) -> f64 {
     }
 }
 
-fn half_to_f32(bits: u16) -> f32 {
+pub(crate) fn half_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exponent = u32::from((bits >> 10) & 0x1f);
     let mantissa = u32::from(bits & 0x03ff);

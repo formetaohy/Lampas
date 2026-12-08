@@ -948,6 +948,13 @@ impl Capture {
         }
     }
 
+    pub fn image(&self, id: ObjectId) -> Option<&lampas_model::vulkan::Image> {
+        match self.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::Image(image)) => Some(image),
+            _ => None,
+        }
+    }
+
     pub fn buffer_span(&self, id: ObjectId) -> Option<u64> {
         match self.objects.get(id).map(|entry| &entry.object) {
             Some(Object::Buffer(buffer)) => Some(buffer.size),

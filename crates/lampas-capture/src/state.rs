@@ -1892,9 +1892,7 @@ pub fn record_memory_map(
     table.memory_map_counts.insert(memory.as_raw() as usize, 1);
 }
 
-pub fn forget_memory_map(memory: vk::DeviceMemory) {
-    let key = memory.as_raw() as usize;
-    let mut table = tables().memory_maps_write();
+fn forget_memory_map_in(table: &mut MemoryMapTable, key: usize) {
     let Some(count) = table.memory_map_counts.get_mut(&key) else {
         if let Some(mapping) = table.memory_maps.remove(&key) {
             table.mapping_starts.remove(&mapping.pointer);
@@ -1909,6 +1907,10 @@ pub fn forget_memory_map(memory: vk::DeviceMemory) {
     if let Some(mapping) = table.memory_maps.remove(&key) {
         table.mapping_starts.remove(&mapping.pointer);
     }
+}
+
+pub fn forget_memory_map_locked(table: &mut MemoryMapTable, memory: vk::DeviceMemory) {
+    forget_memory_map_in(table, memory.as_raw() as usize);
 }
 
 pub fn update_template_of(template: usize) -> Option<UpdateTemplateData> {
@@ -2143,7 +2145,6 @@ pub fn resolve_descriptor_buffer_set_shared(
 pub struct Layer {
     pub request: Option<CaptureRequest>,
     pub spool: SpoolTarget,
-    pub contents: ChunkSpool,
     pub frames: ChunkSpool,
     pub last_frames: ChunkSpool,
     pub frame_open: bool,
@@ -2166,12 +2167,7 @@ pub struct Layer {
     pub clock_devices: HashSet<usize>,
     pub session_start: std::time::Instant,
     pub overhead: lampas_model::vulkan::CaptureOverhead,
-    pub readback: HashMap<(usize, u32), crate::readback::Pool>,
-    pub executor: Option<crate::executor::Executor>,
     pub gate: Arc<crate::gate::Gate>,
-    pub content_sequence: u64,
-    pub discarded: BTreeSet<u64>,
-    pub dirty_queues: BTreeSet<usize>,
     pub sparse_seed_done: bool,
     pub host_versions: HashMap<ObjectId, Vec<u8>>,
     pub indirect2_declared: BTreeSet<(u32, u32)>,
@@ -2193,7 +2189,6 @@ impl Layer {
         };
         Self {
             request,
-            contents: ChunkSpool::new(&spool),
             frames: ChunkSpool::new(&spool),
             last_frames: ChunkSpool::new(&spool),
             spool,
@@ -2217,12 +2212,7 @@ impl Layer {
             clock_devices: HashSet::new(),
             session_start: std::time::Instant::now(),
             overhead: lampas_model::vulkan::CaptureOverhead::default(),
-            readback: HashMap::new(),
-            executor: None,
             gate: Arc::new(crate::gate::Gate::default()),
-            content_sequence: 0,
-            discarded: BTreeSet::new(),
-            dirty_queues: BTreeSet::new(),
             sparse_seed_done: false,
             host_versions: HashMap::new(),
             indirect2_declared: BTreeSet::new(),
@@ -2239,294 +2229,6 @@ impl Layer {
             return None;
         }
         self.gate.enter()
-    }
-
-    fn account_content(&mut self, elapsed: std::time::Duration) {
-        self.overhead.content_nanos = self
-            .overhead
-            .content_nanos
-            .saturating_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
-    }
-
-    pub fn stage_job(
-        &mut self,
-        job: crate::readback::CaptureJob,
-        warnings: Vec<String>,
-    ) -> Option<u64> {
-        let started = std::time::Instant::now();
-        self.drain_content();
-        for request in &job.queries {
-            let device = tables()
-                .registry_read()
-                .devices
-                .get(&request.device())
-                .map(|data| Arc::clone(&data.ash));
-            let Some(device) = device else {
-                self.warning(format!(
-                    "query pool #{} belongs to a vk device that is gone, so its results were not read at the frame boundary",
-                    request.pool().raw()
-                ));
-                continue;
-            };
-            let sequence = self.reserve_sequence();
-            match crate::query::read(&device, request, job.frame_index, sequence) {
-                Ok(result) => self.record(Record::QueryResult(result)),
-                Err(message) => self.warning(message),
-            }
-        }
-        let stage = job.stage;
-        let mut pending = crate::readback::Pending::new(stage, job.frame_index, &self.spool);
-        let mut messages = job.warnings;
-        messages.extend(warnings);
-        let memory_maps = tables().memory_maps_read().memory_maps.clone();
-        for snapshot in &job.snapshots {
-            let key = (snapshot.device.as_raw() as usize, snapshot.family);
-            loop {
-                let busy = self
-                    .readback
-                    .values()
-                    .map(crate::readback::Pool::busy_bytes)
-                    .fold(0u64, u64::saturating_add);
-                let Self { readback, .. } = self;
-                let pool = readback.entry(key).or_default();
-                match snapshot.stage(
-                    pool,
-                    &memory_maps,
-                    stage,
-                    job.frame_index,
-                    &mut messages,
-                    busy,
-                ) {
-                    crate::readback::Staged::Ready(staged) => {
-                        pending.merge(staged);
-                        break;
-                    }
-                    crate::readback::Staged::Deferred => {
-                        if !self.content_in_flight() {
-                            messages.push(format!(
-                                "content snapshot on vk device 0x{:x} needed more than the {} MiB staging budget in one frame, so the capture exceeded it instead of waiting for readbacks that were not in flight",
-                                snapshot.device.as_raw(),
-                                crate::readback::STAGING_BUDGET_MEGABYTES
-                            ));
-                            let Self { readback, .. } = self;
-                            let pool = readback.entry(key).or_default();
-                            let crate::readback::Staged::Ready(staged) = snapshot.stage(
-                                pool,
-                                &memory_maps,
-                                stage,
-                                job.frame_index,
-                                &mut messages,
-                                0,
-                            ) else {
-                                unreachable!("lampas staging without a budget always proceeds");
-                            };
-                            pending.merge(staged);
-                            break;
-                        }
-                        self.join_content();
-                    }
-                }
-            }
-        }
-        pending.warnings = messages;
-        let executor = self
-            .executor
-            .get_or_insert_with(|| crate::executor::Executor::new(self.spool.clone()));
-        let sequence = executor.submit(pending);
-        self.account_content(started.elapsed());
-        Some(sequence)
-    }
-
-    pub fn drain_queues(
-        &mut self,
-        triggers: &BTreeSet<usize>,
-    ) -> Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> {
-        let mut pending = Vec::new();
-        let registry = tables().registry_read();
-        for handle in std::mem::take(&mut self.dirty_queues) {
-            if triggers.contains(&handle) {
-                self.dirty_queues.insert(handle);
-                continue;
-            }
-            let Some(data) = registry.queues.get(&handle) else {
-                continue;
-            };
-            if let Some(wait) = data.next.queue_wait_idle {
-                pending.push((vk::Queue::from_raw(handle as u64), wait));
-            }
-        }
-        if let Some(device) = triggers
-            .iter()
-            .filter_map(|handle| registry.queues.get(handle))
-            .map(|data| data.device)
-            .next()
-        {
-            for (handle, data) in registry.queues.iter() {
-                if data.device != device || triggers.contains(handle) {
-                    continue;
-                }
-                let Some(wait) = data.next.queue_wait_idle else {
-                    continue;
-                };
-                pending.push((vk::Queue::from_raw(*handle as u64), wait));
-            }
-        }
-        pending
-    }
-
-    pub fn discard_content(&mut self, sequence: u64) {
-        self.discarded.insert(sequence);
-    }
-
-    pub fn drain_content(&mut self) {
-        let started = std::time::Instant::now();
-        let mut drained = 0usize;
-        loop {
-            let sequence = self.content_sequence;
-            let Some(executor) = self.executor.as_mut() else {
-                break;
-            };
-            let Some(resolved) = executor.take(sequence) else {
-                break;
-            };
-            self.content_sequence = sequence.saturating_add(1);
-            self.append_resolved(resolved);
-            drained = drained.saturating_add(1);
-        }
-        if drained > 0 {
-            self.account_content(started.elapsed());
-        }
-    }
-
-    pub fn settle_resources(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
-        let Some(executor) = self.executor.as_ref() else {
-            return;
-        };
-        let pending = executor.in_flight_resources();
-        if pending.is_empty() {
-            return;
-        }
-        let waiting: Vec<ObjectId> = ids.into_iter().filter(|id| pending.contains(id)).collect();
-        if waiting.is_empty() {
-            return;
-        }
-        for id in waiting {
-            self.warning(format!(
-                "object #{id} was destroyed while a content snapshot still referenced it, so the capture waited for those copies before releasing it"
-            ));
-        }
-        self.join_content();
-    }
-
-    pub fn settle_handle(&mut self, kind: ObjectKind, handle: usize) {
-        let id = object_of(kind, handle);
-        if let Some(id) = id {
-            self.settle_resources([id]);
-        }
-    }
-
-    pub fn settle_memory(&mut self, handle: usize) {
-        let Some(executor) = self.executor.as_ref() else {
-            return;
-        };
-        let pending = executor.in_flight_resources();
-        if pending.is_empty() {
-            return;
-        }
-        let Some(memory) = tables().handles().id(ObjectKind::Memory, handle) else {
-            return;
-        };
-        if pending
-            .iter()
-            .any(|id| self.bound_memory(*id) == Some(memory))
-        {
-            self.warning(format!(
-                "memory 0x{handle:x} was freed while a content snapshot still referenced resources it backs, so the capture waited for those copies before releasing it"
-            ));
-            self.join_content();
-        }
-    }
-
-    fn bound_memory(&self, id: ObjectId) -> Option<ObjectId> {
-        match tables()
-            .pending_read()
-            .get(&id)
-            .map(|entry| &entry.object)?
-        {
-            Object::Buffer(buffer) => buffer.memory.memory,
-            Object::Image(image) => image.memory.memory,
-            _ => None,
-        }
-    }
-
-    pub fn join_content(&mut self) {
-        let last = match self.executor.as_ref() {
-            Some(executor) => executor.next_sequence(),
-            None => return,
-        };
-        while self.content_sequence < last {
-            let sequence = self.content_sequence;
-            let Some(executor) = self.executor.as_mut() else {
-                break;
-            };
-            let Some(resolved) = executor.wait(sequence) else {
-                break;
-            };
-            self.content_sequence = sequence.saturating_add(1);
-            self.append_resolved(resolved);
-        }
-        self.drain_content();
-    }
-
-    fn content_in_flight(&self) -> bool {
-        self.executor
-            .as_ref()
-            .is_some_and(|executor| executor.next_sequence() > self.content_sequence)
-    }
-
-    fn append_resolved(&mut self, resolved: crate::executor::Resolved) {
-        let crate::executor::Resolved {
-            sequence,
-            stream,
-            warnings,
-            slots,
-            poisoned,
-            bytes,
-            ..
-        } = resolved;
-        for slot in &slots {
-            if let Some(pool) = self.readback.get_mut(&(slot.device, slot.family)) {
-                pool.release(slot.index);
-            }
-        }
-        for slot in &poisoned {
-            if let Some(pool) = self.readback.get_mut(&(slot.device, slot.family)) {
-                pool.poison(slot.index);
-            }
-        }
-        let discarded = self.discarded.remove(&sequence);
-        for message in warnings {
-            self.warning(message);
-        }
-        if discarded || bytes == 0 {
-            return;
-        }
-        self.overhead.content_snapshots = self.overhead.content_snapshots.saturating_add(1);
-        self.overhead.readback_bytes = self.overhead.readback_bytes.saturating_add(bytes);
-        self.contents
-            .merge(stream)
-            .expect("lampas content stream append must succeed");
-    }
-
-    pub fn release_readback(&mut self) {
-        let registry = tables().registry_read();
-        for ((device, _), pool) in std::mem::take(&mut self.readback) {
-            if let Some(data) = registry.devices.get(&device) {
-                pool.destroy(&data.ash);
-            }
-        }
-        drop(registry);
-        self.executor = None;
     }
 
     pub fn session_nanos(&self) -> u64 {
@@ -3167,81 +2869,6 @@ impl Layer {
             .map(|state| state.bindings.clone())
     }
 
-    pub fn snapshot_descriptor_sets(&mut self, sets: &BTreeSet<ObjectId>) -> u64 {
-        if !self.capturing() {
-            return self.descriptor_sequence;
-        }
-        for set in sets {
-            if set.is_none() {
-                continue;
-            }
-            let snapshot = {
-                let descriptor_sets = tables()
-                    .descriptor_sets
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(state) = descriptor_sets.get(set) else {
-                    continue;
-                };
-                (state.generation, state.bindings.clone())
-            };
-            let generation = snapshot.0;
-            {
-                let sequences = tables()
-                    .descriptor_sequences
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if sequences.contains_key(&(*set, generation)) {
-                    continue;
-                }
-            }
-            self.descriptor_sequence = self
-                .descriptor_sequence
-                .checked_add(1)
-                .expect("lampas descriptor snapshot ids exhausted");
-            let sequence = self.descriptor_sequence;
-            tables()
-                .descriptor_sequences
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert((*set, generation), sequence);
-            self.record(Record::DescriptorSetSnapshot {
-                set: *set,
-                sequence,
-                bindings: snapshot.1,
-            });
-        }
-        self.descriptor_sequence
-    }
-
-    pub fn snapshot_descriptors_for(&mut self, recordings: &BTreeSet<u32>) -> u64 {
-        if !self.capturing() {
-            return self.descriptor_sequence;
-        }
-        let sets: BTreeSet<ObjectId> = referenced_sets(recordings);
-        self.snapshot_descriptor_sets(&sets)
-    }
-
-    pub fn reachable_recordings(&self, root: u32) -> BTreeSet<u32> {
-        let mut reachable = BTreeSet::new();
-        let mut pending = vec![root];
-        let table = tables().recordings_read();
-        while let Some(recording) = pending.pop() {
-            if !reachable.insert(recording) {
-                continue;
-            }
-            if let Some(entry) = table.get(&recording) {
-                let children: Vec<u32> = crate::state::lock_recording(entry)
-                    .children
-                    .iter()
-                    .copied()
-                    .collect();
-                pending.extend(children);
-            }
-        }
-        reachable
-    }
-
     pub fn flush_objects(&mut self) {
         let ids: Vec<ObjectId> = tables().pending_read().keys().copied().collect();
         for id in ids {
@@ -3255,77 +2882,6 @@ impl Layer {
             Some(id) => tables().push_object_record_for(id, record),
             None => tables().push_meta_record(record),
         }
-    }
-
-    pub fn resolve_descriptor_buffer_set(
-        &self,
-        buffer: ObjectId,
-        offset: u64,
-        layout: ObjectId,
-    ) -> Result<DescriptorBufferSetResolve, String> {
-        resolve_descriptor_buffer_set_shared(buffer, offset, layout)
-    }
-
-    pub fn descriptor_write_generation(&self) -> u64 {
-        tables()
-            .descriptor_writes
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
-    }
-
-    pub fn snapshot_descriptor_buffers_for(&mut self, recordings: &BTreeSet<u32>) -> u64 {
-        if !self.capturing() {
-            return self.descriptor_sequence;
-        }
-        for (buffer, offset, layout) in referenced_descriptor_buffers(recordings) {
-            if let Some((generation, _)) = self
-                .descriptor_buffer_sequences
-                .get(&(buffer, offset, layout))
-                && *generation == descriptor_write_generation()
-            {
-                continue;
-            }
-            let resolved = match self.resolve_descriptor_buffer_set(buffer, offset, layout) {
-                Ok(resolved) => resolved,
-                Err(reason) => {
-                    self.blocker(reason);
-                    continue;
-                }
-            };
-            if resolved.bindings.is_empty() {
-                self.blocker(format!(
-                    "descriptor buffer #{buffer} at offset {offset} holds no captured descriptor writes, so its content cannot be replayed"
-                ));
-                continue;
-            }
-            if resolved.missing != 0 {
-                self.warning(format!(
-                    "descriptor buffer #{buffer} at offset {offset} leaves {} of the descriptors of set layout #{layout} unwritten",
-                    resolved.missing
-                ));
-            }
-            self.descriptor_sequence = self
-                .descriptor_sequence
-                .checked_add(1)
-                .expect("lampas descriptor snapshot ids exhausted");
-            let sequence = self.descriptor_sequence;
-            self.descriptor_buffer_sequences.insert(
-                (buffer, offset, layout),
-                (descriptor_write_generation(), sequence),
-            );
-            self.record(Record::DescriptorBufferSet {
-                buffer,
-                offset,
-                layout,
-                sequence,
-                set: lampas_model::vulkan::DescriptorSetContent::new(
-                    resolved.counts,
-                    resolved.bindings,
-                ),
-            });
-        }
-        self.descriptor_sequence
     }
 }
 
@@ -4191,15 +3747,157 @@ pub fn instance_for_physical_device(physical_device: vk::PhysicalDevice) -> Opti
     instance
 }
 
+pub fn note_dirty_queue(queue: vk::Queue) {
+    dirty_queues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(queue.as_raw() as usize);
+}
+
+fn dirty_queues() -> &'static Mutex<BTreeSet<usize>> {
+    static DIRTY: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+    DIRTY.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+pub fn clear_dirty_queues() {
+    dirty_queues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+pub fn take_drain_waits(
+    triggers: &BTreeSet<usize>,
+) -> Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> {
+    let mut pending = Vec::new();
+    let registry = tables().registry_read();
+    let mut dirty = dirty_queues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for handle in std::mem::take(&mut *dirty) {
+        if triggers.contains(&handle) {
+            dirty.insert(handle);
+            continue;
+        }
+        let Some(data) = registry.queues.get(&handle) else {
+            continue;
+        };
+        if let Some(wait) = data.next.queue_wait_idle {
+            pending.push((vk::Queue::from_raw(handle as u64), wait));
+        }
+    }
+    drop(dirty);
+    if let Some(device) = triggers
+        .iter()
+        .filter_map(|handle| registry.queues.get(handle))
+        .map(|data| data.device)
+        .next()
+    {
+        for (handle, data) in registry.queues.iter() {
+            if data.device != device || triggers.contains(handle) {
+                continue;
+            }
+            let Some(wait) = data.next.queue_wait_idle else {
+                continue;
+            };
+            pending.push((vk::Queue::from_raw(*handle as u64), wait));
+        }
+    }
+    pending
+}
+
+pub fn settle_resources(ids: impl IntoIterator<Item = ObjectId>) {
+    let mut domain = crate::readback::readback();
+    let pending = domain.in_flight_resources();
+    if pending.is_empty() {
+        return;
+    }
+    let waiting: Vec<ObjectId> = ids.into_iter().filter(|id| pending.contains(id)).collect();
+    if waiting.is_empty() {
+        return;
+    }
+    for id in waiting {
+        warning_now(format!(
+            "object #{id} was destroyed while a content snapshot still referenced it, so the capture waited for those copies before releasing it"
+        ));
+    }
+    domain.join_content();
+}
+
+pub fn settle_handle(kind: ObjectKind, handle: usize) {
+    if let Some(id) = object_of(kind, handle) {
+        settle_resources([id]);
+    }
+}
+
+fn bound_memory(id: ObjectId) -> Option<ObjectId> {
+    match tables()
+        .pending_read()
+        .get(&id)
+        .map(|entry| &entry.object)?
+    {
+        Object::Buffer(buffer) => buffer.memory.memory,
+        Object::Image(image) => image.memory.memory,
+        _ => None,
+    }
+}
+
+pub fn settle_memory(handle: usize) {
+    let mut domain = crate::readback::readback();
+    let pending = domain.in_flight_resources();
+    if pending.is_empty() {
+        return;
+    }
+    let Some(memory) = tables().handles().id(ObjectKind::Memory, handle) else {
+        return;
+    };
+    if pending.iter().any(|id| bound_memory(*id) == Some(memory)) {
+        warning_now(format!(
+            "memory 0x{handle:x} was freed while a content snapshot still referenced resources it backs, so the capture waited for those copies before releasing it"
+        ));
+        domain.join_content();
+    }
+}
+
+pub fn object_id_or_none(kind: ObjectKind, handle: usize) -> ObjectId {
+    object_id_of(kind, handle)
+}
+
+pub fn swapchain_image_of(swapchain: vk::SwapchainKHR, image_index: u32) -> Option<ObjectId> {
+    tables()
+        .swapchains
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(swapchain.as_raw() as usize))
+        .and_then(|entry| entry.1.get(image_index as usize).copied())
+}
+
+pub fn begin_submission() -> Option<crate::gate::Ticket> {
+    let layer = layer();
+    let gate = Arc::clone(&layer.gate);
+    drop(layer);
+    if !tables().capturing() {
+        return None;
+    }
+    gate.enter()
+}
+
 pub fn complete_capture() {
     let gate = Arc::clone(&layer().gate);
     gate.close();
     gate.wait_idle();
-    layer().complete();
+    let (counters, contents) = {
+        let mut domain = crate::readback::readback();
+        domain.join_content();
+        domain.release();
+        (domain.counters(), domain.take_contents())
+    };
+    layer().complete(counters, contents);
 }
 
 pub fn detach_capture(
     layer: &mut Layer,
+    contents: ChunkSpool,
 ) -> Result<Option<crate::io::CapturePayload>, lampas_format::Error> {
     let Some(path) = layer.request.as_ref().map(|request| request.path.clone()) else {
         layer.release_capture_state();
@@ -4250,7 +3948,7 @@ pub fn detach_capture(
         path,
         spool: layer.spool.clone(),
         objects,
-        contents: std::mem::replace(&mut layer.contents, ChunkSpool::new(&layer.spool)),
+        contents,
         recordings,
         frames: std::mem::replace(&mut layer.frames, ChunkSpool::new(&layer.spool)),
     };

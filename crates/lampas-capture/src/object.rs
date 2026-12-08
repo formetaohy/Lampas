@@ -135,7 +135,10 @@ pub unsafe extern "system" fn destroy_buffer(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    state::layer().settle_handle(ObjectKind::Buffer, handle_of(buffer));
+    {
+        let _order = crate::order::submission_order();
+        state::settle_handle(ObjectKind::Buffer, handle_of(buffer));
+    }
     unsafe { (next.destroy_buffer)(device, buffer, allocator) };
     state::destroy_object_shared(ObjectKind::Buffer, handle_of(buffer));
 }
@@ -230,7 +233,10 @@ pub unsafe extern "system" fn destroy_image(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    state::layer().settle_handle(ObjectKind::Image, handle_of(image));
+    {
+        let _order = crate::order::submission_order();
+        state::settle_handle(ObjectKind::Image, handle_of(image));
+    }
     unsafe { (next.destroy_image)(device, image, allocator) };
     state::destroy_object_shared(ObjectKind::Image, handle_of(image));
 }
@@ -1886,7 +1892,10 @@ pub unsafe extern "system" fn destroy_swapchain(
         return;
     };
     let images = { state::unregister_swapchain_shared(swapchain) };
-    state::layer().settle_resources(images.iter().copied());
+    {
+        let _order = crate::order::submission_order();
+        state::settle_resources(images.iter().copied());
+    }
     unsafe { next_destroy(device, swapchain, allocator) };
     for image in images {
         state::destroy_resource_shared(ObjectKind::Image, image);
@@ -2172,6 +2181,7 @@ pub unsafe extern "system" fn acquire_next_image(
             handle_of(semaphore),
         ))
     };
+    let _order = crate::order::submission_order();
     let mut layer = state::layer();
     layer.record_acquire(swapchain, index, semaphore, false, None);
     result
@@ -2208,6 +2218,7 @@ pub unsafe extern "system" fn acquire_next_image2(
             handle_of(info.semaphore),
         ))
     };
+    let _order = crate::order::submission_order();
     let mut layer = state::layer();
     layer.record_acquire(
         info.swapchain,
@@ -2295,9 +2306,15 @@ pub unsafe extern "system" fn free_memory(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    state::layer().settle_memory(handle_of(memory));
-    unsafe { (next.free_memory)(device, memory, allocator) };
-    state::forget_memory_map(memory);
+    {
+        let _order = crate::order::submission_order();
+        state::settle_memory(handle_of(memory));
+    }
+    {
+        let mut table = state::tables().memory_maps_write();
+        unsafe { (next.free_memory)(device, memory, allocator) };
+        state::forget_memory_map_locked(&mut table, memory);
+    }
     if state::object_known_shared(ObjectKind::Memory, handle_of(memory)) {
         let id = state::object_id_of(ObjectKind::Memory, handle_of(memory));
         state::forget_memory_writes_shared(id);
@@ -2463,16 +2480,25 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
     let Some(next) = state::device_next(device) else {
         return;
     };
-    if state::tables().capturing()
+    let copies = if state::tables().capturing()
         && let Some(id) = state::tables()
             .handles()
             .id(ObjectKind::Memory, handle_of(memory))
     {
-        state::layer().capture_unmapped_memory(id);
+        crate::hostwrite::scan_unmapped_memory(id)
+    } else {
+        Vec::new()
+    };
+    {
+        let mut table = state::tables().memory_maps_write();
+        unsafe { (next.unmap_memory)(device, memory) };
+        if state::tables().capturing() {
+            state::forget_memory_map_locked(&mut table, memory);
+        }
     }
-    unsafe { (next.unmap_memory)(device, memory) };
-    if state::tables().capturing() {
-        state::forget_memory_map(memory);
+    if !copies.is_empty() {
+        let _order = crate::order::submission_order();
+        state::layer().commit_host_copies(copies);
     }
 }
 
@@ -2496,7 +2522,9 @@ pub unsafe extern "system" fn flush_mapped_memory_ranges(
         .iter()
         .map(|range| (range.memory, range.offset, range.size))
         .collect();
-    state::layer().capture_flushed_ranges(&flushed);
+    let copies = crate::hostwrite::scan_flushed_ranges(&flushed);
+    let _order = crate::order::submission_order();
+    state::layer().commit_flushed_copies(copies);
     result
 }
 

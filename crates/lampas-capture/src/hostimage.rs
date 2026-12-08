@@ -59,6 +59,7 @@ fn region_bytes(
     row_length: u32,
     image_height: u32,
     extent: [u32; 3],
+    layer_count: u32,
 ) -> Option<u64> {
     let layout = format.aspect_layout(aspect)?;
     let block = format.block();
@@ -78,11 +79,17 @@ fn region_bytes(
     } else {
         image_height
     };
+    let block_rows = rows.div_ceil(block_height).max(1);
+    let content_columns = extent[0].div_ceil(block_width).max(1);
     let row_bytes = u64::from(row_elements.div_ceil(block_width).max(1))
         .checked_mul(u64::from(layout.element_bytes))?;
-    row_bytes
-        .checked_mul(u64::from(rows.div_ceil(block_height).max(1)))?
-        .checked_mul(u64::from(extent[2].max(1)))
+    let last_row_bytes = u64::from(content_columns).checked_mul(u64::from(layout.element_bytes))?;
+    let slice_bytes = row_bytes
+        .checked_mul(u64::from(block_rows.saturating_sub(1)))?
+        .checked_add(last_row_bytes)?;
+    slice_bytes
+        .checked_mul(u64::from(extent[2].max(1)))?
+        .checked_mul(u64::from(layer_count.max(1)))
 }
 pub unsafe extern "system" fn transition_image_layout(
     device: vk::Device,
@@ -180,6 +187,7 @@ pub unsafe extern "system" fn copy_memory_to_image(
             region.memory_row_length,
             region.memory_image_height,
             extent,
+            region.image_subresource.layer_count,
         ) else {
             state::warning_now(format!(
                 "host image copy into image #{image} covers an aspect its format does not carry, so that region was not captured"

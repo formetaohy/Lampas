@@ -6,6 +6,7 @@ use lampas_model::vulkan::{Object, QueryKind, QueryOrigin, QueryResult};
 
 use crate::state::{ResourceEntry, tables};
 
+#[derive(Clone, Copy)]
 pub struct Request {
     pool: ObjectId,
     device: usize,

@@ -99,6 +99,7 @@ pub struct AspectLayout {
     pub subsample_height: u32,
     pub element_bytes: u32,
     pub element_depth: u32,
+    pub grid_minimum: u32,
     pub plane: Option<PlaneLayout>,
 }
 
@@ -168,25 +169,35 @@ impl AspectLayout {
                 subsample_height: plane.subsample_height,
                 element_bytes: plane.element_bytes,
                 element_depth: 1,
+                grid_minimum: 0,
                 plane: Some(plane),
             });
         }
         let element_bytes = format.element_bytes(aspect)?;
         let block = format.block();
         let compressed = aspect == ImageAspect::Color && format.is_compressed();
+        let pvrtc1 = matches!(
+            format.codec(),
+            Some(crate::block::BlockCodec::Pvrtc12Bpp | crate::block::BlockCodec::Pvrtc14Bpp)
+        );
         Some(Self {
             subsample_width: if compressed { block.width } else { 1 },
             subsample_height: if compressed { block.height } else { 1 },
             element_bytes,
             element_depth: block.depth,
+            grid_minimum: if compressed && pvrtc1 { 2 } else { 0 },
             plane: None,
         })
     }
 
     pub fn extent(self, extent: [u32; 3]) -> [u32; 3] {
         [
-            extent[0].div_ceil(self.subsample_width),
-            extent[1].div_ceil(self.subsample_height),
+            extent[0]
+                .div_ceil(self.subsample_width)
+                .max(self.grid_minimum),
+            extent[1]
+                .div_ceil(self.subsample_height)
+                .max(self.grid_minimum),
             extent[2].div_ceil(self.element_depth),
         ]
     }
@@ -249,13 +260,24 @@ impl PixelFormat {
         let block_height = u64::from(block.height);
         let block_depth = u64::from(block.depth);
         let block_bytes = u64::from(block.bytes);
+        let grid_minimum = u64::from(match self.codec() {
+            Some(crate::block::BlockCodec::Pvrtc12Bpp | crate::block::BlockCodec::Pvrtc14Bpp) => {
+                2u32
+            }
+            _ => 1u32,
+        });
         let mut level_bytes: u64 = 0;
 
         for mip in 0..mip_levels {
             let extent = mip_extent(extent, mip);
             let mip_bytes = u64::from(extent[0])
                 .div_ceil(block_width)
-                .saturating_mul(u64::from(extent[1]).div_ceil(block_height))
+                .max(grid_minimum)
+                .saturating_mul(
+                    u64::from(extent[1])
+                        .div_ceil(block_height)
+                        .max(grid_minimum),
+                )
                 .saturating_mul(u64::from(extent[2]).div_ceil(block_depth))
                 .saturating_mul(block_bytes);
             level_bytes = level_bytes.saturating_add(mip_bytes);
@@ -285,10 +307,10 @@ pub(crate) fn decode_rgba8(
     row_pitch: u32,
 ) -> Result<crate::view::RgbaImage> {
     if aspect == ImageAspect::Color && format.is_compressed() {
-        let pixels = block::to_rgba8(format, data, [extent[0], extent[1]], row_pitch)?;
+        let pixels = block::to_rgba8(format, data, extent, row_pitch)?;
         return Ok(crate::view::RgbaImage {
             width: extent[0],
-            height: extent[1],
+            height: extent[1] * extent[2],
             pixels,
         });
     }
@@ -346,10 +368,10 @@ pub(crate) fn decode_rgba32f(
     row_pitch: u32,
 ) -> Result<crate::view::FloatImage> {
     if aspect == ImageAspect::Color && format.is_compressed() {
-        let pixels = block::to_rgba32f(format, data, [extent[0], extent[1]], row_pitch)?;
+        let pixels = block::to_rgba32f(format, data, extent, row_pitch)?;
         return Ok(crate::view::FloatImage {
             width: extent[0],
-            height: extent[1],
+            height: extent[1] * extent[2],
             pixels,
         });
     }

@@ -4,6 +4,7 @@ use lampas_core::ObjectKind;
 use crate::state;
 
 fn record_host_event(event: vk::Event, set: bool) {
+    let _order = crate::order::submission_order();
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
@@ -47,6 +48,7 @@ pub unsafe extern "system" fn reset_query_pool(
         return;
     };
     unsafe { reset(device, query_pool, first, count) };
+    let _order = crate::order::submission_order();
     let mut layer = state::layer();
     if !layer.capturing() {
         return;
