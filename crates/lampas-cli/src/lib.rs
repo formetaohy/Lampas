@@ -815,7 +815,7 @@ pub fn run() -> Result<(), Error> {
                     force,
                 )?;
             }
-            print!("{}", report::replay(&report, out.as_deref()));
+            print!("{}", report::replay(&report, &data, out.as_deref()));
             if let Some(validation) = &report.validation {
                 let count = validation
                     .messages

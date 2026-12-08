@@ -164,9 +164,15 @@ pub(crate) struct PlanarFormat {
     pub channel_bytes: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PackedKind {
+    Ufloat9E5,
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct OpaqueFormat {
+pub(crate) struct PackedFormat {
     pub element_bytes: u32,
+    pub kind: PackedKind,
 }
 
 #[derive(Clone, Copy)]
@@ -175,7 +181,7 @@ pub(crate) enum FormatKind {
     DepthStencil(DepthStencilFormat),
     Block(BlockFormat),
     Planar(PlanarFormat),
-    Opaque(OpaqueFormat),
+    Packed(PackedFormat),
 }
 
 #[derive(Clone, Copy)]
@@ -259,8 +265,11 @@ const fn planar(
     })
 }
 
-const fn opaque(element_bytes: u32) -> FormatKind {
-    FormatKind::Opaque(OpaqueFormat { element_bytes })
+const fn packed(element_bytes: u32, kind: PackedKind) -> FormatKind {
+    FormatKind::Packed(PackedFormat {
+        element_bytes,
+        kind,
+    })
 }
 
 const fn check_float(bits: u8) {
@@ -318,9 +327,9 @@ const fn validate(kind: FormatKind) -> FormatKind {
                 panic!("planar formats carry two or three planes");
             }
         }
-        FormatKind::Opaque(format) => {
+        FormatKind::Packed(format) => {
             if format.element_bytes == 0 {
-                panic!("opaque formats carry a non empty element");
+                panic!("packed formats carry a non empty element");
             }
         }
     }
@@ -382,9 +391,10 @@ macro_rules! formats {
                     FormatKind::Color(format) => {
                         (aspect == ImageAspect::Color).then_some(format.element_bytes)
                     }
-                    FormatKind::Opaque(format) => {
+                    FormatKind::Packed(format) => {
                         (aspect == ImageAspect::Color).then_some(format.element_bytes)
                     }
+
                     FormatKind::Block(format) => {
                         (aspect == ImageAspect::Color).then_some(format.block.bytes)
                     }
@@ -539,7 +549,7 @@ formats! {
     R64G64B64A64Sint = 120, "R64G64B64A64_SINT", color(32, false, &[ch(Red, Sint, 64, 0), ch(Green, Sint, 64, 64), ch(Blue, Sint, 64, 128), ch(Alpha, Sint, 64, 192)]);
     R64G64B64A64Sfloat = 121, "R64G64B64A64_SFLOAT", color(32, false, &[ch(Red, Float, 64, 0), ch(Green, Float, 64, 64), ch(Blue, Float, 64, 128), ch(Alpha, Float, 64, 192)]);
     B10G11R11UfloatPack32 = 122, "B10G11R11_UFLOAT_PACK32", color(4, false, &[ch(Red, Ufloat, 11, 0), ch(Green, Ufloat, 11, 11), ch(Blue, Ufloat, 10, 22)]);
-    E5B9G9R9UfloatPack32 = 123, "E5B9G9R9_UFLOAT_PACK32", opaque(4);
+    E5B9G9R9UfloatPack32 = 123, "E5B9G9R9_UFLOAT_PACK32", packed(4, PackedKind::Ufloat9E5);
     D16Unorm = 124, "D16_UNORM", depth_stencil(2, Some(aspect(2, &[ch(Depth, Unorm, 16, 0)])), None);
     X8D24UnormPack32 = 125, "X8_D24_UNORM_PACK32", depth_stencil(4, Some(aspect(4, &[ch(Depth, Unorm, 24, 0), ch(X, Unorm, 8, 24)])), None);
     D32Sfloat = 126, "D32_SFLOAT", depth_stencil(4, Some(aspect(4, &[ch(Depth, Float, 32, 0)])), None);
@@ -563,16 +573,16 @@ formats! {
     BC6HSfloatBlock = 144, "BC6H_SFLOAT_BLOCK", block(4, 4, 16, false, Some(BlockCodec::Bc6hSfloat));
     BC7UnormBlock = 145, "BC7_UNORM_BLOCK", block(4, 4, 16, false, Some(BlockCodec::Bc7));
     BC7SrgbBlock = 146, "BC7_SRGB_BLOCK", block(4, 4, 16, true, Some(BlockCodec::Bc7));
-    ETC2R8G8B8UnormBlock = 147, "ETC2_R8G8B8_UNORM_BLOCK", block(4, 4, 8, false, None);
-    ETC2R8G8B8SrgbBlock = 148, "ETC2_R8G8B8_SRGB_BLOCK", block(4, 4, 8, true, None);
-    ETC2R8G8B8A1UnormBlock = 149, "ETC2_R8G8B8A1_UNORM_BLOCK", block(4, 4, 8, false, None);
-    ETC2R8G8B8A1SrgbBlock = 150, "ETC2_R8G8B8A1_SRGB_BLOCK", block(4, 4, 8, true, None);
-    ETC2R8G8B8A8UnormBlock = 151, "ETC2_R8G8B8A8_UNORM_BLOCK", block(4, 4, 16, false, None);
-    ETC2R8G8B8A8SrgbBlock = 152, "ETC2_R8G8B8A8_SRGB_BLOCK", block(4, 4, 16, true, None);
-    EACR11UnormBlock = 153, "EAC_R11_UNORM_BLOCK", block(4, 4, 8, false, None);
-    EACR11SnormBlock = 154, "EAC_R11_SNORM_BLOCK", block(4, 4, 8, false, None);
-    EACR11G11UnormBlock = 155, "EAC_R11G11_UNORM_BLOCK", block(4, 4, 16, false, None);
-    EACR11G11SnormBlock = 156, "EAC_R11G11_SNORM_BLOCK", block(4, 4, 16, false, None);
+    ETC2R8G8B8UnormBlock = 147, "ETC2_R8G8B8_UNORM_BLOCK", block(4, 4, 8, false, Some(BlockCodec::Etc2Rgb));
+    ETC2R8G8B8SrgbBlock = 148, "ETC2_R8G8B8_SRGB_BLOCK", block(4, 4, 8, true, Some(BlockCodec::Etc2Rgb));
+    ETC2R8G8B8A1UnormBlock = 149, "ETC2_R8G8B8A1_UNORM_BLOCK", block(4, 4, 8, false, Some(BlockCodec::Etc2RgbA1));
+    ETC2R8G8B8A1SrgbBlock = 150, "ETC2_R8G8B8A1_SRGB_BLOCK", block(4, 4, 8, true, Some(BlockCodec::Etc2RgbA1));
+    ETC2R8G8B8A8UnormBlock = 151, "ETC2_R8G8B8A8_UNORM_BLOCK", block(4, 4, 16, false, Some(BlockCodec::Etc2Rgba8));
+    ETC2R8G8B8A8SrgbBlock = 152, "ETC2_R8G8B8A8_SRGB_BLOCK", block(4, 4, 16, true, Some(BlockCodec::Etc2Rgba8));
+    EACR11UnormBlock = 153, "EAC_R11_UNORM_BLOCK", block(4, 4, 8, false, Some(BlockCodec::EacR11));
+    EACR11SnormBlock = 154, "EAC_R11_SNORM_BLOCK", block(4, 4, 8, false, Some(BlockCodec::EacR11Snorm));
+    EACR11G11UnormBlock = 155, "EAC_R11G11_UNORM_BLOCK", block(4, 4, 16, false, Some(BlockCodec::EacRg11));
+    EACR11G11SnormBlock = 156, "EAC_R11G11_SNORM_BLOCK", block(4, 4, 16, false, Some(BlockCodec::EacRg11Snorm));
     ASTC4X4UnormBlock = 157, "ASTC_4x4_UNORM_BLOCK", block(4, 4, 16, false, Some(BlockCodec::Astc));
     ASTC4X4SrgbBlock = 158, "ASTC_4x4_SRGB_BLOCK", block(4, 4, 16, true, Some(BlockCodec::Astc));
     ASTC5X4UnormBlock = 159, "ASTC_5x4_UNORM_BLOCK", block(5, 4, 16, false, Some(BlockCodec::Astc));
@@ -674,7 +684,7 @@ impl PixelFormat {
             FormatKind::DepthStencil(format) => BlockSize::pixel(format.element_bytes),
             FormatKind::Block(format) => format.block,
             FormatKind::Planar(format) => BlockSize::pixel(u32::from(format.channel_bytes)),
-            FormatKind::Opaque(format) => BlockSize::pixel(format.element_bytes),
+            FormatKind::Packed(format) => BlockSize::pixel(format.element_bytes),
         }
     }
 
@@ -715,12 +725,19 @@ impl PixelFormat {
         }
     }
 
+    pub(crate) fn packed(self) -> Option<PackedKind> {
+        match *self.kind() {
+            FormatKind::Packed(format) => Some(format.kind),
+            _ => None,
+        }
+    }
+
     pub fn numeric_class(self) -> Option<NumericClass> {
         match *self.kind() {
             FormatKind::Color(format) => {
                 format.channels.first().map(|channel| channel.kind.class())
             }
-            FormatKind::Block(_) => Some(NumericClass::Float),
+            FormatKind::Block(_) | FormatKind::Packed(_) => Some(NumericClass::Float),
             _ => None,
         }
     }

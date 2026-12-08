@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
@@ -9,6 +9,14 @@ use crate::object::Scene;
 
 const INSTANCE_BYTES: u64 = 64;
 const INSTANCE_REFERENCE_OFFSET: u64 = 56;
+const INSTANCE_REFERENCE_BYTES: u64 = 8;
+const TOKEN_PREFIX_BYTES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub offset: u64,
+    pub width: u64,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum PatchKind {
@@ -22,11 +30,22 @@ struct PatchPosition {
     kind: PatchKind,
 }
 
+impl PatchPosition {
+    const fn width(self, handle_size: usize) -> u64 {
+        match self.kind {
+            PatchKind::Handle => handle_size as u64,
+            PatchKind::Reference => INSTANCE_REFERENCE_BYTES,
+        }
+    }
+}
+
 pub struct Patcher {
-    handles: BTreeMap<Vec<u8>, Vec<u8>>,
+    tokens: BTreeMap<Vec<u8>, Vec<u8>>,
+    prefixes: HashMap<u64, Vec<Vec<u8>>>,
     handle_size: usize,
     positions: BTreeMap<ObjectId, Vec<PatchPosition>>,
     references: BTreeMap<u64, u64>,
+    relocated: BTreeMap<ObjectId, Vec<Span>>,
 }
 
 impl Patcher {
@@ -36,7 +55,7 @@ impl Patcher {
         scene: &Scene,
         recordings: &BTreeSet<u32>,
     ) -> Result<Self, Error> {
-        let mut handles = BTreeMap::new();
+        let mut tokens = BTreeMap::new();
         let mut handle_size = 0usize;
         for table in scene.ray_tracing_handles.values() {
             if table.handle_size == 0 {
@@ -54,8 +73,16 @@ impl Patcher {
                 .chunks_exact(table.handle_size)
                 .zip(table.replay.chunks_exact(table.handle_size))
             {
-                handles.insert(shot.to_vec(), replay.to_vec());
+                tokens.insert(shot.to_vec(), replay.to_vec());
             }
+        }
+        let mut prefixes: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+        for shot in tokens.keys() {
+            let Some(prefix) = shot.get(..TOKEN_PREFIX_BYTES) else {
+                continue;
+            };
+            let prefix = u64::from_le_bytes(prefix.try_into().expect("eight bytes"));
+            prefixes.entry(prefix).or_default().push(shot.clone());
         }
         let mut references = BTreeMap::new();
         for (id, structure) in &scene.acceleration_structures {
@@ -105,62 +132,146 @@ impl Patcher {
         propagate_copies(capture, recordings, &mut positions)?;
         verify_contents(capture, frame, &positions, handle_size)?;
         Ok(Self {
-            handles,
+            tokens,
+            prefixes,
             handle_size,
             positions,
             references,
+            relocated: BTreeMap::new(),
         })
     }
 
-    pub fn patch(&self, buffer: ObjectId, base: u64, data: &mut [u8]) {
-        let Some(positions) = self.positions.get(&buffer) else {
-            return;
-        };
-        for position in positions {
-            self.apply(*position, base, data);
+    pub fn patch(&mut self, buffer: ObjectId, base: u64, data: &mut [u8]) {
+        let Self {
+            tokens,
+            prefixes,
+            handle_size,
+            positions,
+            references,
+            relocated,
+        } = self;
+        let mut spans: Vec<Span> = Vec::new();
+        if let Some(entries) = positions.get(&buffer) {
+            for position in entries {
+                apply(
+                    *position,
+                    *handle_size,
+                    tokens,
+                    references,
+                    base,
+                    data,
+                    &mut spans,
+                );
+            }
         }
+        if *handle_size != 0 {
+            relocate_tokens(*handle_size, tokens, prefixes, base, data, &mut spans);
+        }
+        if spans.is_empty() {
+            return;
+        }
+        merged(relocated.entry(buffer).or_default(), spans);
     }
 
-    pub fn patch_bytes(&self, buffer: ObjectId, offset: u64, data: &mut [u8]) {
+    pub fn patch_bytes(&mut self, buffer: ObjectId, offset: u64, data: &mut [u8]) {
         self.patch(buffer, offset, data);
     }
 
-    pub fn covers(&self, buffer: ObjectId) -> bool {
-        self.positions.contains_key(&buffer)
+    pub fn relocated(&self) -> &BTreeMap<ObjectId, Vec<Span>> {
+        &self.relocated
     }
+}
 
-    fn apply(&self, position: PatchPosition, base: u64, data: &mut [u8]) {
-        let Some(relative) = position.offset.checked_sub(base) else {
-            return;
-        };
-        let Ok(relative) = usize::try_from(relative) else {
-            return;
-        };
-        match position.kind {
-            PatchKind::Handle => {
-                let size = self.handle_size;
-                if size == 0 {
-                    return;
-                }
-                let Some(slice) = data.get_mut(relative..relative + size) else {
-                    return;
-                };
-                let Some(replacement) = self.handles.get(slice) else {
-                    return;
-                };
-                slice.copy_from_slice(replacement);
-            }
-            PatchKind::Reference => {
-                let Some(bytes) = data.get_mut(relative..relative + 8) else {
-                    return;
-                };
-                let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-                let Some(replacement) = self.references.get(&reference) else {
-                    return;
-                };
-                bytes.copy_from_slice(&replacement.to_le_bytes());
-            }
+fn merged(existing: &mut Vec<Span>, spans: Vec<Span>) {
+    for span in spans {
+        if existing.contains(&span) {
+            continue;
         }
+        existing.push(span);
+    }
+    existing.sort_unstable_by_key(|span| span.offset);
+}
+
+fn apply(
+    position: PatchPosition,
+    handle_size: usize,
+    tokens: &BTreeMap<Vec<u8>, Vec<u8>>,
+    references: &BTreeMap<u64, u64>,
+    base: u64,
+    data: &mut [u8],
+    spans: &mut Vec<Span>,
+) {
+    let Some(relative) = position.offset.checked_sub(base) else {
+        return;
+    };
+    let Ok(relative) = usize::try_from(relative) else {
+        return;
+    };
+    let width = position.width(handle_size);
+    let Ok(width_usize) = usize::try_from(width) else {
+        return;
+    };
+    if width == 0 {
+        return;
+    }
+    let Some(slice) = data.get_mut(relative..relative + width_usize) else {
+        return;
+    };
+    match position.kind {
+        PatchKind::Handle => {
+            let Some(replacement) = tokens.get(slice) else {
+                return;
+            };
+            slice.copy_from_slice(replacement);
+        }
+        PatchKind::Reference => {
+            let reference = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
+            let Some(replacement) = references.get(&reference) else {
+                return;
+            };
+            slice.copy_from_slice(&replacement.to_le_bytes());
+        }
+    }
+    spans.push(Span {
+        offset: position.offset,
+        width,
+    });
+}
+
+fn relocate_tokens(
+    handle_size: usize,
+    tokens: &BTreeMap<Vec<u8>, Vec<u8>>,
+    prefixes: &HashMap<u64, Vec<Vec<u8>>>,
+    base: u64,
+    data: &mut [u8],
+    spans: &mut Vec<Span>,
+) {
+    if prefixes.is_empty() || data.len() < handle_size {
+        return;
+    }
+    let mut offset = 0usize;
+    while offset + handle_size <= data.len() {
+        let mut word = [0u8; TOKEN_PREFIX_BYTES];
+        word.copy_from_slice(&data[offset..offset + TOKEN_PREFIX_BYTES]);
+        let found = prefixes
+            .get(&u64::from_le_bytes(word))
+            .and_then(|candidates| {
+                candidates
+                    .iter()
+                    .find(|captured| data[offset..offset + handle_size] == captured[..])
+            })
+            .and_then(|captured| tokens.get(captured).map(|replay| (captured, replay)));
+        let Some((captured, replay)) = found else {
+            offset += 4;
+            continue;
+        };
+        let width = captured.len();
+        data[offset..offset + width].copy_from_slice(replay);
+        spans.push(Span {
+            offset: base.saturating_add(offset as u64),
+            width: width as u64,
+        });
+        offset += width;
     }
 }
 
@@ -219,17 +330,14 @@ fn verify_contents(
             continue;
         };
         for position in &positions[buffer] {
-            let width = match position.kind {
-                PatchKind::Handle => handle_size.max(8),
-                PatchKind::Reference => 8,
-            };
+            let width = position.width(handle_size).max(INSTANCE_REFERENCE_BYTES);
             let Ok(offset) = usize::try_from(position.offset) else {
                 return Err(Error::UnsupportedCapture(format!(
                     "buffer #{buffer} needs patching at offset {}, beyond any captured content",
                     position.offset
                 )));
             };
-            if offset + width <= data.len() {
+            if offset + width as usize <= data.len() {
                 continue;
             }
             return Err(Error::UnsupportedCapture(format!(

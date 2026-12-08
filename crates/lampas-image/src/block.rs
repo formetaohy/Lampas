@@ -3,6 +3,7 @@ use crate::format::PixelFormat;
 use crate::pixel::BlockSize;
 
 const MAX_BLOCK_PIXELS: usize = 12 * 12;
+const ETC_BLOCK_PIXELS: usize = 4 * 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockCodec {
@@ -18,11 +19,34 @@ pub enum BlockCodec {
     Bc6hSfloat,
     Bc7,
     Astc,
+    Etc2Rgb,
+    Etc2RgbA1,
+    Etc2Rgba8,
+    EacR11,
+    EacR11Snorm,
+    EacRg11,
+    EacRg11Snorm,
 }
 
 impl BlockCodec {
-    const fn is_float(self) -> bool {
-        matches!(self, Self::Bc6hUfloat | Self::Bc6hSfloat)
+    const fn has_byte_decoder(self) -> bool {
+        !matches!(self, Self::Bc6hUfloat | Self::Bc6hSfloat)
+    }
+
+    const fn has_float_decoder(self) -> bool {
+        matches!(
+            self,
+            Self::Bc4
+                | Self::Bc4Snorm
+                | Self::Bc5
+                | Self::Bc5Snorm
+                | Self::Bc6hUfloat
+                | Self::Bc6hSfloat
+                | Self::EacR11
+                | Self::EacR11Snorm
+                | Self::EacRg11
+                | Self::EacRg11Snorm
+        )
     }
 }
 
@@ -110,13 +134,13 @@ pub(crate) fn to_rgba8(
     for row in 0..grid.rows {
         for column in 0..grid.columns {
             let source = grid.source(data, column, row);
-            if grid.codec.is_float() {
+            if grid.codec.has_byte_decoder() {
+                decode_byte_block(grid.codec, source, grid.block, &mut rgba);
+            } else {
                 decode_float_block(grid.codec, source, grid.block, &mut floats);
                 for index in 0..MAX_BLOCK_PIXELS * 4 {
                     rgba[index] = crate::format::unorm8(f64::from(floats[index]));
                 }
-            } else {
-                decode_byte_block(grid.codec, source, grid.block, &mut rgba);
             }
             blit(&rgba, &grid, column, row, &mut image);
         }
@@ -138,7 +162,7 @@ pub(crate) fn to_rgba32f(
     for row in 0..grid.rows {
         for column in 0..grid.columns {
             let source = grid.source(data, column, row);
-            if grid.codec.is_float() {
+            if grid.codec.has_float_decoder() {
                 decode_float_block(grid.codec, source, grid.block, &mut floats);
             } else {
                 decode_byte_block(grid.codec, source, grid.block, &mut rgba);
@@ -208,26 +232,113 @@ fn decode_byte_block(codec: BlockCodec, source: &[u8], block: BlockSize, out: &m
             );
             packed_to_rgba(&packed, pixels, out);
         }
+        BlockCodec::Etc2Rgb => four_by_four(source, out, texture2ddecoder::decode_etc2_rgb_block),
+        BlockCodec::Etc2RgbA1 => {
+            four_by_four(source, out, texture2ddecoder::decode_etc2_rgba1_block)
+        }
+        BlockCodec::Etc2Rgba8 => {
+            four_by_four(source, out, texture2ddecoder::decode_etc2_rgba8_block)
+        }
+        BlockCodec::EacR11 => four_by_four(source, out, texture2ddecoder::decode_eacr_block),
+        BlockCodec::EacR11Snorm => {
+            four_by_four(source, out, texture2ddecoder::decode_eacr_signed_block)
+        }
+        BlockCodec::EacRg11 => four_by_four(source, out, texture2ddecoder::decode_eacrg_block),
+        BlockCodec::EacRg11Snorm => {
+            four_by_four(source, out, texture2ddecoder::decode_eacrg_signed_block)
+        }
         BlockCodec::Bc6hUfloat | BlockCodec::Bc6hSfloat => {
-            unreachable!("bc6h blocks decode to floats")
+            unreachable!("bc6h blocks have no byte decoder")
         }
     }
 }
 
+fn four_by_four(source: &[u8], out: &mut [u8], decode: impl Fn(&[u8], &mut [u32])) {
+    let mut packed = [0u32; ETC_BLOCK_PIXELS];
+    decode(source, &mut packed);
+    packed_to_rgba(&packed, ETC_BLOCK_PIXELS, out);
+}
+
 fn decode_float_block(codec: BlockCodec, source: &[u8], block: BlockSize, out: &mut [f32]) {
-    let signed = match codec {
-        BlockCodec::Bc6hUfloat => false,
-        BlockCodec::Bc6hSfloat => true,
-        _ => unreachable!("only bc6h blocks decode to floats"),
-    };
     let pixels = block.width as usize * block.height as usize;
-    let mut rgb = [0f32; MAX_BLOCK_PIXELS * 3];
-    bcdec_rs::bc6h_float(source, &mut rgb, block.width as usize * 3, signed);
-    for pixel in 0..pixels {
-        for slot in 0..3 {
-            out[pixel * 4 + slot] = rgb[pixel * 3 + slot];
+    let mut channels = [0f32; MAX_BLOCK_PIXELS * 3];
+    match codec {
+        BlockCodec::Bc4 | BlockCodec::Bc4Snorm => {
+            bcdec_rs::bc4_float(
+                source,
+                &mut channels[..pixels],
+                block.width as usize,
+                codec == BlockCodec::Bc4Snorm,
+            );
+            for pixel in 0..pixels {
+                let value = channels[pixel];
+                out[pixel * 4..pixel * 4 + 4].copy_from_slice(&[value, value, value, 1.0]);
+            }
         }
-        out[pixel * 4 + 3] = 1.0;
+        BlockCodec::Bc5 | BlockCodec::Bc5Snorm => {
+            bcdec_rs::bc5_float(
+                source,
+                &mut channels[..pixels * 2],
+                block.width as usize * 2,
+                codec == BlockCodec::Bc5Snorm,
+            );
+            for pixel in 0..pixels {
+                out[pixel * 4..pixel * 4 + 4].copy_from_slice(&[
+                    channels[pixel * 2],
+                    channels[pixel * 2 + 1],
+                    0.0,
+                    1.0,
+                ]);
+            }
+        }
+        BlockCodec::Bc6hUfloat | BlockCodec::Bc6hSfloat => {
+            bcdec_rs::bc6h_float(
+                source,
+                &mut channels[..pixels * 3],
+                block.width as usize * 3,
+                codec == BlockCodec::Bc6hSfloat,
+            );
+            for pixel in 0..pixels {
+                out[pixel * 4..pixel * 4 + 4].copy_from_slice(&[
+                    channels[pixel * 3],
+                    channels[pixel * 3 + 1],
+                    channels[pixel * 3 + 2],
+                    1.0,
+                ]);
+            }
+        }
+        BlockCodec::EacR11
+        | BlockCodec::EacR11Snorm
+        | BlockCodec::EacRg11
+        | BlockCodec::EacRg11Snorm => {
+            let mut packed = [0u32; ETC_BLOCK_PIXELS];
+            match codec {
+                BlockCodec::EacR11 => texture2ddecoder::decode_eacr_block(source, &mut packed),
+                BlockCodec::EacR11Snorm => {
+                    texture2ddecoder::decode_eacr_signed_block(source, &mut packed)
+                }
+                BlockCodec::EacRg11 => texture2ddecoder::decode_eacrg_block(source, &mut packed),
+                _ => texture2ddecoder::decode_eacrg_signed_block(source, &mut packed),
+            }
+            let signed = matches!(codec, BlockCodec::EacR11Snorm | BlockCodec::EacRg11Snorm);
+            for pixel in 0..pixels {
+                let value = packed[pixel];
+                out[pixel * 4..pixel * 4 + 4].copy_from_slice(&[
+                    eac_channel((value >> 16) as u8, signed),
+                    eac_channel((value >> 8) as u8, signed),
+                    eac_channel(value as u8, signed),
+                    1.0,
+                ]);
+            }
+        }
+        _ => unreachable!("only codecs with a float decoder reach the float path"),
+    }
+}
+
+fn eac_channel(value: u8, signed: bool) -> f32 {
+    match signed {
+        true => (f32::from(value) - 127.0) / 127.0,
+        false => f32::from(value) / 255.0,
     }
 }
 

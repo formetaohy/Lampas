@@ -2361,7 +2361,7 @@ pub fn timing(capture: &Capture, frame: &Frame) -> String {
     out
 }
 
-pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
+pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str(&format!("device {}\n", quote(&report.device)));
     out.push_str(&format!(
@@ -2410,6 +2410,26 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
                 out.push_str(&format!(
                     "w {} byte(s) belong to attachments stored with VK_ATTACHMENT_STORE_OP_DONT_CARE, whose content Vulkan leaves undefined, so replay reported them without comparing them\n",
                     comparison.discarded_bytes
+                ));
+            }
+            if comparison.relocated_bytes > 0 {
+                out.push_str(&format!(
+                    "compare relocated={}\n",
+                    comparison.relocated_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} byte(s) hold acceleration structure addresses or shader group handles, which replay relocates to its own objects, so those bytes are device specific and were not compared\n",
+                    comparison.relocated_bytes
+                ));
+            }
+            for difference in &comparison.differences {
+                out.push_str(&format!(
+                    "compare resource #{}({}) differing={} compared={} max={}\n",
+                    difference.resource.raw(),
+                    label(capture, difference.resource),
+                    difference.differing,
+                    difference.compared,
+                    difference.max_difference
                 ));
             }
             if let Some(first) = comparison.first_difference {

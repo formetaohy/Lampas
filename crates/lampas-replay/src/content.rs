@@ -70,7 +70,7 @@ pub fn upload(
     queue: vk::Queue,
     family: u32,
     warnings: &mut Vec<String>,
-    patcher: &Patcher,
+    patcher: &mut Patcher,
 ) -> Result<(), Error> {
     let contents = std::mem::take(&mut scene.start_contents);
     crate::multisample::restore_multisampled(scene, context, queue, family, &contents, warnings)?;
@@ -314,7 +314,7 @@ fn write_chunk(
     pointer: *mut std::ffi::c_void,
     chunk: &Chunk,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
-    patcher: &Patcher,
+    patcher: &mut Patcher,
 ) -> Result<(), Error> {
     let base = pointer.cast::<u8>();
     for (job, offset) in &chunk.jobs {

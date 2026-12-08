@@ -7,9 +7,18 @@ use lampas_model::vulkan::{Content, ContentLayer, ContentSamples, SubresourceRan
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
+use crate::patch::Span;
 use crate::replay::{
     ReadbackBuffer, barrier, create_extraction_buffer, create_readback_buffer, subresource_range,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct Difference {
+    pub resource: ObjectId,
+    pub differing: u64,
+    pub compared: u64,
+    pub max_difference: u8,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Totals {
@@ -18,10 +27,12 @@ pub struct Totals {
     pub unreadable: u64,
     pub unverified: u64,
     pub discarded: u64,
+    pub relocated: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub resources: usize,
     pub unordered: Vec<ObjectId>,
+    pub differences: Vec<Difference>,
 }
 
 impl Totals {
@@ -32,6 +43,7 @@ impl Totals {
         self.unreadable = self.unreadable.saturating_add(other.unreadable);
         self.unverified = self.unverified.saturating_add(other.unverified);
         self.discarded = self.discarded.saturating_add(other.discarded);
+        self.relocated = self.relocated.saturating_add(other.relocated);
         self.max_difference = self.max_difference.max(other.max_difference);
         if self.first_difference.is_none() {
             self.first_difference = other.first_difference;
@@ -41,6 +53,7 @@ impl Totals {
                 self.unordered.push(*resource);
             }
         }
+        self.differences.extend(other.differences.iter().copied());
     }
 
     fn bytes(&mut self, expected: &[u8], actual: &[u8]) {
@@ -58,6 +71,37 @@ impl Totals {
             let missing = (expected.len() - actual.len()) as u64;
             self.compared += missing;
             self.differing += missing;
+        }
+    }
+
+    fn relocated_bytes(&mut self, expected: &[u8], actual: &[u8], spans: &[Span]) {
+        if spans.is_empty() {
+            self.bytes(expected, actual);
+            return;
+        }
+        let limit = expected.len().min(actual.len()) as u64;
+        let mut index = 0u64;
+        for span in spans {
+            let start = span.offset.max(index);
+            let end = span.offset.saturating_add(span.width).min(limit);
+            if start >= end {
+                continue;
+            }
+            self.bytes(
+                &expected[index as usize..start as usize],
+                &actual[index as usize..start as usize],
+            );
+            self.relocated = self.relocated.saturating_add(end - start);
+            index = end;
+        }
+        if index < limit {
+            self.bytes(
+                &expected[index as usize..limit as usize],
+                &actual[index as usize..limit as usize],
+            );
+        }
+        if (actual.len() as u64) < expected.len() as u64 {
+            self.bytes(&expected[actual.len()..], &[]);
         }
     }
 
@@ -549,6 +593,7 @@ pub fn run(
     frame: u32,
     excluded: &[ObjectId],
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    relocated: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
 ) -> Result<Totals, Error> {
     let (queue, family) = context.upload_queue(capture, frame)?;
     let mut reader = Reader {
@@ -579,23 +624,35 @@ pub fn run(
             continue;
         }
         let mut resource = Totals::default();
+        let empty: Vec<Span> = Vec::new();
         compare(
             &mut reader,
             id,
             &start.content,
             &end.content,
             discarded,
+            relocated.get(&id).map_or(&empty, Vec::as_slice),
             &mut resource,
         )?;
         if resource.differing != 0 {
+            resource.differences.push(Difference {
+                resource: id,
+                differing: resource.differing,
+                compared: resource.compared,
+                max_difference: resource.max_difference,
+            });
             crate::replay::trace(&format!(
                 "resource #{id} differs in {} of {} compared bytes, max {}",
                 resource.differing, resource.compared, resource.max_difference
             ));
         }
         crate::replay::trace(&format!(
-            "resource #{id} compared {} bytes, unreadable {}, unverified {}, discarded {}",
-            resource.compared, resource.unreadable, resource.unverified, resource.discarded
+            "resource #{id} compared {} bytes, unreadable {}, unverified {}, discarded {}, relocated {}",
+            resource.compared,
+            resource.unreadable,
+            resource.unverified,
+            resource.discarded,
+            resource.relocated
         ));
         resource.resources = 1;
         totals.add(&resource);
@@ -612,6 +669,7 @@ fn compare(
     start: &Content,
     end: &Content,
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    spans: &[Span],
     totals: &mut Totals,
 ) -> Result<(), Error> {
     match (start, end) {
@@ -621,7 +679,7 @@ fn compare(
                 return Ok(());
             }
             let actual = reader.buffer(id, after.len() as u64)?;
-            totals.bytes(after, &actual);
+            totals.relocated_bytes(after, &actual, spans);
         }
         (Content::Memory { ranges: before, .. }, Content::Memory { ranges: after, .. }) => {
             for (index, range) in after.iter().enumerate() {

@@ -292,6 +292,24 @@ pub(crate) fn decode_rgba8(
             pixels,
         });
     }
+    if aspect == ImageAspect::Color
+        && let Some(kind) = format.packed()
+    {
+        let layout = layout_of(format, aspect)?;
+        let element = layout.extent(extent);
+        let pixels = decode_elements(
+            data,
+            element,
+            layout.element_bytes,
+            row_pitch,
+            move |pixel| packed_rgba8(kind, pixel),
+        );
+        return Ok(crate::view::RgbaImage {
+            width: element[0],
+            height: element[1],
+            pixels,
+        });
+    }
     let layout = layout_of(format, aspect)?;
     let element = layout.extent(extent);
     let pixels = match layout.plane() {
@@ -332,6 +350,24 @@ pub(crate) fn decode_rgba32f(
         return Ok(crate::view::FloatImage {
             width: extent[0],
             height: extent[1],
+            pixels,
+        });
+    }
+    if aspect == ImageAspect::Color
+        && let Some(kind) = format.packed()
+    {
+        let layout = layout_of(format, aspect)?;
+        let element = layout.extent(extent);
+        let pixels = decode_elements(
+            data,
+            element,
+            layout.element_bytes,
+            row_pitch,
+            move |pixel| packed_rgba32f(kind, pixel),
+        );
+        return Ok(crate::view::FloatImage {
+            width: element[0],
+            height: element[1],
             pixels,
         });
     }
@@ -427,6 +463,42 @@ fn channel_rgba32f(channels: &[Channel], srgb: bool, pixel: &[u8]) -> [f32; 4] {
 
 fn is_srgb8(channel: &Channel) -> bool {
     channel.kind == crate::format::NumericKind::Unorm && channel.bits == 8
+}
+
+fn packed_rgba8(kind: crate::format::PackedKind, pixel: &[u8]) -> [u8; 4] {
+    let value = packed_value(kind, pixel);
+    [
+        crate::format::unorm8(f64::from(value[0])),
+        crate::format::unorm8(f64::from(value[1])),
+        crate::format::unorm8(f64::from(value[2])),
+        crate::format::unorm8(f64::from(value[3])),
+    ]
+}
+
+fn packed_rgba32f(kind: crate::format::PackedKind, pixel: &[u8]) -> [f32; 4] {
+    packed_value(kind, pixel)
+}
+
+fn packed_value(kind: crate::format::PackedKind, pixel: &[u8]) -> [f32; 4] {
+    match kind {
+        crate::format::PackedKind::Ufloat9E5 => {
+            let mut word = [0u8; 4];
+            word.copy_from_slice(&pixel[..4]);
+            let raw = u32::from_le_bytes(word);
+            let exponent = (raw >> 27) & 0x1f;
+            let scale = if exponent == 0 {
+                2f32.powi(-24)
+            } else {
+                2f32.powi(exponent as i32 - 24)
+            };
+            [
+                (raw & 0x1ff) as f32 * scale,
+                ((raw >> 9) & 0x1ff) as f32 * scale,
+                ((raw >> 18) & 0x1ff) as f32 * scale,
+                1.0,
+            ]
+        }
+    }
 }
 
 fn plane_rgba8(plane: PlaneLayout, pixel: &[u8]) -> [u8; 4] {

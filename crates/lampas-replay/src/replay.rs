@@ -54,9 +54,11 @@ pub struct Comparison {
     pub unreadable_bytes: u64,
     pub unverified_bytes: u64,
     pub discarded_bytes: u64,
+    pub relocated_bytes: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub unordered: Vec<ObjectId>,
+    pub differences: Vec<crate::verify::Difference>,
 }
 
 #[derive(Clone, Debug)]
@@ -343,7 +345,7 @@ fn execute(
         scene.transition_dummy(&context.device, command_buffer);
         Ok::<(), Error>(())
     })??;
-    let patcher = crate::patch::Patcher::build(capture, frame, &scene, scan.recordings())?;
+    let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, scan.recordings())?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture)?;
     trace("upload contents");
@@ -353,7 +355,7 @@ fn execute(
         upload_queue,
         upload_family,
         &mut warnings,
-        &patcher,
+        &mut patcher,
     )?;
     trace("upload host image copies");
     let pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> = capture
@@ -5337,10 +5339,12 @@ impl Replayer {
                 unreadable: 0,
                 unverified: 0,
                 discarded: 0,
+                relocated: 0,
                 max_difference,
                 first_difference,
                 resources: 1,
                 unordered: Vec::new(),
+                differences: Vec::new(),
             })
         } else {
             None
@@ -5357,6 +5361,8 @@ impl Replayer {
                 unreadable_bytes: totals.unreadable,
                 unverified_bytes: totals.unverified,
                 discarded_bytes: totals.discarded,
+                relocated_bytes: totals.relocated,
+                differences: totals.differences.clone(),
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
                 unordered: totals.unordered.clone(),
@@ -5388,6 +5394,7 @@ impl Replayer {
             frame,
             unordered,
             &self.discarded,
+            self.patcher.relocated(),
         )?;
         if totals.resources == 0 && totals.unordered.is_empty() {
             return Ok(None);
@@ -5645,10 +5652,12 @@ impl Replayer {
                 unreadable: 0,
                 unverified: 0,
                 discarded: 0,
+                relocated: 0,
                 max_difference,
                 first_difference,
                 resources: 1,
                 unordered: Vec::new(),
+                differences: Vec::new(),
             };
             if let Some(resources) = self.verify_resources(capture, frame, unordered)? {
                 totals.add(&resources);
@@ -5660,6 +5669,8 @@ impl Replayer {
                 unreadable_bytes: totals.unreadable,
                 unverified_bytes: totals.unverified,
                 discarded_bytes: totals.discarded,
+                relocated_bytes: totals.relocated,
+                differences: totals.differences.clone(),
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
                 unordered: totals.unordered.clone(),
