@@ -347,6 +347,17 @@ fn execute(
     if !capture.blockers.is_empty() {
         return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
     }
+    let unknown_features = capture.unknown_features();
+    if !unknown_features.is_empty() {
+        return Err(Error::UnsupportedCapture(format!(
+            "the captured device was created with feature structure type(s) {}, which lampas cannot rebuild, so replay cannot reproduce the device",
+            unknown_features
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )));
+    }
     let frame = capture
         .selected_frame(options.frame)
         .ok_or(match options.frame {
@@ -434,7 +445,7 @@ fn execute(
         profile_events: BTreeMap::new(),
         profile_data: None,
         probe,
-        discarded: model.discarded_subresources(capture),
+        discarded: model.discarded_subresources(),
         nondeterministic: BTreeMap::new(),
         frame_resources: frame_resources(&model),
     };

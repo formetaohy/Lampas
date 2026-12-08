@@ -53,6 +53,50 @@ pub struct SubresourceRange {
     pub layer_count: u32,
 }
 
+impl SubresourceRange {
+    pub fn normalized(self, mip_levels: u32, array_layers: u32) -> Self {
+        let mip_levels = mip_levels.max(1);
+        let array_layers = array_layers.max(1);
+        let base_mip_level = self.base_mip_level.min(mip_levels - 1);
+        let base_array_layer = self.base_array_layer.min(array_layers - 1);
+        Self {
+            aspect: self.aspect,
+            base_mip_level,
+            level_count: self.level_count.clamp(1, mip_levels - base_mip_level),
+            base_array_layer,
+            layer_count: self.layer_count.clamp(1, array_layers - base_array_layer),
+        }
+    }
+
+    pub fn covers(self, aspect: u32, mip_level: u32, array_layer: u32) -> bool {
+        self.aspect & aspect == aspect
+            && mip_level >= self.base_mip_level
+            && mip_level < self.base_mip_level.saturating_add(self.level_count.max(1))
+            && array_layer >= self.base_array_layer
+            && array_layer
+                < self
+                    .base_array_layer
+                    .saturating_add(self.layer_count.max(1))
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.aspect & other.aspect != 0
+            && self.base_mip_level
+                < other
+                    .base_mip_level
+                    .saturating_add(other.level_count.max(1))
+            && other.base_mip_level < self.base_mip_level.saturating_add(self.level_count.max(1))
+            && self.base_array_layer
+                < other
+                    .base_array_layer
+                    .saturating_add(other.layer_count.max(1))
+            && other.base_array_layer
+                < self
+                    .base_array_layer
+                    .saturating_add(self.layer_count.max(1))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SubresourceLayers {
     pub aspect: u32,

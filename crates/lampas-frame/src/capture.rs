@@ -653,6 +653,12 @@ impl Capture {
         self.frames.last().copied()
     }
 
+    pub fn unknown_features(&self) -> &[u32] {
+        self.devices
+            .first()
+            .map_or(&[], |device| device.unknown_features.as_slice())
+    }
+
     pub fn selected_frame(&self, frame: Option<u32>) -> Option<u32> {
         match frame {
             Some(frame) if self.frames.contains(&frame) => Some(frame),

@@ -144,10 +144,33 @@ pub struct Tests {
 }
 
 impl Tests {
-    pub fn analytic_blockers(&self, x: u32, y: u32) -> Vec<&'static str> {
+    pub fn analytic_blockers(&self, aspect: ImageAspect, x: u32, y: u32) -> Vec<&'static str> {
         let mut blockers = Vec::new();
+        if self.rasterizer_discard {
+            blockers.push("rasterization discard");
+        }
         if self.sample_mask == 0 {
             blockers.push("sample mask");
+        }
+        match aspect {
+            ImageAspect::Color
+            | ImageAspect::Plane0
+            | ImageAspect::Plane1
+            | ImageAspect::Plane2 => {
+                if self.color_write_mask == Some(0) {
+                    blockers.push("color write mask");
+                }
+            }
+            ImageAspect::Depth => {
+                if !self.depth_test {
+                    blockers.push("depth test");
+                }
+            }
+            ImageAspect::Stencil => {
+                if !self.stencil_test {
+                    blockers.push("stencil test");
+                }
+            }
         }
         if self.discard_rectangles.as_ref().is_some_and(|discard| {
             let inside = discard
@@ -631,8 +654,8 @@ pub fn plan(
             EventKind::Pass => {
                 let mut loaded = false;
                 for (attachment_index, attachment) in event.attachments.iter().enumerate() {
-                    if attachment.resolve == Some(request.image) && !loaded {
-                        if inside_render_area(request, event) {
+                    if resolve_covers(attachment, request) {
+                        if !loaded && inside_render_area(request, event) {
                             loaded = true;
                             writers.push(Writer {
                                 event: event.id.raw(),
@@ -641,7 +664,7 @@ pub fn plan(
                                 kind: WriterKind::Resolve,
                                 label: event.label.clone(),
                                 pipeline: None,
-                                attachment: Some(attachment_index),
+                                attachment: None,
                                 resolution: Resolution::Exact,
                                 tests: None,
                                 blockers: Vec::new(),
@@ -651,16 +674,20 @@ pub fn plan(
                         }
                         continue;
                     }
-                    if attachment.image != request.image {
+                    if attachment.image != request.image || !attachment_covers(attachment, request)
+                    {
                         continue;
                     }
                     if !inside_render_area(request, event) {
                         continue;
                     }
-                    if attachment.load_op == ATTACHMENT_LOAD_CLEAR
-                        && writes_aspect(attachment, request.aspect)
-                        && !loaded
-                    {
+                    let (load_op, store_op) = match request.aspect {
+                        ImageAspect::Stencil => {
+                            (attachment.stencil_load_op, attachment.stencil_store_op)
+                        }
+                        _ => (attachment.load_op, attachment.store_op),
+                    };
+                    if load_op == ATTACHMENT_LOAD_CLEAR && !loaded {
                         loaded = true;
                         writers.push(Writer {
                             event: event.id.raw(),
@@ -677,9 +704,7 @@ pub fn plan(
                             probes: probes_of(traced, &related),
                         });
                     }
-                    if attachment.store_op == ATTACHMENT_STORE_DONT_CARE
-                        && writes_aspect(attachment, request.aspect)
-                    {
+                    if store_op == ATTACHMENT_STORE_DONT_CARE {
                         discards.push((
                             index,
                             Writer {
@@ -701,25 +726,32 @@ pub fn plan(
                 }
             }
             EventKind::Draw => {
-                if !draw_writes(event, capture, request.image)
-                    || !inside_render_area(request, event)
-                {
-                    continue;
-                }
-                if let Some(state) = event.state.as_ref()
-                    && !covered_by_raster(state, request)
-                {
+                let attached = attachment_of(event, request.image);
+                let raster = attached.is_some_and(|index| {
+                    let attachment = &event.attachments[index];
+                    attachment_covers(attachment, request)
+                        && multiview_covers(event, attachment, request)
+                        && inside_render_area(request, event)
+                        && event
+                            .state
+                            .as_ref()
+                            .is_none_or(|state| covered_by_raster(state, request))
+                });
+                if !raster && !descriptor_writes(event, capture, request.image) {
                     continue;
                 }
                 let probes = probes_of(traced, &related);
-                let attachment = attachment_of(event, request.image);
-                let tests = event
-                    .state
-                    .as_ref()
-                    .and_then(|state| tests(capture, event.pipeline, state, attachment));
+                let tests = event.state.as_ref().and_then(|state| {
+                    tests(
+                        capture,
+                        event.pipeline,
+                        state,
+                        attached.map(|index| &event.attachments[index]),
+                    )
+                });
                 let blockers = tests
                     .as_ref()
-                    .map(|tests| tests.analytic_blockers(request.x, request.y))
+                    .map(|tests| tests.analytic_blockers(request.aspect, request.x, request.y))
                     .unwrap_or_default();
                 writers.push(Writer {
                     event: event.id.raw(),
@@ -728,7 +760,7 @@ pub fn plan(
                     kind: WriterKind::Draw,
                     label: event.label.clone(),
                     pipeline: event.pipeline,
-                    attachment,
+                    attachment: attached,
                     resolution: Resolution::Unknown,
                     tests,
                     blockers,
@@ -777,7 +809,7 @@ pub fn plan(
                     }
                     Command::ClearAttachments { attachments, .. } => {
                         attachments.iter().find_map(|attachment| {
-                            attachment_covers(attachment, event, request)
+                            clear_attachment_covers(attachment, event, request)
                                 .then_some(attachment.value)
                         })
                     }
@@ -1123,13 +1155,51 @@ impl History {
 const ATTACHMENT_LOAD_CLEAR: u32 = 1;
 const ATTACHMENT_STORE_DONT_CARE: u32 = 1;
 
-fn writes_aspect(attachment: &EventAttachment, aspect: ImageAspect) -> bool {
+fn attachment_aspect_covers(attachment: &EventAttachment, aspect: ImageAspect) -> bool {
     match aspect {
         ImageAspect::Color => attachment.usage.contains(AttachmentUsage::COLOR),
         ImageAspect::Depth | ImageAspect::Stencil => {
             attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
         }
-        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => false,
+        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => {
+            attachment.usage.contains(AttachmentUsage::COLOR)
+        }
+    }
+}
+
+fn subresource_covers(range: Option<SubresourceRange>, request: Request) -> bool {
+    range.is_none_or(|range| {
+        range.covers(
+            aspect_flag(request.aspect),
+            request.mip_level,
+            request.array_layer,
+        )
+    })
+}
+
+fn attachment_covers(attachment: &EventAttachment, request: Request) -> bool {
+    attachment_aspect_covers(attachment, request.aspect)
+        && subresource_covers(attachment.subresource, request)
+}
+
+fn resolve_covers(attachment: &EventAttachment, request: Request) -> bool {
+    attachment.resolve == Some(request.image)
+        && subresource_covers(attachment.resolve_subresource, request)
+}
+
+fn multiview_covers(event: &Event, attachment: &EventAttachment, request: Request) -> bool {
+    let (base, layers) = attachment.subresource.map_or((0, u32::MAX), |range| {
+        (range.base_array_layer, range.layer_count)
+    });
+    if layers <= 1 {
+        return request.array_layer == base;
+    }
+    match event.view_mask {
+        0 => true,
+        mask => match request.array_layer.checked_sub(base) {
+            Some(index) if index < u32::BITS => mask & (1 << index) != 0,
+            _ => false,
+        },
     }
 }
 
@@ -1193,20 +1263,6 @@ fn inside_render_area(request: Request, event: &Event) -> bool {
     let inside_x = request.x >= x && u64::from(request.x) < u64::from(x) + u64::from(width);
     let inside_y = request.y >= y && u64::from(request.y) < u64::from(y) + u64::from(height);
     inside_x && inside_y
-}
-
-fn draw_writes(event: &Event, capture: &Capture, image: ObjectId) -> bool {
-    if event.depth_target == Some(image) {
-        return true;
-    }
-    if event.attachments.iter().any(|attachment| {
-        attachment.image == image
-            && (attachment.usage.contains(AttachmentUsage::COLOR)
-                || attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL))
-    }) {
-        return true;
-    }
-    descriptor_writes(event, capture, image)
 }
 
 fn descriptor_writes(event: &Event, capture: &Capture, image: ObjectId) -> bool {
@@ -1315,7 +1371,7 @@ fn tests(
     capture: &Capture,
     id: Option<ObjectId>,
     state: &DrawState,
-    attachment: Option<usize>,
+    attachment: Option<&EventAttachment>,
 ) -> Option<Tests> {
     let id = id?;
     let Some(Object::GraphicsPipeline(pipeline)) =
@@ -1323,7 +1379,9 @@ fn tests(
     else {
         return None;
     };
-    let attachment = attachment.unwrap_or(0);
+    let color = attachment
+        .and_then(|attachment| attachment.color_index)
+        .unwrap_or(0) as usize;
     let depth_test = match latest(state, |candidate| {
         matches!(candidate, DynamicState::DepthTestEnable(_))
     }) {
@@ -1369,23 +1427,23 @@ fn tests(
     let color_write_mask = match latest(state, |candidate| {
         matches!(candidate, DynamicState::ColorWriteMask { .. })
     }) {
-        Some(DynamicState::ColorWriteMask { first, masks }) => masks
-            .get(attachment.saturating_sub(*first as usize))
-            .copied(),
+        Some(DynamicState::ColorWriteMask { first, masks }) => {
+            masks.get(color.saturating_sub(*first as usize)).copied()
+        }
         _ => pipeline
             .color_attachments
-            .get(attachment)
+            .get(color)
             .map(|attachment| attachment.write_mask),
     };
     let blend = match latest(state, |candidate| {
         matches!(candidate, DynamicState::ColorBlendEnable { .. })
     }) {
         Some(DynamicState::ColorBlendEnable { first, masks }) => masks
-            .get(attachment.saturating_sub(*first as usize))
+            .get(color.saturating_sub(*first as usize))
             .is_some_and(|mask| *mask != 0),
         _ => pipeline
             .color_attachments
-            .get(attachment)
+            .get(color)
             .is_some_and(|attachment| attachment.blend_enable),
     };
     let sample_mask = match latest(state, |candidate| {
@@ -1547,10 +1605,18 @@ fn command_covers(
 ) -> Resolution {
     let point = window.request_point();
     let layers_match = |aspect: u32, mip: u32, base: u32, count: u32| {
-        aspect & aspect_flag(request.aspect) != 0
-            && mip == request.mip_level
-            && request.array_layer >= base
-            && request.array_layer < base.saturating_add(count.max(1))
+        SubresourceRange {
+            aspect,
+            base_mip_level: mip,
+            level_count: 1,
+            base_array_layer: base,
+            layer_count: count,
+        }
+        .covers(
+            aspect_flag(request.aspect),
+            request.mip_level,
+            request.array_layer,
+        )
     };
     let exact = match command {
         Command::CopyBufferImage {
@@ -1615,10 +1681,10 @@ fn command_covers(
         Command::ClearAttachments { attachments, rects } => {
             attachments
                 .iter()
-                .any(|attachment| attachment_covers(attachment, event, request))
-                && rects.iter().any(|rect| {
-                    rect_contains(request.x, request.y, rect.rect.offset, rect.rect.extent)
-                })
+                .any(|attachment| clear_attachment_covers(attachment, event, request))
+                && rects
+                    .iter()
+                    .any(|rect| clear_rect_covers(rect, event, request))
         }
         _ => return Resolution::Unknown,
     };
@@ -1630,17 +1696,11 @@ fn command_covers(
 }
 
 fn range_covers(range: &SubresourceRange, request: Request) -> bool {
-    range.aspect & aspect_flag(request.aspect) != 0
-        && range.base_mip_level <= request.mip_level
-        && request.mip_level
-            < range
-                .base_mip_level
-                .saturating_add(range.level_count.max(1))
-        && range.base_array_layer <= request.array_layer
-        && request.array_layer
-            < range
-                .base_array_layer
-                .saturating_add(range.layer_count.max(1))
+    range.covers(
+        aspect_flag(request.aspect),
+        request.mip_level,
+        request.array_layer,
+    )
 }
 
 fn offset_extent_contains(point: [u32; 2], offset: [i32; 3], extent: [u32; 3]) -> bool {
@@ -1654,20 +1714,34 @@ fn offset_extent_contains(point: [u32; 2], offset: [i32; 3], extent: [u32; 3]) -
     x >= left && x < left + i64::from(extent[0]) && y >= top && y < top + i64::from(extent[1])
 }
 
-fn attachment_covers(attachment: &ClearAttachment, event: &Event, request: Request) -> bool {
+fn clear_attachment_covers(attachment: &ClearAttachment, event: &Event, request: Request) -> bool {
     if attachment.aspect & aspect_flag(request.aspect) == 0 {
         return false;
     }
-    if request.aspect == ImageAspect::Color {
-        event
-            .attachments
+    let targets: Vec<&EventAttachment> = event
+        .attachments
+        .iter()
+        .filter(|candidate| candidate.image == request.image)
+        .filter(|candidate| attachment_covers(candidate, request))
+        .collect();
+    match request.aspect {
+        ImageAspect::Color => targets
             .iter()
-            .find(|candidate| candidate.image == request.image)
-            .is_some_and(|candidate| candidate.color_index == Some(attachment.color_attachment))
-    } else {
-        event
-            .attachments
-            .iter()
-            .any(|candidate| candidate.image == request.image)
+            .any(|candidate| candidate.color_index == Some(attachment.color_attachment)),
+        _ => !targets.is_empty(),
     }
+}
+
+fn clear_rect_covers(
+    rect: &lampas_model::vulkan::ClearRect,
+    event: &Event,
+    request: Request,
+) -> bool {
+    request.array_layer >= rect.base_array_layer
+        && request.array_layer
+            < rect
+                .base_array_layer
+                .saturating_add(rect.layer_count.max(1))
+        && rect_contains(request.x, request.y, rect.rect.offset, rect.rect.extent)
+        && inside_render_area(request, event)
 }

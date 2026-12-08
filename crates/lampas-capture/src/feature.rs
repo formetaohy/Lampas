@@ -209,11 +209,15 @@ const VULKAN_1_4_FEATURES_NAME: &str = "PHYSICAL_DEVICE_VULKAN_1_4_FEATURES";
 
 pub struct FeatureChain {
     pub blocks: Vec<FeatureBlock>,
+    pub unknown: Vec<u32>,
 }
 
 impl FeatureChain {
     pub fn read(info: &vk::DeviceCreateInfo<'_>) -> Self {
-        let mut chain = Self { blocks: Vec::new() };
+        let mut chain = Self {
+            blocks: Vec::new(),
+            unknown: Vec::new(),
+        };
         let mut node = info.p_next.cast::<Header>();
         while !node.is_null() {
             let header = unsafe { &*node };
@@ -236,9 +240,12 @@ impl FeatureChain {
                         values,
                     ));
                 }
-                None => crate::state::warning_now(format!(
-                    "the device creation chain carries structure type {structure_type}, which lampas does not recognize, so replay cannot verify its features"
-                )),
+                None => {
+                    crate::state::warning_now(format!(
+                        "the device creation chain carries structure type {structure_type}, which lampas does not recognize, so replay cannot rebuild the device it describes"
+                    ));
+                    chain.unknown.push(structure_type as u32);
+                }
             }
         }
         if info.p_enabled_features.is_null() {

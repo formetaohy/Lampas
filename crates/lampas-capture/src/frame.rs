@@ -837,12 +837,13 @@ impl Layer {
     }
 
     fn out_of_frame_resources(&self, targets: &BTreeSet<ObjectId>) -> Vec<String> {
+        let submitted = self.frame_resource_set(&self.frame_recordings);
         let reachable: BTreeSet<u32> = tables().recordings_read().keys().copied().collect();
         let resources = tables().resources_read();
         let mut shown = Vec::new();
         let mut total = 0usize;
         for id in self.frame_resource_set(&reachable) {
-            if targets.contains(&id) {
+            if targets.contains(&id) || submitted.contains(&id) {
                 continue;
             }
             if !matches!(
@@ -860,8 +861,7 @@ impl Layer {
             return Vec::new();
         }
         vec![format!(
-            "the capture recorded {total} buffer or image object(s) that no command buffer submitted in frame {} reaches, so their content was left out of the capture: {}",
-            self.frame_index,
+            "the capture recorded {total} buffer or image object(s) that only command buffers this frame did not submit reach, so their content was left out of the capture: {}",
             shown.join(" ")
         )]
     }
@@ -1702,6 +1702,12 @@ fn aggregate(buffer: &mut RecordingBuffer, command: &Command) {
             ..
         } => {
             let views = framebuffer_views_shared(*framebuffer, attachments);
+            if views.is_empty() {
+                crate::state::warning_now(format!(
+                    "render pass {} was begun through framebuffer {}, which carries no attachment view in the capture, so its attachments stay unreached and their content is left out",
+                    render_pass, framebuffer
+                ));
+            }
             let pass_layouts = {
                 let pending = tables().pending_read();
                 match pending.get(render_pass).map(|entry| &entry.object) {

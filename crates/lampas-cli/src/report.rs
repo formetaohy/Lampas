@@ -2082,6 +2082,7 @@ pub struct Validation {
     pub categories: Vec<(&'static str, u64)>,
     pub blockers: Vec<String>,
     pub warning_text: Vec<String>,
+    pub unverifiable_features: usize,
 }
 
 impl Validation {
@@ -2116,6 +2117,7 @@ impl Validation {
                 .collect(),
             blockers: capture.blockers.clone(),
             warning_text: capture.warnings.clone(),
+            unverifiable_features: capture.unknown_features().len(),
         }
     }
 }
@@ -2151,6 +2153,12 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     ));
     out.push_str(&format!("warnings {}\n", validation.warnings));
     out.push_str(&format!("frameWarnings {}\n", validation.frame_warnings));
+    if validation.unverifiable_features > 0 {
+        out.push_str(&format!(
+            "unverifiableFeatures {}\n",
+            validation.unverifiable_features
+        ));
+    }
     out.push_str(&format!(
         "categories {}\n",
         validation

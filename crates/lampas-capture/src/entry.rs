@@ -681,6 +681,7 @@ pub unsafe extern "system" fn create_device(
         flags: unsafe { (*original_info).flags.as_raw() },
         enabled_extensions: extensions,
         enabled_features: features_chain.blocks,
+        unknown_features: features_chain.unknown,
         queue_families: families,
     }));
     result

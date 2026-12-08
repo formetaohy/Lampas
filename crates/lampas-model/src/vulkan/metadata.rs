@@ -293,6 +293,7 @@ pub struct DeviceInfo {
     pub flags: u32,
     pub enabled_extensions: Vec<String>,
     pub enabled_features: Vec<FeatureBlock>,
+    pub unknown_features: Vec<u32>,
     pub queue_families: Vec<DeviceQueue>,
 }
 
@@ -305,6 +306,10 @@ impl DeviceInfo {
         writer.count(self.enabled_features.len())?;
         for feature in &self.enabled_features {
             feature.encode(writer)?;
+        }
+        writer.count(self.unknown_features.len())?;
+        for structure_type in &self.unknown_features {
+            writer.u32(*structure_type);
         }
         writer.count(self.queue_families.len())?;
         for family in &self.queue_families {
@@ -323,6 +328,11 @@ impl DeviceInfo {
         for _ in 0..feature_count {
             enabled_features.push(FeatureBlock::decode(reader)?);
         }
+        let unknown_count = reader.count()?;
+        let mut unknown_features = Vec::with_capacity(unknown_count.min(1 << 8));
+        for _ in 0..unknown_count {
+            unknown_features.push(reader.u32()?);
+        }
         let family_count = reader.count()?;
         let mut queue_families = Vec::with_capacity(family_count.min(64));
         for _ in 0..family_count {
@@ -334,6 +344,7 @@ impl DeviceInfo {
             flags,
             enabled_extensions,
             enabled_features,
+            unknown_features,
             queue_families,
         })
     }

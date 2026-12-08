@@ -6,7 +6,7 @@ use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, BuildGeometry, Command, DescriptorBindingContent,
     DescriptorContent, DynamicKind, DynamicState, HostImageEvent, HostImageOp, Object, Rect,
-    RenderPassSubpass, Viewport, pipeline_state,
+    RenderPassSubpass, SubresourceRange, Viewport, pipeline_state,
 };
 
 const GRAPHICS_BIND_POINT: u32 = 0;
@@ -171,7 +171,9 @@ pub struct EventAttachment {
     pub color_index: Option<u32>,
     pub view: ObjectId,
     pub image: ObjectId,
+    pub subresource: Option<SubresourceRange>,
     pub resolve: Option<ObjectId>,
+    pub resolve_subresource: Option<SubresourceRange>,
     pub resolve_mode: Option<u32>,
     pub format: Option<lampas_image::PixelFormat>,
     pub usage: AttachmentUsage,
@@ -1090,30 +1092,24 @@ type DiscardedSubresource = (ObjectId, lampas_image::ImageAspect, u32, u32);
 
 fn mark(
     discarded: &mut std::collections::BTreeSet<DiscardedSubresource>,
-    capture: &Capture,
     attachment: &EventAttachment,
     aspect: lampas_image::ImageAspect,
     store_op: u32,
 ) {
-    let Some(view) = capture.image_view(attachment.view) else {
+    let Some(range) = attachment.subresource else {
         return;
     };
-    if view.aspects & aspect_flag(aspect) == 0 {
+    if range.aspect & aspect_flag(aspect) == 0 {
         return;
     }
-    let Some((mip_levels, array_layers)) = capture.image_levels(attachment.image) else {
-        return;
-    };
-    let mips = view
-        .level_count
-        .max(1)
-        .min(mip_levels.saturating_sub(view.base_mip_level));
-    let layers = view
-        .layer_count
-        .max(1)
-        .min(array_layers.saturating_sub(view.base_array_layer));
-    for mip_level in view.base_mip_level..view.base_mip_level.saturating_add(mips) {
-        for array_layer in view.base_array_layer..view.base_array_layer.saturating_add(layers) {
+    let mip_end = range
+        .base_mip_level
+        .saturating_add(range.level_count.max(1));
+    let layer_end = range
+        .base_array_layer
+        .saturating_add(range.layer_count.max(1));
+    for mip_level in range.base_mip_level..mip_end {
+        for array_layer in range.base_array_layer..layer_end {
             let key = (attachment.image, aspect, mip_level, array_layer);
             if store_op == ATTACHMENT_STORE_DONT_CARE {
                 discarded.insert(key);
@@ -1125,10 +1121,7 @@ fn mark(
 }
 
 impl Frame {
-    pub fn discarded_subresources(
-        &self,
-        capture: &Capture,
-    ) -> std::collections::BTreeSet<DiscardedSubresource> {
+    pub fn discarded_subresources(&self) -> std::collections::BTreeSet<DiscardedSubresource> {
         use lampas_image::ImageAspect;
         let mut discarded = std::collections::BTreeSet::new();
         for event in &self.events {
@@ -1140,7 +1133,6 @@ impl Frame {
                     if attachment.usage.contains(AttachmentUsage::COLOR) {
                         mark(
                             &mut discarded,
-                            capture,
                             attachment,
                             ImageAspect::Color,
                             attachment.store_op,
@@ -1149,21 +1141,29 @@ impl Frame {
                     if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
                         mark(
                             &mut discarded,
-                            capture,
                             attachment,
                             ImageAspect::Depth,
                             attachment.store_op,
                         );
                         mark(
                             &mut discarded,
-                            capture,
                             attachment,
                             ImageAspect::Stencil,
                             attachment.stencil_store_op,
                         );
                     }
-                    if let Some(resolve) = attachment.resolve {
-                        discarded.retain(|key| !(key.0 == resolve && key.1 == ImageAspect::Color));
+                    if let (Some(resolve), Some(range)) =
+                        (attachment.resolve, attachment.resolve_subresource)
+                    {
+                        discarded.retain(|key| {
+                            !(key.0 == resolve
+                                && key.1 == ImageAspect::Color
+                                && range.covers(
+                                    lampas_model::vulkan::layout::ASPECT_COLOR,
+                                    key.2,
+                                    key.3,
+                                ))
+                        });
                     }
                 }
             }
@@ -3665,17 +3665,20 @@ impl<'a> Walker<'a> {
                     .depth_stencil
                     .filter(|depth| depth.attachment == index)
                     .and(subpass.depth_stencil_resolve);
-                let resolve = resolve_attachment(&subpass, index).and_then(|reference| {
-                    views
-                        .get(reference.attachment as usize)
-                        .and_then(|view| self.capture.image_of_view(*view))
+                let resolve_view = resolve_attachment(&subpass, index).and_then(|reference| {
+                    views.get(reference.attachment as usize).copied()
                 });
+                let resolve = resolve_view
+                    .and_then(|view| self.capture.image_of_view(view));
                 EventAttachment {
                     index,
                     color_index,
                     view,
                     image: self.capture.image_of_view(view).unwrap_or(ObjectId::NONE),
+                    subresource: view_subresource(self.capture, view),
                     resolve,
+                    resolve_subresource: resolve_view
+                        .and_then(|view| view_subresource(self.capture, view)),
                     resolve_mode: depth_resolve.map(|resolve| resolve.depth_mode),
                     format: self.attachment_format(view),
                     usage,
@@ -3720,6 +3723,21 @@ impl<'a> Walker<'a> {
     }
 }
 
+fn view_subresource(capture: &Capture, view: ObjectId) -> Option<SubresourceRange> {
+    let image_view = capture.image_view(view)?;
+    let (mip_levels, array_layers) = capture.image_levels(image_view.image)?;
+    Some(
+        SubresourceRange {
+            aspect: image_view.aspects,
+            base_mip_level: image_view.base_mip_level,
+            level_count: image_view.level_count,
+            base_array_layer: image_view.base_array_layer,
+            layer_count: image_view.layer_count,
+        }
+        .normalized(mip_levels, array_layers),
+    )
+}
+
 fn rendering_attachment(
     capture: &Capture,
     attachment: &Attachment,
@@ -3742,7 +3760,12 @@ fn rendering_attachment(
         color_index: (usage == AttachmentUsage::COLOR).then_some(index),
         view: attachment.view,
         image,
+        subresource: view_subresource(capture, attachment.view),
         resolve,
+        resolve_subresource: attachment
+            .resolve_view
+            .filter(|view| attachment.resolve_mode != 0 && !view.is_none())
+            .and_then(|view| view_subresource(capture, view)),
         resolve_mode: Some(attachment.resolve_mode),
         format,
         usage,
@@ -3774,7 +3797,9 @@ fn rate_attachment(
         color_index: None,
         view,
         image,
+        subresource: view_subresource(capture, view),
         resolve: None,
+        resolve_subresource: None,
         resolve_mode: None,
         format,
         usage,
