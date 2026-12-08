@@ -476,9 +476,6 @@ impl Scene {
                 Object::Shader(shader) => {
                     scene.create_shader(context, entry.id, shader)?;
                 }
-                Object::ShaderObject(shader) => {
-                    scene.create_shader_object(context, entry.id, shader)?;
-                }
                 _ => {}
             }
         }
@@ -500,6 +497,11 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::PipelineLayout(layout) = &entry.object {
                 scene.create_pipeline_layout(context, entry.id, layout)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::ShaderObject(shader) = &entry.object {
+                scene.create_shader_object(context, entry.id, shader)?;
             }
         }
         crate::pipeline::create_pipelines(&mut scene, context, capture)?;
