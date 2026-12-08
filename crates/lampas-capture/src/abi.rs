@@ -79,6 +79,7 @@ pub fn verify() {
         let _: vk::PFN_vkMapMemory = same(crate::object::map_memory);
         let _: vk::PFN_vkMapMemory2KHR = same(crate::object::map_memory2);
         let _: vk::PFN_vkUnmapMemory = same(crate::object::unmap_memory);
+        let _: vk::PFN_vkFlushMappedMemoryRanges = same(crate::object::flush_mapped_memory_ranges);
         let _: vk::PFN_vkCreateSemaphore = same(crate::object::create_semaphore);
         let _: vk::PFN_vkDestroySemaphore = same(crate::object::destroy_semaphore);
         let _: vk::PFN_vkCreateEvent = same(crate::object::create_event);

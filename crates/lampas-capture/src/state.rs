@@ -406,6 +406,28 @@ pub struct MemoryObject {
     pub memory_type_index: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryOwnerKind {
+    Buffer,
+    Image,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryOwner {
+    pub resource: ObjectId,
+    pub kind: MemoryOwnerKind,
+    pub offset: u64,
+    pub size: Option<u64>,
+}
+
+impl MemoryOwner {
+    pub fn end(&self, allocation: u64) -> u64 {
+        self.size
+            .map(|size| self.offset.saturating_add(size))
+            .unwrap_or(allocation)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SparseBindEntry {
     pub memory: Option<ObjectId>,
@@ -852,6 +874,10 @@ impl FrameResources {
         self.host.insert(id);
     }
 
+    pub fn contains(&self, id: ObjectId) -> bool {
+        self.recorded.contains(&id) || self.host.contains(&id)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = ObjectId> + '_ {
         self.recorded.iter().chain(self.host.iter()).copied()
     }
@@ -900,6 +926,7 @@ pub struct Tables {
     pub sparse_images: RwLock<HashMap<ObjectId, lampas_model::vulkan::SparseImageMemory>>,
     pub sparse_buffers: RwLock<HashMap<ObjectId, lampas_model::vulkan::SparseBufferMemory>>,
     pub memory_objects: RwLock<HashMap<ObjectId, MemoryObject>>,
+    pub memory_owners: RwLock<HashMap<ObjectId, Vec<MemoryOwner>>>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
@@ -961,6 +988,7 @@ impl Tables {
             sparse_images: RwLock::new(HashMap::new()),
             sparse_buffers: RwLock::new(HashMap::new()),
             memory_objects: RwLock::new(HashMap::new()),
+            memory_owners: RwLock::new(HashMap::new()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
             update_templates: RwLock::new(HashMap::new()),
             warnings: Mutex::new((HashSet::new(), Vec::new())),
@@ -1179,6 +1207,22 @@ impl Tables {
 
     pub fn memory_maps_write(&self) -> std::sync::RwLockWriteGuard<'_, MemoryMapTable> {
         self.memory_maps
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn memory_owners_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, HashMap<ObjectId, Vec<MemoryOwner>>> {
+        self.memory_owners
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn memory_owners_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<ObjectId, Vec<MemoryOwner>>> {
+        self.memory_owners
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -1475,9 +1519,28 @@ pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64) {
     };
     update_object_shared(id, |object| object.set_memory(binding));
     write_object_shared(id);
+    register_memory_owner(id, memory, offset);
     if tables().capturing() {
         tables().push_object_record_for(id, Record::ObjectMemory { id, binding });
     }
+}
+
+fn register_memory_owner(id: ObjectId, memory: ObjectId, offset: u64) {
+    let (kind, size) = match tables().resources_read().get(&id) {
+        Some(ResourceEntry::Buffer { size, .. }) => (MemoryOwnerKind::Buffer, Some(*size)),
+        Some(ResourceEntry::Image { .. }) => (MemoryOwnerKind::Image, None),
+        _ => return,
+    };
+    tables()
+        .memory_owners_write()
+        .entry(memory)
+        .or_default()
+        .push(MemoryOwner {
+            resource: id,
+            kind,
+            offset,
+            size,
+        });
 }
 
 pub fn probe_buffer_address_shared(device: vk::Device, buffer: vk::Buffer) {
@@ -2080,6 +2143,7 @@ pub struct Layer {
     pub discarded: BTreeSet<u64>,
     pub dirty_queues: BTreeSet<usize>,
     pub sparse_seed_done: bool,
+    pub host_versions: HashMap<ObjectId, Vec<u8>>,
 }
 
 impl Layer {
@@ -2128,6 +2192,7 @@ impl Layer {
             discarded: BTreeSet::new(),
             dirty_queues: BTreeSet::new(),
             sparse_seed_done: false,
+            host_versions: HashMap::new(),
         }
     }
 

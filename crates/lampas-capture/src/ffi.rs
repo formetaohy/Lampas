@@ -629,6 +629,11 @@ pub type FnMapMemory = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> vk::Result;
 pub type FnUnmapMemory = unsafe extern "system" fn(vk::Device, vk::DeviceMemory);
+pub type FnFlushMappedMemoryRanges = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::MappedMemoryRange<'a>,
+) -> vk::Result;
 pub type FnMapMemory2 = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::MemoryMapInfoKHR<'a>,
@@ -1429,6 +1434,7 @@ pub struct DeviceNext {
     pub bind_image_memory2: Option<FnBindImageMemory2>,
     pub map_memory: FnMapMemory,
     pub unmap_memory: FnUnmapMemory,
+    pub flush_mapped_memory_ranges: FnFlushMappedMemoryRanges,
     pub map_memory2: Option<FnMapMemory2>,
     pub create_semaphore: FnCreateSemaphore,
     pub destroy_semaphore: FnDestroySemaphore,
@@ -1737,6 +1743,7 @@ impl DeviceNext {
                 bind_image_memory2: load_alias!(c"vkBindImageMemory2", c"vkBindImageMemory2KHR"),
                 map_memory: load!(c"vkMapMemory"),
                 unmap_memory: load!(c"vkUnmapMemory"),
+                flush_mapped_memory_ranges: load!(c"vkFlushMappedMemoryRanges"),
                 map_memory2: load_alias!(c"vkMapMemory2", c"vkMapMemory2KHR"),
                 create_semaphore: load!(c"vkCreateSemaphore"),
                 destroy_semaphore: load!(c"vkDestroySemaphore"),

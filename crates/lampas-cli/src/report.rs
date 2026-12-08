@@ -1950,6 +1950,16 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 ));
                 rows += 1;
             }
+            FrameOp::HostWrite(write) => {
+                out.push_str(&format!(
+                    "{} host write {} offset={} bytes={}\n",
+                    write.sequence,
+                    label(capture, write.resource),
+                    write.offset,
+                    write.data.len()
+                ));
+                rows += 1;
+            }
             FrameOp::QueryPoolReset(reset) => {
                 out.push_str(&format!(
                     "{} host reset-queries {} first={} count={}\n",

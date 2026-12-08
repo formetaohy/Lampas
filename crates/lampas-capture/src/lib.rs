@@ -13,6 +13,7 @@ pub mod frame;
 mod gate;
 pub mod host;
 mod hostimage;
+mod hostwrite;
 mod io;
 mod memory;
 mod object;

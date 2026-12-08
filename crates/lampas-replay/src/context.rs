@@ -480,7 +480,7 @@ impl Context {
                 available: version_text(properties.api_version),
             });
         }
-        let families = queue_families(&instance, physical, capture)?;
+        let families = queue_families(&instance, physical, capture, &mut warnings)?;
         let family_properties =
             unsafe { instance.get_physical_device_queue_family_properties(physical) };
         let family_count = family_properties.len() as u32;
@@ -1050,12 +1050,24 @@ fn queue_families(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     capture: &Capture,
+    warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<u32, u32>, Error> {
     let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-    let mut required: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut used: BTreeMap<u32, u32> = BTreeMap::new();
     for info in capture.queues.values() {
-        let entry = required.entry(info.family).or_default();
+        let entry = used.entry(info.family).or_default();
         *entry = (*entry).max(info.index + 1);
+    }
+    let mut required: BTreeMap<u32, u32> = BTreeMap::new();
+    for device in &capture.devices {
+        for info in &device.queue_families {
+            let entry = required.entry(info.index).or_default();
+            *entry = (*entry).max(info.queue_count.max(1));
+        }
+    }
+    for (family, count) in &used {
+        let entry = required.entry(*family).or_default();
+        *entry = (*entry).max(*count);
     }
     if required.is_empty() {
         let fallback = families
@@ -1064,13 +1076,19 @@ fn queue_families(
             .ok_or(Error::NoQueue)? as u32;
         required.insert(fallback, 1);
     }
-    for (family, count) in &required {
+    for (family, count) in required.iter_mut() {
         let available = families
             .get(*family as usize)
             .map(|properties| properties.queue_count)
             .ok_or(Error::MissingQueueFamily(*family))?;
-        if *count > available {
+        if used.get(family).is_some_and(|needed| *needed > available) {
             return Err(Error::MissingQueueFamily(*family));
+        }
+        if *count > available {
+            warnings.push(format!(
+                "the capture created {count} queue(s) in family {family}, but this device offers {available}, so replay creates {available}"
+            ));
+            *count = available;
         }
     }
     Ok(required)

@@ -79,10 +79,11 @@ pub mod ids {
     pub const SPARSE_IMAGE_MEMORY: ChunkId = chunk_id(b"SPIM");
     pub const SPARSE_BUFFER_MEMORY: ChunkId = chunk_id(b"SPBM");
     pub const HOST_IMAGE: ChunkId = chunk_id(b"HIMG");
+    pub const HOST_WRITE: ChunkId = chunk_id(b"HWRM");
     pub const SECTION_DIRECTORY: ChunkId = chunk_id(b"SDIR");
     pub const END: ChunkId = chunk_id(b"END ");
 
-    pub const KNOWN: [ChunkId; 40] = [
+    pub const KNOWN: [ChunkId; 41] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -121,6 +122,7 @@ pub mod ids {
         SPARSE_IMAGE_MEMORY,
         SPARSE_BUFFER_MEMORY,
         HOST_IMAGE,
+        HOST_WRITE,
         SECTION_DIRECTORY,
         END,
     ];

@@ -63,6 +63,7 @@ pub enum EventKind {
     Present,
     SparseBind,
     HostImage,
+    HostWrite,
     Bind,
 }
 
@@ -87,6 +88,7 @@ impl EventKind {
             Self::Present => "present",
             Self::SparseBind => "sparse bind",
             Self::HostImage => "host image",
+            Self::HostWrite => "host write",
             Self::Bind => "bind",
         }
     }
@@ -1001,6 +1003,7 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
             FrameOp::Present(_)
             | FrameOp::HostEvent(_)
             | FrameOp::HostImage(_)
+            | FrameOp::HostWrite(_)
             | FrameOp::QueryPoolReset(_)
             | FrameOp::SparseBind(_) => {}
         }
@@ -1024,6 +1027,7 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
             FrameOp::Acquire(_)
             | FrameOp::HostEvent(_)
             | FrameOp::HostImage(_)
+            | FrameOp::HostWrite(_)
             | FrameOp::QueryPoolReset(_)
             | FrameOp::SparseBind(_) => {}
         }
@@ -1180,6 +1184,7 @@ impl Frame {
                 FrameOp::Present(present) => (present.queue, present.sequence),
                 FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
                 FrameOp::HostImage(event) => (HOST_QUEUE, event.sequence),
+                FrameOp::HostWrite(write) => (HOST_QUEUE, write.sequence),
                 FrameOp::QueryPoolReset(reset) => (HOST_QUEUE, reset.sequence),
                 FrameOp::SparseBind(bind) => (bind.queue, bind.sequence),
             };
@@ -1237,6 +1242,20 @@ impl Frame {
                     walker.begin_command_buffer();
                     let (label, edges) = host_image_event(capture, event);
                     walker.push_leaf_with(EventKind::HostImage, label, edges);
+                }
+                FrameOp::HostWrite(write) => {
+                    walker.begin_command_buffer();
+                    let label = format!(
+                        "write {} byte(s) at {} of {} on the host",
+                        write.data.len(),
+                        write.offset,
+                        capture.object_label(write.resource)
+                    );
+                    walker.push_leaf_with(
+                        EventKind::HostWrite,
+                        label,
+                        vec![ResourceEdge::write(write.resource)],
+                    );
                 }
                 FrameOp::QueryPoolReset(reset) => {
                     walker.begin_command_buffer();
@@ -1319,6 +1338,7 @@ impl Frame {
                 | EventKind::Present
                 | EventKind::SparseBind
                 | EventKind::HostImage
+                | EventKind::HostWrite
                 | EventKind::Bind => {}
             }
         }
@@ -3915,54 +3935,155 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<ObjectId> {
     }
 }
 
+struct SubmissionOrder {
+    index_of: BTreeMap<u64, usize>,
+    reachable: Vec<Vec<bool>>,
+}
+
+impl SubmissionOrder {
+    fn build(capture: &Capture, frame: u32) -> Self {
+        let timeline: BTreeSet<ObjectId> = capture
+            .objects
+            .iter()
+            .filter_map(|entry| match &entry.object {
+                Object::Semaphore(semaphore) if semaphore.timeline => Some(entry.id),
+                _ => None,
+            })
+            .collect();
+        let mut nodes: Vec<u64> = capture
+            .frame_ops_for(frame)
+            .map(FrameOp::sequence)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let index_of: BTreeMap<u64, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, sequence)| (*sequence, index))
+            .collect();
+        let mut signals: BTreeMap<ObjectId, Vec<(u64, u64)>> = BTreeMap::new();
+        let mut waits: Vec<(u64, ObjectId, u64)> = Vec::new();
+        for operation in capture.frame_ops_for(frame) {
+            match operation {
+                FrameOp::Submit(submission) => {
+                    for signal in &submission.signals {
+                        signals
+                            .entry(signal.semaphore)
+                            .or_default()
+                            .push((submission.sequence, signal.value));
+                    }
+                    for wait in &submission.waits {
+                        waits.push((submission.sequence, wait.semaphore, wait.value));
+                    }
+                }
+                FrameOp::Acquire(acquire) => {
+                    if let Some(semaphore) = acquire.semaphore {
+                        signals
+                            .entry(semaphore)
+                            .or_default()
+                            .push((acquire.sequence, 0));
+                    }
+                }
+                FrameOp::Present(present) => {
+                    for wait in &present.waits {
+                        waits.push((present.sequence, wait.semaphore, wait.value));
+                    }
+                }
+                FrameOp::HostEvent(_)
+                | FrameOp::HostImage(_)
+                | FrameOp::HostWrite(_)
+                | FrameOp::QueryPoolReset(_)
+                | FrameOp::SparseBind(_) => {}
+            }
+        }
+        for candidates in signals.values_mut() {
+            candidates.sort_by_key(|(sequence, _)| *sequence);
+        }
+        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        let mut consumed: BTreeMap<ObjectId, BTreeSet<u64>> = BTreeMap::new();
+        for (consumer, semaphore, value) in &waits {
+            let Some(candidates) = signals.get(semaphore) else {
+                continue;
+            };
+            let producers: Vec<u64> = if timeline.contains(semaphore) {
+                candidates
+                    .iter()
+                    .filter(|(sequence, signaled)| sequence != consumer && signaled >= value)
+                    .map(|(sequence, _)| *sequence)
+                    .collect()
+            } else {
+                let candidate = candidates
+                    .iter()
+                    .filter(|(sequence, _)| sequence < consumer)
+                    .filter(|(sequence, _)| {
+                        !consumed
+                            .get(semaphore)
+                            .is_some_and(|used| used.contains(sequence))
+                    })
+                    .max_by_key(|(sequence, _)| *sequence);
+                match candidate {
+                    Some((sequence, _)) => {
+                        consumed.entry(*semaphore).or_default().insert(*sequence);
+                        vec![*sequence]
+                    }
+                    None => Vec::new(),
+                }
+            };
+            let Some(&to) = index_of.get(consumer) else {
+                continue;
+            };
+            for producer in producers {
+                let Some(&from) = index_of.get(&producer) else {
+                    continue;
+                };
+                if from != to && !successors[from].contains(&to) {
+                    successors[from].push(to);
+                }
+            }
+        }
+        let mut reachable = vec![vec![false; nodes.len()]; nodes.len()];
+        for (start, entry) in reachable.iter_mut().enumerate() {
+            let mut pending = successors[start].clone();
+            while let Some(node) = pending.pop() {
+                if entry[node] {
+                    continue;
+                }
+                entry[node] = true;
+                pending.extend(successors[node].iter().copied());
+            }
+        }
+        Self {
+            index_of,
+            reachable,
+        }
+    }
+
+    fn ordered(&self, producer: u64, consumer: u64) -> bool {
+        if producer == consumer {
+            return true;
+        }
+        match (self.index_of.get(&producer), self.index_of.get(&consumer)) {
+            (Some(&from), Some(&to)) => self.reachable[from][to],
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingAccess {
+    writer: Option<usize>,
+    readers: Vec<usize>,
+}
+
 fn unordered_cross_queue_access(
     events: &[Event],
     capture: &Capture,
     frame: u32,
     warnings: &mut Vec<String>,
 ) -> Vec<ObjectId> {
-    let signals: BTreeMap<u64, BTreeSet<ObjectId>> = capture
-        .frame_ops_for(frame)
-        .filter_map(|operation| match operation {
-            crate::capture::FrameOp::Submit(submission) => Some((
-                submission.sequence,
-                submission
-                    .signals
-                    .iter()
-                    .map(|signal| signal.semaphore)
-                    .collect(),
-            )),
-            crate::capture::FrameOp::Acquire(acquire) => {
-                Some((acquire.sequence, acquire.semaphore.into_iter().collect()))
-            }
-            _ => None,
-        })
-        .collect();
-    let waits: BTreeMap<u64, BTreeSet<ObjectId>> = capture
-        .frame_ops_for(frame)
-        .filter_map(|operation| match operation {
-            crate::capture::FrameOp::Submit(submission) => Some((
-                submission.sequence,
-                submission.waits.iter().map(|wait| wait.semaphore).collect(),
-            )),
-            crate::capture::FrameOp::Present(present) => Some((
-                present.sequence,
-                present.waits.iter().map(|wait| wait.semaphore).collect(),
-            )),
-            _ => None,
-        })
-        .collect();
-    let ordered = |producer: u64, consumer: u64| {
-        let Some(signaled) = signals.get(&producer) else {
-            return false;
-        };
-        let Some(waited) = waits.get(&consumer) else {
-            return false;
-        };
-        !signaled.is_disjoint(waited)
-    };
-    let mut last_writer: BTreeMap<ObjectId, usize> = BTreeMap::new();
-    let mut reported: BTreeSet<(ObjectId, usize, usize)> = BTreeSet::new();
+    let order = SubmissionOrder::build(capture, frame);
+    let mut accesses: BTreeMap<ObjectId, PendingAccess> = BTreeMap::new();
+    let mut reported: BTreeSet<ObjectId> = BTreeSet::new();
     for (index, event) in events.iter().enumerate() {
         if event.kind == EventKind::Queue {
             continue;
@@ -3972,47 +4093,53 @@ fn unordered_cross_queue_access(
                 edge.access,
                 ResourceAccess::Write | ResourceAccess::ReadWrite
             );
-            let Some(previous) = last_writer.get(&edge.resource).copied() else {
-                if writes {
-                    last_writer.insert(edge.resource, index);
-                }
-                continue;
-            };
-            let previous_event = &events[previous];
+            let reads = matches!(
+                edge.access,
+                ResourceAccess::Read | ResourceAccess::ReadWrite
+            );
+            let entry = accesses.entry(edge.resource).or_default();
+            let mut conflicts: BTreeSet<usize> = entry.writer.into_iter().collect();
             if writes {
-                last_writer.insert(edge.resource, index);
+                conflicts.extend(entry.readers.iter().copied());
             }
-            if previous_event.queue == event.queue {
-                continue;
+            if !reported.contains(&edge.resource) {
+                for previous in conflicts {
+                    let previous_event = &events[previous];
+                    if previous_event.queue == event.queue {
+                        continue;
+                    }
+                    if previous_event.queue == HOST_QUEUE || event.queue == HOST_QUEUE {
+                        continue;
+                    }
+                    if order.ordered(previous_event.submission, event.submission) {
+                        continue;
+                    }
+                    let consequence = if writes && entry.writer == Some(previous) {
+                        "both write"
+                    } else {
+                        "one writes and the other reads"
+                    };
+                    warnings.push(format!(
+                        "event {} on q{} and event {} on q{} {consequence} resource #{} with no semaphore chain ordering the two submissions, so the capture only reflects one possible interleaving and replay cannot reproduce the other",
+                        previous_event.id.raw(),
+                        previous_event.queue,
+                        event.id.raw(),
+                        event.queue,
+                        edge.resource.raw()
+                    ));
+                    reported.insert(edge.resource);
+                    break;
+                }
             }
-            if previous_event.queue == HOST_QUEUE || event.queue == HOST_QUEUE {
-                continue;
+            let entry = accesses.entry(edge.resource).or_default();
+            if writes {
+                entry.writer = Some(index);
+                entry.readers.clear();
             }
-            if ordered(previous_event.submission, event.submission) {
-                continue;
+            if reads {
+                entry.readers.push(index);
             }
-            if !reported.insert((edge.resource, previous, index)) {
-                continue;
-            }
-            let consequence = if writes {
-                "both write"
-            } else {
-                "one writes and the other reads"
-            };
-            warnings.push(format!(
-                "event {} on q{} and event {} on q{} {consequence} resource #{} with no semaphore ordering the two submissions, so the capture only reflects one possible interleaving and replay cannot reproduce the other",
-                previous_event.id.raw(),
-                previous_event.queue,
-                event.id.raw(),
-                event.queue,
-                edge.resource.raw()
-            ));
         }
     }
-    reported
-        .into_iter()
-        .map(|(resource, _, _)| resource)
-        .collect::<BTreeSet<ObjectId>>()
-        .into_iter()
-        .collect()
+    reported.into_iter().collect()
 }

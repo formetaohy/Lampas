@@ -228,7 +228,7 @@ impl Layer {
             .expect("lampas capture stream append must succeed");
     }
 
-    fn next_sequence(&mut self) -> u64 {
+    pub(crate) fn next_sequence(&mut self) -> u64 {
         self.sequence += 1;
         self.sequence
     }
@@ -247,7 +247,7 @@ impl Layer {
             .unwrap_or(1)
     }
 
-    fn captures_frame(&self) -> bool {
+    pub(crate) fn captures_frame(&self) -> bool {
         self.frame_index >= self.capture_first() && self.frame_index <= self.capture_last()
     }
 
@@ -454,6 +454,9 @@ impl Layer {
             crate::state::acceleration_inputs(&mut targets);
             targets
         });
+        if captures_frame {
+            self.capture_host_versions(&resources);
+        }
         if captures_frame {
             self.merge_queries(&recordings);
         }
@@ -741,6 +744,8 @@ impl Layer {
         }
         if self.captures_frame() {
             if self.frame_open {
+                let watched: BTreeSet<ObjectId> = self.frame.iter().collect();
+                self.capture_host_versions(&watched);
                 self.extend_frame_stream(Record::FrameEnd(self.frame_index));
                 self.frame_open = false;
             } else {
@@ -781,6 +786,7 @@ impl Layer {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
             self.frame_recordings.clear();
             self.frame.clear();
+            self.host_versions.clear();
             drop(tables().referenced.take());
         } else {
             self.last_frames = std::mem::replace(&mut self.frames, self.last_frames.fork());
@@ -811,6 +817,7 @@ impl Layer {
             );
         }
         let mut targets: BTreeSet<ObjectId> = self.frame.iter().collect();
+        self.capture_host_versions(&targets);
         crate::state::acceleration_inputs(&mut targets);
         if let Some(presented) = presented.filter(|presented| !presented.is_none()) {
             targets.insert(presented);

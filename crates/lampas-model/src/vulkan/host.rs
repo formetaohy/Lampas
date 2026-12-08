@@ -262,3 +262,33 @@ impl HostImageEvent {
         }
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct HostWrite {
+    pub sequence: u64,
+    pub frame_index: u32,
+    pub resource: ObjectId,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+impl HostWrite {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.sequence);
+        writer.u32(self.frame_index);
+        writer.u32(self.resource.raw());
+        writer.u64(self.offset);
+        put_bytes(writer, &self.data)?;
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sequence: reader.u64()?,
+            frame_index: reader.u32()?,
+            resource: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            data: get_bytes(reader)?,
+        })
+    }
+}

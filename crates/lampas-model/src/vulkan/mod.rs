@@ -25,7 +25,7 @@ pub use content::{
     LayerData, MemoryContentRange,
 };
 pub use host::{
-    HostImageEvent, HostImageOp, ImageCopyRegion, ImageWrite,
+    HostImageEvent, HostImageOp, HostWrite, ImageCopyRegion, ImageWrite,
     LayoutTransition as HostLayoutTransition,
 };
 pub use layout::{

@@ -2462,10 +2462,41 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
     let Some(next) = state::device_next(device) else {
         return;
     };
+    if state::tables().capturing()
+        && let Some(id) = state::tables()
+            .handles()
+            .id(ObjectKind::Memory, handle_of(memory))
+    {
+        state::layer().capture_unmapped_memory(id);
+    }
     unsafe { (next.unmap_memory)(device, memory) };
     if state::tables().capturing() {
         state::forget_memory_map(memory);
     }
+}
+
+pub unsafe extern "system" fn flush_mapped_memory_ranges(
+    device: vk::Device,
+    count: u32,
+    ranges: *const vk::MappedMemoryRange<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.flush_mapped_memory_ranges)(device, count, ranges) };
+    if result != vk::Result::SUCCESS || ranges.is_null() || count == 0 {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let entries = unsafe { std::slice::from_raw_parts(ranges, count as usize) };
+    let flushed: Vec<(vk::DeviceMemory, u64, u64)> = entries
+        .iter()
+        .map(|range| (range.memory, range.offset, range.size))
+        .collect();
+    state::layer().capture_flushed_ranges(&flushed);
+    result
 }
 
 pub unsafe extern "system" fn create_semaphore(

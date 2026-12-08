@@ -356,7 +356,6 @@ pub struct Scene {
     pub events: HashMap<ObjectId, vk::Event>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
-    pub families: Vec<u32>,
     pub concurrent_resources: HashSet<ObjectId>,
     memories: HashMap<ObjectId, CapturedMemory>,
     timelines: HashSet<ObjectId>,
@@ -390,16 +389,6 @@ impl Scene {
         warnings: &mut Vec<String>,
         probe_images: &std::collections::BTreeSet<ObjectId>,
     ) -> Result<Self, Error> {
-        let mut families: Vec<u32> = capture
-            .queues
-            .values()
-            .map(|info| info.family)
-            .collect::<std::collections::BTreeSet<u32>>()
-            .into_iter()
-            .collect();
-        if families.is_empty() {
-            families.push(0);
-        }
         let mut scene = Self {
             device: context.device.clone(),
             buffers: HashMap::new(),
@@ -440,7 +429,6 @@ impl Scene {
             events: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
-            families,
             concurrent_resources: HashSet::new(),
             memories: HashMap::new(),
             timelines: HashSet::new(),
@@ -462,12 +450,7 @@ impl Scene {
                     scene.create_buffer(context, entry.id, buffer)?;
                 }
                 Object::Image(image) => {
-                    scene.create_image(
-                        context,
-                        entry.id,
-                        image,
-                        probe_images.contains(&entry.id),
-                    )?;
+                    scene.create_image(context, entry.id, image)?;
                 }
                 _ => {}
             }
@@ -1046,13 +1029,13 @@ impl Scene {
         id: ObjectId,
         buffer: &lampas_model::vulkan::Buffer,
     ) -> Result<(), Error> {
-        let (sharing, families) = self.sharing(buffer.sharing_mode, &buffer.queue_families);
+        let sharing = vk::SharingMode::from_raw(buffer.sharing_mode as i32);
         let info = vk::BufferCreateInfo::default()
             .flags(vk::BufferCreateFlags::from_raw(buffer.flags))
             .size(buffer.size)
             .usage(vk::BufferUsageFlags::from_raw(buffer.usage))
             .sharing_mode(sharing)
-            .queue_family_indices(&families);
+            .queue_family_indices(&buffer.queue_families);
         let handle = check("vkCreateBuffer", unsafe {
             context.device.create_buffer(&info, None)
         })?;
@@ -1221,17 +1204,6 @@ impl Scene {
         })
     }
 
-    fn sharing(&self, raw_mode: u32, captured: &[u32]) -> (vk::SharingMode, Vec<u32>) {
-        if raw_mode == vk::SharingMode::CONCURRENT.as_raw() as u32 {
-            return (vk::SharingMode::CONCURRENT, captured.to_vec());
-        }
-        if self.families.len() > 1 {
-            (vk::SharingMode::CONCURRENT, self.families.clone())
-        } else {
-            (vk::SharingMode::EXCLUSIVE, Vec::new())
-        }
-    }
-
     pub fn sharing_is_concurrent(&self, id: ObjectId) -> bool {
         self.concurrent_resources.contains(&id)
     }
@@ -1367,28 +1339,10 @@ impl Scene {
         context: &Context,
         id: ObjectId,
         image: &lampas_model::vulkan::Image,
-        probe: bool,
     ) -> Result<(), Error> {
-        let (sharing, families) = self.sharing(image.sharing_mode, &image.queue_families);
-        let multisampled = image.samples != vk::SampleCountFlags::TYPE_1.as_raw();
-        let mut flags = vk::ImageCreateFlags::from_raw(image.flags);
-        let mut usage = vk::ImageUsageFlags::from_raw(image.usage);
-        if probe && !multisampled {
-            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
-        }
-        let transient = usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
-        if multisampled && !transient {
-            let pixel = lampas_image::PixelFormat::from_vulkan_raw(image.format);
-            let depth_or_stencil = pixel
-                .is_some_and(|format| aspect_mask(format) != vk::ImageAspectFlags::COLOR.as_raw());
-            usage |= vk::ImageUsageFlags::SAMPLED;
-            if depth_or_stencil {
-                usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-            } else {
-                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-                flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
-            }
-        }
+        let sharing = vk::SharingMode::from_raw(image.sharing_mode as i32);
+        let flags = vk::ImageCreateFlags::from_raw(image.flags);
+        let usage = vk::ImageUsageFlags::from_raw(image.usage);
         let mut create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::from_raw(image.image_type as i32))
             .format(vk::Format::from_raw(image.format as i32))
@@ -1404,7 +1358,7 @@ impl Scene {
             .tiling(vk::ImageTiling::from_raw(image.tiling as i32))
             .usage(usage)
             .sharing_mode(sharing)
-            .queue_family_indices(&families)
+            .queue_family_indices(&image.queue_families)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let view_formats: Vec<vk::Format> = image
             .view_formats

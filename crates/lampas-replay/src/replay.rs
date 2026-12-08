@@ -427,6 +427,7 @@ fn execute(
         scratch_mark: 0,
         pending_host_images,
         host_image_queue: (upload_queue, upload_family),
+        host_write_staging: Vec::new(),
         ordinal: 0,
         profile: None,
         profile_events: BTreeMap::new(),
@@ -641,6 +642,7 @@ struct Replayer {
     scratch_mark: u64,
     pending_host_images: Vec<lampas_model::vulkan::HostImageEvent>,
     host_image_queue: (vk::Queue, u32),
+    host_write_staging: Vec<HostWriteStaging>,
     ordinal: u32,
     profile: Option<crate::profile::Profiler>,
     profile_events: BTreeMap<u32, ProfileEvent>,
@@ -653,6 +655,61 @@ struct Replayer {
 
 struct SuspendedInstance {
     begin: Box<Command>,
+}
+
+struct HostWriteStaging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    placements: Vec<HostWritePlacement>,
+}
+
+struct HostWritePlacement {
+    target: ObjectId,
+    offset: u64,
+    staged_offset: u64,
+    size: u64,
+}
+
+const HOST_WRITE_ALIGNMENT: u64 = 4;
+
+fn align_host_write(offset: u64) -> u64 {
+    offset.div_ceil(HOST_WRITE_ALIGNMENT) * HOST_WRITE_ALIGNMENT
+}
+
+fn record_host_write_copies(
+    device: &ash::Device,
+    scene: &Scene,
+    command_buffer: vk::CommandBuffer,
+    staging: &HostWriteStaging,
+) -> Result<(), Error> {
+    if staging.placements.is_empty() {
+        return Ok(());
+    }
+    for placement in &staging.placements {
+        let target = scene.buffer(placement.target)?;
+        let copy = vk::BufferCopy::default()
+            .src_offset(placement.staged_offset)
+            .dst_offset(placement.offset)
+            .size(placement.size);
+        unsafe {
+            device.cmd_copy_buffer(command_buffer, staging.buffer, target, &[copy]);
+        }
+    }
+    let barrier = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[barrier],
+            &[],
+            &[],
+        );
+    }
+    Ok(())
 }
 
 struct ProbeState {
@@ -822,6 +879,7 @@ impl Replayer {
         buffer: vk::CommandBuffer,
         recording: u32,
         family: u32,
+        preamble: Option<usize>,
     ) -> Result<(), Error> {
         let info = capture
             .recordings
@@ -845,6 +903,10 @@ impl Replayer {
                 .device
                 .begin_command_buffer(buffer, &begin_info)
         })?;
+        if let Some(index) = preamble {
+            let staging = &self.host_write_staging[index];
+            record_host_write_copies(&self.context.device, &self.scene, buffer, staging)?;
+        }
         let mut visited = BTreeSet::new();
         let mut passes = Vec::new();
         self.record_recording(
@@ -4698,6 +4760,25 @@ impl Replayer {
                     .join(" ")
             ));
         }
+        let mut pending_writes: Vec<lampas_model::vulkan::HostWrite> = capture
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                lampas_frame::FrameOp::HostWrite(write) => Some(write.clone()),
+                _ => None,
+            })
+            .collect();
+        pending_writes.sort_by_key(|write| write.sequence);
+        let ordered = if pending_writes.is_empty() {
+            plan.order.clone()
+        } else {
+            if plan.order != (0..operations.len()).collect::<Vec<usize>>() {
+                self.warnings.push(
+                    "the frame holds host writes to mapped memory, so replay executed its submissions in the order the capture recorded them"
+                        .to_owned(),
+                );
+            }
+            (0..operations.len()).collect()
+        };
         let mut recorded: Vec<Option<Recorded<'_>>> = Vec::with_capacity(operations.len());
         for operation in &operations {
             let crate::schedule::Operation::Submit(submission) = operation else {
@@ -4721,8 +4802,21 @@ impl Replayer {
                 buffers
             };
             self.descriptor_sequence = submission.descriptor_sequence;
-            for (buffer, recording) in buffers.iter().zip(submission.command_buffers.iter()) {
-                self.record_primary(capture, *buffer, recording.recording, family)?;
+            let pending =
+                pending_writes.partition_point(|write| write.sequence < submission.sequence);
+            let batch: Vec<lampas_model::vulkan::HostWrite> =
+                pending_writes.drain(..pending).collect();
+            let mut preamble = None;
+            for (position, (buffer, recording)) in buffers
+                .iter()
+                .zip(submission.command_buffers.iter())
+                .enumerate()
+            {
+                if position == 0 && !batch.is_empty() {
+                    preamble = self.stage_host_writes(&batch)?;
+                }
+                self.record_primary(capture, *buffer, recording.recording, family, preamble)?;
+                preamble = None;
             }
             if self.suspended.is_some() {
                 return Err(Error::UnresumedRendering);
@@ -4751,7 +4845,7 @@ impl Replayer {
             .collect();
         host_ops.sort_by_key(HostOp::sequence);
         let mut pending_host_ops = host_ops.as_slice();
-        for index in &plan.order {
+        for index in &ordered {
             let sequence = operations[*index].sequence();
             while let Some((operation, rest)) = pending_host_ops.split_first()
                 && operation.sequence() < sequence
@@ -4784,9 +4878,19 @@ impl Replayer {
         for event in std::mem::take(&mut self.pending_host_images) {
             self.apply_host_image(&event)?;
         }
+        if !pending_writes.is_empty() {
+            let batch = std::mem::take(&mut pending_writes);
+            self.apply_trailing_host_writes(capture, frame, &batch)?;
+        }
         check("vkDeviceWaitIdle", unsafe {
             self.context.device.device_wait_idle()
         })?;
+        for staging in std::mem::take(&mut self.host_write_staging) {
+            unsafe {
+                self.context.device.destroy_buffer(staging.buffer, None);
+                self.context.device.free_memory(staging.memory, None);
+            }
+        }
         if let Some(profiler) = self.profile.take() {
             self.profile_data = Some(profiler.finish(&self.context.device)?);
         }
@@ -4806,6 +4910,78 @@ impl Replayer {
             }
         }
         trace("submissions complete");
+        Ok(())
+    }
+
+    fn stage_host_writes(
+        &mut self,
+        writes: &[lampas_model::vulkan::HostWrite],
+    ) -> Result<Option<usize>, Error> {
+        let mut placed: Vec<(usize, u64)> = Vec::with_capacity(writes.len());
+        let mut total = 0u64;
+        for (index, write) in writes.iter().enumerate() {
+            if write.data.is_empty() {
+                continue;
+            }
+            placed.push((index, total));
+            total = align_host_write(total.saturating_add(write.data.len() as u64));
+        }
+        if total == 0 {
+            return Ok(None);
+        }
+        let staging = crate::content::create_staging(&self.context, total)?;
+        let pointer = check("vkMapMemory", unsafe {
+            self.context
+                .device
+                .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
+        })?;
+        for (index, offset) in &placed {
+            let data = &writes[*index].data;
+            let Ok(offset) = usize::try_from(*offset) else {
+                continue;
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    pointer.cast::<u8>().add(offset),
+                    data.len(),
+                );
+            }
+        }
+        unsafe { self.context.device.unmap_memory(staging.memory) };
+        let placements = placed
+            .into_iter()
+            .map(|(index, staged_offset)| HostWritePlacement {
+                target: writes[index].resource,
+                offset: writes[index].offset,
+                staged_offset,
+                size: writes[index].data.len() as u64,
+            })
+            .collect();
+        self.host_write_staging.push(HostWriteStaging {
+            buffer: staging.buffer,
+            memory: staging.memory,
+            placements,
+        });
+        Ok(Some(self.host_write_staging.len() - 1))
+    }
+
+    fn apply_trailing_host_writes(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        writes: &[lampas_model::vulkan::HostWrite],
+    ) -> Result<(), Error> {
+        let Some(index) = self.stage_host_writes(writes)? else {
+            return Ok(());
+        };
+        let (queue, family) = self.context.upload_queue(capture, frame)?;
+        let staging = &self.host_write_staging[index];
+        let device = &self.context.device;
+        let scene = &self.scene;
+        self.context.one_shot(queue, family, |command_buffer| {
+            record_host_write_copies(device, scene, command_buffer, staging)
+        })??;
         Ok(())
     }
 

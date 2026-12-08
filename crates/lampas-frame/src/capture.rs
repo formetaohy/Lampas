@@ -213,6 +213,7 @@ pub enum FrameOp {
     Present(Present),
     HostEvent(HostEvent),
     HostImage(lampas_model::vulkan::HostImageEvent),
+    HostWrite(lampas_model::vulkan::HostWrite),
     QueryPoolReset(lampas_model::vulkan::QueryPoolReset),
     SparseBind(lampas_model::vulkan::SparseBind),
 }
@@ -225,6 +226,7 @@ impl FrameOp {
             Self::Present(present) => present.sequence,
             Self::HostEvent(event) => event.sequence,
             Self::HostImage(event) => event.sequence,
+            Self::HostWrite(write) => write.sequence,
             Self::QueryPoolReset(reset) => reset.sequence,
             Self::SparseBind(bind) => bind.sequence,
         }
@@ -237,6 +239,7 @@ impl FrameOp {
             Self::Present(present) => present.frame_index,
             Self::HostEvent(event) => event.frame_index,
             Self::HostImage(event) => event.frame_index,
+            Self::HostWrite(write) => write.frame_index,
             Self::QueryPoolReset(reset) => reset.frame_index,
             Self::SparseBind(bind) => bind.frame_index,
         }
@@ -547,6 +550,7 @@ impl Capture {
                     capture.frame_ops.push(FrameOp::SparseBind(bind));
                 }
                 Record::HostImage(event) => capture.frame_ops.push(FrameOp::HostImage(event)),
+                Record::HostWrite(write) => capture.frame_ops.push(FrameOp::HostWrite(write)),
                 Record::QueryResult(result) => capture.query_results.push(result),
                 Record::QueryClock(clock) => capture.query_clocks.push(clock),
                 Record::ShaderGroupHandles {
@@ -692,6 +696,7 @@ impl Capture {
                 FrameOp::Present(present) => present.frame_index == frame,
                 FrameOp::HostEvent(event) => event.frame_index == frame,
                 FrameOp::HostImage(event) => event.frame_index == frame,
+                FrameOp::HostWrite(write) => write.frame_index == frame,
                 FrameOp::QueryPoolReset(reset) => reset.frame_index == frame,
                 FrameOp::SparseBind(bind) => bind.frame_index <= frame,
             })
@@ -707,6 +712,7 @@ impl Capture {
                 | FrameOp::Present(_)
                 | FrameOp::HostEvent(_)
                 | FrameOp::HostImage(_)
+                | FrameOp::HostWrite(_)
                 | FrameOp::QueryPoolReset(_)
                 | FrameOp::SparseBind(_) => None,
             })
