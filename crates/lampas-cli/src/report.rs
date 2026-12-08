@@ -2446,3 +2446,86 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
     }
     out
 }
+
+pub fn profile(profile: &lampas_replay::Profile) -> String {
+    let mut out = format!(
+        "gpu total={} measured={} spans={}\n",
+        duration(profile.total_nanos as u64),
+        profile.measured,
+        profile.spans.len()
+    );
+    if profile.spans.is_empty() {
+        return out;
+    }
+    out.push_str("event kind gpu share pass label\n");
+    for span in &profile.spans {
+        let share = if profile.total_nanos > 0.0 {
+            span.nanos.unwrap_or_default() / profile.total_nanos * 100.0
+        } else {
+            0.0
+        };
+        out.push_str(&format!(
+            "{} {} {} {}% {} {}\n",
+            span.event,
+            span.kind.name(),
+            span.nanos
+                .map(|nanos| duration(nanos as u64))
+                .unwrap_or_else(|| "-".to_owned()),
+            decimal(share, 1),
+            span.pass
+                .map(|pass| pass.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            quote(&span.label)
+        ));
+    }
+    out
+}
+
+pub fn geometry(geometry: &lampas_frame::geometry::Geometry) -> String {
+    let mut out = format!("event {} draw {}\n", geometry.event, quote(&geometry.label));
+    out.push_str(&format!(
+        "indices={} vertices={} instances={} instance={} sub={} shown={} skipped={}\n",
+        geometry.index_count,
+        geometry.vertex_count,
+        geometry.instance_count,
+        geometry.instance,
+        geometry.sub,
+        geometry.rows.len(),
+        geometry.skipped
+    ));
+    for column in &geometry.columns {
+        out.push_str(&format!(
+            "column location={} binding={} format={} components={}\n",
+            column.location, column.binding, column.format_name, column.components
+        ));
+    }
+    out.push_str("index vertex");
+    for column in &geometry.columns {
+        out.push_str(&format!(" a{}", column.location));
+    }
+    out.push('\n');
+    for row in &geometry.rows {
+        out.push_str(&match row.index {
+            Some(index) => index.to_string(),
+            None => "-".to_owned(),
+        });
+        out.push(' ');
+        if row.restart {
+            out.push_str("restart");
+        } else {
+            out.push_str(
+                &row.vertex
+                    .map(|vertex| vertex.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+            );
+        }
+        for (column, values) in geometry.columns.iter().zip(row.values.iter()) {
+            out.push(' ');
+            let shown = usize::from(column.components).max(1);
+            let parts: Vec<String> = values[..shown].iter().map(|value| short(*value)).collect();
+            out.push_str(&parts.join(","));
+        }
+        out.push('\n');
+    }
+    out
+}

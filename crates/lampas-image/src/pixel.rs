@@ -85,7 +85,7 @@ pixel_formats! {
     103 => Rg32Float,
     109 => Rgba32Float,
     107 => Rgba32Uint,
-    64 => Rgb10a2Unorm,
+    58 => Rgb10a2Unorm,
     122 => R11g11b10Float,
     124 => Depth16Unorm,
     126 => Depth32Float,

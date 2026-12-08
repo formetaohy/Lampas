@@ -75,6 +75,66 @@ impl EventKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawCall {
+    Vertices {
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
+    Indexed {
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    },
+    Indirect {
+        buffer: ObjectId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        indexed: bool,
+    },
+    IndirectCount {
+        buffer: ObjectId,
+        offset: u64,
+        count_buffer: ObjectId,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+        indexed: bool,
+    },
+    Multi {
+        draws: u32,
+        instances: u32,
+        first_instance: u32,
+        indexed: bool,
+    },
+    MeshTasks {
+        group_count: [u32; 3],
+    },
+    MeshTasksNv {
+        task_count: u32,
+        first_task: u32,
+    },
+    MeshTasksIndirect {
+        buffer: ObjectId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    MeshTasksIndirectCount {
+        buffer: ObjectId,
+        offset: u64,
+        count_buffer: ObjectId,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u32,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EventAttachment {
     pub index: u32,
@@ -542,6 +602,7 @@ pub struct Event {
     pub edges: Vec<ResourceEdge>,
     pub state: Option<std::sync::Arc<DrawState>>,
     pub query: Option<QueryAnnotation>,
+    pub draw: Option<DrawCall>,
     pub command_end: u32,
     pub in_secondary: bool,
 }
@@ -1250,6 +1311,7 @@ impl<'a> Walker<'a> {
             edges: Vec::new(),
             state: None,
             query: None,
+            draw: None,
             command_end: self
                 .command_ordinal
                 .map_or(self.ordinal_count, |ordinal| ordinal.saturating_add(1)),
@@ -1809,7 +1871,16 @@ impl<'a> Walker<'a> {
                 let label = format!(
                     "Draw({vertex_count} vertices, {instance_count} instances, first {first_vertex}, base {first_instance})"
                 );
-                self.push_draw(label, false);
+                self.push_draw(
+                    label,
+                    false,
+                    DrawCall::Vertices {
+                        vertex_count: *vertex_count,
+                        instance_count: *instance_count,
+                        first_vertex: *first_vertex,
+                        first_instance: *first_instance,
+                    },
+                );
             }
             Command::DrawIndexed {
                 index_count,
@@ -1821,13 +1892,24 @@ impl<'a> Walker<'a> {
                 let label = format!(
                     "DrawIndexed({index_count} indices, {instance_count} instances, first {first_index}, vertex offset {vertex_offset}, base {first_instance})"
                 );
-                self.push_draw(label, true);
+                self.push_draw(
+                    label,
+                    true,
+                    DrawCall::Indexed {
+                        index_count: *index_count,
+                        instance_count: *instance_count,
+                        first_index: *first_index,
+                        vertex_offset: *vertex_offset,
+                        first_instance: *first_instance,
+                    },
+                );
             }
             Command::DrawIndirect {
                 buffer,
+                offset,
                 draw_count,
+                stride,
                 indexed,
-                ..
             } => {
                 let kind = if *indexed {
                     "DrawIndexedIndirect"
@@ -1835,14 +1917,27 @@ impl<'a> Walker<'a> {
                     "DrawIndirect"
                 };
                 let label = format!("{kind}({draw_count} draws)");
-                self.push_draw_with(label, *indexed, vec![ResourceEdge::read(*buffer)]);
+                self.push_draw_with(
+                    label,
+                    *indexed,
+                    vec![ResourceEdge::read(*buffer)],
+                    DrawCall::Indirect {
+                        buffer: *buffer,
+                        offset: *offset,
+                        draw_count: *draw_count,
+                        stride: *stride,
+                        indexed: *indexed,
+                    },
+                );
             }
             Command::DrawIndirectCount {
                 buffer,
+                offset,
                 count_buffer,
+                count_offset,
                 max_draw_count,
+                stride,
                 indexed,
-                ..
             } => {
                 let kind = if *indexed {
                     "DrawIndexedIndirectCount"
@@ -1857,6 +1952,15 @@ impl<'a> Walker<'a> {
                         ResourceEdge::read(*buffer),
                         ResourceEdge::read(*count_buffer),
                     ],
+                    DrawCall::IndirectCount {
+                        buffer: *buffer,
+                        offset: *offset,
+                        count_buffer: *count_buffer,
+                        count_offset: *count_offset,
+                        max_draw_count: *max_draw_count,
+                        stride: *stride,
+                        indexed: *indexed,
+                    },
                 );
             }
             Command::DrawMulti {
@@ -1868,7 +1972,16 @@ impl<'a> Walker<'a> {
                     "DrawMulti({} draws, {instances} instances, base {first_instance})",
                     draws.len()
                 );
-                self.push_draw(label, false);
+                self.push_draw(
+                    label,
+                    false,
+                    DrawCall::Multi {
+                        draws: draws.len() as u32,
+                        instances: *instances,
+                        first_instance: *first_instance,
+                        indexed: false,
+                    },
+                );
             }
             Command::DrawMultiIndexed {
                 draws,
@@ -1880,7 +1993,16 @@ impl<'a> Walker<'a> {
                     "DrawMultiIndexed({} draws, {instances} instances, base {first_instance})",
                     draws.len()
                 );
-                self.push_draw(label, true);
+                self.push_draw(
+                    label,
+                    true,
+                    DrawCall::Multi {
+                        draws: draws.len() as u32,
+                        instances: *instances,
+                        first_instance: *first_instance,
+                        indexed: true,
+                    },
+                );
             }
             Command::WriteBufferMarker {
                 stage,
@@ -1901,26 +2023,54 @@ impl<'a> Walker<'a> {
             } => {
                 let label =
                     format!("DrawMeshTasks({group_count_x} x {group_count_y} x {group_count_z})");
-                self.push_draw(label, false);
+                self.push_draw(
+                    label,
+                    false,
+                    DrawCall::MeshTasks {
+                        group_count: [*group_count_x, *group_count_y, *group_count_z],
+                    },
+                );
             }
             Command::DrawMeshTasksNv {
                 task_count,
                 first_task,
             } => {
                 let label = format!("DrawMeshTasksNV({task_count} tasks from {first_task})");
-                self.push_draw(label, false);
+                self.push_draw(
+                    label,
+                    false,
+                    DrawCall::MeshTasksNv {
+                        task_count: *task_count,
+                        first_task: *first_task,
+                    },
+                );
             }
             Command::DrawMeshTasksIndirect {
-                buffer, draw_count, ..
+                buffer,
+                offset,
+                draw_count,
+                stride,
             } => {
                 let label = format!("DrawMeshTasksIndirect({draw_count} draws)");
-                self.push_draw_with(label, false, vec![ResourceEdge::read(*buffer)]);
+                self.push_draw_with(
+                    label,
+                    false,
+                    vec![ResourceEdge::read(*buffer)],
+                    DrawCall::MeshTasksIndirect {
+                        buffer: *buffer,
+                        offset: *offset,
+                        draw_count: *draw_count,
+                        stride: *stride,
+                    },
+                );
             }
             Command::DrawMeshTasksIndirectCount {
                 buffer,
+                offset,
                 count_buffer,
+                count_offset,
                 max_draw_count,
-                ..
+                stride,
             } => {
                 let label = format!("DrawMeshTasksIndirectCount(up to {max_draw_count} draws)");
                 self.push_draw_with(
@@ -1930,6 +2080,14 @@ impl<'a> Walker<'a> {
                         ResourceEdge::read(*buffer),
                         ResourceEdge::read(*count_buffer),
                     ],
+                    DrawCall::MeshTasksIndirectCount {
+                        buffer: *buffer,
+                        offset: *offset,
+                        count_buffer: *count_buffer,
+                        count_offset: *count_offset,
+                        max_draw_count: *max_draw_count,
+                        stride: *stride,
+                    },
                 );
             }
             Command::Dispatch { x, y, z } => {
@@ -2433,14 +2591,21 @@ impl<'a> Walker<'a> {
         (!target.image.is_none()).then_some(target.image)
     }
 
-    fn push_draw(&mut self, label: String, indexed: bool) {
-        self.push_draw_with(label, indexed, Vec::new());
+    fn push_draw(&mut self, label: String, indexed: bool, draw: DrawCall) {
+        self.push_draw_with(label, indexed, Vec::new(), draw);
     }
 
-    fn push_draw_with(&mut self, label: String, indexed: bool, extra: Vec<ResourceEdge>) {
+    fn push_draw_with(
+        &mut self,
+        label: String,
+        indexed: bool,
+        extra: Vec<ResourceEdge>,
+        draw: DrawCall,
+    ) {
         let mut edges = self.draw_edges(indexed);
         edges.extend(extra);
-        self.push_leaf_with(EventKind::Draw, label, merge_edges(edges));
+        let index = self.push_leaf_with(EventKind::Draw, label, merge_edges(edges));
+        self.events[index].draw = Some(draw);
     }
 
     fn push_dispatch(&mut self, label: String) {

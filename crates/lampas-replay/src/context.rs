@@ -243,6 +243,8 @@ pub struct Context {
     pub pipeline_cache: vk::PipelineCache,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub buffer_image_granularity: u64,
+    pub timestamp_period: f32,
+    pub timestamp_valid_bits: BTreeMap<u32, u32>,
     pub separate_depth_stencil_layouts: bool,
     pub name: String,
     pub warnings: Vec<String>,
@@ -804,6 +806,16 @@ impl Context {
             .map(|pointer| unsafe { std::mem::transmute(pointer) });
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let buffer_image_granularity = properties.limits.buffer_image_granularity.max(1);
+        let timestamp_period = properties.limits.timestamp_period;
+        let timestamp_valid_bits: BTreeMap<u32, u32> = families
+            .keys()
+            .map(|family| {
+                (
+                    *family,
+                    family_properties[*family as usize].timestamp_valid_bits,
+                )
+            })
+            .collect();
         let acceleration = ash::khr::acceleration_structure::Device::new(&instance, &device);
         let ray_tracing = ash::khr::ray_tracing_pipeline::Device::new(&instance, &device);
         let device_address = command_pointer(&instance, handle, c"vkGetBufferDeviceAddressKHR")
@@ -824,6 +836,8 @@ impl Context {
             pipeline_cache,
             memory_properties,
             buffer_image_granularity,
+            timestamp_period,
+            timestamp_valid_bits,
             separate_depth_stencil_layouts: profile.separate_depth_stencil_layouts(),
             name,
             warnings,

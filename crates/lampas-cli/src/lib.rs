@@ -19,6 +19,8 @@ pub enum Error {
     #[error("{0}")]
     Frame(#[from] lampas_frame::Error),
     #[error("{0}")]
+    Geometry(#[from] lampas_frame::geometry::Error),
+    #[error("{0}")]
     Vulkan(#[from] lampas_capture::Error),
     #[error("{0}")]
     Replay(#[from] lampas_replay::Error),
@@ -91,6 +93,8 @@ pub enum Error {
     MissingEventTarget { event: u32 },
     #[error("{path} has no resource {resource}")]
     MissingResource { path: PathBuf, resource: u32 },
+    #[error("replay raised {count} Vulkan validation error(s)")]
+    ReplayValidation { count: usize },
     #[error("replay differs in {differing}/{total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
     #[error("replay could not read {bytes} byte(s), so equality is unproven")]
@@ -355,6 +359,45 @@ enum Command {
         #[arg(
             long,
             help = "Frame index to replay; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
+    #[command(about = "Measure per-event GPU time by replaying the frame")]
+    Profile {
+        capture: PathBuf,
+        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        validate: bool,
+        #[arg(
+            long,
+            help = "Frame index to profile; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
+    #[command(about = "Decode the indices and vertices one draw consumed")]
+    Geometry {
+        capture: PathBuf,
+        #[arg(help = "Event id of the draw from the events listing")]
+        event: u32,
+        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        validate: bool,
+        #[arg(long, default_value_t = 0, help = "Instance of the draw to decode")]
+        instance: u32,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Sub-draw of an indirect call to decode"
+        )]
+        sub: u32,
+        #[arg(long, default_value_t = 0, help = "First vertex or index to print")]
+        first: u32,
+        #[arg(
+            long,
+            help = "How many vertices or indices to print; defaults to every consumed one"
+        )]
+        count: Option<u32>,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
         )]
         frame: Option<u32>,
     },
@@ -678,6 +721,7 @@ pub fn run() -> Result<(), Error> {
                 &lampas_replay::Options {
                     compare: !skip_compare,
                     validate,
+                    profile: false,
                     boundary,
                     target: Some(readback),
                     frame: Some(index),
@@ -695,6 +739,16 @@ pub fn run() -> Result<(), Error> {
                 )?;
             }
             print!("{}", report::replay(&report, out.as_deref()));
+            if let Some(validation) = &report.validation {
+                let count = validation
+                    .messages
+                    .iter()
+                    .filter(|message| message.starts_with("error"))
+                    .count();
+                if count > 0 {
+                    return Err(Error::ReplayValidation { count });
+                }
+            }
             if let Some(comparison) = &report.comparison
                 && !comparison.identical
             {
@@ -714,6 +768,105 @@ pub fn run() -> Result<(), Error> {
                 });
             }
             String::new()
+        }
+        Command::Profile {
+            capture,
+            validate,
+            frame,
+        } => {
+            let mut data = Capture::load_metadata(&capture)?;
+            let index = select_frame(&data, &capture, frame)?;
+            data.attach_content(&capture, |_, stage| stage == ContentStage::Start)?;
+            let (profile, messages) = lampas_replay::profile_frame(
+                &data,
+                &lampas_replay::Options {
+                    compare: false,
+                    validate,
+                    profile: true,
+                    boundary: None,
+                    target: None,
+                    frame: Some(index),
+                },
+            )?;
+            let mut out = report::profile(&profile);
+            if validate {
+                let errors = messages
+                    .iter()
+                    .filter(|message| message.starts_with("error"))
+                    .count();
+                out.push_str(&format!("validate active messages={}\n", messages.len()));
+                for message in &messages {
+                    out.push_str(&format!("v {}\n", format::quote(message)));
+                }
+                if errors > 0 {
+                    print!("{out}");
+                    return Err(Error::ReplayValidation { count: errors });
+                }
+            }
+            out
+        }
+        Command::Geometry {
+            capture,
+            event,
+            validate,
+            instance,
+            sub,
+            first,
+            count,
+            frame,
+        } => {
+            let mut data = Capture::load_metadata(&capture)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let model = Frame::build(&data, index)?;
+            let draw = model
+                .events
+                .iter()
+                .find(|candidate| candidate.id.raw() == event)
+                .ok_or_else(|| Error::MissingEvent {
+                    path: capture.clone(),
+                    event,
+                })?;
+            let plan = lampas_frame::geometry::Plan::of(&data, &model, event)?;
+            data.attach_content(&capture, |_, stage| stage == ContentStage::Start)?;
+            let ranges: Vec<lampas_replay::BufferRange> = plan
+                .ranges()
+                .iter()
+                .map(|range| lampas_replay::BufferRange {
+                    buffer: range.buffer,
+                    offset: range.offset,
+                    size: range.size,
+                })
+                .collect();
+            let reads = lampas_replay::read_buffers(
+                &data,
+                &lampas_replay::Options {
+                    compare: false,
+                    validate,
+                    profile: false,
+                    boundary: Some(lampas_replay::Boundary {
+                        event,
+                        depth: draw.depth,
+                        resource: None,
+                    }),
+                    target: None,
+                    frame: Some(index),
+                },
+                &ranges,
+            )?;
+            let contents = reads
+                .into_iter()
+                .map(|read| (read.buffer, read.data))
+                .collect();
+            let geometry = plan.decode(
+                &contents,
+                lampas_frame::geometry::Selection {
+                    instance,
+                    sub,
+                    first,
+                    count,
+                },
+            )?;
+            report::geometry(&geometry)
         }
         Command::Shaders {
             capture,

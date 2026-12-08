@@ -240,12 +240,19 @@ pub unsafe extern "system" fn submit(
     let Some((ticket, mut plan, captures)) = prepared else {
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     };
-    stage_job(plan.take_job());
+    let staged = stage_job(plan.take_job());
     let result = unsafe {
         let _call = crate::gate::driver().enter();
         (next.queue_submit)(queue, submit_count, submits, fence)
     };
     if result != vk::Result::SUCCESS {
+        let mut layer = state::layer();
+        if let Some(sequence) = staged {
+            layer.discard_content(sequence);
+        }
+        layer.blocker(format!(
+            "vkQueueSubmit returned {result:?} while capture was recording, so the frame's submission stream is incomplete and replay refuses this capture"
+        ));
         return result;
     }
     let mut layer = state::layer();
@@ -283,12 +290,19 @@ pub unsafe extern "system" fn submit2(
     let Some((ticket, mut plan, captures)) = prepared else {
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     };
-    stage_job(plan.take_job());
+    let staged = stage_job(plan.take_job());
     let result = unsafe {
         let _call = crate::gate::driver().enter();
         next_submit(queue, submit_count, submits, fence)
     };
     if result != vk::Result::SUCCESS {
+        let mut layer = state::layer();
+        if let Some(sequence) = staged {
+            layer.discard_content(sequence);
+        }
+        layer.blocker(format!(
+            "vkQueueSubmit2 returned {result:?} while capture was recording, so the frame's submission stream is incomplete and replay refuses this capture"
+        ));
         return result;
     }
     let mut layer = state::layer();

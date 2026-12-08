@@ -8,11 +8,13 @@ pub mod multisample;
 pub mod object;
 pub mod patch;
 pub mod pipeline;
+pub mod profile;
 pub mod replay;
 pub mod schedule;
 pub mod verify;
 
 pub use error::Error;
 pub use replay::{
-    Boundary, Comparison, Options, QueryComparison, Report, ValidationReport, replay,
+    Boundary, BufferRange, BufferRead, Comparison, Options, Profile, ProfileSpan, QueryComparison,
+    Report, ValidationReport, profile_frame, read_buffers, replay,
 };

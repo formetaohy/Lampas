@@ -20,6 +20,7 @@ use crate::object::Scene;
 pub struct Options {
     pub compare: bool,
     pub validate: bool,
+    pub profile: bool,
     pub boundary: Option<Boundary>,
     pub target: Option<ObjectId>,
     pub frame: Option<u32>,
@@ -37,6 +38,7 @@ impl Default for Options {
         Self {
             compare: true,
             validate: false,
+            profile: false,
             boundary: None,
             target: None,
             frame: None,
@@ -61,6 +63,37 @@ pub struct ValidationReport {
 }
 
 #[derive(Clone, Debug)]
+pub struct ProfileSpan {
+    pub event: u32,
+    pub kind: lampas_frame::EventKind,
+    pub depth: u32,
+    pub pass: Option<u32>,
+    pub label: String,
+    pub nanos: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub spans: Vec<ProfileSpan>,
+    pub total_nanos: f64,
+    pub measured: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BufferRange {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BufferRead {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Report {
     pub device: String,
     pub image: ObjectId,
@@ -76,6 +109,7 @@ pub struct Report {
     pub command_buffers: usize,
     pub boundary: Option<u32>,
     pub validation: Option<ValidationReport>,
+    pub profile: Option<Profile>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -95,6 +129,118 @@ pub enum QueryProvenance {
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
+    let (mut replayer, model) = execute(capture, options)?;
+    let frame = model.frame;
+    let unordered = model.unordered.clone();
+    trace("queries");
+    let mut queries = replayer.verify_queries(capture, frame)?;
+    queries.skipped_commands = replayer.skipped_query_commands;
+    trace("readback");
+    let target = options
+        .target
+        .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
+    let mut readback = replayer.readback(capture, frame, options.compare, target, &unordered)?;
+    if let Some(comparison) = readback.comparison.as_mut()
+        && !comparison.unordered.is_empty()
+    {
+        comparison.identical = false;
+        replayer.warnings.push(format!(
+            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe and cannot prove those resources match",
+            comparison
+                .unordered
+                .iter()
+                .map(|id| format!("#{}", id.raw()))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    if !unordered.is_empty() && readback.comparison.is_none() {
+        replayer.warnings.push(format!(
+            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe",
+            unordered
+                .iter()
+                .map(|id| format!("#{}", id.raw()))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    let profile = replayer
+        .profile_data
+        .take()
+        .map(|data| profile_report(&model, data));
+    trace("report");
+    let validation = replayer
+        .context
+        .validation
+        .as_ref()
+        .map(|validation| ValidationReport {
+            messages: validation.messages(),
+        });
+    let report = Report {
+        device: replayer.context.name.clone(),
+        image: readback.image,
+        width: readback.width,
+        height: readback.height,
+        format: readback.format,
+        aspect: readback.aspect,
+        pixels: readback.pixels,
+        comparison: readback.comparison,
+        queries,
+        warnings: std::mem::take(&mut replayer.warnings),
+        submissions: capture
+            .frame_ops_for(frame)
+            .filter(|operation| matches!(operation, lampas_frame::FrameOp::Submit(_)))
+            .count(),
+        command_buffers: replayer.command_buffer_count,
+        boundary: options.boundary.map(|boundary| boundary.event),
+        validation,
+        profile,
+    };
+    Ok(report)
+}
+
+pub fn read_buffers(
+    capture: &Capture,
+    options: &Options,
+    ranges: &[BufferRange],
+) -> Result<Vec<BufferRead>, Error> {
+    let (mut replayer, model) = execute(capture, options)?;
+    let errors = replayer
+        .context
+        .validation
+        .as_ref()
+        .map(|validation| {
+            validation
+                .messages()
+                .iter()
+                .filter(|message| message.starts_with("error"))
+                .count()
+        })
+        .unwrap_or(0);
+    if errors > 0 {
+        return Err(Error::Validation { count: errors });
+    }
+    replayer.read_buffers(capture, model.frame, ranges)
+}
+
+pub fn profile_frame(
+    capture: &Capture,
+    options: &Options,
+) -> Result<(Profile, Vec<String>), Error> {
+    let (mut replayer, model) = execute(capture, options)?;
+    let data = replayer.profile_data.take().ok_or_else(|| {
+        Error::ProfileUnsupported("profiling was not requested for this replay".to_owned())
+    })?;
+    let messages = replayer
+        .context
+        .validation
+        .as_ref()
+        .map(|validation| validation.messages())
+        .unwrap_or_default();
+    Ok((profile_report(&model, data), messages))
+}
+
+fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_frame::Frame), Error> {
     if !capture.blockers.is_empty() {
         return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
     }
@@ -104,6 +250,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
             Some(frame) => Error::MissingFrame { frame },
             None => Error::NoFrames,
         })?;
+    let model = lampas_frame::Frame::build(capture, frame)?;
     verify_acceleration_structures(capture, frame)?;
     trace("create context");
     let context = Context::create(capture, options.validate)?;
@@ -136,7 +283,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
     let remaining = options
         .boundary
-        .map(|boundary| locate(capture, frame, boundary))
+        .map(|boundary| locate(&model, boundary))
         .transpose()?;
     trace("reserve acceleration scratch");
     let prestate = prestate_order(capture, frame, &frame_built_structures(capture, frame)?)?;
@@ -163,96 +310,111 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         scratch_mark: 0,
         pending_host_images,
         host_image_queue: (upload_queue, upload_family),
+        ordinal: 0,
+        profile: None,
+        profile_events: BTreeMap::new(),
+        profile_data: None,
     };
     trace("acceleration prestate");
     replayer.execute_prestate(capture, frame, &prestate)?;
     trace("load sparse binds");
     let sparse_binds = sparse_binds(capture, frame);
     trace("execute");
-    replayer.execute(capture, frame, &sparse_binds)?;
-    trace("queries");
-    let mut queries = replayer.verify_queries(capture, frame)?;
-    queries.skipped_commands = replayer.skipped_query_commands;
-    trace("readback");
-    let target = options
-        .target
-        .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
-    let unordered = lampas_frame::Frame::build(capture, frame)?.unordered;
-    let mut readback = replayer.readback(capture, frame, options.compare, target)?;
-    if let Some(comparison) = readback.comparison.as_mut()
-        && !comparison.unordered.is_empty()
-    {
-        comparison.identical = false;
-        replayer.warnings.push(format!(
-            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe and cannot prove those resources match",
-            comparison
-                .unordered
-                .iter()
-                .map(|id| format!("#{}", id.raw()))
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+    replayer.execute(capture, frame, &sparse_binds, &model, options.profile)?;
+    Ok((replayer, model))
+}
+
+fn profile_events(model: &lampas_frame::Frame) -> BTreeMap<u32, ProfileEvent> {
+    let mut events = BTreeMap::new();
+    for event in &model.events {
+        if event.command_end == 0 {
+            continue;
+        }
+        if !matches!(
+            event.kind,
+            lampas_frame::EventKind::Pass
+                | lampas_frame::EventKind::Draw
+                | lampas_frame::EventKind::Dispatch
+                | lampas_frame::EventKind::Copy
+                | lampas_frame::EventKind::Clear
+        ) {
+            continue;
+        }
+        events.insert(
+            event.command_end - 1,
+            ProfileEvent {
+                event: event.id.raw(),
+                kind: event.kind,
+                views: event.view_mask.count_ones().max(1),
+            },
+        );
     }
-    if !unordered.is_empty() && readback.comparison.is_none() {
-        replayer.warnings.push(format!(
-            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe",
-            unordered
-                .iter()
-                .map(|id| format!("#{}", id.raw()))
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+    events
+}
+
+fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData) -> Profile {
+    let samples: BTreeMap<u32, Option<f64>> = data
+        .samples
+        .into_iter()
+        .map(|sample| (sample.event, sample.nanos))
+        .collect();
+    let mut pass_of: Vec<Option<u32>> = vec![None; model.events.len()];
+    let mut stack: Vec<(u32, u32)> = Vec::new();
+    for (index, event) in model.events.iter().enumerate() {
+        while stack.last().is_some_and(|(depth, _)| *depth >= event.depth) {
+            stack.pop();
+        }
+        pass_of[index] = stack.last().map(|(_, id)| *id);
+        if event.kind == lampas_frame::EventKind::Pass {
+            stack.push((event.depth, event.id.raw()));
+        }
     }
-    trace("report");
-    let validation = replayer
-        .context
-        .validation
-        .as_ref()
-        .map(|validation| ValidationReport {
-            messages: validation.messages(),
+    let mut spans = Vec::new();
+    let mut total_nanos = 0.0f64;
+    let mut measured = 0usize;
+    for (index, event) in model.events.iter().enumerate() {
+        if event.command_end == 0 {
+            continue;
+        }
+        if !matches!(
+            event.kind,
+            lampas_frame::EventKind::Pass
+                | lampas_frame::EventKind::Draw
+                | lampas_frame::EventKind::Dispatch
+                | lampas_frame::EventKind::Copy
+                | lampas_frame::EventKind::Clear
+        ) {
+            continue;
+        }
+        let nanos = samples.get(&event.id.raw()).copied().flatten();
+        if let Some(value) = nanos {
+            measured += 1;
+            if pass_of[index].is_none() {
+                total_nanos += value;
+            }
+        }
+        spans.push(ProfileSpan {
+            event: event.id.raw(),
+            kind: event.kind,
+            depth: event.depth,
+            pass: pass_of[index],
+            label: event.label.clone(),
+            nanos,
         });
-    let report = Report {
-        device: replayer.context.name.clone(),
-        image: readback.image,
-        width: readback.width,
-        height: readback.height,
-        format: readback.format,
-        aspect: readback.aspect,
-        pixels: readback.pixels,
-        comparison: readback.comparison,
-        queries,
-        warnings: std::mem::take(&mut replayer.warnings),
-        submissions: capture
-            .frame_ops_for(frame)
-            .filter(|operation| matches!(operation, lampas_frame::FrameOp::Submit(_)))
-            .count(),
-        command_buffers: replayer.command_buffer_count,
-        boundary: options.boundary.map(|boundary| boundary.event),
-        validation,
-    };
-    Ok(report)
+    }
+    Profile {
+        spans,
+        total_nanos,
+        measured,
+    }
 }
 
-fn sparse_binds(capture: &Capture, frame: u32) -> Vec<lampas_model::vulkan::SparseBind> {
-    capture
-        .frame_ops_for(frame)
-        .filter_map(|operation| match operation {
-            lampas_frame::FrameOp::SparseBind(bind) => Some(bind.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn locate(capture: &Capture, frame: u32, boundary: Boundary) -> Result<Remaining, Error> {
-    let frame = lampas_frame::Frame::build(capture, frame)?;
-    let event = frame
+fn locate(model: &lampas_frame::Frame, boundary: Boundary) -> Result<Remaining, Error> {
+    let event = model
         .events
         .iter()
         .find(|event| event.id.raw() == boundary.event)
         .ok_or(Error::MissingEvent(boundary.event))?;
-    if event.in_secondary {
-        return Err(Error::SecondaryEventBoundary(boundary.event));
-    }
     if event.depth != boundary.depth {
         return Err(Error::BoundaryDepth {
             event: boundary.event,
@@ -263,6 +425,16 @@ fn locate(capture: &Capture, frame: u32, boundary: Boundary) -> Result<Remaining
     Ok(Remaining {
         commands: event.command_end as usize,
     })
+}
+
+fn sparse_binds(capture: &Capture, frame: u32) -> Vec<lampas_model::vulkan::SparseBind> {
+    capture
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            lampas_frame::FrameOp::SparseBind(bind) => Some(bind.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 struct Replayer {
@@ -285,6 +457,17 @@ struct Replayer {
     scratch_mark: u64,
     pending_host_images: Vec<lampas_model::vulkan::HostImageEvent>,
     host_image_queue: (vk::Queue, u32),
+    ordinal: u32,
+    profile: Option<crate::profile::Profiler>,
+    profile_events: BTreeMap<u32, ProfileEvent>,
+    profile_data: Option<crate::profile::ProfileData>,
+}
+
+#[derive(Clone, Copy)]
+struct ProfileEvent {
+    event: u32,
+    kind: lampas_frame::EventKind,
+    views: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -316,6 +499,7 @@ enum PassState {
         subpass: u32,
         render_pass_id: ObjectId,
         views: Vec<ObjectId>,
+        profile: Option<crate::profile::Mark>,
     },
     DynamicRendering {
         flags: vk::RenderingFlags,
@@ -324,7 +508,22 @@ enum PassState {
         depth: vk::Format,
         stencil: vk::Format,
         samples: vk::SampleCountFlags,
+        profile: Option<crate::profile::Mark>,
     },
+}
+
+impl PassState {
+    fn profile(&self) -> Option<crate::profile::Mark> {
+        match self {
+            Self::RenderPass { profile, .. } | Self::DynamicRendering { profile, .. } => *profile,
+        }
+    }
+
+    fn profile_mut(&mut self) -> &mut Option<crate::profile::Mark> {
+        match self {
+            Self::RenderPass { profile, .. } | Self::DynamicRendering { profile, .. } => profile,
+        }
+    }
 }
 
 impl Replayer {
@@ -399,9 +598,21 @@ impl Replayer {
                 break;
             }
             let command = command?;
+            let ordinal = self.ordinal;
+            self.ordinal = self.ordinal.saturating_add(1);
+            let opened = self.open_profile(buffer, ordinal, family)?;
             self.record_command(
                 capture, buffer, recording, &command, visited, passes, family,
             )?;
+            match opened {
+                Some((mark, true)) => {
+                    if let Some(state) = passes.last_mut() {
+                        *state.profile_mut() = Some(mark);
+                    }
+                }
+                Some((mark, false)) => self.end_profile(buffer, Some(mark)),
+                None => {}
+            }
             if let Some(remaining) = self.remaining.as_mut()
                 && remaining.commands > 0
             {
@@ -438,6 +649,7 @@ impl Replayer {
             unsafe { self.context.device.cmd_end_query(*buffer, pool, query) };
         }
         while let Some(state) = passes.pop() {
+            let mark = state.profile();
             match state {
                 PassState::RenderPass {
                     render_pass_id,
@@ -451,7 +663,49 @@ impl Replayer {
                     self.context.device.cmd_end_rendering(*buffer)
                 },
             }
+            self.end_profile(*buffer, mark);
         }
+    }
+
+    fn end_profile(&self, buffer: vk::CommandBuffer, mark: Option<crate::profile::Mark>) {
+        let Some((profiler, mark)) = self.profile.as_ref().zip(mark) else {
+            return;
+        };
+        profiler.end(&self.context.device, buffer, mark);
+    }
+
+    fn open_profile(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        ordinal: u32,
+        family: u32,
+    ) -> Result<Option<(crate::profile::Mark, bool)>, Error> {
+        if self.profile.is_none() {
+            return Ok(None);
+        }
+        let Some(event) = self.profile_events.get(&ordinal).copied() else {
+            return Ok(None);
+        };
+        let bits = self
+            .context
+            .timestamp_valid_bits
+            .get(&family)
+            .copied()
+            .unwrap_or(0);
+        if bits == 0 {
+            return Err(Error::ProfileUnsupported(format!(
+                "queue family {family} reports no timestamp bits"
+            )));
+        }
+        let pass = event.kind == lampas_frame::EventKind::Pass;
+        let count = if pass { 1 } else { event.views };
+        let profiler = self
+            .profile
+            .as_mut()
+            .expect("lampas profile is present when its events are indexed");
+        let mark = profiler.take(&self.context.device, event.event, count)?;
+        profiler.begin(&self.context.device, buffer, mark);
+        Ok(Some((mark, pass)))
     }
 
     fn record_secondary(
@@ -556,6 +810,7 @@ impl Replayer {
                     depth,
                     stencil,
                     samples,
+                    ..
                 }) => {
                     colors.extend(formats);
                     rendering = rendering
@@ -742,6 +997,7 @@ impl Replayer {
                     subpass: 0,
                     render_pass_id: *render_pass,
                     views: views.clone(),
+                    profile: None,
                 });
                 self.enter_subpass_layouts(capture, *render_pass, &views, 0);
                 self.active_attachments.clear();
@@ -775,13 +1031,17 @@ impl Replayer {
             Command::EndRenderPass => {
                 unsafe { self.context.device.cmd_end_render_pass(buffer) };
                 self.active_attachments.clear();
-                if let Some(PassState::RenderPass {
-                    render_pass_id,
-                    views,
-                    ..
-                }) = passes.pop()
-                {
-                    self.finish_render_pass_layouts(capture, render_pass_id, &views);
+                if let Some(state) = passes.pop() {
+                    let mark = state.profile();
+                    if let PassState::RenderPass {
+                        render_pass_id,
+                        views,
+                        ..
+                    } = state
+                    {
+                        self.finish_render_pass_layouts(capture, render_pass_id, &views);
+                    }
+                    self.end_profile(buffer, mark);
                 }
             }
             Command::BeginRendering {
@@ -889,7 +1149,9 @@ impl Replayer {
                 unsafe { self.context.device.cmd_end_rendering(buffer) };
                 self.in_rendering = false;
                 self.active_attachments.clear();
-                if let Some(PassState::DynamicRendering { .. }) = passes.pop() {}
+                if let Some(state) = passes.pop() {
+                    self.end_profile(buffer, state.profile());
+                }
             }
             Command::BindPipeline {
                 bind_point,
@@ -2223,6 +2485,7 @@ impl Replayer {
             depth: depth_format,
             stencil: stencil_format,
             samples,
+            profile: None,
         }
     }
 
@@ -3461,7 +3724,13 @@ impl Replayer {
         capture: &Capture,
         frame: u32,
         sparse_binds: &[lampas_model::vulkan::SparseBind],
+        model: &lampas_frame::Frame,
+        profile: bool,
     ) -> Result<(), Error> {
+        if profile {
+            self.profile = Some(crate::profile::Profiler::new(self.context.timestamp_period));
+            self.profile_events = profile_events(model);
+        }
         let submissions: Vec<&Submission> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
@@ -3524,6 +3793,13 @@ impl Replayer {
             }));
             trace(&format!("recorded {count} command buffers"));
         }
+        if let Some(profiler) = self.profile.as_ref() {
+            let (queue, family) = self.context.upload_queue(capture, frame)?;
+            self.context.one_shot(queue, family, |command_buffer| {
+                profiler.reset(&self.context.device, command_buffer);
+                Ok::<(), Error>(())
+            })??;
+        }
         let mut host_ops: Vec<HostOp> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
@@ -3570,6 +3846,9 @@ impl Replayer {
         check("vkDeviceWaitIdle", unsafe {
             self.context.device.device_wait_idle()
         })?;
+        if let Some(profiler) = self.profile.take() {
+            self.profile_data = Some(profiler.finish(&self.context.device)?);
+        }
         for item in recorded.into_iter().flatten() {
             if !item.buffers.is_empty() {
                 unsafe {
@@ -3962,12 +4241,98 @@ impl Replayer {
             .stage_mask(vk::PipelineStageFlags2::from_raw(signal.stage_mask)))
     }
 
+    fn read_buffers(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        ranges: &[BufferRange],
+    ) -> Result<Vec<BufferRead>, Error> {
+        let mut offsets = Vec::with_capacity(ranges.len());
+        let mut total = 0u64;
+        for range in ranges {
+            let limit = self
+                .scene
+                .buffer_sizes
+                .get(&range.buffer)
+                .copied()
+                .ok_or(Error::MissingObject(range.buffer.raw()))?;
+            let end = range
+                .offset
+                .checked_add(range.size)
+                .ok_or(Error::BufferRange {
+                    id: range.buffer.raw(),
+                    offset: range.offset,
+                    size: range.size,
+                    limit,
+                })?;
+            if end > limit {
+                return Err(Error::BufferRange {
+                    id: range.buffer.raw(),
+                    offset: range.offset,
+                    size: range.size,
+                    limit,
+                });
+            }
+            offsets.push(total);
+            total = align(total + range.size);
+        }
+        if total == 0 {
+            return Ok(ranges
+                .iter()
+                .map(|range| BufferRead {
+                    buffer: range.buffer,
+                    offset: range.offset,
+                    data: Vec::new(),
+                })
+                .collect());
+        }
+        let staging = create_readback_buffer(&self.context, total)?;
+        let device = &self.context.device;
+        let (queue, family) = self.context.upload_queue(capture, frame)?;
+        unsafe {
+            self.context.one_shot(queue, family, |command_buffer| {
+                for (range, offset) in ranges.iter().zip(offsets.iter()) {
+                    if range.size == 0 {
+                        continue;
+                    }
+                    let source = self.scene.buffer(range.buffer)?;
+                    let region = vk::BufferCopy::default()
+                        .src_offset(range.offset)
+                        .dst_offset(*offset)
+                        .size(range.size);
+                    device.cmd_copy_buffer(command_buffer, source, staging.buffer, &[region]);
+                }
+                Ok::<(), Error>(())
+            })??;
+        }
+        let pointer = check("vkMapMemory", unsafe {
+            device.map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
+        })?;
+        let data = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize) };
+        let reads = ranges
+            .iter()
+            .zip(offsets.iter())
+            .map(|(range, offset)| BufferRead {
+                buffer: range.buffer,
+                offset: range.offset,
+                data: data[*offset as usize..*offset as usize + range.size as usize].to_vec(),
+            })
+            .collect();
+        unsafe {
+            device.unmap_memory(staging.memory);
+            device.destroy_buffer(staging.buffer, None);
+            device.free_memory(staging.memory, None);
+        }
+        Ok(reads)
+    }
+
     fn readback(
         &mut self,
         capture: &Capture,
         frame: u32,
         compare: bool,
         target: Option<ObjectId>,
+        unordered: &[ObjectId],
     ) -> Result<Readback, Error> {
         let image = match target {
             Some(image) => image,
@@ -4003,8 +4368,9 @@ impl Replayer {
             if *source_samples > samples.stored_samples() {
                 return Err(Error::MultisampledReadback(image));
             }
-            return self
-                .readback_multisample(capture, frame, compare, image, format, extent, layers);
+            return self.readback_multisample(
+                capture, frame, compare, image, format, extent, layers, unordered,
+            );
         }
         let comparison_enabled = compare && self.remaining.is_none();
         let mut comparison = None;
@@ -4151,7 +4517,7 @@ impl Replayer {
         };
         if let Some(target) = &target_comparison {
             let mut totals = target.clone();
-            if let Some(resources) = self.verify_resources(capture, frame)? {
+            if let Some(resources) = self.verify_resources(capture, frame, unordered)? {
                 totals.add(&resources);
             }
             comparison = Some(Comparison {
@@ -4181,9 +4547,9 @@ impl Replayer {
         &mut self,
         capture: &Capture,
         frame: u32,
+        unordered: &[ObjectId],
     ) -> Result<Option<crate::verify::Totals>, Error> {
-        let excluded = crate::verify::unordered_of(capture, frame)?;
-        let totals = crate::verify::run(&self.scene, &self.context, capture, frame, &excluded)?;
+        let totals = crate::verify::run(&self.scene, &self.context, capture, frame, unordered)?;
         if totals.resources == 0 && totals.unordered.is_empty() {
             return Ok(None);
         }
@@ -4199,6 +4565,7 @@ impl Replayer {
         format: &PixelFormat,
         extent: &[u32; 3],
         layers: &[lampas_model::vulkan::ContentLayer],
+        unordered: &[ObjectId],
     ) -> Result<Readback, Error> {
         let comparison_enabled = compare && self.remaining.is_none();
         let width = extent[0].max(1);
@@ -4441,7 +4808,7 @@ impl Replayer {
                 resources: 1,
                 unordered: Vec::new(),
             };
-            if let Some(resources) = self.verify_resources(capture, frame)? {
+            if let Some(resources) = self.verify_resources(capture, frame, unordered)? {
                 totals.add(&resources);
             }
             comparison = Some(Comparison {

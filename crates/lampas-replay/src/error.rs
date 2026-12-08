@@ -67,10 +67,19 @@ pub enum Error {
     MissingFrame { frame: u32 },
     #[error("the capture carries no frame")]
     NoFrames,
+    #[error("profiling is unavailable: {0}")]
+    ProfileUnsupported(String),
+    #[error("replay raised {count} Vulkan validation error(s)")]
+    Validation { count: usize },
     #[error(
-        "event {0} runs inside a secondary command buffer, which replay cannot stop at; replay the whole frame instead"
+        "buffer {id} holds {limit} bytes, but replay was asked to read {size} bytes from offset {offset}"
     )]
-    SecondaryEventBoundary(u32),
+    BufferRange {
+        id: u32,
+        offset: u64,
+        size: u64,
+        limit: u64,
+    },
     #[error("object {id} has an unsupported kind for {operation}")]
     UnsupportedObject { id: u32, operation: &'static str },
     #[error("no presented image")]

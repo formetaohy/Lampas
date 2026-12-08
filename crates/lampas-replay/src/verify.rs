@@ -229,10 +229,6 @@ impl Reader<'_> {
     }
 }
 
-pub fn unordered_of(capture: &Capture, frame: u32) -> Result<Vec<ObjectId>, Error> {
-    Ok(lampas_frame::Frame::build(capture, frame)?.unordered)
-}
-
 pub fn run(
     scene: &Scene,
     context: &Context,
