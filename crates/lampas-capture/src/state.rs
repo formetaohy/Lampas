@@ -504,7 +504,7 @@ pub struct RecordingBuffer {
     pub sink: crate::blockpipe::BlockSink,
     pub commands: u32,
     pub updates: Vec<RecordingUpdate>,
-    pub resources: BTreeSet<ObjectId>,
+    pub resources: Vec<ObjectId>,
     pub passes: Vec<(ObjectId, ObjectId, Vec<ObjectId>)>,
     pub colors: ColorState,
     pub children: BTreeSet<u32>,
@@ -552,14 +552,202 @@ impl RecordingBuffer {
     }
 }
 
-pub struct IdTable {
-    pub object_ids: HashMap<(ObjectKind, usize), ObjectId>,
-    pub handles: HashMap<ObjectId, usize>,
-    pub allocator: ObjectAllocator,
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct FxBuildHasher;
+
+impl std::hash::BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher::default()
+    }
+}
+
+pub const HANDLE_SHARDS: usize = 64;
+
+type HandleMap = HashMap<(ObjectKind, usize), ObjectId, FxBuildHasher>;
+
+pub struct HandleTable {
+    shards: [RwLock<HandleMap>; HANDLE_SHARDS],
+    handles: RwLock<HashMap<ObjectId, usize, FxBuildHasher>>,
+    allocator: Mutex<ObjectAllocator>,
+}
+
+impl HandleTable {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::default())),
+            handles: RwLock::new(HashMap::default()),
+            allocator: Mutex::new(ObjectAllocator::default()),
+        }
+    }
+
+    fn shard(kind: ObjectKind, handle: usize) -> usize {
+        let mixed = (handle as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (kind as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        (mixed >> (64 - HANDLE_SHARDS.trailing_zeros())) as usize
+    }
+
+    pub fn id(&self, kind: ObjectKind, handle: usize) -> Option<ObjectId> {
+        self.shards[Self::shard(kind, handle)]
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(kind, handle))
+            .copied()
+    }
+
+    pub fn contains(&self, kind: ObjectKind, handle: usize) -> bool {
+        self.shards[Self::shard(kind, handle)]
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&(kind, handle))
+    }
+
+    pub fn handle(&self, id: ObjectId) -> Option<usize> {
+        self.handles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .copied()
+    }
+
+    pub fn register(&self, kind: ObjectKind, handle: usize) -> ObjectId {
+        let id = self
+            .allocator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .allocate();
+        self.shards[Self::shard(kind, handle)]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((kind, handle), id);
+        self.handles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, handle);
+        id
+    }
+
+    pub fn unregister(&self, kind: ObjectKind, handle: usize) -> Option<ObjectId> {
+        let id = self.shards[Self::shard(kind, handle)]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(kind, handle))?;
+        self.handles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        Some(id)
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        self.handles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+pub const REFERENCED_SHARDS: usize = 32;
+
+struct ReferencedShard {
+    segments: Vec<Box<[std::sync::atomic::AtomicU64; 1024]>>,
+}
+
+impl ReferencedShard {
+    const BITS: usize = 1024 * 64;
+
+    fn new() -> Self {
+        Self {
+            segments: Vec::new(),
+        }
+    }
+
+    fn insert(&self, index: usize) -> bool {
+        let segment = index / Self::BITS;
+        let Some(bits) = self.segments.get(segment) else {
+            return false;
+        };
+        bits[index % Self::BITS / 64]
+            .fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    fn grow(&mut self, index: usize) {
+        let segment = index / Self::BITS;
+        while self.segments.len() <= segment {
+            self.segments.push(Box::new(
+                [const { std::sync::atomic::AtomicU64::new(0) }; 1024],
+            ));
+        }
+        self.insert(index);
+    }
+
+    fn remove(&mut self, index: usize) {
+        let segment = index / Self::BITS;
+        if let Some(bits) = self.segments.get(segment) {
+            bits[index % Self::BITS / 64].fetch_and(
+                !(1u64 << (index % 64)),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn drain(&mut self, shard: usize, referenced: &mut HashSet<ObjectId>) {
+        for (segment, bits) in self.segments.iter().enumerate() {
+            for (word, value) in bits.iter().enumerate() {
+                let value = value.swap(0, std::sync::atomic::Ordering::Relaxed);
+                if value == 0 {
+                    continue;
+                }
+                for bit in 0..64 {
+                    if value & (1u64 << bit) != 0 {
+                        let index = segment * Self::BITS + word * 64 + bit;
+                        let raw = index * REFERENCED_SHARDS + shard;
+                        referenced.insert(ObjectId::from_raw(raw as u32 + 1));
+                    }
+                }
+            }
+        }
+        self.segments.clear();
+    }
 }
 
 pub struct ReferencedSet {
-    segments: RwLock<Vec<Box<[std::sync::atomic::AtomicU64; 1024]>>>,
+    shards: [RwLock<ReferencedShard>; REFERENCED_SHARDS],
 }
 
 impl Default for ReferencedSet {
@@ -569,85 +757,74 @@ impl Default for ReferencedSet {
 }
 
 impl ReferencedSet {
-    const BITS: usize = 1024 * 64;
-
     pub fn new() -> Self {
         Self {
-            segments: RwLock::new(Vec::new()),
+            shards: std::array::from_fn(|_| RwLock::new(ReferencedShard::new())),
         }
+    }
+
+    fn shard_of(id: ObjectId) -> usize {
+        id.index().saturating_sub(1) % REFERENCED_SHARDS
+    }
+
+    fn index_of(id: ObjectId) -> usize {
+        id.index().saturating_sub(1) / REFERENCED_SHARDS
     }
 
     pub fn insert(&self, id: ObjectId) {
-        let index = id.index().saturating_sub(1);
-        let segment = index / Self::BITS;
+        if id.is_none() {
+            return;
+        }
+        let index = Self::index_of(id);
+        let shard = &self.shards[Self::shard_of(id)];
+        if shard
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(index)
         {
-            let segments = self
-                .segments
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(bits) = segments.get(segment) {
-                bits[index % Self::BITS / 64]
-                    .fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Relaxed);
-                return;
-            }
+            return;
         }
-        let mut segments = self
-            .segments
+        shard
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while segments.len() <= segment {
-            segments.push(Box::new(
-                [const { std::sync::atomic::AtomicU64::new(0) }; 1024],
-            ));
-        }
-        segments[segment][index % Self::BITS / 64]
-            .fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .grow(index);
     }
 
     pub fn remove(&self, id: ObjectId) {
-        let index = id.index().saturating_sub(1);
-        let segment = index / Self::BITS;
-        let segments = self
-            .segments
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(bits) = segments.get(segment) {
-            bits[index % Self::BITS / 64].fetch_and(
-                !(1u64 << (index % 64)),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        if id.is_none() {
+            return;
         }
+        self.shards[Self::shard_of(id)]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(Self::index_of(id));
     }
 
     pub fn take(&self) -> HashSet<ObjectId> {
-        let mut segments = self
-            .segments
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let collected = std::mem::take(&mut *segments);
+        let mut guards: Vec<_> = self
+            .shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .collect();
         let mut referenced = HashSet::new();
-        for (segment, bits) in collected.iter().enumerate() {
-            for (word, value) in bits.iter().enumerate() {
-                let value = value.load(std::sync::atomic::Ordering::Relaxed);
-                if value == 0 {
-                    continue;
-                }
-                for bit in 0..64 {
-                    if value & (1u64 << bit) != 0 {
-                        let index = segment * Self::BITS + word * 64 + bit;
-                        referenced.insert(ObjectId::from_raw(index as u32 + 1));
-                    }
-                }
-            }
+        for (shard, guard) in guards.iter_mut().enumerate() {
+            guard.drain(shard, &mut referenced);
         }
         referenced
     }
 
     pub fn clear(&self) {
-        self.segments
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        for shard in &self.shards {
+            shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .segments
+                .clear();
+        }
     }
 }
 
@@ -707,7 +884,7 @@ pub struct Tables {
     pub overhead_record_commands: std::sync::atomic::AtomicU64,
     pub overhead_record_nanos: std::sync::atomic::AtomicU64,
     pub queue_sequence: std::sync::atomic::AtomicU32,
-    pub ids: RwLock<IdTable>,
+    pub handles: HandleTable,
     pub referenced: ReferencedSet,
     pub pending: RwLock<BTreeMap<ObjectId, PendingObject>>,
     pub resources: RwLock<HashMap<ObjectId, ResourceEntry>>,
@@ -765,11 +942,7 @@ impl Tables {
             overhead_record_commands: std::sync::atomic::AtomicU64::new(0),
             overhead_record_nanos: std::sync::atomic::AtomicU64::new(0),
             queue_sequence: std::sync::atomic::AtomicU32::new(0),
-            ids: RwLock::new(IdTable {
-                object_ids: HashMap::new(),
-                handles: HashMap::new(),
-                allocator: ObjectAllocator::default(),
-            }),
+            handles: HandleTable::new(),
             referenced: ReferencedSet::new(),
             pending: RwLock::new(BTreeMap::new()),
             resources: RwLock::new(HashMap::new()),
@@ -949,16 +1122,8 @@ impl Tables {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn ids_read(&self) -> std::sync::RwLockReadGuard<'_, IdTable> {
-        self.ids
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub fn ids_write(&self) -> std::sync::RwLockWriteGuard<'_, IdTable> {
-        self.ids
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub fn handles(&self) -> &HandleTable {
+        &self.handles
     }
 
     pub fn command_buffers_read(
@@ -1138,13 +1303,8 @@ pub fn update_object_shared(id: ObjectId, update: impl FnOnce(&mut Object)) {
 }
 
 pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
-    let id = {
-        let mut ids = tables().ids_write();
-        let Some(id) = ids.object_ids.remove(&(kind, handle)) else {
-            return;
-        };
-        ids.handles.remove(&id);
-        id
+    let Some(id) = tables().handles().unregister(kind, handle) else {
+        return;
     };
     if kind == ObjectKind::Buffer {
         let mut addresses = tables().addresses_write();
@@ -1177,7 +1337,7 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
 }
 
 pub fn object_known_shared(kind: ObjectKind, handle: usize) -> bool {
-    tables().ids_read().object_ids.contains_key(&(kind, handle))
+    tables().handles().contains(kind, handle)
 }
 
 pub fn apply_descriptor_write_shared(set: ObjectId, bindings: &[DescriptorBindingContent]) {
@@ -1297,7 +1457,7 @@ pub fn surface_supported_usage_shared(
 }
 
 pub fn name_object_shared(kind: ObjectKind, handle: usize, name: String) {
-    if let Some(id) = tables().ids_read().object_ids.get(&(kind, handle)).copied() {
+    if let Some(id) = tables().handles().id(kind, handle) {
         write_object_shared(id);
         if let Some(entry) = tables().pending_write().get_mut(&id) {
             entry.name = name.clone();
@@ -1391,8 +1551,7 @@ pub fn object_id_of(kind: ObjectKind, handle: usize) -> ObjectId {
     if handle == 0 {
         return ObjectId::NONE;
     }
-    let found = tables().ids_read().object_ids.get(&(kind, handle)).copied();
-    match found {
+    match tables().handles().id(kind, handle) {
         Some(id) => {
             tables().referenced.insert(id);
             id
@@ -1411,11 +1570,7 @@ fn unknown_object(kind: &str, handle: usize) {
 }
 
 pub fn allocate_object_id(kind: ObjectKind, handle: usize) -> ObjectId {
-    let mut ids = tables().ids_write();
-    let id = ids.allocator.allocate();
-    ids.object_ids.insert((kind, handle), id);
-    ids.handles.insert(id, handle);
-    id
+    tables().handles().register(kind, handle)
 }
 
 pub fn object_clone_of(id: ObjectId) -> Option<Object> {
@@ -1500,11 +1655,7 @@ pub fn buffer_at_address(address: u64) -> Option<(ObjectId, u64)> {
         .range(..=address)
         .next_back()?;
     let offset = address.saturating_sub(base);
-    let id = tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::Buffer, handle))
-        .copied()?;
+    let id = tables().handles().id(ObjectKind::Buffer, handle)?;
     let size = match tables().resources_read().get(&id) {
         Some(ResourceEntry::Buffer { size, .. }) => *size,
         _ => 0,
@@ -1558,16 +1709,18 @@ pub fn acceleration_inputs(targets: &mut BTreeSet<ObjectId>) {
         .iter()
         .map(|(structure, chain)| (*structure, chain.clone()))
         .collect();
+    let mut collected = Vec::new();
     for (structure, chain) in chains {
         if !tables().pending_read().contains_key(&structure) {
             continue;
         }
         for build in &chain {
             for geometry in &build.geometries {
-                crate::frame::collect_geometry_resources(geometry, targets);
+                crate::frame::collect_geometry_resources(geometry, &mut collected);
             }
         }
     }
+    targets.extend(collected);
 }
 
 pub fn memory_at_pointer(pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
@@ -1581,20 +1734,14 @@ pub fn memory_at_pointer(pointer: usize, len: u64) -> Option<(ObjectId, u64)> {
         }
         (*memory, mapping.offset + offset as u64)
     };
-    let id = tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::Memory, resolved.0))
-        .copied()?;
+    let id = tables().handles().id(ObjectKind::Memory, resolved.0)?;
     Some((id, resolved.1))
 }
 
 fn allocation_size(memory: vk::DeviceMemory) -> Option<u64> {
     let id = tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::Memory, memory.as_raw() as usize))
-        .copied()?;
+        .handles()
+        .id(ObjectKind::Memory, memory.as_raw() as usize)?;
     match tables()
         .pending_read()
         .get(&id)
@@ -2172,12 +2319,7 @@ impl Layer {
         if pending.is_empty() {
             return;
         }
-        let Some(memory) = tables()
-            .ids_read()
-            .object_ids
-            .get(&(ObjectKind::Memory, handle))
-            .copied()
-        else {
+        let Some(memory) = tables().handles().id(ObjectKind::Memory, handle) else {
             return;
         };
         if pending
@@ -2860,7 +3002,7 @@ impl Layer {
         if !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
             return None;
         }
-        let handle = tables().ids_read().handles.get(&memory_id).copied()?;
+        let handle = tables().handles().handle(memory_id)?;
         Some(crate::memory::HostMemory {
             memory: vk::DeviceMemory::from_raw(handle as u64),
             offset: memory_offset,
@@ -2879,7 +3021,7 @@ impl Layer {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(candidate, _), _| *candidate != set);
-        if let Some(handle) = tables().ids_read().handles.get(&set).copied() {
+        if let Some(handle) = tables().handles().handle(set) {
             self.destroy_object(ObjectKind::DescriptorSet, handle);
         }
     }
@@ -3086,7 +3228,7 @@ pub fn layer() -> MutexGuard<'static, Layer> {
 }
 
 pub fn object_of(kind: ObjectKind, handle: usize) -> Option<ObjectId> {
-    tables().ids_read().object_ids.get(&(kind, handle)).copied()
+    tables().handles().id(kind, handle)
 }
 
 pub fn reachable_recordings(root: u32) -> BTreeSet<u32> {
@@ -3337,7 +3479,7 @@ pub fn forget_descriptor_sets_shared(sets: &[ObjectId]) {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(candidate, _), _| candidate != set);
-        if let Some(handle) = tables().ids_read().handles.get(set).copied() {
+        if let Some(handle) = tables().handles().handle(*set) {
             destroy_object_shared(ObjectKind::DescriptorSet, handle);
         }
     }
@@ -3492,7 +3634,7 @@ pub fn record_shader_group_handles_shared(
 }
 
 pub fn destroy_resource_shared(kind: ObjectKind, id: ObjectId) {
-    if let Some(handle) = tables().ids_read().handles.get(&id).copied() {
+    if let Some(handle) = tables().handles().handle(id) {
         destroy_object_shared(kind, handle);
     }
 }
@@ -3591,23 +3733,14 @@ pub fn instance_for_physical_device_shared(
 }
 
 pub fn pipeline_kind_shared(handle: usize) -> Option<ObjectKind> {
-    let ids = tables().ids_read();
-    if ids
-        .object_ids
-        .contains_key(&(ObjectKind::GraphicsPipeline, handle))
-    {
+    let handles = tables().handles();
+    if handles.contains(ObjectKind::GraphicsPipeline, handle) {
         return Some(ObjectKind::GraphicsPipeline);
     }
-    if ids
-        .object_ids
-        .contains_key(&(ObjectKind::ComputePipeline, handle))
-    {
+    if handles.contains(ObjectKind::ComputePipeline, handle) {
         return Some(ObjectKind::ComputePipeline);
     }
-    if ids
-        .object_ids
-        .contains_key(&(ObjectKind::RayTracingPipeline, handle))
-    {
+    if handles.contains(ObjectKind::RayTracingPipeline, handle) {
         return Some(ObjectKind::RayTracingPipeline);
     }
     None
@@ -3629,7 +3762,7 @@ pub fn probe_linear_image_shared(device: vk::Device, id: ObjectId) {
     if !linear {
         return;
     }
-    let Some(handle) = tables().ids_read().handles.get(&id).copied() else {
+    let Some(handle) = tables().handles().handle(id) else {
         return;
     };
     probe_image_subresource_layout_shared(
@@ -3647,10 +3780,8 @@ pub fn probe_image_subresource_layout_shared(
     array_layers: u32,
 ) {
     let Some(id) = tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::Image, image.as_raw() as usize))
-        .copied()
+        .handles()
+        .id(ObjectKind::Image, image.as_raw() as usize)
     else {
         return;
     };
@@ -3745,10 +3876,8 @@ pub fn probe_image_subresource_layout_shared(
 
 pub fn probe_sparse_image_shared(device: vk::Device, image: vk::Image) {
     let Some(id) = tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::Image, image.as_raw() as usize))
-        .copied()
+        .handles()
+        .id(ObjectKind::Image, image.as_raw() as usize)
     else {
         return;
     };
@@ -3825,10 +3954,8 @@ pub fn probe_sparse_image_shared(device: vk::Device, image: vk::Image) {
 
 pub fn probe_sparse_buffer_shared(device: vk::Device, buffer: vk::Buffer) {
     let Some(id) = tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::Buffer, buffer.as_raw() as usize))
-        .copied()
+        .handles()
+        .id(ObjectKind::Buffer, buffer.as_raw() as usize)
     else {
         return;
     };
@@ -3982,7 +4109,7 @@ pub fn detach_capture(
                     sink: buffer.sink.clone(),
                     commands: buffer.commands,
                     updates: Vec::new(),
-                    resources: BTreeSet::new(),
+                    resources: Vec::new(),
                     passes: Vec::new(),
                     colors: ColorState::Absent,
                     children: BTreeSet::new(),

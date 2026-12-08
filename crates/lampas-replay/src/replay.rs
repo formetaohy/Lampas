@@ -24,6 +24,13 @@ pub struct Options {
     pub boundary: Option<Boundary>,
     pub target: Option<ObjectId>,
     pub frame: Option<u32>,
+    pub variant: Option<Variant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Variant {
+    pub event: u32,
+    pub kind: lampas_frame::history::VariantKind,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +49,7 @@ impl Default for Options {
             boundary: None,
             target: None,
             frame: None,
+            variant: None,
         }
     }
 }
@@ -382,6 +390,10 @@ fn execute(
         .boundary
         .map(|boundary| locate(&model, boundary))
         .transpose()?;
+    let variant = options
+        .variant
+        .map(|variant| variant_window(&model, variant))
+        .transpose()?;
     trace("reserve acceleration scratch");
     let prestate = prestate_order(capture, &scan.built(), &scan)?;
     if let Some(scratch) = scratch_requirement(&scene, &context, capture, &prestate, &scan)? {
@@ -401,6 +413,7 @@ fn execute(
         command_buffer_count: 0,
         descriptor_sequence: 0,
         remaining,
+        variant,
         truncated: false,
         patcher,
         active_attachments: BTreeSet::new(),
@@ -541,6 +554,40 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct VariantWindow {
+    kind: lampas_frame::history::VariantKind,
+    start: u32,
+    end: u32,
+    bound: Option<ObjectId>,
+}
+
+fn variant_window(model: &lampas_frame::Frame, variant: Variant) -> Result<VariantWindow, Error> {
+    let index = model
+        .events
+        .iter()
+        .position(|event| event.id.raw() == variant.event)
+        .ok_or(Error::MissingEvent(variant.event))?;
+    let end = model.events[index].command_end;
+    let start = model.events[..index]
+        .iter()
+        .map(|event| event.command_end)
+        .max()
+        .unwrap_or(0)
+        .min(end);
+    if start == end {
+        return Err(Error::UnsupportedCommand(
+            "a pipeline variant of an event whose commands the frame model does not cover",
+        ));
+    }
+    Ok(VariantWindow {
+        kind: variant.kind,
+        start,
+        end,
+        bound: None,
+    })
+}
+
 fn locate(model: &lampas_frame::Frame, boundary: Boundary) -> Result<Remaining, Error> {
     let event = model
         .events
@@ -580,6 +627,7 @@ struct Replayer {
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
+    variant: Option<VariantWindow>,
     truncated: bool,
     patcher: crate::patch::Patcher,
     active_attachments: BTreeSet<ObjectId>,
@@ -843,7 +891,7 @@ impl Replayer {
             self.ordinal = self.ordinal.saturating_add(1);
             let opened = self.open_profile(buffer, ordinal, family)?;
             self.record_command(
-                capture, buffer, recording, &command, visited, passes, family,
+                capture, buffer, recording, &command, visited, passes, family, ordinal,
             )?;
             let probe = self
                 .probe
@@ -1120,6 +1168,86 @@ impl Replayer {
         Ok(buffer)
     }
 
+    fn apply_variant(
+        &mut self,
+        capture: &Capture,
+        buffer: vk::CommandBuffer,
+        ordinal: u32,
+    ) -> Result<(), Error> {
+        let Some(variant) = self.variant else {
+            return Ok(());
+        };
+        if ordinal == variant.start
+            && let Some(pipeline) = self.bound_pipelines.get(&buffer).copied()
+        {
+            let handle = self.scene.create_graphics_pipeline_variant(
+                &self.context,
+                capture,
+                pipeline,
+                variant.kind,
+            )?;
+            unsafe {
+                self.context.device.cmd_bind_pipeline(
+                    buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    handle,
+                )
+            };
+            self.variant = Some(VariantWindow {
+                bound: Some(pipeline),
+                ..variant
+            });
+            return Ok(());
+        }
+        if ordinal == variant.end
+            && let Some(pipeline) = variant.bound
+        {
+            let handle = self
+                .scene
+                .graphics_pipelines
+                .get(&pipeline)
+                .copied()
+                .ok_or(Error::MissingObject(pipeline.raw()))?;
+            unsafe {
+                self.context.device.cmd_bind_pipeline(
+                    buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    handle,
+                )
+            };
+            self.variant = Some(VariantWindow {
+                bound: None,
+                ..variant
+            });
+        }
+        Ok(())
+    }
+
+    fn variant_pipeline_in_window(
+        &mut self,
+        capture: &Capture,
+        pipeline: ObjectId,
+        ordinal: u32,
+    ) -> Result<Option<vk::Pipeline>, Error> {
+        let Some(variant) = self.variant else {
+            return Ok(None);
+        };
+        if ordinal < variant.start || ordinal >= variant.end {
+            return Ok(None);
+        }
+        let handle = self.scene.create_graphics_pipeline_variant(
+            &self.context,
+            capture,
+            pipeline,
+            variant.kind,
+        )?;
+        self.variant = Some(VariantWindow {
+            bound: Some(pipeline),
+            ..variant
+        });
+        Ok(Some(handle))
+    }
+
     fn record_command(
         &mut self,
         capture: &Capture,
@@ -1129,7 +1257,9 @@ impl Replayer {
         visited: &mut BTreeSet<u32>,
         passes: &mut Vec<PassState>,
         family: u32,
+        ordinal: u32,
     ) -> Result<(), Error> {
+        self.apply_variant(capture, buffer, ordinal)?;
         if self.suspended.is_some()
             && !matches!(
                 command,
@@ -1221,11 +1351,14 @@ impl Replayer {
                 pipeline,
             } => {
                 let handle = if *bind_point == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 {
-                    *self
-                        .scene
-                        .graphics_pipelines
-                        .get(pipeline)
-                        .ok_or(Error::MissingObject(pipeline.raw()))?
+                    match self.variant_pipeline_in_window(capture, *pipeline, ordinal)? {
+                        Some(handle) => handle,
+                        None => *self
+                            .scene
+                            .graphics_pipelines
+                            .get(pipeline)
+                            .ok_or(Error::MissingObject(pipeline.raw()))?,
+                    }
                 } else if *bind_point == vk::PipelineBindPoint::COMPUTE.as_raw() as u32 {
                     *self
                         .scene
@@ -1374,26 +1507,29 @@ impl Replayer {
                     bindings,
                 )?;
             }
-            Command::BindVertexBuffer {
-                binding,
-                buffer: vertex,
-                offset,
-                size,
-                stride,
+            Command::BindVertexBuffers {
+                first_binding,
+                buffers: vertex_bindings,
             } => {
-                let handle = self.scene.buffer(*vertex)?;
-                let sizes = size.map(|value| [value]);
-                let strides = stride.map(|value| [value]);
-                let size_slice = sizes.as_ref().map(|values| values.as_slice());
-                let stride_slice = strides.as_ref().map(|values| values.as_slice());
+                let handles = vertex_bindings
+                    .iter()
+                    .map(|binding| self.scene.buffer(binding.buffer))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let offsets: Vec<u64> = vertex_bindings
+                    .iter()
+                    .map(|binding| binding.offset)
+                    .collect();
+                let sizes = optional_column(vertex_bindings.iter().map(|binding| binding.size))?;
+                let strides =
+                    optional_column(vertex_bindings.iter().map(|binding| binding.stride))?;
                 unsafe {
                     self.context.device.cmd_bind_vertex_buffers2(
                         buffer,
-                        *binding,
-                        &[handle],
-                        &[*offset],
-                        size_slice,
-                        stride_slice,
+                        *first_binding,
+                        &handles,
+                        &offsets,
+                        sizes.as_deref(),
+                        strides.as_deref(),
                     )
                 };
             }
@@ -5808,6 +5944,23 @@ pub(crate) fn create_readback_buffer(
         context.device.bind_buffer_memory(buffer, memory, 0)
     })?;
     Ok(ReadbackBuffer { buffer, memory })
+}
+
+fn optional_column(values: impl Iterator<Item = Option<u64>>) -> Result<Option<Vec<u64>>, Error> {
+    let collected: Vec<Option<u64>> = values.collect();
+    let present = collected.iter().filter(|value| value.is_some()).count();
+    match present {
+        0 => Ok(None),
+        count if count == collected.len() => Ok(Some(
+            collected
+                .into_iter()
+                .map(|value| value.expect("lampas optional columns are uniform"))
+                .collect(),
+        )),
+        _ => Err(Error::UnsupportedCommand(
+            "a vertex buffer binding mixed present and absent sizes or strides, which no Vulkan call can express",
+        )),
+    }
 }
 
 fn rect(area: &lampas_model::vulkan::Rect) -> vk::Rect2D {

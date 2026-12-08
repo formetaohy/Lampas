@@ -1423,12 +1423,9 @@ impl Snapshot {
         warnings: &mut Vec<String>,
     ) -> Option<(vk::Buffer, u64)> {
         let object = {
-            let ids = crate::state::tables().ids_read();
-            let id = ids
-                .object_ids
-                .get(&(lampas_core::ObjectKind::Memory, memory.as_raw() as usize))
-                .copied();
-            drop(ids);
+            let id = crate::state::tables()
+                .handles()
+                .id(lampas_core::ObjectKind::Memory, memory.as_raw() as usize);
             id.and_then(|id| {
                 crate::state::tables()
                     .memory_objects

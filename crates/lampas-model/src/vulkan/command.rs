@@ -123,6 +123,14 @@ pub struct SbtRegion {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct VertexBufferBinding {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: Option<u64>,
+    pub stride: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct BufferSlice {
     pub buffer: ObjectId,
     pub offset: u64,
@@ -337,12 +345,9 @@ pub enum Command {
         sets: Vec<ObjectId>,
         dynamic_offsets: Vec<u32>,
     },
-    BindVertexBuffer {
-        binding: u32,
-        buffer: ObjectId,
-        offset: u64,
-        size: Option<u64>,
-        stride: Option<u64>,
+    BindVertexBuffers {
+        first_binding: u32,
+        buffers: Vec<VertexBufferBinding>,
     },
     BindIndexBuffer {
         buffer: ObjectId,
@@ -1065,6 +1070,22 @@ fn get_sbt_region(reader: &mut Reader<'_>) -> Result<SbtRegion> {
     })
 }
 
+fn put_vertex_binding(writer: &mut Writer, binding: &VertexBufferBinding) {
+    put_object(writer, binding.buffer);
+    writer.u64(binding.offset);
+    put_option_u64(writer, binding.size);
+    put_option_u64(writer, binding.stride);
+}
+
+fn get_vertex_binding(reader: &mut Reader<'_>) -> Result<VertexBufferBinding> {
+    Ok(VertexBufferBinding {
+        buffer: get_object(reader)?,
+        offset: reader.u64()?,
+        size: get_option_u64(reader)?,
+        stride: get_option_u64(reader)?,
+    })
+}
+
 fn put_buffer_slice(writer: &mut Writer, slice: &BufferSlice) {
     put_object(writer, slice.buffer);
     writer.u64(slice.offset);
@@ -1411,19 +1432,16 @@ impl Command {
                     Ok(())
                 })?;
             }
-            Self::BindVertexBuffer {
-                binding,
-                buffer,
-                offset,
-                size,
-                stride,
+            Self::BindVertexBuffers {
+                first_binding,
+                buffers,
             } => {
                 writer.u8(6);
-                writer.u32(*binding);
-                put_object(writer, *buffer);
-                writer.u64(*offset);
-                put_option_u64(writer, *size);
-                put_option_u64(writer, *stride);
+                writer.u32(*first_binding);
+                put_vec(writer, buffers, |writer, binding| {
+                    put_vertex_binding(writer, binding);
+                    Ok(())
+                })?;
             }
             Self::BindIndexBuffer {
                 buffer,
@@ -2102,12 +2120,9 @@ impl Command {
                 sets: get_vec(reader, get_object)?,
                 dynamic_offsets: get_vec(reader, |reader| Ok(reader.u32()?))?,
             },
-            6 => Self::BindVertexBuffer {
-                binding: reader.u32()?,
-                buffer: get_object(reader)?,
-                offset: reader.u64()?,
-                size: get_option_u64(reader)?,
-                stride: get_option_u64(reader)?,
+            6 => Self::BindVertexBuffers {
+                first_binding: reader.u32()?,
+                buffers: get_vec(reader, get_vertex_binding)?,
             },
             7 => Self::BindIndexBuffer {
                 buffer: get_object(reader)?,
@@ -2527,15 +2542,31 @@ impl std::fmt::Display for Command {
                 sets.iter().map(|set| set.raw()).collect::<Vec<_>>(),
                 dynamic_offsets.len()
             ),
-            Self::BindVertexBuffer {
-                binding,
-                buffer,
-                offset,
-                size,
-                stride,
+            Self::BindVertexBuffers {
+                first_binding,
+                buffers,
             } => write!(
                 formatter,
-                "BindVertexBuffer({binding}, #{buffer}, {offset}, {size:?}, {stride:?})"
+                "BindVertexBuffers({first_binding}, {})",
+                buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, binding)| format!(
+                        "{}:#{}@{}{}{}",
+                        first_binding + index as u32,
+                        binding.buffer,
+                        binding.offset,
+                        binding
+                            .size
+                            .map(|size| format!(" size={size}"))
+                            .unwrap_or_default(),
+                        binding
+                            .stride
+                            .map(|stride| format!(" stride={stride}"))
+                            .unwrap_or_default()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             ),
             Self::BindIndexBuffer {
                 buffer,

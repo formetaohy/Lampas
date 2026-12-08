@@ -6,7 +6,7 @@ use lampas_model::vulkan::{
     BufferSlice, BuildGeometry, BuildRange, BuildRanges, Command, DescriptorBufferBinding,
     DescriptorBufferSet, EventDependency, ImageBarrier, ImageBlit, ImageCopy, ImageResolve,
     IndirectBuild, MemoryBarrier, Object, Rect, SbtRegion, SubresourceLayers, SubresourceRange,
-    Viewport,
+    VertexBufferBinding, Viewport,
 };
 
 use crate::state;
@@ -1345,19 +1345,23 @@ pub unsafe extern "system" fn bind_vertex_buffers(
     } else {
         unsafe { std::slice::from_raw_parts(offsets, binding_count as usize) }.to_vec()
     };
-    for (index, buffer) in buffer_slice.iter().enumerate() {
-        let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(*buffer));
-        crate::frame::record_command(
-            command_buffer,
-            Command::BindVertexBuffer {
-                binding: first_binding + index as u32,
-                buffer,
-                offset: offset_slice[index],
-                size: None,
-                stride: None,
-            },
-        );
-    }
+    let bindings = buffer_slice
+        .iter()
+        .zip(offset_slice)
+        .map(|(buffer, offset)| VertexBufferBinding {
+            buffer: state::object_id_of(ObjectKind::Buffer, handle_of(*buffer)),
+            offset,
+            size: None,
+            stride: None,
+        })
+        .collect();
+    crate::frame::record_command(
+        command_buffer,
+        Command::BindVertexBuffers {
+            first_binding,
+            buffers: bindings,
+        },
+    );
 }
 
 pub unsafe extern "system" fn bind_vertex_buffers2(
@@ -1408,19 +1412,23 @@ pub unsafe extern "system" fn bind_vertex_buffers2(
     } else {
         Some(unsafe { std::slice::from_raw_parts(strides, count) }.to_vec())
     };
-    for (index, buffer) in buffer_slice.iter().enumerate() {
-        let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(*buffer));
-        crate::frame::record_command(
-            command_buffer,
-            Command::BindVertexBuffer {
-                binding: first_binding + index as u32,
-                buffer,
-                offset: offset_slice[index],
-                size: size_slice.as_ref().map(|sizes| sizes[index]),
-                stride: stride_slice.as_ref().map(|strides| strides[index]),
-            },
-        );
-    }
+    let bindings = buffer_slice
+        .iter()
+        .enumerate()
+        .map(|(index, buffer)| VertexBufferBinding {
+            buffer: state::object_id_of(ObjectKind::Buffer, handle_of(*buffer)),
+            offset: offset_slice[index],
+            size: size_slice.as_ref().map(|sizes| sizes[index]),
+            stride: stride_slice.as_ref().map(|strides| strides[index]),
+        })
+        .collect();
+    crate::frame::record_command(
+        command_buffer,
+        Command::BindVertexBuffers {
+            first_binding,
+            buffers: bindings,
+        },
+    );
 }
 
 fn record_bind_index_buffer(

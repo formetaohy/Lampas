@@ -2567,17 +2567,29 @@ pub fn profile(profile: &lampas_replay::Profile) -> String {
 }
 
 pub fn geometry(geometry: &lampas_frame::geometry::Geometry) -> String {
-    let mut out = format!("event {} draw {}\n", geometry.event, quote(&geometry.label));
-    out.push_str(&format!(
-        "indices={} vertices={} instances={} instance={} sub={} shown={} skipped={}\n",
-        geometry.index_count,
-        geometry.vertex_count,
-        geometry.instance_count,
+    let draw = geometry.draw;
+    let mut out = format!(
+        "event {} draw {}\nsub={} of {} {} elements={} instances={} firstInstance={} firstElement={} vertexOffset={} instance={} shown={} skipped={}\n",
+        geometry.event,
+        quote(&geometry.label),
+        draw.sub,
+        geometry.draws,
+        match geometry.indexed {
+            true => "indices",
+            false => "vertices",
+        },
+        draw.elements(),
+        draw.instance_count,
+        draw.first_instance,
+        match geometry.indexed {
+            true => draw.first_index,
+            false => draw.first_vertex,
+        },
+        draw.vertex_offset,
         geometry.instance,
-        geometry.sub,
         geometry.rows.len(),
         geometry.skipped
-    ));
+    );
     for column in &geometry.columns {
         out.push_str(&format!(
             "column location={} binding={} format={} components={}\n",
@@ -2611,6 +2623,45 @@ pub fn geometry(geometry: &lampas_frame::geometry::Geometry) -> String {
             out.push_str(&parts.join(","));
         }
         out.push('\n');
+    }
+    out
+}
+
+pub fn geometry_draws(list: &lampas_frame::geometry::DrawList) -> String {
+    let mut out = format!(
+        "event {} draw {} ({})\n",
+        list.event,
+        quote(&list.label),
+        match list.indirect {
+            true => "indirect",
+            false => "direct",
+        }
+    );
+    out.push_str(&format!(
+        "draws={} indexed={} columns: sub vertexCount indexCount instanceCount firstVertex firstIndex vertexOffset firstInstance instances\n",
+        list.draws.len(),
+        list.indexed
+    ));
+    for draw in &list.draws {
+        out.push_str(&format!(
+            "{} {} {} {} {} {} {} {} {}\n",
+            draw.sub,
+            draw.vertex_count,
+            draw.index_count,
+            draw.instance_count,
+            draw.first_vertex,
+            draw.first_index,
+            draw.vertex_offset,
+            draw.first_instance,
+            match draw.instance_count {
+                0 => "none".to_owned(),
+                count => format!(
+                    "{}..{}",
+                    draw.first_instance,
+                    draw.first_instance.saturating_add(count)
+                ),
+            }
+        ));
     }
     out
 }
@@ -2837,6 +2888,31 @@ pub fn history(history: &lampas_frame::history::History) -> String {
             && entry.probed
         {
             out.push_str(&format!(" tests=({})", history_tests(tests)));
+            if !entry.variants.is_empty() {
+                let tried: Vec<String> = entry
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        format!(
+                            "{}={}",
+                            variant.kind.name(),
+                            match variant.wrote {
+                                true => "wrote",
+                                false => "blocked",
+                            }
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!(" variants=({})", tried.join(",")));
+                let blocked = entry.blocked_by();
+                out.push_str(&format!(
+                    " blockedBy={}",
+                    match blocked.is_empty() {
+                        true => "none".to_owned(),
+                        false => blocked.join("+"),
+                    }
+                ));
+            }
         }
         out.push('\n');
     }

@@ -580,12 +580,7 @@ pub unsafe extern "system" fn destroy_render_pass(
     };
     unsafe { (next.destroy_render_pass)(device, render_pass, allocator) };
     let handle = handle_of(render_pass);
-    if let Some(id) = state::tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::RenderPass, handle))
-        .copied()
-    {
+    if let Some(id) = state::tables().handles().id(ObjectKind::RenderPass, handle) {
         state::tables()
             .render_pass_final_layouts
             .write()
@@ -740,10 +735,8 @@ pub unsafe extern "system" fn destroy_framebuffer(
     unsafe { (next.destroy_framebuffer)(device, framebuffer, allocator) };
     let handle = handle_of(framebuffer);
     if let Some(id) = state::tables()
-        .ids_read()
-        .object_ids
-        .get(&(ObjectKind::Framebuffer, handle))
-        .copied()
+        .handles()
+        .id(ObjectKind::Framebuffer, handle)
     {
         state::tables()
             .framebuffer_images

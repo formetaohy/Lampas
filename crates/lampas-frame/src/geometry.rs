@@ -25,9 +25,13 @@ pub enum Error {
     #[error("geometry of {0} is not available; only vertex fetching draws carry it")]
     UnsupportedDraw(&'static str),
     #[error(
-        "event {event} issues {count} indirect draws; pass --sub with a value below {count} to choose one"
+        "event {event} issues {count} draw(s); pass --sub with a value below {count} to choose one"
     )]
-    IndirectIndex { event: u32, count: u32 },
+    SubDrawOutOfRange { event: u32, count: u32 },
+    #[error(
+        "event {event} reads its draw count indirect, but the count buffer cannot hold a count for its {count} draw limit"
+    )]
+    IndirectCount { event: u32, count: u32 },
     #[error(
         "event {event} draws {count} instance(s); pass --instance with a value below {count} to choose one"
     )]
@@ -101,16 +105,50 @@ pub struct Row {
     pub restart: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct DrawParameters {
+    pub sub: u32,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_vertex: u32,
+    pub first_index: u32,
+    pub vertex_offset: i32,
+    pub first_instance: u32,
+}
+
+impl DrawParameters {
+    pub fn elements(&self) -> u32 {
+        if self.index_count > 0 {
+            self.index_count
+        } else {
+            self.vertex_count
+        }
+    }
+
+    pub fn instance_range(&self) -> std::ops::Range<u32> {
+        self.first_instance..self.first_instance.saturating_add(self.instance_count)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DrawList {
+    pub event: u32,
+    pub label: String,
+    pub indexed: bool,
+    pub indirect: bool,
+    pub draws: Vec<DrawParameters>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Geometry {
     pub event: u32,
     pub label: String,
     pub indexed: bool,
-    pub index_count: u32,
-    pub vertex_count: u32,
-    pub instance_count: u32,
+    pub indirect: bool,
+    pub draws: u32,
+    pub draw: DrawParameters,
     pub instance: u32,
-    pub sub: u32,
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
     pub skipped: u32,
@@ -164,6 +202,21 @@ struct Draw {
     vertex_offset: i32,
     first_instance: u32,
     sub: u32,
+}
+
+impl Draw {
+    fn parameters(self) -> DrawParameters {
+        DrawParameters {
+            sub: self.sub,
+            vertex_count: self.vertex_count,
+            index_count: self.index_count,
+            instance_count: self.instance_count,
+            first_vertex: self.first_vertex,
+            first_index: self.first_index,
+            vertex_offset: self.vertex_offset,
+            first_instance: self.first_instance,
+        }
+    }
 }
 
 pub struct Plan {
@@ -417,6 +470,65 @@ impl Plan {
         &self.ranges
     }
 
+    pub fn draws(&self, contents: &BTreeMap<ObjectId, Vec<u8>>) -> Result<DrawList, Error> {
+        let buffer = |id: ObjectId| -> Result<&[u8], Error> {
+            contents
+                .get(&id)
+                .map(Vec::as_slice)
+                .ok_or(Error::MissingBufferContent { buffer: id })
+        };
+        let draws = match self.indirect {
+            None => vec![
+                self.direct
+                    .expect("lampas direct draws carry their parameters")
+                    .parameters(),
+            ],
+            Some(indirect) => {
+                let count = self.indirect_count(buffer, indirect)?;
+                let data = buffer(indirect.buffer)?;
+                (0..count)
+                    .map(|sub| {
+                        self.indirect_draw(data, indirect, sub, count)
+                            .map(Draw::parameters)
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?
+            }
+        };
+        Ok(DrawList {
+            event: self.event,
+            label: self.label.clone(),
+            indexed: self.indexed,
+            indirect: self.indirect.is_some(),
+            draws,
+        })
+    }
+
+    fn indirect_count<'a>(
+        &self,
+        buffer: impl Fn(ObjectId) -> Result<&'a [u8], Error>,
+        indirect: IndirectPlan,
+    ) -> Result<u32, Error> {
+        match indirect.count_buffer {
+            Some((count_buffer, offset)) => {
+                let data = buffer(count_buffer)?;
+                let end = offset + 4;
+                if end > data.len() as u64 {
+                    return Err(Error::IndirectCount {
+                        event: self.event,
+                        count: indirect.count,
+                    });
+                }
+                Ok(u32::from_le_bytes(
+                    data[offset as usize..end as usize]
+                        .try_into()
+                        .expect("four bytes"),
+                )
+                .min(indirect.count))
+            }
+            None => Ok(indirect.count),
+        }
+    }
+
     pub fn decode(
         &self,
         contents: &BTreeMap<ObjectId, Vec<u8>>,
@@ -573,11 +685,13 @@ impl Plan {
             event: self.event,
             label: self.label.clone(),
             indexed: self.indexed,
-            index_count: draw.index_count,
-            vertex_count: draw.vertex_count,
-            instance_count: draw.instance_count,
+            indirect: self.indirect.is_some(),
+            draws: match self.indirect {
+                None => 1,
+                Some(indirect) => self.indirect_count(buffer, indirect)?,
+            },
+            draw: draw.parameters(),
             instance,
-            sub: draw.sub,
             columns,
             rows,
             skipped: total.saturating_sub(count),
@@ -590,41 +704,39 @@ impl Plan {
         sub: u32,
     ) -> Result<Draw, Error> {
         let Some(indirect) = self.indirect else {
+            if sub != 0 {
+                return Err(Error::SubDrawOutOfRange {
+                    event: self.event,
+                    count: 1,
+                });
+            }
             return Ok(self
                 .direct
                 .expect("lampas direct draws carry their parameters"));
         };
-        let count = match indirect.count_buffer {
-            Some((count_buffer, offset)) => {
-                let data = buffer(count_buffer)?;
-                let end = offset + 4;
-                if end > data.len() as u64 {
-                    return Err(Error::IndirectIndex {
-                        event: self.event,
-                        count: indirect.count,
-                    });
-                }
-                u32::from_le_bytes(
-                    data[offset as usize..end as usize]
-                        .try_into()
-                        .expect("four bytes"),
-                )
-                .min(indirect.count)
-            }
-            None => indirect.count,
-        };
+        let count = self.indirect_count(&buffer, indirect)?;
         if sub >= count {
-            return Err(Error::IndirectIndex {
+            return Err(Error::SubDrawOutOfRange {
                 event: self.event,
                 count,
             });
         }
         let data = buffer(indirect.buffer)?;
+        self.indirect_draw(data, indirect, sub, count)
+    }
+
+    fn indirect_draw(
+        &self,
+        data: &[u8],
+        indirect: IndirectPlan,
+        sub: u32,
+        count: u32,
+    ) -> Result<Draw, Error> {
         let base = indirect.offset + u64::from(sub) * indirect.stride;
         let fields = if indirect.indexed { 5 } else { 4 };
         let end = base + fields * 4;
         if end > data.len() as u64 {
-            return Err(Error::IndirectIndex {
+            return Err(Error::SubDrawOutOfRange {
                 event: self.event,
                 count,
             });

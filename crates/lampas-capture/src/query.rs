@@ -60,7 +60,7 @@ impl Request {
             else {
                 continue;
             };
-            let Some(handle) = tables().ids_read().handles.get(pool).copied() else {
+            let Some(handle) = tables().handles().handle(*pool) else {
                 continue;
             };
             let Some((device_index, period, valid_bits)) = device_parameters(device) else {

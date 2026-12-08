@@ -134,6 +134,60 @@ pub struct Tests {
     pub scissor_known: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VariantKind {
+    DepthTestDisabled,
+    StencilTestDisabled,
+    CullingDisabled,
+    RasterizerDiscardDisabled,
+}
+
+impl VariantKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DepthTestDisabled => "depthTestDisabled",
+            Self::StencilTestDisabled => "stencilTestDisabled",
+            Self::CullingDisabled => "cullingDisabled",
+            Self::RasterizerDiscardDisabled => "rasterizerDiscardDisabled",
+        }
+    }
+
+    pub const fn blocker(self) -> &'static str {
+        match self {
+            Self::DepthTestDisabled => "depth test",
+            Self::StencilTestDisabled => "stencil test",
+            Self::CullingDisabled => "face culling",
+            Self::RasterizerDiscardDisabled => "rasterization discard",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VariantResult {
+    pub kind: VariantKind,
+    pub wrote: bool,
+}
+
+pub fn candidate_variants(writer: &Writer) -> Vec<VariantKind> {
+    let Some(tests) = writer.tests.as_ref() else {
+        return Vec::new();
+    };
+    let mut variants = Vec::new();
+    if tests.depth_test {
+        variants.push(VariantKind::DepthTestDisabled);
+    }
+    if tests.stencil_test {
+        variants.push(VariantKind::StencilTestDisabled);
+    }
+    if tests.cull_mode != 0 {
+        variants.push(VariantKind::CullingDisabled);
+    }
+    if tests.rasterizer_discard {
+        variants.push(VariantKind::RasterizerDiscardDisabled);
+    }
+    variants
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Probe {
     pub image: ObjectId,
@@ -307,6 +361,7 @@ pub struct Entry {
     pub after: Snapshot,
     pub changed: bool,
     pub probed: bool,
+    pub variants: Vec<VariantResult>,
 }
 
 impl Entry {
@@ -317,6 +372,22 @@ impl Entry {
     pub fn stencil_changed(&self) -> Option<bool> {
         self.before.stencil_changed(&self.after)
     }
+
+    pub fn blocked_by(&self) -> Vec<&'static str> {
+        self.variants
+            .iter()
+            .filter(|variant| variant.wrote)
+            .map(|variant| variant.kind.blocker())
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Observation {
+    pub writer: Writer,
+    pub after: Snapshot,
+    pub probed: bool,
+    pub variants: Vec<VariantResult>,
 }
 
 #[derive(Clone, Debug)]
@@ -871,15 +942,17 @@ impl Plan {
 }
 
 impl History {
-    pub fn build(
-        plan: Plan,
-        initial: Snapshot,
-        observations: Vec<(Writer, Snapshot, bool)>,
-    ) -> Self {
+    pub fn build(plan: Plan, initial: Snapshot, observations: Vec<Observation>) -> Self {
         let mut entries = Vec::with_capacity(observations.len());
         let mut before = initial.clone();
         let mut first_change = None;
-        for (writer, after, probed) in observations {
+        for observation in observations {
+            let Observation {
+                writer,
+                after,
+                probed,
+                variants,
+            } = observation;
             if !writer.kind.carries_value() {
                 entries.push(Entry {
                     writer,
@@ -887,6 +960,7 @@ impl History {
                     after: before.clone(),
                     changed: false,
                     probed,
+                    variants,
                 });
                 continue;
             }
@@ -900,6 +974,7 @@ impl History {
                 after: after.clone(),
                 changed,
                 probed,
+                variants,
             });
             before = after;
         }

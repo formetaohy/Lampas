@@ -17,7 +17,8 @@ pub use command::{
     DescriptorBufferBinding, DescriptorBufferSet, EventDependency, ImageBarrier, ImageBlit,
     ImageCopy, ImageResolve, IndirectBuild, MemoryBarrier, MultiDraw, MultiDrawIndexed,
     PassSampleLocations, RENDERING_RESUMING, RENDERING_SUSPENDING, RateAttachment, Rect, SbtRegion,
-    ShaderBinding, ShadingRateAttachment, SubresourceLayers, SubresourceRange, Viewport,
+    ShaderBinding, ShadingRateAttachment, SubresourceLayers, SubresourceRange, VertexBufferBinding,
+    Viewport,
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,

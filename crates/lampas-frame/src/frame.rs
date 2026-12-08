@@ -855,7 +855,7 @@ const fn mutates_state(command: &Command) -> bool {
             | Command::BindDescriptorSets { .. }
             | Command::SetDescriptorBufferOffsets { .. }
             | Command::PushDescriptorSet { .. }
-            | Command::BindVertexBuffer { .. }
+            | Command::BindVertexBuffers { .. }
             | Command::BindIndexBuffer { .. }
             | Command::PushConstants { .. }
             | Command::SetViewport { .. }
@@ -1990,30 +1990,30 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            Command::BindVertexBuffer {
-                binding,
-                buffer,
-                offset,
-                size,
-                stride,
+            Command::BindVertexBuffers {
+                first_binding,
+                buffers,
             } => {
-                self.state
-                    .vertex_buffers
-                    .retain(|existing| existing.binding != *binding);
-                let position = self
-                    .state
-                    .vertex_buffers
-                    .partition_point(|existing| existing.binding < *binding);
-                self.state.vertex_buffers.insert(
-                    position,
-                    VertexBindingState {
-                        binding: *binding,
-                        buffer: *buffer,
-                        offset: *offset,
-                        size: *size,
-                        stride: *stride,
-                    },
-                );
+                for (index, binding) in buffers.iter().enumerate() {
+                    let binding_index = first_binding.saturating_add(index as u32);
+                    self.state
+                        .vertex_buffers
+                        .retain(|existing| existing.binding != binding_index);
+                    let position = self
+                        .state
+                        .vertex_buffers
+                        .partition_point(|existing| existing.binding < binding_index);
+                    self.state.vertex_buffers.insert(
+                        position,
+                        VertexBindingState {
+                            binding: binding_index,
+                            buffer: binding.buffer,
+                            offset: binding.offset,
+                            size: binding.size,
+                            stride: binding.stride,
+                        },
+                    );
+                }
             }
             Command::BindIndexBuffer {
                 buffer,

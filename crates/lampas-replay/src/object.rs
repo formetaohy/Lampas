@@ -341,6 +341,8 @@ pub struct Scene {
     pub set_layouts: HashMap<ObjectId, vk::DescriptorSetLayout>,
     pub pipeline_layouts: HashMap<ObjectId, vk::PipelineLayout>,
     pub graphics_pipelines: HashMap<ObjectId, vk::Pipeline>,
+    pub graphics_pipeline_variants:
+        HashMap<(ObjectId, lampas_frame::history::VariantKind), vk::Pipeline>,
     pub compute_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub descriptor_sets: HashMap<(ObjectId, u64), vk::DescriptorSet>,
     pub descriptor_buffer_sets: BTreeMap<(ObjectId, u64, ObjectId, u64), vk::DescriptorSet>,
@@ -424,6 +426,7 @@ impl Scene {
             set_layouts: HashMap::new(),
             pipeline_layouts: HashMap::new(),
             graphics_pipelines: HashMap::new(),
+            graphics_pipeline_variants: HashMap::new(),
             compute_pipelines: HashMap::new(),
             descriptor_sets: HashMap::new(),
             descriptor_buffer_sets: BTreeMap::new(),
@@ -2469,6 +2472,9 @@ impl Scene {
                 device.destroy_event(event, None);
             }
             for pipeline in std::mem::take(&mut self.graphics_pipelines).into_values() {
+                device.destroy_pipeline(pipeline, None);
+            }
+            for pipeline in std::mem::take(&mut self.graphics_pipeline_variants).into_values() {
                 device.destroy_pipeline(pipeline, None);
             }
             for pipeline in std::mem::take(&mut self.ray_tracing_pipelines).into_values() {

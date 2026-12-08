@@ -194,6 +194,40 @@ impl Scene {
         id: ObjectId,
         pipeline: &GraphicsPipeline,
     ) -> Result<(), Error> {
+        let handle = self.build_graphics_pipeline(context, id, pipeline, None)?;
+        self.graphics_pipelines.insert(id, handle);
+        Ok(())
+    }
+
+    pub fn create_graphics_pipeline_variant(
+        &mut self,
+        context: &Context,
+        capture: &lampas_frame::Capture,
+        id: ObjectId,
+        variant: lampas_frame::history::VariantKind,
+    ) -> Result<vk::Pipeline, Error> {
+        if let Some(handle) = self.graphics_pipeline_variants.get(&(id, variant)) {
+            return Ok(*handle);
+        }
+        let Some(entry) = capture.objects.get(id) else {
+            return Err(Error::MissingObject(id.raw()));
+        };
+        let Object::GraphicsPipeline(pipeline) = &entry.object else {
+            return Err(Error::MissingObject(id.raw()));
+        };
+        let handle = self.build_graphics_pipeline(context, id, pipeline, Some(variant))?;
+        self.graphics_pipeline_variants
+            .insert((id, variant), handle);
+        Ok(handle)
+    }
+
+    fn build_graphics_pipeline(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        pipeline: &GraphicsPipeline,
+        variant: Option<lampas_frame::history::VariantKind>,
+    ) -> Result<vk::Pipeline, Error> {
         if pipeline.stages.is_empty() && !pipeline.links_libraries() && !pipeline.is_library() {
             return Err(Error::MissingShaderStages(id));
         }
@@ -494,7 +528,7 @@ impl Scene {
                 .as_mut()
                 .map(|node| std::ptr::from_mut(node).cast()),
         ]);
-        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        let mut depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(pipeline.depth_test)
             .depth_write_enable(pipeline.depth_write)
             .depth_compare_op(vk::CompareOp::from_raw(pipeline.depth_compare as i32))
@@ -504,6 +538,53 @@ impl Scene {
             .stencil_test_enable(pipeline.stencil_test)
             .front(stencil_state(&pipeline.stencil_front))
             .back(stencil_state(&pipeline.stencil_back));
+        if let Some(variant) = variant {
+            use lampas_frame::history::VariantKind;
+            match variant {
+                VariantKind::DepthTestDisabled | VariantKind::StencilTestDisabled => {
+                    if !pipeline.has_state(pipeline_state::DEPTH_STENCIL) {
+                        return Err(Error::UnsupportedObject {
+                            id: id.raw(),
+                            operation: "a depth test variant of a pipeline that carries no depth stencil state",
+                        });
+                    }
+                    depth_stencil = match variant {
+                        VariantKind::DepthTestDisabled => depth_stencil
+                            .depth_test_enable(false)
+                            .depth_bounds_test_enable(false),
+                        VariantKind::StencilTestDisabled => {
+                            depth_stencil.stencil_test_enable(false)
+                        }
+                        VariantKind::CullingDisabled | VariantKind::RasterizerDiscardDisabled => {
+                            unreachable!(
+                                "lampas only derives depth variants from depth and stencil variants"
+                            )
+                        }
+                    };
+                }
+                VariantKind::CullingDisabled | VariantKind::RasterizerDiscardDisabled => {
+                    if !pipeline.has_state(pipeline_state::RASTERIZATION) {
+                        return Err(Error::UnsupportedObject {
+                            id: id.raw(),
+                            operation: "a rasterization variant of a pipeline that carries no rasterization state",
+                        });
+                    }
+                    rasterization = match variant {
+                        VariantKind::CullingDisabled => {
+                            rasterization.cull_mode(vk::CullModeFlags::NONE)
+                        }
+                        VariantKind::RasterizerDiscardDisabled => {
+                            rasterization.rasterizer_discard_enable(false)
+                        }
+                        VariantKind::DepthTestDisabled | VariantKind::StencilTestDisabled => {
+                            unreachable!(
+                                "lampas only derives rasterization variants from rasterization overrides"
+                            )
+                        }
+                    };
+                }
+            }
+        }
         let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = pipeline
             .color_attachments
             .iter()
@@ -707,8 +788,7 @@ impl Scene {
             call: "vkCreateGraphicsPipelines",
             source,
         })?;
-        self.graphics_pipelines.insert(id, pipelines[0]);
-        Ok(())
+        Ok(pipelines[0])
     }
 
     pub fn create_ray_tracing_pipeline(

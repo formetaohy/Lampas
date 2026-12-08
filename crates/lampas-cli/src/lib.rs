@@ -421,10 +421,9 @@ enum Command {
         instance: u32,
         #[arg(
             long,
-            default_value_t = 0,
-            help = "Sub-draw of an indirect call to decode"
+            help = "Sub-draw of an indirect call to decode; defaults to listing every draw of the call"
         )]
-        sub: u32,
+        sub: Option<u32>,
         #[arg(long, default_value_t = 0, help = "First vertex or index to print")]
         first: u32,
         #[arg(
@@ -813,6 +812,7 @@ pub fn run() -> Result<(), Error> {
                     boundary,
                     target: Some(readback),
                     frame: Some(index),
+                    variant: None,
                 },
             )?;
             if let Some(path) = out.as_ref() {
@@ -892,6 +892,7 @@ pub fn run() -> Result<(), Error> {
                     boundary: None,
                     target: None,
                     frame: Some(index),
+                    variant: None,
                 },
             )?;
             let mut out = report::profile(&profile);
@@ -958,6 +959,7 @@ pub fn run() -> Result<(), Error> {
                     }),
                     target: None,
                     frame: Some(index),
+                    variant: None,
                 },
                 &ranges,
             )?;
@@ -965,16 +967,52 @@ pub fn run() -> Result<(), Error> {
                 .into_iter()
                 .map(|read| (read.buffer, read.data))
                 .collect();
-            let geometry = plan.decode(
-                &contents,
-                lampas_frame::geometry::Selection {
-                    instance,
-                    sub,
-                    first,
-                    count,
-                },
-            )?;
-            report::geometry(&geometry)
+            let list = plan.draws(&contents)?;
+            let mut text = String::new();
+            match sub {
+                Some(sub) => {
+                    let geometry = plan.decode(
+                        &contents,
+                        lampas_frame::geometry::Selection {
+                            instance,
+                            sub,
+                            first,
+                            count,
+                        },
+                    )?;
+                    text.push_str(&report::geometry(&geometry));
+                }
+                None if list.draws.len() == 1 => {
+                    let geometry = plan.decode(
+                        &contents,
+                        lampas_frame::geometry::Selection {
+                            instance,
+                            sub: 0,
+                            first,
+                            count,
+                        },
+                    )?;
+                    text.push_str(&report::geometry(&geometry));
+                }
+                None => {
+                    text.push_str(&report::geometry_draws(&list));
+                    if let Some(count) = count {
+                        for sub in 0..list.draws.len() as u32 {
+                            let geometry = plan.decode(
+                                &contents,
+                                lampas_frame::geometry::Selection {
+                                    instance,
+                                    sub,
+                                    first,
+                                    count: Some(count),
+                                },
+                            )?;
+                            text.push_str(&report::geometry(&geometry));
+                        }
+                    }
+                }
+            }
+            text
         }
         Command::History {
             capture,

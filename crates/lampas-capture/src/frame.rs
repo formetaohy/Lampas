@@ -657,7 +657,7 @@ impl Layer {
     }
 
     fn frame_resource_set(&self, recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {
-        let mut used = BTreeSet::new();
+        let mut used = Vec::new();
         let mut visited = BTreeSet::new();
         for recording in recordings {
             self.collect_recording_resources(*recording, &mut used, &mut visited);
@@ -670,13 +670,15 @@ impl Layer {
                 collect_binding_resources(&resolved.bindings, &mut used);
             }
         }
-        used
+        used.sort_unstable();
+        used.dedup();
+        used.into_iter().collect()
     }
 
     fn collect_recording_resources(
         &self,
         recording: u32,
-        used: &mut BTreeSet<ObjectId>,
+        used: &mut Vec<ObjectId>,
         visited: &mut BTreeSet<u32>,
     ) {
         if !visited.insert(recording) {
@@ -686,10 +688,10 @@ impl Layer {
         let Some(entry) = entry else {
             return;
         };
-        let (resources, children): (BTreeSet<ObjectId>, Vec<u32>) = {
+        let (resources, children): (Vec<ObjectId>, Vec<u32>) = {
             let buffer = crate::state::lock_recording(&entry);
             (
-                buffer.resources.iter().copied().collect(),
+                buffer.resources.clone(),
                 buffer
                     .updates
                     .iter()
@@ -719,7 +721,7 @@ impl Layer {
         }
     }
 
-    fn collect_descriptor_resources(&self, set: ObjectId, used: &mut BTreeSet<ObjectId>) {
+    fn collect_descriptor_resources(&self, set: ObjectId, used: &mut Vec<ObjectId>) {
         if set.is_none() {
             return;
         }
@@ -884,9 +886,7 @@ impl Layer {
                             .read()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .contains_key(&id);
-                        if !known
-                            && let Some(handle) = tables().ids_read().handles.get(&id).copied()
-                        {
+                        if !known && let Some(handle) = tables().handles().handle(id) {
                             crate::state::probe_sparse_buffer_shared(
                                 vk::Device::from_raw(device as u64),
                                 vk::Buffer::from_raw(handle as u64),
@@ -904,7 +904,7 @@ impl Layer {
                         ));
                         continue;
                     }
-                    let Some(handle) = tables().ids_read().handles.get(&id).copied() else {
+                    let Some(handle) = tables().handles().handle(id) else {
                         continue;
                     };
                     let group = grouped.entry((device, family)).or_default();
@@ -939,9 +939,7 @@ impl Layer {
                             .read()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .contains_key(&id);
-                        if !known
-                            && let Some(handle) = tables().ids_read().handles.get(&id).copied()
-                        {
+                        if !known && let Some(handle) = tables().handles().handle(id) {
                             crate::state::probe_sparse_image_shared(
                                 vk::Device::from_raw(device as u64),
                                 vk::Image::from_raw(handle as u64),
@@ -970,7 +968,7 @@ impl Layer {
                     if !swapchain && !self.image_is_bound(id) {
                         continue;
                     }
-                    let Some(handle) = tables().ids_read().handles.get(&id).copied() else {
+                    let Some(handle) = tables().handles().handle(id) else {
                         continue;
                     };
                     let aspects = image_aspects(format);
@@ -1502,11 +1500,7 @@ impl Layer {
         self.frame_queries.clear();
         tables().pending_write().clear();
         tables().resources_write().clear();
-        {
-            let mut ids = tables().ids_write();
-            ids.object_ids.clear();
-            ids.handles.clear();
-        }
+        tables().handles().clear();
         *tables().addresses_write() = crate::state::AddressTable::default();
         tables()
             .descriptor_sets
@@ -1549,7 +1543,7 @@ impl Layer {
 
 pub(crate) fn collect_geometry_resources(
     geometry: &lampas_model::vulkan::BuildGeometry,
-    used: &mut BTreeSet<ObjectId>,
+    used: &mut Vec<ObjectId>,
 ) {
     use lampas_model::vulkan::BuildGeometry;
     match geometry {
@@ -1561,18 +1555,18 @@ pub(crate) fn collect_geometry_resources(
         } => {
             for slice in [Some(*vertex), *index, *transform].into_iter().flatten() {
                 if !slice.buffer.is_none() {
-                    used.insert(slice.buffer);
+                    used.push(slice.buffer);
                 }
             }
         }
         BuildGeometry::Aabbs { aabbs, .. } => {
             if !aabbs.buffer.is_none() {
-                used.insert(aabbs.buffer);
+                used.push(aabbs.buffer);
             }
         }
         BuildGeometry::Instances { instances, .. } => {
             if !instances.buffer.is_none() {
-                used.insert(instances.buffer);
+                used.push(instances.buffer);
             }
         }
     }
@@ -1858,9 +1852,7 @@ fn aggregate_resources(buffer: &mut RecordingBuffer, command: &Command) {
     if matches!(command, Command::ExecuteCommands { .. }) {
         return;
     }
-    let mut used = BTreeSet::new();
-    collect_command_resources(command, &mut used);
-    buffer.resources.extend(used);
+    collect_command_resources(command, &mut buffer.resources);
 }
 
 fn stencil_range(range: &SubresourceRange) -> SubresourceRange {
@@ -1994,7 +1986,7 @@ pub fn begin_recording_shared(
         sink: tables().blockpipe.sink(recording),
         commands: 0,
         updates: Vec::new(),
-        resources: BTreeSet::new(),
+        resources: Vec::new(),
         passes: Vec::new(),
         colors,
         children: BTreeSet::new(),
@@ -2078,44 +2070,44 @@ pub fn buffer_of_view_shared(view: ObjectId) -> Option<ObjectId> {
 
 fn collect_attachment_resources_shared(
     attachment: &lampas_model::vulkan::Attachment,
-    used: &mut BTreeSet<ObjectId>,
+    used: &mut Vec<ObjectId>,
 ) {
     if let Some(image) = image_of_view_shared(attachment.view) {
-        used.insert(image);
+        used.push(image);
     }
     if let Some(resolve) = attachment.resolve_view
         && let Some(image) = image_of_view_shared(resolve)
     {
-        used.insert(image);
+        used.push(image);
     }
 }
 
 fn collect_binding_resources(
     bindings: &[lampas_model::vulkan::DescriptorBindingContent],
-    used: &mut BTreeSet<ObjectId>,
+    used: &mut Vec<ObjectId>,
 ) {
     for binding in bindings {
         match &binding.content {
             lampas_model::vulkan::DescriptorContent::Buffer { buffer, .. } => {
-                used.insert(*buffer);
+                used.push(*buffer);
             }
             lampas_model::vulkan::DescriptorContent::Image { view, .. } => {
                 if let Some(image) = image_of_view_shared(*view) {
-                    used.insert(image);
+                    used.push(image);
                 }
             }
             lampas_model::vulkan::DescriptorContent::TexelBuffer { view } => {
                 if let Some(buffer) = buffer_of_view_shared(*view) {
-                    used.insert(buffer);
+                    used.push(buffer);
                 }
             }
             lampas_model::vulkan::DescriptorContent::TexelBufferRange { buffer, .. } => {
-                used.insert(*buffer);
+                used.push(*buffer);
             }
             lampas_model::vulkan::DescriptorContent::AccelerationStructure {
                 acceleration_structure,
             } => {
-                used.insert(*acceleration_structure);
+                used.push(*acceleration_structure);
             }
             lampas_model::vulkan::DescriptorContent::InlineUniform { .. }
             | lampas_model::vulkan::DescriptorContent::Unused => {}
@@ -2123,11 +2115,11 @@ fn collect_binding_resources(
     }
 }
 
-fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
+fn collect_command_resources(command: &Command, used: &mut Vec<ObjectId>) {
     if let Some(regions) = command.sbt_regions() {
         for region in regions {
             if !region.buffer.is_none() {
-                used.insert(region.buffer);
+                used.push(region.buffer);
             }
         }
     }
@@ -2160,7 +2152,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
             } else {
                 for view in attachments {
                     if let Some(image) = image_of_view_shared(*view) {
-                        used.insert(image);
+                        used.push(image);
                     }
                 }
             }
@@ -2182,7 +2174,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
                 .chain(density_map.iter().map(|rate| rate.view))
             {
                 if let Some(image) = image_of_view_shared(rate) {
-                    used.insert(image);
+                    used.push(image);
                 }
             }
         }
@@ -2190,7 +2182,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
         Command::SetDescriptorBufferOffsets { sets, .. } => {
             for set in sets {
                 if !set.buffer.is_none() {
-                    used.insert(set.buffer);
+                    used.push(set.buffer);
                 }
                 if let Ok(resolved) = crate::state::resolve_descriptor_buffer_set_shared(
                     set.buffer, set.offset, set.layout,
@@ -2202,16 +2194,16 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
         Command::PushDescriptorSet { bindings, .. } => {
             collect_binding_resources(bindings, used);
         }
-        Command::BindVertexBuffer { buffer, .. } => {
-            used.insert(*buffer);
+        Command::BindVertexBuffers { buffers, .. } => {
+            used.extend(buffers.iter().map(|binding| binding.buffer));
         }
         Command::BindIndexBuffer { buffer, .. } => {
-            used.insert(*buffer);
+            used.push(*buffer);
         }
         Command::DrawIndirect { buffer, .. }
         | Command::DrawMeshTasksIndirect { buffer, .. }
         | Command::DispatchIndirect { buffer, .. } => {
-            used.insert(*buffer);
+            used.push(*buffer);
         }
         Command::DrawIndirectCount {
             buffer,
@@ -2223,20 +2215,20 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
             count_buffer,
             ..
         } => {
-            used.insert(*buffer);
-            used.insert(*count_buffer);
+            used.push(*buffer);
+            used.push(*count_buffer);
         }
         Command::CopyBuffer {
             source,
             destination,
             ..
         } => {
-            used.insert(*source);
-            used.insert(*destination);
+            used.push(*source);
+            used.push(*destination);
         }
         Command::CopyBufferImage { buffer, image, .. } => {
-            used.insert(*buffer);
-            used.insert(*image);
+            used.push(*buffer);
+            used.push(*image);
         }
         Command::CopyImage {
             source,
@@ -2253,14 +2245,14 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
             destination,
             ..
         } => {
-            used.insert(*source);
-            used.insert(*destination);
+            used.push(*source);
+            used.push(*destination);
         }
         Command::ClearColorImage { image, .. } | Command::ClearDepthStencilImage { image, .. } => {
-            used.insert(*image);
+            used.push(*image);
         }
         Command::FillBuffer { buffer, .. } | Command::UpdateBuffer { buffer, .. } => {
-            used.insert(*buffer);
+            used.push(*buffer);
         }
         Command::Barrier {
             image_barriers,
@@ -2293,30 +2285,30 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
             }
         }
         Command::CopyQueryPoolResults { destination, .. } => {
-            used.insert(*destination);
+            used.push(*destination);
         }
         Command::WriteAccelerationStructuresProperties {
             structures, pool, ..
         } => {
             used.extend(structures.iter().copied().filter(|id| !id.is_none()));
-            used.insert(*pool);
+            used.push(*pool);
         }
         Command::SetRayTracingPipelineStackSize { .. } => {}
         Command::ConditionalRenderingBegin { buffer, .. } => {
-            used.insert(*buffer);
+            used.push(*buffer);
         }
         Command::TraceRaysIndirect { dispatch, .. } => {
             if !dispatch.buffer.is_none() {
-                used.insert(dispatch.buffer);
+                used.push(dispatch.buffer);
             }
         }
         Command::BuildAccelerationStructures { builds } => {
             for build in builds {
                 if !build.destination.is_none() {
-                    used.insert(build.destination);
+                    used.push(build.destination);
                 }
                 if let Some(source) = build.source.filter(|source| !source.is_none()) {
-                    used.insert(source);
+                    used.push(source);
                 }
                 for geometry in &build.geometries {
                     collect_geometry_resources(geometry, used);
@@ -2324,7 +2316,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
                 if let Some((indirect, _)) = build.ranges.indirect()
                     && !indirect.address.buffer.is_none()
                 {
-                    used.insert(indirect.address.buffer);
+                    used.push(indirect.address.buffer);
                 }
             }
         }
@@ -2333,11 +2325,11 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
             destination,
             ..
         } => {
-            used.insert(*source);
-            used.insert(*destination);
+            used.push(*source);
+            used.push(*destination);
         }
         Command::WriteBufferMarker { buffer, .. } => {
-            used.insert(*buffer);
+            used.push(*buffer);
         }
         Command::NextSubpass { .. }
         | Command::EndRenderPass
