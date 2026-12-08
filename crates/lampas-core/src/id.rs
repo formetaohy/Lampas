@@ -78,6 +78,7 @@ pub enum ObjectKind {
     SamplerYcbcrConversion,
     AccelerationStructure,
     RayTracingPipeline,
+    ShaderObject,
 }
 
 impl ObjectKind {
@@ -107,6 +108,7 @@ impl ObjectKind {
             Self::SamplerYcbcrConversion => "sampler ycbcr conversion",
             Self::AccelerationStructure => "acceleration structure",
             Self::RayTracingPipeline => "ray tracing pipeline",
+            Self::ShaderObject => "shader object",
         }
     }
 }

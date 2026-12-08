@@ -857,6 +857,21 @@ pub type FnCmdResetQueryPool =
     unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, u32);
 pub type FnCmdBeginQuery =
     unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, vk::QueryControlFlags);
+pub type FnCreateShaders = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::ShaderCreateInfoEXT<'_>,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::ShaderEXT,
+) -> vk::Result;
+pub type FnDestroyShader =
+    unsafe extern "system" fn(vk::Device, vk::ShaderEXT, *const vk::AllocationCallbacks<'_>);
+pub type FnCmdBindShaders = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::ShaderStageFlags,
+    *const vk::ShaderEXT,
+);
 pub type FnCmdEndQuery = unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32);
 pub type FnCmdBeginQueryIndexed =
     unsafe extern "system" fn(vk::CommandBuffer, vk::QueryPool, u32, vk::QueryControlFlags, u32);
@@ -1524,6 +1539,9 @@ pub struct DeviceNext {
     pub create_query_pool: FnCreateQueryPool,
     pub destroy_query_pool: FnDestroyQueryPool,
     pub get_query_pool_results: FnGetQueryPoolResults,
+    pub create_shaders: Option<FnCreateShaders>,
+    pub destroy_shader: Option<FnDestroyShader>,
+    pub cmd_bind_shaders: Option<FnCmdBindShaders>,
     pub cmd_reset_query_pool: Option<FnCmdResetQueryPool>,
     pub cmd_begin_query: Option<FnCmdBeginQuery>,
     pub cmd_end_query: Option<FnCmdEndQuery>,
@@ -1938,6 +1956,9 @@ impl DeviceNext {
                 create_query_pool: load!(c"vkCreateQueryPool"),
                 destroy_query_pool: load!(c"vkDestroyQueryPool"),
                 get_query_pool_results: load!(c"vkGetQueryPoolResults"),
+                create_shaders: load_optional!(c"vkCreateShadersEXT"),
+                destroy_shader: load_optional!(c"vkDestroyShaderEXT"),
+                cmd_bind_shaders: load_optional!(c"vkCmdBindShadersEXT"),
                 cmd_reset_query_pool: load_optional!(c"vkCmdResetQueryPool"),
                 cmd_begin_query: load_optional!(c"vkCmdBeginQuery"),
                 cmd_end_query: load_optional!(c"vkCmdEndQuery"),

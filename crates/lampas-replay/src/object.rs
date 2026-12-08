@@ -278,6 +278,8 @@ pub struct Scene {
     pub descriptor_pools: Vec<vk::DescriptorPool>,
     pub semaphores: HashMap<ObjectId, vk::Semaphore>,
     pub query_pools: HashMap<ObjectId, Option<vk::QueryPool>>,
+    pub shader_objects: HashMap<ObjectId, vk::ShaderEXT>,
+    shader_object_destroy: Option<crate::context::FnDestroyShader>,
     pub events: HashMap<ObjectId, vk::Event>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
@@ -356,6 +358,8 @@ impl Scene {
             descriptor_pools: Vec::new(),
             semaphores: HashMap::new(),
             query_pools: HashMap::new(),
+            shader_objects: HashMap::new(),
+            shader_object_destroy: context.optional.destroy_shader,
             events: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
@@ -471,6 +475,9 @@ impl Scene {
                 }
                 Object::Shader(shader) => {
                     scene.create_shader(context, entry.id, shader)?;
+                }
+                Object::ShaderObject(shader) => {
+                    scene.create_shader_object(context, entry.id, shader)?;
                 }
                 _ => {}
             }
@@ -1562,6 +1569,92 @@ impl Scene {
         Ok(())
     }
 
+    fn create_shader_object(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        shader: &lampas_model::vulkan::ShaderObject,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_shaders
+            .ok_or(Error::UnsupportedCommand("shader objects"))?;
+        let set_layouts: Vec<vk::DescriptorSetLayout> = shader
+            .set_layouts
+            .iter()
+            .map(|layout| {
+                self.set_layouts
+                    .get(layout)
+                    .copied()
+                    .ok_or(Error::MissingObject(layout.raw()))
+            })
+            .collect::<Result<_, _>>()?;
+        let push_constants: Vec<vk::PushConstantRange> = shader
+            .push_constants
+            .iter()
+            .map(|range| {
+                vk::PushConstantRange::default()
+                    .stage_flags(vk::ShaderStageFlags::from_raw(range.stages))
+                    .offset(range.offset)
+                    .size(range.size)
+            })
+            .collect();
+        let map_entries: Vec<vk::SpecializationMapEntry> = shader
+            .specialization
+            .constants
+            .iter()
+            .map(|constant| {
+                vk::SpecializationMapEntry::default()
+                    .constant_id(constant.id)
+                    .offset(constant.offset)
+                    .size(constant.size as usize)
+            })
+            .collect();
+        let mut specialization = vk::SpecializationInfo::default()
+            .map_entries(&map_entries)
+            .data(&shader.specialization.data);
+        let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(shader.required_subgroup_size.unwrap_or(0));
+        let entry_point = std::ffi::CString::new(shader.entry_point.as_bytes())
+            .map_err(|_| Error::UnsupportedCommand("shader object entry point"))?;
+        let mut info = vk::ShaderCreateInfoEXT::default()
+            .flags(vk::ShaderCreateFlagsEXT::from_raw(shader.flags))
+            .stage(vk::ShaderStageFlags::from_raw(shader.stage))
+            .next_stage(vk::ShaderStageFlags::from_raw(shader.next_stage))
+            .code_type(vk::ShaderCodeTypeEXT::from_raw(shader.code_type as i32))
+            .code(&shader.code)
+            .name(&entry_point)
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constants);
+        if !shader.specialization.data.is_empty() {
+            info = info.specialization_info(&specialization);
+        } else {
+            specialization = vk::SpecializationInfo::default();
+            info = info.specialization_info(&specialization);
+        }
+        if shader.required_subgroup_size.is_some() {
+            info = info.push_next(&mut subgroup);
+        }
+        let mut created = vk::ShaderEXT::null();
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                1,
+                &info,
+                std::ptr::null(),
+                &mut created,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateShadersEXT",
+                source: result,
+            });
+        }
+        self.shader_objects.insert(id, created);
+        Ok(())
+    }
+
     fn create_render_pass(
         &mut self,
         context: &Context,
@@ -2140,6 +2233,15 @@ impl Scene {
 
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
+            if !self.shader_objects.is_empty() {
+                if let Some(destroy) = self.shader_object_destroy {
+                    for shader in std::mem::take(&mut self.shader_objects).into_values() {
+                        destroy(device.handle(), shader, std::ptr::null());
+                    }
+                } else {
+                    self.shader_objects.clear();
+                }
+            }
             if self.dummy.sampler != vk::Sampler::null() {
                 device.destroy_sampler(self.dummy.sampler, None);
                 self.dummy.sampler = vk::Sampler::null();

@@ -617,7 +617,8 @@ pub unsafe extern "system" fn begin_render_pass2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(begin) = next.cmd_begin_render_pass2 else {
+    let Some(begin) = state::next_function(next.cmd_begin_render_pass2, "vkCmdBeginRenderPass2")
+    else {
         return;
     };
     unsafe { begin(command_buffer, begin_info, subpass_info) };
@@ -653,7 +654,7 @@ pub unsafe extern "system" fn next_subpass2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(subpass) = next.cmd_next_subpass2 else {
+    let Some(subpass) = state::next_function(next.cmd_next_subpass2, "vkCmdNextSubpass2") else {
         return;
     };
     unsafe { subpass(command_buffer, subpass_info, end_info) };
@@ -684,7 +685,7 @@ pub unsafe extern "system" fn end_render_pass2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(end) = next.cmd_end_render_pass2 else {
+    let Some(end) = state::next_function(next.cmd_end_render_pass2, "vkCmdEndRenderPass2") else {
         return;
     };
     unsafe { end(command_buffer, end_info) };
@@ -701,8 +702,8 @@ pub unsafe extern "system" fn begin_rendering(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_begin) = next.cmd_begin_rendering else {
-        state::missing_function("vkCmdBeginRendering");
+    let Some(next_begin) = state::next_function(next.cmd_begin_rendering, "vkCmdBeginRendering")
+    else {
         return;
     };
     unsafe { next_begin(command_buffer, rendering_info) };
@@ -827,8 +828,7 @@ pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_end) = next.cmd_end_rendering else {
-        state::missing_function("vkCmdEndRendering");
+    let Some(next_end) = state::next_function(next.cmd_end_rendering, "vkCmdEndRendering") else {
         return;
     };
     unsafe { next_end(command_buffer) };
@@ -842,8 +842,8 @@ pub unsafe extern "system" fn end_rendering2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_end) = next.cmd_end_rendering2 else {
-        state::missing_function("vkCmdEndRendering2KHR");
+    let Some(next_end) = state::next_function(next.cmd_end_rendering2, "vkCmdEndRendering2KHR")
+    else {
         return;
     };
     unsafe { next_end(command_buffer, info) };
@@ -967,8 +967,10 @@ pub unsafe extern "system" fn bind_descriptor_sets2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(bind) = next.cmd_bind_descriptor_sets2 else {
-        state::missing_function("vkCmdBindDescriptorSets2KHR");
+    let Some(bind) = state::next_function(
+        next.cmd_bind_descriptor_sets2,
+        "vkCmdBindDescriptorSets2KHR",
+    ) else {
         return;
     };
     unsafe { bind(command_buffer, info) };
@@ -1028,8 +1030,10 @@ pub unsafe extern "system" fn bind_descriptor_buffers(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(bind) = next.cmd_bind_descriptor_buffers else {
-        state::missing_function("vkCmdBindDescriptorBuffersEXT");
+    let Some(bind) = state::next_function(
+        next.cmd_bind_descriptor_buffers,
+        "vkCmdBindDescriptorBuffersEXT",
+    ) else {
         return;
     };
     unsafe { bind(command_buffer, buffer_count, infos) };
@@ -1077,8 +1081,10 @@ pub unsafe extern "system" fn set_descriptor_buffer_offsets(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(bind) = next.cmd_set_descriptor_buffer_offsets else {
-        state::missing_function("vkCmdSetDescriptorBufferOffsetsEXT");
+    let Some(bind) = state::next_function(
+        next.cmd_set_descriptor_buffer_offsets,
+        "vkCmdSetDescriptorBufferOffsetsEXT",
+    ) else {
         return;
     };
     unsafe {
@@ -1107,13 +1113,13 @@ pub unsafe extern "system" fn set_descriptor_buffer_offsets(
     for (index, (buffer_index, offset)) in indices.iter().zip(offsets.iter()).enumerate() {
         let set = first_set.saturating_add(index as u32);
         let Some(set_layout) = set_layouts.get(set as usize).copied() else {
-            state::warning_now(format!(
+            state::blocker_now(format!(
                 "vkCmdSetDescriptorBufferOffsetsEXT bound set {set}, which pipeline layout #{layout_id} does not declare"
             ));
             continue;
         };
         let Some(binding) = bound.get(*buffer_index as usize) else {
-            state::warning_now(format!(
+            state::blocker_now(format!(
                 "vkCmdSetDescriptorBufferOffsetsEXT bound set {set} to descriptor buffer {buffer_index}, which the command buffer never bound"
             ));
             continue;
@@ -1146,8 +1152,9 @@ pub unsafe extern "system" fn push_descriptor_set(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(push) = next.cmd_push_descriptor_set else {
-        state::missing_function("vkCmdPushDescriptorSet");
+    let Some(push) =
+        state::next_function(next.cmd_push_descriptor_set, "vkCmdPushDescriptorSetKHR")
+    else {
         return;
     };
     unsafe { push(command_buffer, bind_point, layout, set, write_count, writes) };
@@ -1168,8 +1175,9 @@ pub unsafe extern "system" fn push_descriptor_set2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(push) = next.cmd_push_descriptor_set2 else {
-        state::missing_function("vkCmdPushDescriptorSet2KHR");
+    let Some(push) =
+        state::next_function(next.cmd_push_descriptor_set2, "vkCmdPushDescriptorSet2KHR")
+    else {
         return;
     };
     unsafe { push(command_buffer, info) };
@@ -1240,8 +1248,10 @@ pub unsafe extern "system" fn push_descriptor_set_with_template(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(push) = next.cmd_push_descriptor_set_with_template else {
-        state::missing_function("vkCmdPushDescriptorSetWithTemplateKHR");
+    let Some(push) = state::next_function(
+        next.cmd_push_descriptor_set_with_template,
+        "vkCmdPushDescriptorSetWithTemplateKHR",
+    ) else {
         return;
     };
     unsafe { push(command_buffer, template, layout, set, data) };
@@ -1255,8 +1265,10 @@ pub unsafe extern "system" fn push_descriptor_set_with_template2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(push) = next.cmd_push_descriptor_set_with_template2 else {
-        state::missing_function("vkCmdPushDescriptorSetWithTemplate2KHR");
+    let Some(push) = state::next_function(
+        next.cmd_push_descriptor_set_with_template2,
+        "vkCmdPushDescriptorSetWithTemplate2KHR",
+    ) else {
         return;
     };
     unsafe { push(command_buffer, info) };
@@ -1359,7 +1371,9 @@ pub unsafe extern "system" fn bind_vertex_buffers2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_bind) = next.cmd_bind_vertex_buffers2 else {
+    let Some(next_bind) =
+        state::next_function(next.cmd_bind_vertex_buffers2, "vkCmdBindVertexBuffers2")
+    else {
         return;
     };
     unsafe {
@@ -1453,8 +1467,8 @@ pub unsafe extern "system" fn bind_index_buffer2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(bind) = next.cmd_bind_index_buffer2 else {
-        state::missing_function("vkCmdBindIndexBuffer2");
+    let Some(bind) = state::next_function(next.cmd_bind_index_buffer2, "vkCmdBindIndexBuffer2")
+    else {
         return;
     };
     unsafe { bind(command_buffer, buffer, offset, size, index_type) };
@@ -1490,8 +1504,8 @@ pub unsafe extern "system" fn push_constants2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(push) = next.cmd_push_constants2 else {
-        state::missing_function("vkCmdPushConstants2KHR");
+    let Some(push) = state::next_function(next.cmd_push_constants2, "vkCmdPushConstants2KHR")
+    else {
         return;
     };
     unsafe { push(command_buffer, info) };
@@ -1633,7 +1647,10 @@ pub unsafe extern "system" fn set_viewport_with_count(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_set) = next.cmd_set_viewport_with_count else {
+    let Some(next_set) = state::next_function(
+        next.cmd_set_viewport_with_count,
+        "vkCmdSetViewportWithCount",
+    ) else {
         return;
     };
     unsafe { next_set(command_buffer, viewport_count, viewports) };
@@ -1672,7 +1689,9 @@ pub unsafe extern "system" fn set_scissor_with_count(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_set) = next.cmd_set_scissor_with_count else {
+    let Some(next_set) =
+        state::next_function(next.cmd_set_scissor_with_count, "vkCmdSetScissorWithCount")
+    else {
         return;
     };
     unsafe { next_set(command_buffer, scissor_count, scissors) };
@@ -1808,7 +1827,9 @@ pub unsafe extern "system" fn draw_indirect_count(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_draw) = next.cmd_draw_indirect_count else {
+    let Some(next_draw) =
+        state::next_function(next.cmd_draw_indirect_count, "vkCmdDrawIndirectCount")
+    else {
         return;
     };
     unsafe {
@@ -1846,7 +1867,10 @@ pub unsafe extern "system" fn draw_indexed_indirect_count(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_draw) = next.cmd_draw_indexed_indirect_count else {
+    let Some(next_draw) = state::next_function(
+        next.cmd_draw_indexed_indirect_count,
+        "vkCmdDrawIndexedIndirectCount",
+    ) else {
         return;
     };
     unsafe {
@@ -2360,7 +2384,7 @@ pub unsafe extern "system" fn copy_buffer2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_buffer2 else {
+    let Some(copy) = state::next_function(next.cmd_copy_buffer2, "vkCmdCopyBuffer2") else {
         return;
     };
     unsafe { copy(command_buffer, info) };
@@ -2430,7 +2454,7 @@ pub unsafe extern "system" fn copy_image2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_image2 else {
+    let Some(copy) = state::next_function(next.cmd_copy_image2, "vkCmdCopyImage2") else {
         return;
     };
     unsafe { copy(command_buffer, info) };
@@ -2505,7 +2529,7 @@ pub unsafe extern "system" fn blit_image2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(blit) = next.cmd_blit_image2 else {
+    let Some(blit) = state::next_function(next.cmd_blit_image2, "vkCmdBlitImage2") else {
         return;
     };
     unsafe { blit(command_buffer, info) };
@@ -2578,7 +2602,7 @@ pub unsafe extern "system" fn resolve_image2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(resolve) = next.cmd_resolve_image2 else {
+    let Some(resolve) = state::next_function(next.cmd_resolve_image2, "vkCmdResolveImage2") else {
         return;
     };
     unsafe { resolve(command_buffer, info) };
@@ -2798,7 +2822,9 @@ pub unsafe extern "system" fn copy_buffer_to_image2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_buffer_to_image2 else {
+    let Some(copy) =
+        state::next_function(next.cmd_copy_buffer_to_image2, "vkCmdCopyBufferToImage2")
+    else {
         return;
     };
     unsafe { copy(command_buffer, info) };
@@ -2868,7 +2894,9 @@ pub unsafe extern "system" fn copy_image_to_buffer2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_image_to_buffer2 else {
+    let Some(copy) =
+        state::next_function(next.cmd_copy_image_to_buffer2, "vkCmdCopyImageToBuffer2")
+    else {
         return;
     };
     unsafe { copy(command_buffer, info) };
@@ -2986,7 +3014,8 @@ pub unsafe extern "system" fn clear_attachments(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(clear) = next.cmd_clear_attachments else {
+    let Some(clear) = state::next_function(next.cmd_clear_attachments, "vkCmdClearAttachments")
+    else {
         return;
     };
     unsafe {
@@ -3070,7 +3099,7 @@ pub unsafe extern "system" fn dispatch_base(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(dispatch) = next.cmd_dispatch_base else {
+    let Some(dispatch) = state::next_function(next.cmd_dispatch_base, "vkCmdDispatchBase") else {
         return;
     };
     unsafe {
@@ -3114,7 +3143,7 @@ pub unsafe extern "system" fn set_cull_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_cull_mode else {
+    let Some(set) = state::next_function(next.cmd_set_cull_mode, "vkCmdSetCullMode") else {
         return;
     };
     unsafe { set(command_buffer, cull_mode) };
@@ -3131,7 +3160,7 @@ pub unsafe extern "system" fn set_front_face(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_front_face else {
+    let Some(set) = state::next_function(next.cmd_set_front_face, "vkCmdSetFrontFace") else {
         return;
     };
     unsafe { set(command_buffer, front_face) };
@@ -3148,7 +3177,9 @@ pub unsafe extern "system" fn set_primitive_topology(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_primitive_topology else {
+    let Some(set) =
+        state::next_function(next.cmd_set_primitive_topology, "vkCmdSetPrimitiveTopology")
+    else {
         return;
     };
     unsafe { set(command_buffer, topology) };
@@ -3165,7 +3196,10 @@ pub unsafe extern "system" fn set_primitive_restart_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_primitive_restart_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_primitive_restart_enable,
+        "vkCmdSetPrimitiveRestartEnable",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -3182,7 +3216,8 @@ pub unsafe extern "system" fn set_depth_test_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_test_enable else {
+    let Some(set) = state::next_function(next.cmd_set_depth_test_enable, "vkCmdSetDepthTestEnable")
+    else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -3199,7 +3234,9 @@ pub unsafe extern "system" fn set_depth_write_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_write_enable else {
+    let Some(set) =
+        state::next_function(next.cmd_set_depth_write_enable, "vkCmdSetDepthWriteEnable")
+    else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -3216,7 +3253,8 @@ pub unsafe extern "system" fn set_depth_compare_op(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_compare_op else {
+    let Some(set) = state::next_function(next.cmd_set_depth_compare_op, "vkCmdSetDepthCompareOp")
+    else {
         return;
     };
     unsafe { set(command_buffer, compare_op) };
@@ -3233,7 +3271,10 @@ pub unsafe extern "system" fn set_depth_bounds_test_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_bounds_test_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_depth_bounds_test_enable,
+        "vkCmdSetDepthBoundsTestEnable",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -3252,7 +3293,7 @@ pub unsafe extern "system" fn set_depth_bias(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_bias else {
+    let Some(set) = state::next_function(next.cmd_set_depth_bias, "vkCmdSetDepthBias") else {
         return;
     };
     unsafe { set(command_buffer, constant_factor, clamp, slope_factor) };
@@ -3273,7 +3314,8 @@ pub unsafe extern "system" fn set_depth_bias_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_bias_enable else {
+    let Some(set) = state::next_function(next.cmd_set_depth_bias_enable, "vkCmdSetDepthBiasEnable")
+    else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -3290,7 +3332,10 @@ pub unsafe extern "system" fn set_stencil_test_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_stencil_test_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_stencil_test_enable,
+        "vkCmdSetStencilTestEnable",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -3311,7 +3356,7 @@ pub unsafe extern "system" fn set_stencil_op(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_stencil_op else {
+    let Some(set) = state::next_function(next.cmd_set_stencil_op, "vkCmdSetStencilOp") else {
         return;
     };
     unsafe {
@@ -3344,7 +3389,10 @@ pub unsafe extern "system" fn set_stencil_compare_mask(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_stencil_compare_mask else {
+    let Some(set) = state::next_function(
+        next.cmd_set_stencil_compare_mask,
+        "vkCmdSetStencilCompareMask",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, face, compare_mask) };
@@ -3365,7 +3413,9 @@ pub unsafe extern "system" fn set_stencil_write_mask(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_stencil_write_mask else {
+    let Some(set) =
+        state::next_function(next.cmd_set_stencil_write_mask, "vkCmdSetStencilWriteMask")
+    else {
         return;
     };
     unsafe { set(command_buffer, face, write_mask) };
@@ -3386,7 +3436,9 @@ pub unsafe extern "system" fn set_stencil_reference(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_stencil_reference else {
+    let Some(set) =
+        state::next_function(next.cmd_set_stencil_reference, "vkCmdSetStencilReference")
+    else {
         return;
     };
     unsafe { set(command_buffer, face, reference) };
@@ -3406,7 +3458,10 @@ pub unsafe extern "system" fn set_rasterizer_discard_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_rasterizer_discard_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_rasterizer_discard_enable,
+        "vkCmdSetRasterizerDiscardEnable",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -3424,7 +3479,7 @@ pub unsafe extern "system" fn set_depth_bounds(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_bounds else {
+    let Some(set) = state::next_function(next.cmd_set_depth_bounds, "vkCmdSetDepthBounds") else {
         return;
     };
     unsafe { set(command_buffer, min_depth_bounds, max_depth_bounds) };
@@ -3444,7 +3499,8 @@ pub unsafe extern "system" fn set_blend_constants(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_blend_constants else {
+    let Some(set) = state::next_function(next.cmd_set_blend_constants, "vkCmdSetBlendConstants")
+    else {
         return;
     };
     unsafe { set(command_buffer, constants) };
@@ -3464,7 +3520,7 @@ pub unsafe extern "system" fn set_logic_op(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_logic_op else {
+    let Some(set) = state::next_function(next.cmd_set_logic_op, "vkCmdSetLogicOp") else {
         return;
     };
     unsafe { set(command_buffer, logic_op) };
@@ -3478,7 +3534,7 @@ pub unsafe extern "system" fn set_line_width(command_buffer: vk::CommandBuffer, 
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_line_width else {
+    let Some(set) = state::next_function(next.cmd_set_line_width, "vkCmdSetLineWidth") else {
         return;
     };
     unsafe { set(command_buffer, line_width) };
@@ -3496,7 +3552,10 @@ pub unsafe extern "system" fn set_color_write_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_color_write_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_color_write_enable,
+        "vkCmdSetColorWriteEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, attachment_count, enables) };
@@ -3523,7 +3582,7 @@ pub unsafe extern "system" fn draw_mesh_tasks(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(draw) = next.cmd_draw_mesh_tasks else {
+    let Some(draw) = state::next_function(next.cmd_draw_mesh_tasks, "vkCmdDrawMeshTasksEXT") else {
         return;
     };
     unsafe { draw(command_buffer, group_count_x, group_count_y, group_count_z) };
@@ -3548,7 +3607,8 @@ pub unsafe extern "system" fn draw_mesh_tasks_nv(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(draw) = next.cmd_draw_mesh_tasks_nv else {
+    let Some(draw) = state::next_function(next.cmd_draw_mesh_tasks_nv, "vkCmdDrawMeshTasksNV")
+    else {
         return;
     };
     unsafe { draw(command_buffer, task_count, first_task) };
@@ -3574,7 +3634,10 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(draw) = next.cmd_draw_mesh_tasks_indirect else {
+    let Some(draw) = state::next_function(
+        next.cmd_draw_mesh_tasks_indirect,
+        "vkCmdDrawMeshTasksIndirectEXT",
+    ) else {
         return;
     };
     unsafe { draw(command_buffer, buffer, offset, draw_count, stride) };
@@ -3605,7 +3668,10 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect_count(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(draw) = next.cmd_draw_mesh_tasks_indirect_count else {
+    let Some(draw) = state::next_function(
+        next.cmd_draw_mesh_tasks_indirect_count,
+        "vkCmdDrawMeshTasksIndirectCountEXT",
+    ) else {
         return;
     };
     unsafe {
@@ -3650,8 +3716,7 @@ pub unsafe extern "system" fn trace_rays(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(trace) = next.cmd_trace_rays else {
-        state::missing_function("vkCmdTraceRaysKHR");
+    let Some(trace) = state::next_function(next.cmd_trace_rays, "vkCmdTraceRaysKHR") else {
         return;
     };
     unsafe {
@@ -3904,8 +3969,10 @@ pub unsafe extern "system" fn build_acceleration_structures(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(build) = next.cmd_build_acceleration_structures else {
-        state::missing_function("vkCmdBuildAccelerationStructuresKHR");
+    let Some(build) = state::next_function(
+        next.cmd_build_acceleration_structures,
+        "vkCmdBuildAccelerationStructuresKHR",
+    ) else {
         return;
     };
     unsafe { build(command_buffer, build_count, build_infos, ranges) };
@@ -3956,8 +4023,10 @@ pub unsafe extern "system" fn build_acceleration_structures_indirect(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(build) = next.cmd_build_acceleration_structures_indirect else {
-        state::missing_function("vkCmdBuildAccelerationStructuresIndirectKHR");
+    let Some(build) = state::next_function(
+        next.cmd_build_acceleration_structures_indirect,
+        "vkCmdBuildAccelerationStructuresIndirectKHR",
+    ) else {
         return;
     };
     unsafe {
@@ -3986,8 +4055,10 @@ pub unsafe extern "system" fn copy_acceleration_structure(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_acceleration_structure else {
-        state::missing_function("vkCmdCopyAccelerationStructureKHR");
+    let Some(copy) = state::next_function(
+        next.cmd_copy_acceleration_structure,
+        "vkCmdCopyAccelerationStructureKHR",
+    ) else {
         return;
     };
     unsafe { copy(command_buffer, info) };
@@ -4021,8 +4092,10 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_acceleration_structure_to_memory else {
-        state::missing_function("vkCmdCopyAccelerationStructureToMemoryKHR");
+    let Some(copy) = state::next_function(
+        next.cmd_copy_acceleration_structure_to_memory,
+        "vkCmdCopyAccelerationStructureToMemoryKHR",
+    ) else {
         return;
     };
     unsafe { copy(command_buffer, info) };
@@ -4042,8 +4115,10 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_memory_to_acceleration_structure else {
-        state::missing_function("vkCmdCopyMemoryToAccelerationStructureKHR");
+    let Some(copy) = state::next_function(
+        next.cmd_copy_memory_to_acceleration_structure,
+        "vkCmdCopyMemoryToAccelerationStructureKHR",
+    ) else {
         return;
     };
     unsafe { copy(command_buffer, info) };
@@ -4067,8 +4142,9 @@ pub unsafe extern "system" fn trace_rays_indirect(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(trace) = next.cmd_trace_rays_indirect else {
-        state::missing_function("vkCmdTraceRaysIndirectKHR");
+    let Some(trace) =
+        state::next_function(next.cmd_trace_rays_indirect, "vkCmdTraceRaysIndirectKHR")
+    else {
         return;
     };
     unsafe { trace(command_buffer, raygen, miss, hit, callable, address) };
@@ -4097,8 +4173,9 @@ pub unsafe extern "system" fn trace_rays_indirect2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(trace) = next.cmd_trace_rays_indirect2 else {
-        state::missing_function("vkCmdTraceRaysIndirect2KHR");
+    let Some(trace) =
+        state::next_function(next.cmd_trace_rays_indirect2, "vkCmdTraceRaysIndirect2KHR")
+    else {
         return;
     };
     unsafe { trace(command_buffer, address) };
@@ -4131,8 +4208,7 @@ pub unsafe extern "system" fn trace_rays_nv(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(trace) = next.cmd_trace_rays_nv else {
-        state::missing_function("vkCmdTraceRaysNV");
+    let Some(trace) = state::next_function(next.cmd_trace_rays_nv, "vkCmdTraceRaysNV") else {
         return;
     };
     unsafe {
@@ -4247,7 +4323,9 @@ pub unsafe extern "system" fn pipeline_barrier2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_barrier) = next.cmd_pipeline_barrier2 else {
+    let Some(next_barrier) =
+        state::next_function(next.cmd_pipeline_barrier2, "vkCmdPipelineBarrier2")
+    else {
         return;
     };
     unsafe { next_barrier(command_buffer, dependency_info) };
@@ -4317,7 +4395,10 @@ pub unsafe extern "system" fn begin_debug_utils_label(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_begin) = next.cmd_begin_debug_utils_label else {
+    let Some(next_begin) = state::next_function(
+        next.cmd_begin_debug_utils_label,
+        "vkCmdBeginDebugUtilsLabelEXT",
+    ) else {
         return;
     };
     unsafe { next_begin(command_buffer, label_info) };
@@ -4334,7 +4415,9 @@ pub unsafe extern "system" fn end_debug_utils_label(command_buffer: vk::CommandB
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_end) = next.cmd_end_debug_utils_label else {
+    let Some(next_end) =
+        state::next_function(next.cmd_end_debug_utils_label, "vkCmdEndDebugUtilsLabelEXT")
+    else {
         return;
     };
     unsafe { next_end(command_buffer) };
@@ -4348,7 +4431,10 @@ pub unsafe extern "system" fn insert_debug_utils_label(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_insert) = next.cmd_insert_debug_utils_label else {
+    let Some(next_insert) = state::next_function(
+        next.cmd_insert_debug_utils_label,
+        "vkCmdInsertDebugUtilsLabelEXT",
+    ) else {
         return;
     };
     unsafe { next_insert(command_buffer, label_info) };
@@ -4366,7 +4452,9 @@ pub unsafe extern "system" fn debug_marker_begin(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_begin) = next.cmd_debug_marker_begin else {
+    let Some(next_begin) =
+        state::next_function(next.cmd_debug_marker_begin, "vkCmdDebugMarkerBeginEXT")
+    else {
         return;
     };
     unsafe { next_begin(command_buffer, marker_info) };
@@ -4383,7 +4471,8 @@ pub unsafe extern "system" fn debug_marker_end(command_buffer: vk::CommandBuffer
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_end) = next.cmd_debug_marker_end else {
+    let Some(next_end) = state::next_function(next.cmd_debug_marker_end, "vkCmdDebugMarkerEndEXT")
+    else {
         return;
     };
     unsafe { next_end(command_buffer) };
@@ -4397,7 +4486,9 @@ pub unsafe extern "system" fn debug_marker_insert(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(next_insert) = next.cmd_debug_marker_insert else {
+    let Some(next_insert) =
+        state::next_function(next.cmd_debug_marker_insert, "vkCmdDebugMarkerInsertEXT")
+    else {
         return;
     };
     unsafe { next_insert(command_buffer, marker_info) };
@@ -4457,7 +4548,7 @@ pub unsafe extern "system" fn reset_query_pool(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(reset) = next.cmd_reset_query_pool else {
+    let Some(reset) = state::next_function(next.cmd_reset_query_pool, "vkCmdResetQueryPool") else {
         return;
     };
     unsafe { reset(command_buffer, query_pool, first, count) };
@@ -4480,7 +4571,7 @@ pub unsafe extern "system" fn begin_query(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(begin) = next.cmd_begin_query else {
+    let Some(begin) = state::next_function(next.cmd_begin_query, "vkCmdBeginQuery") else {
         return;
     };
     unsafe { begin(command_buffer, query_pool, query, flags) };
@@ -4497,7 +4588,9 @@ pub unsafe extern "system" fn begin_query_indexed(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(begin) = next.cmd_begin_query_indexed else {
+    let Some(begin) =
+        state::next_function(next.cmd_begin_query_indexed, "vkCmdBeginQueryIndexedEXT")
+    else {
         return;
     };
     unsafe { begin(command_buffer, query_pool, query, flags, index) };
@@ -4534,7 +4627,7 @@ pub unsafe extern "system" fn end_query(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(end) = next.cmd_end_query else {
+    let Some(end) = state::next_function(next.cmd_end_query, "vkCmdEndQuery") else {
         return;
     };
     unsafe { end(command_buffer, query_pool, query) };
@@ -4550,7 +4643,8 @@ pub unsafe extern "system" fn end_query_indexed(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(end) = next.cmd_end_query_indexed else {
+    let Some(end) = state::next_function(next.cmd_end_query_indexed, "vkCmdEndQueryIndexedEXT")
+    else {
         return;
     };
     unsafe { end(command_buffer, query_pool, query, index) };
@@ -4579,7 +4673,7 @@ pub unsafe extern "system" fn write_timestamp(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(write) = next.cmd_write_timestamp else {
+    let Some(write) = state::next_function(next.cmd_write_timestamp, "vkCmdWriteTimestamp") else {
         return;
     };
     unsafe { write(command_buffer, stage, query_pool, query) };
@@ -4595,7 +4689,8 @@ pub unsafe extern "system" fn write_timestamp2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(write) = next.cmd_write_timestamp2 else {
+    let Some(write) = state::next_function(next.cmd_write_timestamp2, "vkCmdWriteTimestamp2")
+    else {
         return;
     };
     unsafe { write(command_buffer, stage, query_pool, query) };
@@ -4631,7 +4726,10 @@ pub unsafe extern "system" fn copy_query_pool_results(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(copy) = next.cmd_copy_query_pool_results else {
+    let Some(copy) = state::next_function(
+        next.cmd_copy_query_pool_results,
+        "vkCmdCopyQueryPoolResults",
+    ) else {
         return;
     };
     unsafe {
@@ -4673,7 +4771,7 @@ pub unsafe extern "system" fn set_event(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_set_event else {
+    let Some(call) = state::next_function(next.cmd_set_event, "vkCmdSetEvent") else {
         return;
     };
     unsafe { call(command_buffer, event, stage) };
@@ -4700,7 +4798,7 @@ pub unsafe extern "system" fn set_event2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_set_event2 else {
+    let Some(call) = state::next_function(next.cmd_set_event2, "vkCmdSetEvent2") else {
         return;
     };
     unsafe { call(command_buffer, event, dependency_info) };
@@ -4727,7 +4825,7 @@ pub unsafe extern "system" fn reset_event(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_reset_event else {
+    let Some(call) = state::next_function(next.cmd_reset_event, "vkCmdResetEvent") else {
         return;
     };
     unsafe { call(command_buffer, event, stage) };
@@ -4753,7 +4851,7 @@ pub unsafe extern "system" fn reset_event2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_reset_event2 else {
+    let Some(call) = state::next_function(next.cmd_reset_event2, "vkCmdResetEvent2") else {
         return;
     };
     unsafe { call(command_buffer, event, stage) };
@@ -4787,7 +4885,7 @@ pub unsafe extern "system" fn wait_events(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_wait_events else {
+    let Some(call) = state::next_function(next.cmd_wait_events, "vkCmdWaitEvents") else {
         return;
     };
     unsafe {
@@ -4860,7 +4958,7 @@ pub unsafe extern "system" fn wait_events2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_wait_events2 else {
+    let Some(call) = state::next_function(next.cmd_wait_events2, "vkCmdWaitEvents2") else {
         return;
     };
     unsafe { call(command_buffer, event_count, events, dependencies) };
@@ -4917,7 +5015,7 @@ pub unsafe extern "system" fn set_depth_bias2(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_bias2 else {
+    let Some(set) = state::next_function(next.cmd_set_depth_bias2, "vkCmdSetDepthBias2EXT") else {
         return;
     };
     unsafe { set(command_buffer, bias_info) };
@@ -4960,7 +5058,10 @@ pub unsafe extern "system" fn set_alpha_to_coverage_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_alpha_to_coverage_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_alpha_to_coverage_enable,
+        "vkCmdSetAlphaToCoverageEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -4979,7 +5080,10 @@ pub unsafe extern "system" fn set_color_blend_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_color_blend_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_color_blend_enable,
+        "vkCmdSetColorBlendEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, first, count, enables) };
@@ -5005,7 +5109,10 @@ pub unsafe extern "system" fn set_color_blend_equation(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_color_blend_equation else {
+    let Some(set) = state::next_function(
+        next.cmd_set_color_blend_equation,
+        "vkCmdSetColorBlendEquationEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, first, count, equations) };
@@ -5039,7 +5146,8 @@ pub unsafe extern "system" fn set_logic_op_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_logic_op_enable else {
+    let Some(set) = state::next_function(next.cmd_set_logic_op_enable, "vkCmdSetLogicOpEnableEXT")
+    else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -5056,7 +5164,10 @@ pub unsafe extern "system" fn set_patch_control_points(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_patch_control_points else {
+    let Some(set) = state::next_function(
+        next.cmd_set_patch_control_points,
+        "vkCmdSetPatchControlPointsEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, points) };
@@ -5073,7 +5184,10 @@ pub unsafe extern "system" fn set_tessellation_domain_origin(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_tessellation_domain_origin else {
+    let Some(set) = state::next_function(
+        next.cmd_set_tessellation_domain_origin,
+        "vkCmdSetTessellationDomainOriginEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, origin) };
@@ -5090,7 +5204,9 @@ pub unsafe extern "system" fn set_depth_clip_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_clip_enable else {
+    let Some(set) =
+        state::next_function(next.cmd_set_depth_clip_enable, "vkCmdSetDepthClipEnableEXT")
+    else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -5107,7 +5223,10 @@ pub unsafe extern "system" fn set_depth_clip_negative_one_to_one(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_clip_negative_one_to_one else {
+    let Some(set) = state::next_function(
+        next.cmd_set_depth_clip_negative_one_to_one,
+        "vkCmdSetDepthClipNegativeOneToOneEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, negative_one_to_one) };
@@ -5125,7 +5244,8 @@ pub unsafe extern "system" fn set_line_stipple(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_line_stipple else {
+    let Some(set) = state::next_function(next.cmd_set_line_stipple, "vkCmdSetLineStippleKHR")
+    else {
         return;
     };
     unsafe { set(command_buffer, factor, pattern) };
@@ -5142,7 +5262,10 @@ pub unsafe extern "system" fn begin_conditional_rendering(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_begin_conditional_rendering else {
+    let Some(call) = state::next_function(
+        next.cmd_begin_conditional_rendering,
+        "vkCmdBeginConditionalRenderingEXT",
+    ) else {
         return;
     };
     unsafe { call(command_buffer, begin) };
@@ -5168,7 +5291,10 @@ pub unsafe extern "system" fn end_conditional_rendering(command_buffer: vk::Comm
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_end_conditional_rendering else {
+    let Some(call) = state::next_function(
+        next.cmd_end_conditional_rendering,
+        "vkCmdEndConditionalRenderingEXT",
+    ) else {
         return;
     };
     unsafe { call(command_buffer) };
@@ -5185,7 +5311,8 @@ pub unsafe extern "system" fn set_polygon_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_polygon_mode else {
+    let Some(set) = state::next_function(next.cmd_set_polygon_mode, "vkCmdSetPolygonModeEXT")
+    else {
         return;
     };
     unsafe { set(command_buffer, mode) };
@@ -5202,7 +5329,10 @@ pub unsafe extern "system" fn set_rasterization_samples(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_rasterization_samples else {
+    let Some(set) = state::next_function(
+        next.cmd_set_rasterization_samples,
+        "vkCmdSetRasterizationSamplesEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, samples) };
@@ -5220,7 +5350,7 @@ pub unsafe extern "system" fn set_sample_mask(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_sample_mask else {
+    let Some(set) = state::next_function(next.cmd_set_sample_mask, "vkCmdSetSampleMaskEXT") else {
         return;
     };
     unsafe { set(command_buffer, samples, sample_mask) };
@@ -5248,7 +5378,9 @@ pub unsafe extern "system" fn set_color_write_mask(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_color_write_mask else {
+    let Some(set) =
+        state::next_function(next.cmd_set_color_write_mask, "vkCmdSetColorWriteMaskEXT")
+    else {
         return;
     };
     unsafe { set(command_buffer, first, count, masks) };
@@ -5273,7 +5405,10 @@ pub unsafe extern "system" fn set_alpha_to_one_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_alpha_to_one_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_alpha_to_one_enable,
+        "vkCmdSetAlphaToOneEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -5293,7 +5428,8 @@ pub unsafe extern "system" fn set_vertex_input(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_vertex_input else {
+    let Some(set) = state::next_function(next.cmd_set_vertex_input, "vkCmdSetVertexInputEXT")
+    else {
         return;
     };
     unsafe {
@@ -5347,7 +5483,10 @@ pub unsafe extern "system" fn set_provoking_vertex_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_provoking_vertex_mode else {
+    let Some(set) = state::next_function(
+        next.cmd_set_provoking_vertex_mode,
+        "vkCmdSetProvokingVertexModeEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, mode) };
@@ -5364,7 +5503,10 @@ pub unsafe extern "system" fn set_line_rasterization_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_line_rasterization_mode else {
+    let Some(set) = state::next_function(
+        next.cmd_set_line_rasterization_mode,
+        "vkCmdSetLineRasterizationModeEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, mode) };
@@ -5381,13 +5523,58 @@ pub unsafe extern "system" fn set_line_stipple_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_line_stipple_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_line_stipple_enable,
+        "vkCmdSetLineStippleEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
     record_dynamic(
         command_buffer,
         lampas_model::vulkan::DynamicState::LineStippleEnable(enable != 0),
+    );
+}
+
+pub unsafe extern "system" fn bind_shaders(
+    command_buffer: vk::CommandBuffer,
+    stage_count: u32,
+    stages: *const vk::ShaderStageFlags,
+    shaders: *const vk::ShaderEXT,
+) {
+    let Some(next) = state::command_buffer_next(command_buffer) else {
+        return;
+    };
+    let Some(bind) = state::next_function(next.cmd_bind_shaders, "vkCmdBindShadersEXT") else {
+        return;
+    };
+    unsafe { bind(command_buffer, stage_count, stages, shaders) };
+    if !state::tables().capturing() || stage_count == 0 {
+        return;
+    }
+    if stages.is_null() || shaders.is_null() {
+        return;
+    }
+    let stages = unsafe { std::slice::from_raw_parts(stages, stage_count as usize) };
+    let shaders = unsafe { std::slice::from_raw_parts(shaders, stage_count as usize) };
+    let mut recorded_stages = Vec::with_capacity(stage_count as usize);
+    let mut recorded_shaders = Vec::with_capacity(stage_count as usize);
+    for (stage, shader) in stages.iter().zip(shaders.iter()) {
+        if shader.as_raw() == 0 {
+            continue;
+        }
+        recorded_stages.push(stage.as_raw());
+        recorded_shaders.push(state::object_id_of(
+            ObjectKind::ShaderObject,
+            handle_of(*shader),
+        ));
+    }
+    crate::frame::record_command(
+        command_buffer,
+        Command::BindShaders {
+            stages: recorded_stages,
+            shaders: recorded_shaders,
+        },
     );
 }
 
@@ -5398,7 +5585,9 @@ pub unsafe extern "system" fn set_sample_locations(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_sample_locations else {
+    let Some(set) =
+        state::next_function(next.cmd_set_sample_locations, "vkCmdSetSampleLocationsEXT")
+    else {
         return;
     };
     unsafe { set(command_buffer, info) };
@@ -5443,7 +5632,10 @@ pub unsafe extern "system" fn set_fragment_shading_rate(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_fragment_shading_rate else {
+    let Some(set) = state::next_function(
+        next.cmd_set_fragment_shading_rate,
+        "vkCmdSetFragmentShadingRateKHR",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, fragment_size, combiner_ops) };
@@ -5468,7 +5660,7 @@ pub unsafe extern "system" fn set_device_mask(command_buffer: vk::CommandBuffer,
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_device_mask else {
+    let Some(set) = state::next_function(next.cmd_set_device_mask, "vkCmdSetDeviceMask") else {
         return;
     };
     unsafe { set(command_buffer, mask) };
@@ -5485,7 +5677,10 @@ pub unsafe extern "system" fn set_rendering_attachment_locations(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_rendering_attachment_locations else {
+    let Some(set) = state::next_function(
+        next.cmd_set_rendering_attachment_locations,
+        "vkCmdSetRenderingAttachmentLocationsKHR",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, info) };
@@ -5517,7 +5712,10 @@ pub unsafe extern "system" fn set_rendering_input_attachment_indices(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_rendering_input_attachment_indices else {
+    let Some(set) = state::next_function(
+        next.cmd_set_rendering_input_attachment_indices,
+        "vkCmdSetRenderingInputAttachmentIndicesKHR",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, info) };
@@ -5555,7 +5753,10 @@ pub unsafe extern "system" fn set_depth_clamp_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_depth_clamp_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_depth_clamp_enable,
+        "vkCmdSetDepthClampEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -5572,7 +5773,10 @@ pub unsafe extern "system" fn set_rasterization_stream(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_rasterization_stream else {
+    let Some(set) = state::next_function(
+        next.cmd_set_rasterization_stream,
+        "vkCmdSetRasterizationStreamEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, stream) };
@@ -5589,7 +5793,10 @@ pub unsafe extern "system" fn set_conservative_rasterization_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_conservative_rasterization_mode else {
+    let Some(set) = state::next_function(
+        next.cmd_set_conservative_rasterization_mode,
+        "vkCmdSetConservativeRasterizationModeEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, mode) };
@@ -5606,7 +5813,10 @@ pub unsafe extern "system" fn set_extra_primitive_overestimation_size(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_extra_primitive_overestimation_size else {
+    let Some(set) = state::next_function(
+        next.cmd_set_extra_primitive_overestimation_size,
+        "vkCmdSetExtraPrimitiveOverestimationSizeEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, size) };
@@ -5623,7 +5833,10 @@ pub unsafe extern "system" fn set_sample_locations_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_sample_locations_enable else {
+    let Some(set) = state::next_function(
+        next.cmd_set_sample_locations_enable,
+        "vkCmdSetSampleLocationsEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -5642,7 +5855,10 @@ pub unsafe extern "system" fn set_color_blend_advanced(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_color_blend_advanced else {
+    let Some(set) = state::next_function(
+        next.cmd_set_color_blend_advanced,
+        "vkCmdSetColorBlendAdvancedEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, first, count, states) };
@@ -5677,7 +5893,7 @@ pub unsafe extern "system" fn draw_multi(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_draw_multi else {
+    let Some(call) = state::next_function(next.cmd_draw_multi, "vkCmdDrawMultiEXT") else {
         return;
     };
     unsafe {
@@ -5732,7 +5948,8 @@ pub unsafe extern "system" fn draw_multi_indexed(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_draw_multi_indexed else {
+    let Some(call) = state::next_function(next.cmd_draw_multi_indexed, "vkCmdDrawMultiIndexedEXT")
+    else {
         return;
     };
     unsafe {
@@ -5789,7 +6006,9 @@ pub unsafe extern "system" fn write_buffer_marker(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(call) = next.cmd_write_buffer_marker else {
+    let Some(call) =
+        state::next_function(next.cmd_write_buffer_marker, "vkCmdWriteBufferMarkerAMD")
+    else {
         return;
     };
     unsafe { call(command_buffer, stage, buffer, offset, marker) };
@@ -5817,8 +6036,10 @@ pub unsafe extern "system" fn set_discard_rectangle(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_discard_rectangle else {
-        state::missing_function("vkCmdSetDiscardRectangleEXT");
+    let Some(set) = state::next_function(
+        next.cmd_set_discard_rectangle,
+        "vkCmdSetDiscardRectangleEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, first, count, rectangles) };
@@ -5845,8 +6066,10 @@ pub unsafe extern "system" fn set_discard_rectangle_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_discard_rectangle_enable else {
-        state::missing_function("vkCmdSetDiscardRectangleEnableEXT");
+    let Some(set) = state::next_function(
+        next.cmd_set_discard_rectangle_enable,
+        "vkCmdSetDiscardRectangleEnableEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -5863,8 +6086,10 @@ pub unsafe extern "system" fn set_discard_rectangle_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_discard_rectangle_mode else {
-        state::missing_function("vkCmdSetDiscardRectangleModeEXT");
+    let Some(set) = state::next_function(
+        next.cmd_set_discard_rectangle_mode,
+        "vkCmdSetDiscardRectangleModeEXT",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, mode) };
@@ -5883,8 +6108,9 @@ pub unsafe extern "system" fn set_exclusive_scissor(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_exclusive_scissor else {
-        state::missing_function("vkCmdSetExclusiveScissorNV");
+    let Some(set) =
+        state::next_function(next.cmd_set_exclusive_scissor, "vkCmdSetExclusiveScissorNV")
+    else {
         return;
     };
     unsafe { set(command_buffer, first, count, rectangles) };
@@ -5913,8 +6139,10 @@ pub unsafe extern "system" fn set_exclusive_scissor_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_exclusive_scissor_enable else {
-        state::missing_function("vkCmdSetExclusiveScissorEnableNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_exclusive_scissor_enable,
+        "vkCmdSetExclusiveScissorEnableNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, first, count, enables) };
@@ -5940,8 +6168,10 @@ pub unsafe extern "system" fn set_viewport_w_scaling(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_viewport_w_scaling else {
-        state::missing_function("vkCmdSetViewportWScalingNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_viewport_w_scaling,
+        "vkCmdSetViewportWScalingNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, first, count, scalings) };
@@ -5968,8 +6198,10 @@ pub unsafe extern "system" fn set_viewport_w_scaling_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_viewport_w_scaling_enable else {
-        state::missing_function("vkCmdSetViewportWScalingEnableNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_viewport_w_scaling_enable,
+        "vkCmdSetViewportWScalingEnableNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -5988,8 +6220,10 @@ pub unsafe extern "system" fn set_coarse_sample_order(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_coarse_sample_order else {
-        state::missing_function("vkCmdSetCoarseSampleOrderNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_coarse_sample_order,
+        "vkCmdSetCoarseSampleOrderNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, order_type, count, customs) };
@@ -6042,8 +6276,10 @@ pub unsafe extern "system" fn set_coverage_modulation_table(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_coverage_modulation_table else {
-        state::missing_function("vkCmdSetCoverageModulationTableNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_coverage_modulation_table,
+        "vkCmdSetCoverageModulationTableNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, count, table) };
@@ -6065,8 +6301,10 @@ pub unsafe extern "system" fn set_coverage_modulation_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_coverage_modulation_mode else {
-        state::missing_function("vkCmdSetCoverageModulationModeNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_coverage_modulation_mode,
+        "vkCmdSetCoverageModulationModeNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, mode) };
@@ -6083,8 +6321,10 @@ pub unsafe extern "system" fn set_coverage_modulation_table_enable(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_coverage_modulation_table_enable else {
-        state::missing_function("vkCmdSetCoverageModulationTableEnableNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_coverage_modulation_table_enable,
+        "vkCmdSetCoverageModulationTableEnableNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, enable) };
@@ -6101,8 +6341,10 @@ pub unsafe extern "system" fn set_coverage_reduction_mode(
     let Some(next) = state::command_buffer_next(command_buffer) else {
         return;
     };
-    let Some(set) = next.cmd_set_coverage_reduction_mode else {
-        state::missing_function("vkCmdSetCoverageReductionModeNV");
+    let Some(set) = state::next_function(
+        next.cmd_set_coverage_reduction_mode,
+        "vkCmdSetCoverageReductionModeNV",
+    ) else {
         return;
     };
     unsafe { set(command_buffer, mode) };

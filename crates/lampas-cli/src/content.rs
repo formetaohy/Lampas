@@ -702,6 +702,5 @@ pub(crate) fn write_file(out: &Path, data: &[u8], force: bool) -> Result<(), Err
 }
 
 fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
-    let shift = |value: u32| value.checked_shr(mip_level).unwrap_or(0).max(1);
-    [shift(extent[0]), shift(extent[1]), shift(extent[2])]
+    lampas_image::mip_extent(extent, mip_level)
 }

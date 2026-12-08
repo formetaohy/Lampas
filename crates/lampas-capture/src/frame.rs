@@ -2079,6 +2079,9 @@ fn collect_binding_resources(
 
 fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
     match command {
+        Command::BindShaders { shaders, .. } => {
+            used.extend(shaders.iter().copied().filter(|id| !id.is_none()));
+        }
         Command::BindDescriptorBuffers { buffers } => {
             used.extend(
                 buffers

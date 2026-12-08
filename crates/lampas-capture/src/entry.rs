@@ -370,7 +370,10 @@ pub unsafe extern "system" fn get_physical_device_properties2(
     let Some(next) = state::instance_next(instance) else {
         return;
     };
-    let Some(call) = next.get_physical_device_properties2 else {
+    let Some(call) = state::next_function(
+        next.get_physical_device_properties2,
+        "vkGetPhysicalDeviceProperties2",
+    ) else {
         return;
     };
     unsafe { call(physical_device, properties) };
@@ -406,7 +409,10 @@ fn record_resolve_modes(physical_device: vk::PhysicalDevice, chain: *mut c_void)
 }
 
 fn probe_resolve_modes(physical_device: vk::PhysicalDevice, next: &crate::ffi::InstanceNext) {
-    let Some(get_properties2) = next.get_physical_device_properties2 else {
+    let Some(get_properties2) = state::next_function(
+        next.get_physical_device_properties2,
+        "vkGetPhysicalDeviceProperties2",
+    ) else {
         return;
     };
     let mut resolve = vk::PhysicalDeviceDepthStencilResolveProperties::default();
@@ -452,7 +458,10 @@ pub unsafe extern "system" fn get_physical_device_memory_properties2(
     let Some(next) = state::instance_next(instance) else {
         return;
     };
-    let Some(call) = next.get_physical_device_memory_properties2 else {
+    let Some(call) = state::next_function(
+        next.get_physical_device_memory_properties2,
+        "vkGetPhysicalDeviceMemoryProperties2",
+    ) else {
         return;
     };
     unsafe { call(physical_device, properties) };
@@ -496,7 +505,10 @@ pub unsafe extern "system" fn get_physical_device_queue_family_properties2(
     let Some(next) = state::instance_next(instance) else {
         return;
     };
-    let Some(call) = next.get_physical_device_queue_family_properties2 else {
+    let Some(call) = state::next_function(
+        next.get_physical_device_queue_family_properties2,
+        "vkGetPhysicalDeviceQueueFamilyProperties2",
+    ) else {
         return;
     };
     unsafe { call(physical_device, count, properties) };
@@ -580,7 +592,7 @@ pub unsafe extern "system" fn create_device(
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*original_info });
     if state::tables().capturing() {
-        crate::coverage::warn_unmodeled(&extensions);
+        crate::coverage::reject_unmodeled(&extensions);
     }
     let features_chain = crate::feature::FeatureChain::read(unsafe { &*original_info });
     let known = state::physical_device_data(physical_device);

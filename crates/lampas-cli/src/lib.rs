@@ -92,12 +92,16 @@ pub enum Error {
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replay differs in {differing}/{total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
+    #[error(
+        "replay compared {resources} resource(s) whose cross-queue ordering the capture cannot prove, so equality is unproven"
+    )]
+    ReplayUnproven { resources: usize },
 }
 
 impl Error {
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::ReplayMismatch { .. } => 3,
+            Self::ReplayMismatch { .. } | Self::ReplayUnproven { .. } => 3,
             _ => 1,
         }
     }
@@ -689,9 +693,14 @@ pub fn run() -> Result<(), Error> {
             if let Some(comparison) = &report.comparison
                 && !comparison.identical
             {
-                return Err(Error::ReplayMismatch {
-                    differing: comparison.differing_bytes,
-                    total: comparison.total_bytes,
+                if comparison.differing_bytes > 0 {
+                    return Err(Error::ReplayMismatch {
+                        differing: comparison.differing_bytes,
+                        total: comparison.total_bytes,
+                    });
+                }
+                return Err(Error::ReplayUnproven {
+                    resources: comparison.unordered.len(),
                 });
             }
             String::new()

@@ -75,6 +75,9 @@ pub struct OptionalCommands {
     pub draw_mesh_tasks_indirect: Option<FnCmdDrawMeshTasksIndirect>,
     pub draw_mesh_tasks_indirect_count: Option<FnCmdDrawMeshTasksIndirectCount>,
     pub draw_mesh_tasks_nv: Option<FnCmdDrawMeshTasksNv>,
+    pub create_shaders: Option<FnCreateShaders>,
+    pub destroy_shader: Option<FnDestroyShader>,
+    pub bind_shaders: Option<FnCmdBindShaders>,
 }
 
 pub type FnCmdDrawMeshTasks = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
@@ -94,6 +97,21 @@ pub type FnCmdDrawMeshTasksIndirectCount = unsafe extern "system" fn(
     u32,
 );
 pub type FnCmdDrawMeshTasksNv = unsafe extern "system" fn(vk::CommandBuffer, u32, u32);
+pub type FnCreateShaders = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const ash::vk::ShaderCreateInfoEXT<'_>,
+    *const vk::AllocationCallbacks<'_>,
+    *mut ash::vk::ShaderEXT,
+) -> vk::Result;
+pub type FnDestroyShader =
+    unsafe extern "system" fn(vk::Device, ash::vk::ShaderEXT, *const vk::AllocationCallbacks<'_>);
+pub type FnCmdBindShaders = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    *const vk::ShaderStageFlags,
+    *const ash::vk::ShaderEXT,
+);
 
 pub type FnCmdDrawMulti =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const vk::MultiDrawInfoEXT, u32, u32, u32);
@@ -522,6 +540,9 @@ impl Context {
             draw_mesh_tasks_indirect: None,
             draw_mesh_tasks_indirect_count: None,
             draw_mesh_tasks_nv: None,
+            create_shaders: None,
+            destroy_shader: None,
+            bind_shaders: None,
         };
         macro_rules! extended {
             ($field:ident, $name:literal) => {
@@ -665,6 +686,12 @@ impl Context {
             c"vkCmdDrawMeshTasksIndirectCountEXT"
         );
         extended!(draw_mesh_tasks_nv, c"vkCmdDrawMeshTasksNV");
+        optional.create_shaders = command_pointer(&instance, handle, c"vkCreateShadersEXT")
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        optional.destroy_shader = command_pointer(&instance, handle, c"vkDestroyShaderEXT")
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        optional.bind_shaders = command_pointer(&instance, handle, c"vkCmdBindShadersEXT")
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let buffer_image_granularity = properties.limits.buffer_image_granularity.max(1);
         let acceleration = ash::khr::acceleration_structure::Device::new(&instance, &device);

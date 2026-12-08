@@ -348,6 +348,59 @@ pub unsafe extern "system" fn create_sampler(
     result
 }
 
+pub unsafe extern "system" fn create_shaders(
+    device: vk::Device,
+    create_info_count: u32,
+    create_infos: *const vk::ShaderCreateInfoEXT<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    shaders: *mut vk::ShaderEXT,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(next.create_shaders, "vkCreateShadersEXT") else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info_count, create_infos, allocator, shaders) };
+    if result != vk::Result::SUCCESS
+        || shaders.is_null()
+        || create_infos.is_null()
+        || create_info_count == 0
+    {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(create_infos, create_info_count as usize) };
+    let created = unsafe { std::slice::from_raw_parts(shaders, create_info_count as usize) };
+    for (info, shader) in infos.iter().zip(created.iter()) {
+        let object = Object::ShaderObject(translate::shader_object(info));
+        state::register_object_shared(
+            ObjectKind::ShaderObject,
+            handle_of(*shader),
+            object,
+            ResourceEntry::Other,
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn destroy_shader(
+    device: vk::Device,
+    shader: vk::ShaderEXT,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(next.destroy_shader, "vkDestroyShaderEXT") else {
+        return;
+    };
+    unsafe { destroy(device, shader, allocator) };
+    state::destroy_object_shared(ObjectKind::ShaderObject, handle_of(shader));
+}
+
 pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
     device: vk::Device,
     create_info: *const vk::SamplerYcbcrConversionCreateInfo<'_>,
@@ -357,8 +410,10 @@ pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(create) = next.create_sampler_ycbcr_conversion else {
-        state::missing_function("vkCreateSamplerYcbcrConversion");
+    let Some(create) = state::next_function(
+        next.create_sampler_ycbcr_conversion,
+        "vkCreateSamplerYcbcrConversion",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { create(device, create_info, allocator, conversion) };
@@ -388,8 +443,10 @@ pub unsafe extern "system" fn destroy_sampler_ycbcr_conversion(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(destroy) = next.destroy_sampler_ycbcr_conversion else {
-        state::missing_function("vkDestroySamplerYcbcrConversion");
+    let Some(destroy) = state::next_function(
+        next.destroy_sampler_ycbcr_conversion,
+        "vkDestroySamplerYcbcrConversion",
+    ) else {
         return;
     };
     unsafe { destroy(device, conversion, allocator) };
@@ -766,8 +823,10 @@ pub unsafe extern "system" fn get_descriptor_set_layout_size(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(query) = next.get_descriptor_set_layout_size else {
-        state::missing_function("vkGetDescriptorSetLayoutSizeEXT");
+    let Some(query) = state::next_function(
+        next.get_descriptor_set_layout_size,
+        "vkGetDescriptorSetLayoutSizeEXT",
+    ) else {
         return;
     };
     unsafe { query(device, layout, size) };
@@ -782,8 +841,10 @@ pub unsafe extern "system" fn get_descriptor_set_layout_binding_offset(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(query) = next.get_descriptor_set_layout_binding_offset else {
-        state::missing_function("vkGetDescriptorSetLayoutBindingOffsetEXT");
+    let Some(query) = state::next_function(
+        next.get_descriptor_set_layout_binding_offset,
+        "vkGetDescriptorSetLayoutBindingOffsetEXT",
+    ) else {
         return;
     };
     unsafe { query(device, layout, binding, offset) };
@@ -798,8 +859,7 @@ pub unsafe extern "system" fn get_descriptor(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(query) = next.get_descriptor else {
-        state::missing_function("vkGetDescriptorEXT");
+    let Some(query) = state::next_function(next.get_descriptor, "vkGetDescriptorEXT") else {
         return;
     };
     unsafe { query(device, info, data_size, descriptor) };
@@ -1384,7 +1444,10 @@ pub unsafe extern "system" fn destroy_descriptor_update_template(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(destroy) = next.destroy_descriptor_update_template else {
+    let Some(destroy) = state::next_function(
+        next.destroy_descriptor_update_template,
+        "vkDestroyDescriptorUpdateTemplate",
+    ) else {
         return;
     };
     unsafe { destroy(device, template, allocator) };
@@ -1404,7 +1467,10 @@ pub unsafe extern "system" fn update_descriptor_set_with_template(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(update) = next.update_descriptor_set_with_template else {
+    let Some(update) = state::next_function(
+        next.update_descriptor_set_with_template,
+        "vkUpdateDescriptorSetWithTemplate",
+    ) else {
         return;
     };
     unsafe { update(device, set, template, data) };
@@ -1826,7 +1892,8 @@ pub unsafe extern "system" fn destroy_swapchain(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(next_destroy) = next.destroy_swapchain else {
+    let Some(next_destroy) = state::next_function(next.destroy_swapchain, "vkDestroySwapchainKHR")
+    else {
         return;
     };
     let images = { state::unregister_swapchain_shared(swapchain) };
@@ -1869,7 +1936,7 @@ pub unsafe extern "system" fn get_device_queue2(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(next_get) = next.get_device_queue2 else {
+    let Some(next_get) = state::next_function(next.get_device_queue2, "vkGetDeviceQueue2") else {
         return;
     };
     unsafe { next_get(device, info, queue) };
@@ -2660,8 +2727,10 @@ pub unsafe extern "system" fn create_acceleration_structure(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(create) = next.create_acceleration_structure else {
-        state::missing_function("vkCreateAccelerationStructureKHR");
+    let Some(create) = state::next_function(
+        next.create_acceleration_structure,
+        "vkCreateAccelerationStructureKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { create(device, create_info, allocator, structure) };
@@ -2691,8 +2760,10 @@ pub unsafe extern "system" fn destroy_acceleration_structure(
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let Some(destroy) = next.destroy_acceleration_structure else {
-        state::missing_function("vkDestroyAccelerationStructureKHR");
+    let Some(destroy) = state::next_function(
+        next.destroy_acceleration_structure,
+        "vkDestroyAccelerationStructureKHR",
+    ) else {
         return;
     };
     unsafe { destroy(device, structure, allocator) };
@@ -2706,8 +2777,10 @@ pub unsafe extern "system" fn get_acceleration_structure_device_address(
     let Some(next) = state::device_next(device) else {
         return 0;
     };
-    let Some(address_of) = next.get_acceleration_structure_device_address else {
-        state::missing_function("vkGetAccelerationStructureDeviceAddressKHR");
+    let Some(address_of) = state::next_function(
+        next.get_acceleration_structure_device_address,
+        "vkGetAccelerationStructureDeviceAddressKHR",
+    ) else {
         return 0;
     };
     let address = unsafe { address_of(device, info) };
@@ -2732,8 +2805,9 @@ pub unsafe extern "system" fn get_buffer_device_address(
     let Some(next) = state::device_next(device) else {
         return 0;
     };
-    let Some(address_of) = next.get_buffer_device_address else {
-        state::missing_function("vkGetBufferDeviceAddress");
+    let Some(address_of) =
+        state::next_function(next.get_buffer_device_address, "vkGetBufferDeviceAddress")
+    else {
         return 0;
     };
     let address = unsafe { address_of(device, info) };
@@ -2759,8 +2833,10 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(create) = next.create_ray_tracing_pipelines else {
-        state::missing_function("vkCreateRayTracingPipelinesKHR");
+    let Some(create) = state::next_function(
+        next.create_ray_tracing_pipelines,
+        "vkCreateRayTracingPipelinesKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe {
@@ -2824,8 +2900,10 @@ pub unsafe extern "system" fn get_ray_tracing_shader_group_handles(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(handles) = next.get_ray_tracing_shader_group_handles else {
-        state::missing_function("vkGetRayTracingShaderGroupHandlesKHR");
+    let Some(handles) = state::next_function(
+        next.get_ray_tracing_shader_group_handles,
+        "vkGetRayTracingShaderGroupHandlesKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { handles(device, pipeline, first_group, group_count, data_size, data) };
@@ -2853,8 +2931,10 @@ pub unsafe extern "system" fn get_ray_tracing_capture_replay_shader_group_handle
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(handles) = next.get_ray_tracing_capture_replay_shader_group_handles else {
-        state::missing_function("vkGetRayTracingCaptureReplayShaderGroupHandlesKHR");
+    let Some(handles) = state::next_function(
+        next.get_ray_tracing_capture_replay_shader_group_handles,
+        "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { handles(device, pipeline, first_group, group_count, data_size, data) };
@@ -2877,8 +2957,10 @@ pub unsafe extern "system" fn build_acceleration_structures(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(build) = next.build_acceleration_structures else {
-        state::missing_function("vkBuildAccelerationStructuresKHR");
+    let Some(build) = state::next_function(
+        next.build_acceleration_structures,
+        "vkBuildAccelerationStructuresKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { build(device, deferred_operation, build_count, build_infos, ranges) };
@@ -2899,8 +2981,10 @@ pub unsafe extern "system" fn copy_acceleration_structure(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(copy) = next.copy_acceleration_structure else {
-        state::missing_function("vkCopyAccelerationStructureKHR");
+    let Some(copy) = state::next_function(
+        next.copy_acceleration_structure,
+        "vkCopyAccelerationStructureKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
@@ -2921,8 +3005,10 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(copy) = next.copy_acceleration_structure_to_memory else {
-        state::missing_function("vkCopyAccelerationStructureToMemoryKHR");
+    let Some(copy) = state::next_function(
+        next.copy_acceleration_structure_to_memory,
+        "vkCopyAccelerationStructureToMemoryKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
@@ -2943,8 +3029,10 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let Some(copy) = next.copy_memory_to_acceleration_structure else {
-        state::missing_function("vkCopyMemoryToAccelerationStructureKHR");
+    let Some(copy) = state::next_function(
+        next.copy_memory_to_acceleration_structure,
+        "vkCopyMemoryToAccelerationStructureKHR",
+    ) else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };

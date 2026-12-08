@@ -570,6 +570,16 @@ pub enum Command {
     SetDeviceMask {
         mask: u32,
     },
+    BindShaders {
+        stages: Vec<u32>,
+        shaders: Vec<ObjectId>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ShaderBinding {
+    pub stage: u32,
+    pub shader: ObjectId,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1904,6 +1914,17 @@ impl Command {
                 writer.u8(59);
                 writer.u32(*mask);
             }
+            Self::BindShaders { stages, shaders } => {
+                writer.u8(60);
+                put_vec(writer, stages, |writer, stage| {
+                    writer.u32(*stage);
+                    Ok(())
+                })?;
+                put_vec(writer, shaders, |writer, shader| {
+                    writer.u32(shader.raw());
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -2283,6 +2304,10 @@ impl Command {
             },
             59 => Self::SetDeviceMask {
                 mask: reader.u32()?,
+            },
+            60 => Self::BindShaders {
+                stages: get_vec(reader, |reader| Ok(reader.u32()?))?,
+                shaders: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -2768,6 +2793,16 @@ impl std::fmt::Display for Command {
                     .join(", ")
             ),
             Self::SetDeviceMask { mask } => write!(formatter, "SetDeviceMask({mask:#x})"),
+            Self::BindShaders { stages, shaders } => write!(
+                formatter,
+                "BindShaders({})",
+                stages
+                    .iter()
+                    .zip(shaders.iter())
+                    .map(|(stage, shader)| format!("{stage:#x}=#{}", shader.raw()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }

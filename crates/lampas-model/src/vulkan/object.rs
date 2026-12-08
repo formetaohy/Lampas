@@ -75,6 +75,7 @@ pub enum Object {
     SamplerYcbcrConversion(SamplerYcbcrConversion),
     AccelerationStructure(AccelerationStructure),
     RayTracingPipeline(RayTracingPipeline),
+    ShaderObject(ShaderObject),
 }
 
 impl Object {
@@ -119,6 +120,7 @@ impl Object {
             Self::Event(_) => ObjectKind::Event,
             Self::AccelerationStructure(_) => ObjectKind::AccelerationStructure,
             Self::RayTracingPipeline(_) => ObjectKind::RayTracingPipeline,
+            Self::ShaderObject(_) => ObjectKind::ShaderObject,
         }
     }
 
@@ -219,6 +221,10 @@ impl Object {
                 writer.u8(22);
                 value.encode(writer)
             }
+            Self::ShaderObject(value) => {
+                writer.u8(23);
+                value.encode(writer)
+            }
         }
     }
 
@@ -247,6 +253,7 @@ impl Object {
             20 => Self::SamplerYcbcrConversion(SamplerYcbcrConversion::decode(reader)?),
             21 => Self::AccelerationStructure(AccelerationStructure::decode(reader)?),
             22 => Self::RayTracingPipeline(RayTracingPipeline::decode(reader)?),
+            23 => Self::ShaderObject(ShaderObject::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",
@@ -1924,6 +1931,87 @@ impl PushConstantRange {
 pub struct PipelineLayout {
     pub set_layouts: Vec<ObjectId>,
     pub push_constants: Vec<PushConstantRange>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderObject {
+    pub flags: u32,
+    pub stage: u32,
+    pub next_stage: u32,
+    pub code_type: u32,
+    pub code: Vec<u8>,
+    pub entry_point: String,
+    pub set_layouts: Vec<ObjectId>,
+    pub push_constants: Vec<PushConstantRange>,
+    pub specialization: Specialization,
+    pub required_subgroup_size: Option<u32>,
+}
+
+pub const SHADER_LINK_STAGE_FLAG: u32 = 0x0000_0001;
+pub const SHADER_DESCRIPTOR_HEAP_FLAG: u32 = 0x0000_0400;
+
+impl ShaderObject {
+    pub fn linked(&self) -> bool {
+        self.flags & SHADER_LINK_STAGE_FLAG != 0
+    }
+
+    pub fn descriptor_heap(&self) -> bool {
+        self.flags & SHADER_DESCRIPTOR_HEAP_FLAG != 0
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
+        writer.u32(self.stage);
+        writer.u32(self.next_stage);
+        writer.u32(self.code_type);
+        put_bytes(writer, &self.code)?;
+        writer.string(&self.entry_point)?;
+        put_vec(writer, &self.set_layouts, |writer, id| {
+            writer.u32(id.raw());
+            Ok(())
+        })?;
+        put_vec(writer, &self.push_constants, |writer, range| {
+            range.encode(writer);
+            Ok(())
+        })?;
+        put_vec(
+            writer,
+            &self.specialization.constants,
+            |writer, constant| {
+                writer.u32(constant.id);
+                writer.u32(constant.offset);
+                writer.u32(constant.size);
+                Ok(())
+            },
+        )?;
+        put_bytes(writer, &self.specialization.data)?;
+        put_option_u32(writer, self.required_subgroup_size);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u32()?,
+            stage: reader.u32()?,
+            next_stage: reader.u32()?,
+            code_type: reader.u32()?,
+            code: get_bytes(reader)?,
+            entry_point: reader.string()?,
+            set_layouts: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            push_constants: get_vec(reader, PushConstantRange::decode)?,
+            specialization: Specialization {
+                constants: get_vec(reader, |reader| {
+                    Ok(SpecializationConstant {
+                        id: reader.u32()?,
+                        offset: reader.u32()?,
+                        size: reader.u32()?,
+                    })
+                })?,
+                data: get_bytes(reader)?,
+            },
+            required_subgroup_size: get_option_u32(reader)?,
+        })
+    }
 }
 
 impl PipelineLayout {

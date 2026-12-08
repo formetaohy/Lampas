@@ -42,6 +42,7 @@ pub enum EventKind {
     Acquire,
     Present,
     SparseBind,
+    Bind,
 }
 
 impl EventKind {
@@ -64,6 +65,7 @@ impl EventKind {
             Self::Acquire => "acquire",
             Self::Present => "present",
             Self::SparseBind => "sparse bind",
+            Self::Bind => "bind",
         }
     }
 
@@ -219,6 +221,7 @@ impl DescriptorSlotState {
 pub struct DrawState {
     pub pipeline: Option<ObjectId>,
     pub compute_pipeline: Option<ObjectId>,
+    pub shader_objects: BTreeMap<u32, ObjectId>,
     pub descriptor_sets: Vec<DescriptorSlotState>,
     pub compute_descriptor_sets: Vec<DescriptorSlotState>,
     pub vertex_buffers: Vec<VertexBindingState>,
@@ -928,7 +931,8 @@ impl Frame {
                 | EventKind::Subpass
                 | EventKind::Acquire
                 | EventKind::Present
-                | EventKind::SparseBind => {}
+                | EventKind::SparseBind
+                | EventKind::Bind => {}
             }
         }
         stats
@@ -2156,6 +2160,21 @@ impl<'a> Walker<'a> {
             }
             Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
             Command::BindDescriptorBuffers { .. } => {}
+            Command::BindShaders { stages, shaders } => {
+                for (stage, shader) in stages.iter().zip(shaders.iter()) {
+                    self.state.shader_objects.insert(*stage, *shader);
+                }
+                let label = format!(
+                    "BindShaders({})",
+                    stages
+                        .iter()
+                        .zip(shaders.iter())
+                        .map(|(stage, shader)| { format!("{stage:#x}=#{}", shader.raw()) })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                self.push_leaf(EventKind::Bind, label);
+            }
             Command::SetDeviceMask { mask } => {
                 self.push_leaf(EventKind::Label, format!("SetDeviceMask({mask:#x})"));
             }

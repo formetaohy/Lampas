@@ -8,10 +8,11 @@ use lampas_model::vulkan::{
     ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
     DescriptorSetLayout, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
     GraphicsPipeline, Image, ImageView, MemoryHeap, MemoryType, Object, PipelineLayout,
-    PipelineStage, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass, RenderPassAttachment,
-    RenderPassSubpass, Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Shader,
-    ShaderGroup, ShadingRateReference, Specialization, SpecializationConstant, StencilOpState,
-    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
+    PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass,
+    RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
+    SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
+    Specialization, SpecializationConstant, StencilOpState, SubpassDependency, Swapchain,
+    VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
 pub fn c_string(pointer: *const std::ffi::c_char) -> String {
@@ -977,6 +978,67 @@ fn immutable_samplers(binding: &vk::DescriptorSetLayoutBinding<'_>) -> Vec<Objec
         }
     })
     .collect()
+}
+
+pub fn shader_object(info: &vk::ShaderCreateInfoEXT<'_>) -> ShaderObject {
+    let set_layouts = if info.p_set_layouts.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_set_layouts, info.set_layout_count as usize) }
+            .iter()
+            .map(|layout| {
+                crate::state::object_id_of(
+                    ObjectKind::DescriptorSetLayout,
+                    layout.as_raw() as usize,
+                )
+            })
+            .collect()
+    };
+    let push_constants = if info.p_push_constant_ranges.is_null() {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_push_constant_ranges,
+                info.push_constant_range_count as usize,
+            )
+        }
+        .iter()
+        .map(|range| PushConstantRange {
+            stages: range.stage_flags.as_raw(),
+            offset: range.offset,
+            size: range.size,
+        })
+        .collect()
+    };
+    let code = if info.p_code.is_null() || info.code_size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_code.cast::<u8>(), info.code_size) }.to_vec()
+    };
+    ShaderObject {
+        flags: info.flags.as_raw(),
+        stage: info.stage.as_raw(),
+        next_stage: info.next_stage.as_raw(),
+        code_type: info.code_type.as_raw() as u32,
+        code,
+        entry_point: c_string(info.p_name),
+        set_layouts,
+        push_constants,
+        specialization: specialization(info.p_specialization_info),
+        required_subgroup_size: required_subgroup_size(info.p_next),
+    }
+}
+
+fn required_subgroup_size(chain: *const std::ffi::c_void) -> Option<u32> {
+    let info = unsafe {
+        crate::ffi::chain_find::<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'_>>(
+            chain,
+            vk::StructureType::SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT.as_raw(),
+        )
+    }?;
+    let size = unsafe { &*info }.required_subgroup_size;
+    (size != 0).then_some(size)
 }
 
 pub fn pipeline_layout(info: &vk::PipelineLayoutCreateInfo<'_>) -> PipelineLayout {

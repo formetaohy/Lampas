@@ -964,6 +964,23 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 .collect::<String>()
         ));
     }
+    if state.shader_objects.is_empty() {
+        out.push_str("shaders -\n");
+    } else {
+        out.push_str(&format!(
+            "shaders {}\n",
+            state
+                .shader_objects
+                .iter()
+                .map(|(stage, shader)| format!(
+                    "{}:{}",
+                    names::shader_stage(*stage),
+                    label(capture, *shader)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
     let bindings = event.descriptors(capture);
     if bindings.is_empty() {
         out.push_str("ds -\n");
@@ -1298,6 +1315,25 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             "words={} bytes={}",
             shader.code.len(),
             shader.code.len() * 4
+        ),
+        Object::ShaderObject(shader) => format!(
+            "stage={} next={} codeType={} bytes={} sets={} pushConstants={} subgroup={} linked={} heap={}",
+            names::shader_stage(shader.stage),
+            if shader.next_stage == 0 {
+                "-".to_owned()
+            } else {
+                names::shader_stage(shader.next_stage)
+            },
+            shader.code_type,
+            shader.code.len(),
+            shader.set_layouts.len(),
+            shader.push_constants.len(),
+            shader
+                .required_subgroup_size
+                .map(|size| size.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            flag(shader.linked()),
+            flag(shader.descriptor_heap())
         ),
         Object::GraphicsPipeline(pipeline) => format!(
             "stages={} topology={} cull={} depth={}/{}/{} samples={}",
@@ -2269,6 +2305,17 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
                 comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
             ));
         }
+        if !comparison.unordered.is_empty() {
+            out.push_str(&format!(
+                "compare unordered={}\n",
+                comparison
+                    .unordered
+                    .iter()
+                    .map(|id| id.raw().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
     }
     if let Some(boundary) = report.boundary {
         out.push_str(&format!("boundary {boundary}\n"));
@@ -2276,8 +2323,13 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
     let queries = report.queries;
     if queries.verified + queries.mismatched + queries.unavailable + queries.skipped_commands > 0 {
         out.push_str(&format!(
-            "queries verified={} unavailable={} mismatched={} skipped_commands={}\n",
-            queries.verified, queries.unavailable, queries.mismatched, queries.skipped_commands
+            "queries verified={} unavailable={} mismatched={} superseded={} notReproducible={} skippedCommands={}\n",
+            queries.verified,
+            queries.unavailable,
+            queries.mismatched,
+            queries.superseded,
+            queries.not_reproducible,
+            queries.skipped_commands
         ));
     }
     if let Some(path) = output {

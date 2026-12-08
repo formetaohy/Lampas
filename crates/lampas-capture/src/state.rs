@@ -1357,13 +1357,16 @@ pub fn object_id_of(kind: ObjectKind, handle: usize) -> ObjectId {
             id
         }
         None => {
-            warning_now(format!(
-                "capture referenced an unknown {} handle (vk:0x{handle:x})",
-                kind.name()
-            ));
+            unknown_object(kind.name(), handle);
             ObjectId::NONE
         }
     }
+}
+
+fn unknown_object(kind: &str, handle: usize) {
+    blocker_now(format!(
+        "the capture used {kind} handle vk:0x{handle:x} that the layer never saw created, so replay cannot resolve it"
+    ));
 }
 
 pub fn allocate_object_id(kind: ObjectKind, handle: usize) -> ObjectId {
@@ -3172,10 +3175,13 @@ pub fn detach_device(device: vk::Device) {
         .remove(&(device.as_raw() as usize));
 }
 
-pub fn missing_function(name: &str) {
-    warning_now(format!(
-        "the next Vulkan implementation provides no {name}; the call was not recorded or forwarded"
-    ));
+pub fn next_function<F>(function: Option<F>, name: &'static str) -> Option<F> {
+    if function.is_none() {
+        blocker_now(format!(
+            "the capture called {name} but the driver below the layer exposes no such entry point, so the call could be neither forwarded nor recorded and the frame it belongs to is incomplete"
+        ));
+    }
+    function
 }
 
 pub fn warning_now(message: String) {
@@ -3614,7 +3620,10 @@ pub fn probe_image_subresource_layout_shared(
     let Some(next) = device_next(device) else {
         return;
     };
-    let Some(query) = next.get_image_subresource_layout else {
+    let Some(query) = next_function(
+        next.get_image_subresource_layout,
+        "vkGetImageSubresourceLayout",
+    ) else {
         return;
     };
     let format = match tables().resources_read().get(&id) {

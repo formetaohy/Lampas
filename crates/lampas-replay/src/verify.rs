@@ -15,6 +15,7 @@ pub struct Totals {
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub resources: usize,
+    pub unordered: Vec<ObjectId>,
 }
 
 impl Totals {
@@ -25,6 +26,11 @@ impl Totals {
         self.max_difference = self.max_difference.max(other.max_difference);
         if self.first_difference.is_none() {
             self.first_difference = other.first_difference;
+        }
+        for resource in &other.unordered {
+            if !self.unordered.contains(resource) {
+                self.unordered.push(*resource);
+            }
         }
     }
 
@@ -91,8 +97,7 @@ impl Reader<'_> {
         let layout = format
             .aspect_layout(layer.aspect)
             .ok_or(Error::MissingContent(id))?;
-        let aspect_extent = layout.extent(extent);
-        let mip = |value: u32| (value >> layer.mip_level).max(1);
+        let aspect_extent = lampas_image::mip_extent(layout.extent(extent), layer.mip_level);
         let source = self.scene.image(id)?;
         let staging = create_readback_buffer(self.context, size)?;
         let range = SubresourceRange {
@@ -142,9 +147,9 @@ impl Reader<'_> {
                     )
                     .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
                     .image_extent(vk::Extent3D {
-                        width: mip(aspect_extent[0]),
-                        height: mip(aspect_extent[1]),
-                        depth: mip(aspect_extent[2]),
+                        width: aspect_extent[0],
+                        height: aspect_extent[1],
+                        depth: aspect_extent[2],
                     });
                 device.cmd_copy_image_to_buffer(
                     buffer,
@@ -236,11 +241,16 @@ impl Reader<'_> {
     }
 }
 
+pub fn unordered_of(capture: &Capture, frame: u32) -> Result<Vec<ObjectId>, Error> {
+    Ok(lampas_frame::Frame::build(capture, frame)?.unordered)
+}
+
 pub fn run(
     scene: &Scene,
     context: &Context,
     capture: &Capture,
     frame: u32,
+    excluded: &[ObjectId],
 ) -> Result<Totals, Error> {
     let (queue, family) = context.upload_queue(capture, frame)?;
     let reader = Reader {
@@ -249,11 +259,15 @@ pub fn run(
         queue,
         family,
     };
-    let mut totals = Totals::default();
+    let mut totals = Totals {
+        unordered: excluded.to_vec(),
+        ..Totals::default()
+    };
     let ids: Vec<ObjectId> = capture
         .contents
         .keys()
         .filter_map(|(content_frame, id)| (*content_frame == frame).then_some(*id))
+        .filter(|id| !excluded.contains(id))
         .collect();
     for id in ids {
         let Some(content) = capture.resource_content(frame, id) else {

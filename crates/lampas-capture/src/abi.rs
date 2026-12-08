@@ -35,6 +35,9 @@ pub fn verify() {
         let _: vk::PFN_vkDestroySampler = same(crate::object::destroy_sampler);
         let _: vk::PFN_vkCreateShaderModule = same(crate::object::create_shader_module);
         let _: vk::PFN_vkDestroyShaderModule = same(crate::object::destroy_shader_module);
+        let _: vk::PFN_vkCreateShadersEXT = same(crate::object::create_shaders);
+        let _: vk::PFN_vkDestroyShaderEXT = same(crate::object::destroy_shader);
+        let _: vk::PFN_vkCmdBindShadersEXT = same(crate::command::bind_shaders);
         let _: vk::PFN_vkCreateRenderPass = same(crate::object::create_render_pass);
         let _: vk::PFN_vkCreateRenderPass2 = same(crate::object::create_render_pass2);
         let _: vk::PFN_vkDestroyRenderPass = same(crate::object::destroy_render_pass);

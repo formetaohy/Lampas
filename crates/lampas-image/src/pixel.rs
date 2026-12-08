@@ -1438,7 +1438,19 @@ pub(crate) fn validate_extent(width: u32, height: u32) -> Result<()> {
 }
 
 fn mip_dimension(value: u32, mip: u32) -> u64 {
-    u64::from(value.checked_shr(mip).unwrap_or(0).max(1))
+    u64::from(mip_extent_dimension(value, mip))
+}
+
+pub fn mip_extent_dimension(value: u32, mip: u32) -> u32 {
+    value.checked_shr(mip).unwrap_or(0).max(1)
+}
+
+pub fn mip_extent(extent: [u32; 3], mip: u32) -> [u32; 3] {
+    [
+        mip_extent_dimension(extent[0], mip),
+        mip_extent_dimension(extent[1], mip),
+        mip_extent_dimension(extent[2], mip),
+    ]
 }
 
 fn block_to_float(rgba: &[u8], srgb: bool) -> Vec<f32> {

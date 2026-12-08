@@ -194,13 +194,7 @@ fn fold_texel_binds(
     let unit_x = granularity[0].max(1);
     let unit_y = granularity[1].max(1);
     let unit_z = granularity[2].max(1);
-    let mip_extent = |mip_level: u32| -> [u32; 3] {
-        [
-            (extent[0] >> mip_level).max(1),
-            (extent[1] >> mip_level).max(1),
-            (extent[2] >> mip_level).max(1),
-        ]
-    };
+    let mip_extent = |mip_level: u32| -> [u32; 3] { lampas_image::mip_extent(extent, mip_level) };
     let block_stride = |mip_level: u32, bytes_per_block: u64| -> (u64, u64) {
         let mip = mip_extent(mip_level);
         let row_blocks = u64::from(mip[0].div_ceil(unit_x));

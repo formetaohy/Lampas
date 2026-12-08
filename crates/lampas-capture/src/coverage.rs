@@ -3,22 +3,26 @@ struct Unmodeled {
     consequence: &'static str,
 }
 
-const UNMODELED: [Unmodeled; 3] = [
+const UNMODELED: [Unmodeled; 4] = [
     Unmodeled {
         extension: "VK_EXT_transform_feedback",
         consequence: "transform feedback buffers and draw parameters",
     },
     Unmodeled {
-        extension: "VK_EXT_shader_object",
-        consequence: "shader objects, so its draws carry no shader state",
-    },
-    Unmodeled {
         extension: "VK_NV_shading_rate_image",
         consequence: "the shading rate image and its per-viewport shading rate palettes",
     },
+    Unmodeled {
+        extension: "VK_EXT_device_generated_commands",
+        consequence: "device generated command buffers",
+    },
+    Unmodeled {
+        extension: "VK_NV_device_generated_commands",
+        consequence: "device generated command buffers",
+    },
 ];
 
-pub fn warn_unmodeled(extensions: &[String]) {
+pub fn reject_unmodeled(extensions: &[String]) {
     for extension in extensions {
         let Some(entry) = UNMODELED
             .iter()
@@ -26,8 +30,8 @@ pub fn warn_unmodeled(extensions: &[String]) {
         else {
             continue;
         };
-        crate::state::warning_now(format!(
-            "{} is enabled but lampas does not model {}, so the capture may miss it",
+        crate::state::blocker_now(format!(
+            "the application enabled {}, whose {} lampas does not model, so replay of this capture would silently diverge",
             entry.extension, entry.consequence
         ));
     }

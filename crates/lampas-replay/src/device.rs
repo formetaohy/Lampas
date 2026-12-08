@@ -13,6 +13,8 @@ pub const REPLAY_API_VERSION: u32 = vk::API_VERSION_1_3;
 const SYNCHRONIZATION_2_TYPE: u32 =
     vk::StructureType::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES.as_raw() as u32;
 const VULKAN_1_3_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES.as_raw() as u32;
+const DYNAMIC_RENDERING_TYPE: u32 =
+    vk::StructureType::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES.as_raw() as u32;
 const VULKAN_1_3_SYNCHRONIZATION_2_FIELD: usize =
     (std::mem::offset_of!(vk::PhysicalDeviceVulkan13Features, synchronization2) - HEADER_BYTES) / 4;
 const VULKAN_1_3_DYNAMIC_RENDERING_FIELD: usize =
@@ -171,40 +173,10 @@ fn harness(mut blocks: Vec<FeatureBlock>, multisampled: bool) -> Vec<FeatureBloc
             *value = vk::TRUE;
         }
     }
-    let synchronization_2 = blocks
+    if let Some(block) = blocks
         .iter_mut()
-        .find(|block| block.structure_type == SYNCHRONIZATION_2_TYPE);
-    if let Some(block) = synchronization_2
-        && let Some(value) = block.values.first_mut()
+        .find(|block| block.structure_type == VULKAN_1_3_TYPE)
     {
-        *value = vk::TRUE;
-    }
-    let has_synchronization_2 = blocks
-        .iter()
-        .any(|block| block.structure_type == SYNCHRONIZATION_2_TYPE);
-    let has_aggregate = blocks
-        .iter()
-        .any(|block| block.structure_type == VULKAN_1_3_TYPE);
-    if !has_aggregate && (multisampled || !has_synchronization_2) {
-        let mut values =
-            vec![0; (size_of::<vk::PhysicalDeviceVulkan13Features>() - HEADER_BYTES) / 4];
-        if let Some(value) = values.get_mut(VULKAN_1_3_SYNCHRONIZATION_2_FIELD) {
-            *value = vk::TRUE;
-        }
-        if multisampled && let Some(value) = values.get_mut(VULKAN_1_3_DYNAMIC_RENDERING_FIELD) {
-            *value = vk::TRUE;
-        }
-        blocks.push(FeatureBlock::of(
-            VULKAN_1_3_TYPE,
-            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES",
-            values,
-        ));
-        return blocks;
-    }
-    let aggregate = blocks
-        .iter_mut()
-        .find(|block| block.structure_type == VULKAN_1_3_TYPE);
-    if let Some(block) = aggregate {
         if let Some(value) = block.values.get_mut(VULKAN_1_3_SYNCHRONIZATION_2_FIELD) {
             *value = vk::TRUE;
         }
@@ -213,8 +185,39 @@ fn harness(mut blocks: Vec<FeatureBlock>, multisampled: bool) -> Vec<FeatureBloc
         {
             *value = vk::TRUE;
         }
+        return blocks;
+    }
+    require(
+        &mut blocks,
+        SYNCHRONIZATION_2_TYPE,
+        "SYNCHRONIZATION_2_FEATURES",
+    );
+    if multisampled {
+        require(
+            &mut blocks,
+            DYNAMIC_RENDERING_TYPE,
+            "DYNAMIC_RENDERING_FEATURES",
+        );
     }
     blocks
+}
+
+fn require(blocks: &mut Vec<FeatureBlock>, structure_type: u32, name: &str) {
+    if blocks
+        .iter()
+        .any(|block| block.structure_type == structure_type)
+    {
+        return;
+    }
+    let mut values = vec![0; 1];
+    if let Some(value) = values.first_mut() {
+        *value = vk::TRUE;
+    }
+    blocks.push(FeatureBlock::of(
+        structure_type,
+        format!("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_{name}"),
+        values,
+    ));
 }
 
 pub struct FeatureChain {

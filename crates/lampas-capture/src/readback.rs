@@ -2230,8 +2230,7 @@ fn group_images<'a>(
 }
 
 pub fn mip_extent(extent: [u32; 3], mip_level: u32) -> [u32; 3] {
-    let shift = |value: u32| (value >> mip_level).max(1);
-    [shift(extent[0]), shift(extent[1]), shift(extent[2])]
+    lampas_image::mip_extent(extent, mip_level)
 }
 
 fn aspect_mip_extent(request: &ImageRequest, mip_level: u32, aspect: ImageAspect) -> [u32; 3] {

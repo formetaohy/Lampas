@@ -15,8 +15,8 @@ pub use command::{
     BufferSlice, BuildGeometry, BuildRange, ClearAttachment, ClearRect, Command,
     DescriptorBufferBinding, DescriptorBufferSet, EventDependency, ImageBarrier, ImageBlit,
     ImageCopy, ImageResolve, MemoryBarrier, MultiDraw, MultiDrawIndexed, PassSampleLocations,
-    RateAttachment, Rect, SbtRegion, ShadingRateAttachment, SubresourceLayers, SubresourceRange,
-    Viewport,
+    RateAttachment, Rect, SbtRegion, ShaderBinding, ShadingRateAttachment, SubresourceLayers,
+    SubresourceRange, Viewport,
 };
 pub use content::{
     Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,
@@ -44,9 +44,9 @@ pub use object::{
     PipelineCoverage, PipelineDiscardRectangles, PipelineLayout, PipelineSampleLocations,
     PipelineStage, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline, RenderPass,
     RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
-    SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, ShadingRateReference, Specialization,
-    SpecializationConstant, SubpassDependency, Swapchain, VertexAttribute, VertexBinding,
-    pipeline_state,
+    SamplerYcbcrConversion, Semaphore, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
+    Specialization, SpecializationConstant, SubpassDependency, Swapchain, VertexAttribute,
+    VertexBinding, pipeline_state,
 };
 pub use query::{
     EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,

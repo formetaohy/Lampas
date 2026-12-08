@@ -51,6 +51,7 @@ pub struct Comparison {
     pub differing_bytes: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
+    pub unordered: Vec<ObjectId>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +76,15 @@ pub struct QueryComparison {
     pub verified: usize,
     pub mismatched: usize,
     pub unavailable: usize,
+    pub superseded: usize,
+    pub not_reproducible: usize,
     pub skipped_commands: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryProvenance {
+    Compared,
+    NotReproducible,
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
@@ -164,11 +173,22 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let unordered = lampas_frame::Frame::build(capture, frame)?.unordered;
     let mut readback = replayer.readback(capture, frame, options.compare, target)?;
     if let Some(comparison) = readback.comparison.as_mut()
-        && !comparison.identical
-        && !unordered.is_empty()
+        && !comparison.unordered.is_empty()
     {
+        comparison.identical = false;
         replayer.warnings.push(format!(
-            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay can only reproduce the interleaving the capture happened to observe",
+            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe and cannot prove those resources match",
+            comparison
+                .unordered
+                .iter()
+                .map(|id| format!("#{}", id.raw()))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    if !unordered.is_empty() && readback.comparison.is_none() {
+        replayer.warnings.push(format!(
+            "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe",
             unordered
                 .iter()
                 .map(|id| format!("#{}", id.raw()))
@@ -955,6 +975,35 @@ impl Replayer {
                 }
             }
             Command::BindDescriptorBuffers { .. } => {}
+            Command::BindShaders { stages, shaders } => {
+                let bind = self
+                    .context
+                    .optional
+                    .bind_shaders
+                    .ok_or(Error::UnsupportedCommand("shader object binding"))?;
+                let stages: Vec<vk::ShaderStageFlags> = stages
+                    .iter()
+                    .map(|stage| vk::ShaderStageFlags::from_raw(*stage))
+                    .collect();
+                let shaders: Vec<vk::ShaderEXT> = shaders
+                    .iter()
+                    .map(|id| {
+                        self.scene
+                            .shader_objects
+                            .get(id)
+                            .copied()
+                            .ok_or(Error::MissingObject(id.raw()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                unsafe {
+                    bind(
+                        buffer,
+                        stages.len() as u32,
+                        stages.as_ptr(),
+                        shaders.as_ptr(),
+                    )
+                };
+            }
             Command::PushDescriptorSet {
                 bind_point,
                 layout,
@@ -1748,45 +1797,7 @@ impl Replayer {
                 mode,
             } => {
                 if *mode == vk::CopyAccelerationStructureModeKHR::COMPACT.as_raw() as u32 {
-                    let Some(build) = self.builds.get(source).cloned() else {
-                        return Err(Error::UnsupportedCommand(
-                            "compacted acceleration structure copy without a captured build",
-                        ));
-                    };
-                    let kind = self.acceleration_structure_kind(capture, *source)?;
-                    let (geometries, counts) =
-                        self.scene.build_geometry_infos(&build.geometries)?;
-                    let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                        .ty(kind)
-                        .geometries(&geometries);
-                    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-                    unsafe {
-                        self.context
-                            .acceleration
-                            .get_acceleration_structure_build_sizes(
-                                vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                                &info,
-                                &counts,
-                                &mut sizes,
-                            )
-                    };
-                    let temporary = self.scene.temporary_acceleration_structure(
-                        &self.context,
-                        kind,
-                        sizes.acceleration_structure_size.max(1),
-                    )?;
-                    self.execute_acceleration_build(buffer, capture, &build, temporary)?;
-                    let destination = self.scene.acceleration_structure(*destination)?.handle;
-                    let copy = vk::CopyAccelerationStructureInfoKHR::default()
-                        .src(temporary)
-                        .dst(destination)
-                        .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
-                    unsafe {
-                        self.context
-                            .acceleration
-                            .cmd_copy_acceleration_structure(buffer, &copy)
-                    };
-                    return Ok(());
+                    return self.record_compaction(buffer, capture, *source, *destination);
                 }
                 if *mode != vk::CopyAccelerationStructureModeKHR::CLONE.as_raw() as u32 {
                     return Err(Error::UnsupportedCommand(
@@ -1806,15 +1817,15 @@ impl Replayer {
                 };
             }
             Command::ResetQueryPool { pool, first, count } => {
-                let Some(handle) = self.scene.query_pool(*pool)? else {
+                if let Some(handle) = self.scene.query_pool(*pool)? {
+                    unsafe {
+                        self.context
+                            .device
+                            .cmd_reset_query_pool(buffer, handle, *first, *count)
+                    };
+                } else {
                     self.skipped_query_commands += 1;
-                    return Ok(());
-                };
-                unsafe {
-                    self.context
-                        .device
-                        .cmd_reset_query_pool(buffer, handle, *first, *count)
-                };
+                }
             }
             Command::BeginQuery {
                 pool,
@@ -1822,59 +1833,59 @@ impl Replayer {
                 flags,
                 index,
             } => {
-                let Some(handle) = self.scene.query_pool(*pool)? else {
-                    self.skipped_query_commands += 1;
-                    return Ok(());
-                };
-                let flags = vk::QueryControlFlags::from_raw(*flags);
-                if *index == 0 {
-                    unsafe {
-                        self.context
-                            .device
-                            .cmd_begin_query(buffer, handle, *query, flags)
-                    };
+                if let Some(handle) = self.scene.query_pool(*pool)? {
+                    let flags = vk::QueryControlFlags::from_raw(*flags);
+                    if *index == 0 {
+                        unsafe {
+                            self.context
+                                .device
+                                .cmd_begin_query(buffer, handle, *query, flags)
+                        };
+                    } else {
+                        let Some(begin) = self.context.optional.begin_query_indexed else {
+                            return Err(Error::UnsupportedCommand("indexed query begin"));
+                        };
+                        unsafe { begin(buffer, handle, *query, flags, *index) };
+                    }
+                    self.open_queries.push((handle, *query));
                 } else {
-                    let Some(begin) = self.context.optional.begin_query_indexed else {
-                        return Err(Error::UnsupportedCommand("indexed query begin"));
-                    };
-                    unsafe { begin(buffer, handle, *query, flags, *index) };
+                    self.skipped_query_commands += 1;
                 }
-                self.open_queries.push((handle, *query));
             }
             Command::EndQuery { pool, query, index } => {
-                let Some(handle) = self.scene.query_pool(*pool)? else {
-                    self.skipped_query_commands += 1;
-                    return Ok(());
-                };
-                if *index == 0 {
-                    unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
+                if let Some(handle) = self.scene.query_pool(*pool)? {
+                    if *index == 0 {
+                        unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
+                    } else {
+                        let Some(end) = self.context.optional.end_query_indexed else {
+                            return Err(Error::UnsupportedCommand("indexed query end"));
+                        };
+                        unsafe { end(buffer, handle, *query, *index) };
+                    }
+                    if let Some(position) = self
+                        .open_queries
+                        .iter()
+                        .position(|(candidate, index)| *candidate == handle && *index == *query)
+                    {
+                        self.open_queries.remove(position);
+                    }
                 } else {
-                    let Some(end) = self.context.optional.end_query_indexed else {
-                        return Err(Error::UnsupportedCommand("indexed query end"));
-                    };
-                    unsafe { end(buffer, handle, *query, *index) };
-                }
-                if let Some(position) = self
-                    .open_queries
-                    .iter()
-                    .position(|(candidate, index)| *candidate == handle && *index == *query)
-                {
-                    self.open_queries.remove(position);
+                    self.skipped_query_commands += 1;
                 }
             }
             Command::WriteTimestamp { stage, pool, query } => {
-                let Some(handle) = self.scene.query_pool(*pool)? else {
+                if let Some(handle) = self.scene.query_pool(*pool)? {
+                    unsafe {
+                        self.context.device.cmd_write_timestamp2(
+                            buffer,
+                            vk::PipelineStageFlags2::from_raw(*stage),
+                            handle,
+                            *query,
+                        )
+                    };
+                } else {
                     self.skipped_query_commands += 1;
-                    return Ok(());
-                };
-                unsafe {
-                    self.context.device.cmd_write_timestamp2(
-                        buffer,
-                        vk::PipelineStageFlags2::from_raw(*stage),
-                        handle,
-                        *query,
-                    )
-                };
+                }
             }
             Command::CopyQueryPoolResults {
                 pool,
@@ -1885,27 +1896,27 @@ impl Replayer {
                 stride,
                 flags,
             } => {
-                let Some(handle) = self.scene.query_pool(*pool)? else {
+                if let Some(handle) = self.scene.query_pool(*pool)? {
+                    let target = *self
+                        .scene
+                        .buffers
+                        .get(destination)
+                        .ok_or(Error::MissingObject(destination.raw()))?;
+                    unsafe {
+                        self.context.device.cmd_copy_query_pool_results(
+                            buffer,
+                            handle,
+                            *first,
+                            *count,
+                            target,
+                            *offset,
+                            *stride,
+                            vk::QueryResultFlags::from_raw(*flags),
+                        )
+                    };
+                } else {
                     self.skipped_query_commands += 1;
-                    return Ok(());
-                };
-                let target = *self
-                    .scene
-                    .buffers
-                    .get(destination)
-                    .ok_or(Error::MissingObject(destination.raw()))?;
-                unsafe {
-                    self.context.device.cmd_copy_query_pool_results(
-                        buffer,
-                        handle,
-                        *first,
-                        *count,
-                        target,
-                        *offset,
-                        *stride,
-                        vk::QueryResultFlags::from_raw(*flags),
-                    )
-                };
+                }
             }
             Command::SetEvent {
                 event,
@@ -2997,6 +3008,53 @@ impl Replayer {
         self.active_attachments.contains(&image)
     }
 
+    fn record_compaction(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        capture: &Capture,
+        source: ObjectId,
+        destination: ObjectId,
+    ) -> Result<(), Error> {
+        let Some(build) = self.builds.get(&source).cloned() else {
+            return Err(Error::UnsupportedCommand(
+                "compacted acceleration structure copy without a captured build",
+            ));
+        };
+        let kind = self.acceleration_structure_kind(capture, source)?;
+        let (geometries, counts) = self.scene.build_geometry_infos(&build.geometries)?;
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(kind)
+            .geometries(&geometries);
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            self.context
+                .acceleration
+                .get_acceleration_structure_build_sizes(
+                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                    &info,
+                    &counts,
+                    &mut sizes,
+                )
+        };
+        let temporary = self.scene.temporary_acceleration_structure(
+            &self.context,
+            kind,
+            sizes.acceleration_structure_size.max(1),
+        )?;
+        self.execute_acceleration_build(buffer, capture, &build, temporary)?;
+        let destination = self.scene.acceleration_structure(destination)?.handle;
+        let copy = vk::CopyAccelerationStructureInfoKHR::default()
+            .src(temporary)
+            .dst(destination)
+            .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+        unsafe {
+            self.context
+                .acceleration
+                .cmd_copy_acceleration_structure(buffer, &copy)
+        };
+        Ok(())
+    }
+
     fn ensure_image_layout(
         &mut self,
         buffer: vk::CommandBuffer,
@@ -3700,33 +3758,31 @@ impl Replayer {
             if result.frame_index != frame {
                 continue;
             }
-            let Some(entry) = capture.objects.get(result.pool) else {
-                continue;
-            };
+            let entry = capture
+                .objects
+                .get(result.pool)
+                .ok_or(Error::MissingObject(result.pool.raw()))?;
             let Object::QueryPool(pool) = &entry.object else {
-                continue;
+                return Err(Error::MissingObject(result.pool.raw()));
             };
-            let comparable = matches!(
-                pool.kind,
-                lampas_model::vulkan::QueryKind::Occlusion
-                    | lampas_model::vulkan::QueryKind::TransformFeedback
-                    | lampas_model::vulkan::QueryKind::PipelineStatistics
-            );
-            if !comparable {
-                for offset in 0..result.count {
-                    let query = result.first + offset;
-                    if !result.available(query) {
-                        continue;
+            match self.query_provenance(pool.kind) {
+                QueryProvenance::NotReproducible => {
+                    for offset in 0..result.count {
+                        let query = result.first + offset;
+                        if !result.available(query) {
+                            continue;
+                        }
+                        if latest.get(&(result.pool, query)).copied() != Some(result.sequence) {
+                            continue;
+                        }
+                        comparison.not_reproducible += 1;
                     }
-                    if latest.get(&(result.pool, query)).copied() != Some(result.sequence) {
-                        continue;
-                    }
-                    comparison.unavailable += 1;
+                    continue;
                 }
-                continue;
+                QueryProvenance::Compared => {}
             }
             let Some(handle) = self.scene.query_pool(result.pool)? else {
-                comparison.unavailable += result.count as usize;
+                comparison.not_reproducible += result.count as usize;
                 continue;
             };
             let counters = result.counters.max(1) as usize;
@@ -3756,9 +3812,11 @@ impl Replayer {
             for offset in 0..result.count {
                 let query = result.first + offset;
                 if !result.available(query) {
+                    comparison.unavailable += 1;
                     continue;
                 }
                 if latest.get(&(result.pool, query)).copied() != Some(result.sequence) {
+                    comparison.superseded += 1;
                     continue;
                 }
                 let base = offset as usize * slot;
@@ -3798,7 +3856,24 @@ impl Replayer {
                 }
             }
         }
+        if comparison.not_reproducible > 0 {
+            self.warnings.push(format!(
+                "{} captured query value(s) belong to timestamp, performance or vendor counter pools, whose readings replay cannot reproduce on another device, so replay reported them without comparing them",
+                comparison.not_reproducible
+            ));
+        }
         Ok(comparison)
+    }
+
+    fn query_provenance(&self, kind: lampas_model::vulkan::QueryKind) -> QueryProvenance {
+        match kind {
+            lampas_model::vulkan::QueryKind::Occlusion
+            | lampas_model::vulkan::QueryKind::TransformFeedback
+            | lampas_model::vulkan::QueryKind::PipelineStatistics => QueryProvenance::Compared,
+            lampas_model::vulkan::QueryKind::Timestamp
+            | lampas_model::vulkan::QueryKind::Performance
+            | lampas_model::vulkan::QueryKind::Other => QueryProvenance::NotReproducible,
+        }
     }
 
     fn family_of(&self, capture: &Capture, queue: u32) -> Result<u32, Error> {
@@ -3957,6 +4032,7 @@ impl Replayer {
                     );
                 }
                 for (layer, offset) in layers.iter().zip(offsets.iter()) {
+                    let mip = lampas_image::mip_extent(*extent, layer.mip_level);
                     let copy = vk::BufferImageCopy::default()
                         .buffer_offset(*offset)
                         .buffer_row_length(0)
@@ -3972,9 +4048,9 @@ impl Replayer {
                         )
                         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
                         .image_extent(vk::Extent3D {
-                            width: (extent[0] >> layer.mip_level).max(1),
-                            height: (extent[1] >> layer.mip_level).max(1),
-                            depth: (extent[2] >> layer.mip_level).max(1),
+                            width: mip[0],
+                            height: mip[1],
+                            depth: mip[2],
                         });
                     self.context.device.cmd_copy_image_to_buffer(
                         command_buffer,
@@ -4041,6 +4117,7 @@ impl Replayer {
                 max_difference,
                 first_difference,
                 resources: 1,
+                unordered: Vec::new(),
             })
         } else {
             None
@@ -4056,13 +4133,15 @@ impl Replayer {
                 differing_bytes: totals.differing,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
+                unordered: totals.unordered.clone(),
             });
         }
         let first = layers.first().ok_or(Error::MissingContent(image))?;
+        let mip = lampas_image::mip_extent(*extent, first.mip_level);
         Ok(Readback {
             image,
-            width: (extent[0] >> first.mip_level).max(1),
-            height: (extent[1] >> first.mip_level).max(1),
+            width: mip[0],
+            height: mip[1],
             format: *format,
             aspect: first.aspect,
             pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
@@ -4075,8 +4154,9 @@ impl Replayer {
         capture: &Capture,
         frame: u32,
     ) -> Result<Option<crate::verify::Totals>, Error> {
-        let totals = crate::verify::run(&self.scene, &self.context, capture, frame)?;
-        if totals.resources == 0 {
+        let excluded = crate::verify::unordered_of(capture, frame)?;
+        let totals = crate::verify::run(&self.scene, &self.context, capture, frame, &excluded)?;
+        if totals.resources == 0 && totals.unordered.is_empty() {
             return Ok(None);
         }
         Ok(Some(totals))
@@ -4320,6 +4400,7 @@ impl Replayer {
                 max_difference,
                 first_difference,
                 resources: 1,
+                unordered: Vec::new(),
             };
             if let Some(resources) = self.verify_resources(capture, frame)? {
                 totals.add(&resources);
@@ -4330,6 +4411,7 @@ impl Replayer {
                 differing_bytes: totals.differing,
                 max_difference: totals.max_difference,
                 first_difference: totals.first_difference,
+                unordered: totals.unordered.clone(),
             });
         }
         let first = layers.first().ok_or(Error::MissingContent(image))?;
