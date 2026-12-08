@@ -3,9 +3,10 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BufferCopy, BufferImageCopy,
-    BufferSlice, BuildGeometry, BuildRange, Command, DescriptorBufferBinding, DescriptorBufferSet,
-    EventDependency, ImageBarrier, ImageBlit, ImageCopy, ImageResolve, MemoryBarrier, Object, Rect,
-    SbtRegion, SubresourceLayers, SubresourceRange, Viewport,
+    BufferSlice, BuildGeometry, BuildRange, BuildRanges, Command, DescriptorBufferBinding,
+    DescriptorBufferSet, EventDependency, ImageBarrier, ImageBlit, ImageCopy, ImageResolve,
+    IndirectBuild, MemoryBarrier, Object, Rect, SbtRegion, SubresourceLayers, SubresourceRange,
+    Viewport,
 };
 
 use crate::state;
@@ -3801,10 +3802,7 @@ fn buffer_slice(address: vk::DeviceAddress, subject: &str) -> Option<BufferSlice
     Some(BufferSlice { buffer, offset })
 }
 
-fn build_geometry(
-    geometry: &vk::AccelerationStructureGeometryKHR<'_>,
-    range: BuildRange,
-) -> Option<BuildGeometry> {
+fn build_geometry(geometry: &vk::AccelerationStructureGeometryKHR<'_>) -> Option<BuildGeometry> {
     let flags = geometry.flags.as_raw();
     Some(match geometry.geometry_type {
         vk::GeometryTypeKHR::TRIANGLES => {
@@ -3831,7 +3829,6 @@ fn build_geometry(
                     unsafe { triangles.transform_data.device_address },
                     "acceleration structure triangle transforms",
                 ),
-                range,
             }
         }
         vk::GeometryTypeKHR::AABBS => {
@@ -3847,7 +3844,6 @@ fn build_geometry(
                     offset: 0,
                 }),
                 stride: aabbs.stride,
-                range,
             }
         }
         vk::GeometryTypeKHR::INSTANCES => {
@@ -3868,7 +3864,6 @@ fn build_geometry(
                     buffer: lampas_core::ObjectId::NONE,
                     offset: 0,
                 }),
-                range,
             }
         }
         other => {
@@ -3883,7 +3878,6 @@ fn build_geometry(
 
 fn acceleration_structure_build(
     info: &vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
-    ranges: *const vk::AccelerationStructureBuildRangeInfoKHR,
 ) -> AccelerationStructureBuild {
     let destination = state::object_id_of(
         ObjectKind::AccelerationStructure,
@@ -3917,14 +3911,7 @@ fn acceleration_structure_build(
     }
     let geometries = geometries
         .iter()
-        .enumerate()
-        .filter_map(|(index, geometry)| {
-            let range = if ranges.is_null() {
-                None
-            } else {
-                unsafe { ranges.add(index).as_ref() }
-            };
-            let captured = build_range_from(range);
+        .filter_map(|geometry| {
             let geometry = unsafe { geometry.as_ref() }?;
             if !geometry.p_next.is_null() {
                 state::blocker_now(
@@ -3932,7 +3919,7 @@ fn acceleration_structure_build(
                         .to_owned(),
                 );
             }
-            build_geometry(geometry, captured)
+            build_geometry(geometry)
         })
         .collect();
     AccelerationStructureBuild {
@@ -3941,17 +3928,11 @@ fn acceleration_structure_build(
         flags: info.flags.as_raw(),
         mode: info.mode.as_raw() as u32,
         geometries,
+        ranges: BuildRanges::Direct(Vec::new()),
     }
 }
 
-fn build_range_from(range: Option<&vk::AccelerationStructureBuildRangeInfoKHR>) -> BuildRange {
-    let Some(range) = range else {
-        state::blocker_now(
-            "an acceleration structure build omitted its range info, so the build cannot be replayed"
-                .to_owned(),
-        );
-        return BuildRange::default();
-    };
+fn build_range_of(range: &vk::AccelerationStructureBuildRangeInfoKHR) -> BuildRange {
     BuildRange {
         primitive_count: range.primitive_count,
         primitive_offset: range.primitive_offset,
@@ -4000,7 +3981,21 @@ pub unsafe extern "system" fn build_acceleration_structures(
                 .get(index)
                 .copied()
                 .unwrap_or(std::ptr::null());
-            acceleration_structure_build(info, range)
+            let mut build = acceleration_structure_build(info);
+            let ranges = if range.is_null() {
+                state::blocker_now(
+                    "a vkCmdBuildAccelerationStructuresKHR build omitted its range info, so the build cannot be replayed"
+                        .to_owned(),
+                );
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(range, info.geometry_count as usize) }
+                    .iter()
+                    .map(build_range_of)
+                    .collect()
+            };
+            build.ranges = BuildRanges::Direct(ranges);
+            build
         })
         .collect();
     for build in &builds {
@@ -4042,9 +4037,62 @@ pub unsafe extern "system" fn build_acceleration_structures_indirect(
     if !state::tables().capturing() {
         return;
     }
-    state::blocker_now(
-        "vkCmdBuildAccelerationStructuresIndirectKHR read its build parameters from a device buffer, which lampas does not model"
-            .to_owned(),
+    if build_infos.is_null() {
+        state::warning_now(
+            "vkCmdBuildAccelerationStructuresIndirectKHR was recorded with no build infos, so nothing was captured"
+                .to_owned(),
+        );
+        return;
+    }
+    if addresses.is_null() || strides.is_null() || counts.is_null() {
+        state::blocker_now(
+            "vkCmdBuildAccelerationStructuresIndirectKHR was recorded without its indirect addresses, strides or primitive counts, so the build cannot be replayed"
+                .to_owned(),
+        );
+        return;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(build_infos, build_count as usize) };
+    let addresses = unsafe { std::slice::from_raw_parts(addresses, build_count as usize) };
+    let strides = unsafe { std::slice::from_raw_parts(strides, build_count as usize) };
+    let counts = unsafe { std::slice::from_raw_parts(counts, build_count as usize) };
+    let mut builds = Vec::with_capacity(infos.len());
+    for (index, info) in infos.iter().enumerate() {
+        let mut build = acceleration_structure_build(info);
+        let address = addresses[index];
+        let count = counts[index];
+        if count.is_null() {
+            state::blocker_now(
+                "vkCmdBuildAccelerationStructuresIndirectKHR carried no primitive count bound, so the build cannot be replayed"
+                    .to_owned(),
+            );
+            return;
+        }
+        let max_primitive_counts =
+            unsafe { std::slice::from_raw_parts(count, info.geometry_count as usize).to_vec() };
+        let address = buffer_slice(
+            address,
+            "vkCmdBuildAccelerationStructuresIndirectKHR build range",
+        )
+        .unwrap_or(BufferSlice {
+            buffer: lampas_core::ObjectId::NONE,
+            offset: 0,
+        });
+        build.ranges = BuildRanges::Indirect {
+            indirect: IndirectBuild {
+                address,
+                stride: strides[index],
+                geometry_count: info.geometry_count,
+            },
+            max_primitive_counts,
+        };
+        builds.push(build);
+    }
+    for build in &builds {
+        state::note_acceleration_build(build);
+    }
+    crate::frame::record_command(
+        command_buffer,
+        Command::BuildAccelerationStructures { builds },
     );
 }
 

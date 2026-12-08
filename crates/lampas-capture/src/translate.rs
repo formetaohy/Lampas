@@ -222,6 +222,37 @@ fn sharing_queue_families(
 }
 
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
+    let view_formats = unsafe {
+        crate::ffi::chain_find::<vk::ImageFormatListCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe {
+        std::slice::from_raw_parts(
+            (*pointer).p_view_formats,
+            (*pointer).view_format_count as usize,
+        )
+        .iter()
+        .map(|format| format.as_raw() as u32)
+        .collect()
+    })
+    .unwrap_or_default();
+    let stencil_usage = unsafe {
+        crate::ffi::chain_find::<vk::ImageStencilUsageCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).stencil_usage.as_raw() });
+    let external_handle_types = unsafe {
+        crate::ffi::chain_find::<vk::ExternalMemoryImageCreateInfo<'_>>(
+            info.p_next,
+            vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).handle_types.as_raw() })
+    .unwrap_or(0);
     Image {
         extent: [info.extent.width, info.extent.height, info.extent.depth],
         format: info.format.as_raw() as u32,
@@ -238,6 +269,9 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
             info.p_queue_family_indices,
             info.queue_family_index_count,
         ),
+        view_formats,
+        stencil_usage,
+        external_handle_types,
         memory: lampas_model::vulkan::MemoryBinding::default(),
     }
 }

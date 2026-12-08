@@ -831,7 +831,8 @@ impl Scene {
                     continue;
                 };
                 let kind = capture_acceleration_structure_kind(capture, id)?;
-                let (geometries, counts) = self.build_geometry_infos(&build.geometries)?;
+                let geometries = self.build_geometry_infos(&build.geometries)?;
+                let counts = build.ranges.counts();
                 let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                     .ty(kind)
                     .geometries(&geometries);
@@ -853,24 +854,20 @@ impl Scene {
     pub fn build_geometry_infos(
         &self,
         geometries: &[lampas_model::vulkan::BuildGeometry],
-    ) -> Result<(Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<u32>), Error> {
-        let mut infos = Vec::with_capacity(geometries.len());
-        let mut counts = Vec::with_capacity(geometries.len());
-        for geometry in geometries {
-            let (info, count) = self.build_geometry_info(geometry)?;
-            infos.push(info);
-            counts.push(count);
-        }
-        Ok((infos, counts))
+    ) -> Result<Vec<vk::AccelerationStructureGeometryKHR<'static>>, Error> {
+        geometries
+            .iter()
+            .map(|geometry| self.build_geometry_info(geometry))
+            .collect()
     }
 
     fn build_geometry_info(
         &self,
         geometry: &lampas_model::vulkan::BuildGeometry,
-    ) -> Result<(vk::AccelerationStructureGeometryKHR<'static>, u32), Error> {
+    ) -> Result<vk::AccelerationStructureGeometryKHR<'static>, Error> {
         use lampas_model::vulkan::BuildGeometry;
         let mut info = vk::AccelerationStructureGeometryKHR::default();
-        let count = match geometry {
+        match geometry {
             BuildGeometry::Triangles {
                 flags,
                 vertex,
@@ -880,7 +877,6 @@ impl Scene {
                 index,
                 index_type,
                 transform,
-                range,
             } => {
                 let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                     .vertex_format(vk::Format::from_raw(*vertex_format as i32))
@@ -904,13 +900,11 @@ impl Scene {
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
                     .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
                     .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
-                range.primitive_count
             }
             BuildGeometry::Aabbs {
                 flags,
                 aabbs,
                 stride,
-                range,
             } => {
                 let boxes = vk::AccelerationStructureGeometryAabbsDataKHR::default()
                     .data(vk::DeviceOrHostAddressConstKHR {
@@ -921,13 +915,8 @@ impl Scene {
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
                     .geometry_type(vk::GeometryTypeKHR::AABBS)
                     .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs: boxes });
-                range.primitive_count
             }
-            BuildGeometry::Instances {
-                flags,
-                instances,
-                range,
-            } => {
+            BuildGeometry::Instances { flags, instances } => {
                 let array = vk::AccelerationStructureGeometryInstancesDataKHR::default()
                     .array_of_pointers(false)
                     .data(vk::DeviceOrHostAddressConstKHR {
@@ -937,13 +926,12 @@ impl Scene {
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
                     .geometry_type(vk::GeometryTypeKHR::INSTANCES)
                     .geometry(vk::AccelerationStructureGeometryDataKHR { instances: array });
-                range.primitive_count
             }
-        };
-        Ok((info, count))
+        }
+        Ok(info)
     }
 
-    fn slice_address(&self, slice: &lampas_model::vulkan::BufferSlice) -> Result<u64, Error> {
+    pub fn slice_address(&self, slice: &lampas_model::vulkan::BufferSlice) -> Result<u64, Error> {
         Ok(self.buffer_address(slice.buffer)? + slice.offset)
     }
 
@@ -1398,7 +1386,7 @@ impl Scene {
                 flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
             }
         }
-        let create = vk::ImageCreateInfo::default()
+        let mut create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::from_raw(image.image_type as i32))
             .format(vk::Format::from_raw(image.format as i32))
             .extent(vk::Extent3D {
@@ -1415,6 +1403,21 @@ impl Scene {
             .sharing_mode(sharing)
             .queue_family_indices(&families)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        let view_formats: Vec<vk::Format> = image
+            .view_formats
+            .iter()
+            .map(|format| vk::Format::from_raw(*format as i32))
+            .collect();
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mut stencil_usage = vk::ImageStencilUsageCreateInfo::default();
+        if !view_formats.is_empty() {
+            create = create.push_next(&mut format_list);
+        }
+        if let Some(aspect_usage) = image.stencil_usage {
+            stencil_usage =
+                stencil_usage.stencil_usage(vk::ImageUsageFlags::from_raw(aspect_usage));
+            create = create.push_next(&mut stencil_usage);
+        }
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
         })?;

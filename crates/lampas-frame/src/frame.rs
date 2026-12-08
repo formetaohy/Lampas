@@ -2396,6 +2396,11 @@ impl<'a> Walker<'a> {
                             edges.push(ResourceEdge::read(buffer));
                         }
                     }
+                    if let Some((indirect, _)) = build.ranges.indirect()
+                        && !indirect.address.buffer.is_none()
+                    {
+                        edges.push(ResourceEdge::read(indirect.address.buffer));
+                    }
                     if !build.destination.is_none() {
                         edges.push(ResourceEdge::write(build.destination));
                     }

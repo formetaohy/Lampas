@@ -124,18 +124,6 @@ pub unsafe extern "system" fn create_buffer(
     if sparse && created != vk::Buffer::null() {
         state::probe_sparse_buffer_shared(device, created);
     }
-    if used
-        .usage
-        .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
-        && let (Some(address_of), false) = (
-            next.get_buffer_device_address,
-            created == vk::Buffer::null(),
-        )
-    {
-        let query = vk::BufferDeviceAddressInfo::default().buffer(created);
-        let address = unsafe { address_of(device, &query) };
-        state::register_buffer_address_shared(handle_of(created), address);
-    }
     result
 }
 
@@ -2108,6 +2096,9 @@ pub unsafe extern "system" fn get_swapchain_images(
             image_type: vk::ImageType::TYPE_2D.as_raw() as u32,
             sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,
             queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
             memory: lampas_model::vulkan::MemoryBinding::default(),
         });
         let pixel_format = translate::pixel_format(format);
@@ -2344,9 +2335,11 @@ pub unsafe extern "system" fn bind_buffer_memory(
     if !state::tables().capturing() {
         return result;
     }
+    let bound = buffer;
     let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
     let memory = state::object_id_of(ObjectKind::Memory, handle_of(memory));
     state::bind_memory_shared(buffer, memory, offset);
+    state::probe_buffer_address_shared(device, bound);
     result
 }
 
@@ -2399,6 +2392,7 @@ pub unsafe extern "system" fn bind_buffer_memory2(
         let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(bind.buffer));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));
         state::bind_memory_shared(buffer, memory, bind.memory_offset);
+        state::probe_buffer_address_shared(device, bind.buffer);
     }
     result
 }

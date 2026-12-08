@@ -103,6 +103,14 @@ pub enum Error {
         "replay compared {resources} resource(s) whose cross-queue ordering the capture cannot prove, so equality is unproven"
     )]
     ReplayUnproven { resources: usize },
+    #[error(
+        "replay could not compare {resources} captured resource(s) holding {bytes} byte(s), so equality is unproven"
+    )]
+    ReplayUncovered { resources: usize, bytes: u64 },
+    #[error("replay never compared {bytes} captured byte(s), so equality is unproven")]
+    ReplayUnverified { bytes: u64 },
+    #[error("replay reproduced {count} captured query value(s) differently")]
+    QueryMismatch { count: usize },
     #[error("the captures differ")]
     CapturesDiffer,
 }
@@ -112,7 +120,10 @@ impl Error {
         match self {
             Self::ReplayMismatch { .. }
             | Self::ReplayUnproven { .. }
+            | Self::ReplayUncovered { .. }
+            | Self::ReplayUnverified { .. }
             | Self::ReplayUnreadable { .. }
+            | Self::QueryMismatch { .. }
             | Self::CapturesDiffer => 3,
             _ => 1,
         }
@@ -827,7 +838,7 @@ pub fn run() -> Result<(), Error> {
                 }
             }
             if let Some(comparison) = &report.comparison
-                && !comparison.identical
+                && !comparison.proven
             {
                 if comparison.differing_bytes > 0 {
                     return Err(Error::ReplayMismatch {
@@ -840,8 +851,24 @@ pub fn run() -> Result<(), Error> {
                         bytes: comparison.unreadable_bytes,
                     });
                 }
-                return Err(Error::ReplayUnproven {
-                    resources: comparison.unordered.len(),
+                if !comparison.unordered.is_empty() {
+                    return Err(Error::ReplayUnproven {
+                        resources: comparison.unordered.len(),
+                    });
+                }
+                if comparison.uncovered_resources > 0 {
+                    return Err(Error::ReplayUncovered {
+                        resources: comparison.uncovered_resources,
+                        bytes: comparison.uncovered_bytes,
+                    });
+                }
+                return Err(Error::ReplayUnverified {
+                    bytes: comparison.unverified_bytes,
+                });
+            }
+            if report.queries.mismatched > 0 {
+                return Err(Error::QueryMismatch {
+                    count: report.queries.mismatched,
                 });
             }
             String::new()

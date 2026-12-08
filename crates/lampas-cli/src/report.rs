@@ -2378,18 +2378,44 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
     ));
     match &report.comparison {
         Some(comparison) => {
-            if comparison.identical {
-                out.push_str("compare identical\n");
-            } else {
+            if comparison.differing_bytes > 0 {
                 out.push_str(&format!(
                     "compare differ={}/{} max={}\n",
                     comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
+                ));
+            } else if comparison.proven {
+                out.push_str("compare identical\n");
+            } else {
+                out.push_str("compare unproven\n");
+            }
+            out.push_str(&format!(
+                "compare resources={} uncovered={}\n",
+                comparison.compared_resources, comparison.uncovered_resources
+            ));
+            if comparison.end_only_resources > 0 {
+                out.push_str(&format!(
+                    "compare endOnly={} endOnlyBytes={}\n",
+                    comparison.end_only_resources, comparison.end_only_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} resource(s) hold the frame end content only, because the capture recorded them without frame start content and the frame never uses them, so replay left them out of the comparison\n",
+                    comparison.end_only_resources
                 ));
             }
             if comparison.unreadable_bytes > 0 {
                 out.push_str(&format!(
                     "compare unreadable={}\n",
                     comparison.unreadable_bytes
+                ));
+            }
+            if comparison.uncovered_resources > 0 {
+                out.push_str(&format!(
+                    "compare uncoveredBytes={}\n",
+                    comparison.uncovered_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} resource(s) hold no complete frame end content, so replay could not compare them\n",
+                    comparison.uncovered_resources
                 ));
             }
             if comparison.unverified_bytes > 0 {
@@ -2412,6 +2438,16 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     comparison.discarded_bytes
                 ));
             }
+            if comparison.nondeterministic_bytes > 0 {
+                out.push_str(&format!(
+                    "compare nondeterministic={}\n",
+                    comparison.nondeterministic_bytes
+                ));
+                out.push_str(&format!(
+                    "w {} byte(s) hold timestamp or performance query results, which differ by construction between the captured run and replay, so those bytes were excluded from the comparison\n",
+                    comparison.nondeterministic_bytes
+                ));
+            }
             if comparison.relocated_bytes > 0 {
                 out.push_str(&format!(
                     "compare relocated={}\n",
@@ -2429,12 +2465,18 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     None => format!("#{id}"),
                 };
                 out.push_str(&format!(
-                    "compare resource {resource} differing={} compared={} max={}\n",
-                    difference.differing, difference.compared, difference.max_difference
+                    "compare resource {resource} differing={} compared={} max={} firstDifference={}\n",
+                    difference.differing,
+                    difference.compared,
+                    difference.max_difference,
+                    difference.first_difference
                 ));
             }
-            if let Some(first) = comparison.first_difference {
-                out.push_str(&format!("compare firstDifference={first}\n"));
+            if let Some((resource, offset)) = comparison.first_difference {
+                out.push_str(&format!(
+                    "compare firstDifference=#{}@{offset}\n",
+                    resource.raw()
+                ));
             }
             if !comparison.unordered.is_empty() {
                 out.push_str(&format!(

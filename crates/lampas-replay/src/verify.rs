@@ -2,7 +2,9 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_image::{ImageAspect, PixelFormat, mip_extent};
-use lampas_model::vulkan::{Content, ContentLayer, ContentSamples, SubresourceRange};
+use lampas_model::vulkan::{
+    Content, ContentLayer, ContentSamples, ContentSnapshot, SubresourceRange,
+};
 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
@@ -18,6 +20,13 @@ pub struct Difference {
     pub differing: u64,
     pub compared: u64,
     pub max_difference: u8,
+    pub first_difference: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    Relocated,
+    Nondeterministic,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -28,6 +37,11 @@ pub struct Totals {
     pub unverified: u64,
     pub discarded: u64,
     pub relocated: u64,
+    pub nondeterministic: u64,
+    pub uncovered: usize,
+    pub uncovered_bytes: u64,
+    pub end_only: usize,
+    pub end_only_bytes: u64,
     pub max_difference: u8,
     pub first_difference: Option<u64>,
     pub resources: usize,
@@ -44,6 +58,11 @@ impl Totals {
         self.unverified = self.unverified.saturating_add(other.unverified);
         self.discarded = self.discarded.saturating_add(other.discarded);
         self.relocated = self.relocated.saturating_add(other.relocated);
+        self.nondeterministic = self.nondeterministic.saturating_add(other.nondeterministic);
+        self.uncovered += other.uncovered;
+        self.uncovered_bytes = self.uncovered_bytes.saturating_add(other.uncovered_bytes);
+        self.end_only += other.end_only;
+        self.end_only_bytes = self.end_only_bytes.saturating_add(other.end_only_bytes);
         self.max_difference = self.max_difference.max(other.max_difference);
         if self.first_difference.is_none() {
             self.first_difference = other.first_difference;
@@ -56,14 +75,14 @@ impl Totals {
         self.differences.extend(other.differences.iter().copied());
     }
 
-    fn bytes(&mut self, expected: &[u8], actual: &[u8]) {
-        for (left, right) in expected.iter().zip(actual.iter()) {
+    fn bytes(&mut self, base: u64, expected: &[u8], actual: &[u8]) {
+        for (index, (left, right)) in expected.iter().zip(actual.iter()).enumerate() {
             self.compared += 1;
             if left != right {
                 self.differing += 1;
                 self.max_difference = self.max_difference.max(left.abs_diff(*right));
                 if self.first_difference.is_none() {
-                    self.first_difference = Some(self.compared - 1);
+                    self.first_difference = Some(base.saturating_add(index as u64));
                 }
             }
         }
@@ -71,43 +90,97 @@ impl Totals {
             let missing = (expected.len() - actual.len()) as u64;
             self.compared += missing;
             self.differing += missing;
+            if self.first_difference.is_none() {
+                self.first_difference = Some(base.saturating_add(actual.len() as u64));
+            }
         }
     }
 
-    fn relocated_bytes(&mut self, expected: &[u8], actual: &[u8], spans: &[Span]) {
-        if spans.is_empty() {
-            self.bytes(expected, actual);
+    fn excluded_bytes(&mut self, base: u64, expected: &[u8], actual: &[u8], skips: &[SkipSpan]) {
+        if skips.is_empty() {
+            self.bytes(base, expected, actual);
             return;
         }
         let limit = expected.len().min(actual.len()) as u64;
         let mut index = 0u64;
-        for span in spans {
+        for span in skips {
             let start = span.offset.max(index);
             let end = span.offset.saturating_add(span.width).min(limit);
             if start >= end {
                 continue;
             }
             self.bytes(
+                base.saturating_add(index),
                 &expected[index as usize..start as usize],
                 &actual[index as usize..start as usize],
             );
-            self.relocated = self.relocated.saturating_add(end - start);
+            let width = end - start;
+            match span.kind {
+                Skip::Relocated => self.relocated = self.relocated.saturating_add(width),
+                Skip::Nondeterministic => {
+                    self.nondeterministic = self.nondeterministic.saturating_add(width);
+                }
+            }
             index = end;
         }
         if index < limit {
             self.bytes(
+                base.saturating_add(index),
                 &expected[index as usize..limit as usize],
                 &actual[index as usize..limit as usize],
             );
         }
         if (actual.len() as u64) < expected.len() as u64 {
-            self.bytes(&expected[actual.len()..], &[]);
+            self.bytes(
+                base.saturating_add(actual.len() as u64),
+                &expected[actual.len()..],
+                &[],
+            );
         }
     }
 
     fn unreadable(&mut self, bytes: u64) {
         self.unreadable = self.unreadable.saturating_add(bytes);
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SkipSpan {
+    pub offset: u64,
+    pub width: u64,
+    pub kind: Skip,
+}
+
+fn skip_spans(relocated: &[Span], nondeterministic: &[Span]) -> Vec<SkipSpan> {
+    let mut spans: Vec<SkipSpan> = Vec::with_capacity(relocated.len() + nondeterministic.len());
+    spans.extend(relocated.iter().map(|span| SkipSpan {
+        offset: span.offset,
+        width: span.width,
+        kind: Skip::Relocated,
+    }));
+    spans.extend(nondeterministic.iter().map(|span| SkipSpan {
+        offset: span.offset,
+        width: span.width,
+        kind: Skip::Nondeterministic,
+    }));
+    spans.sort_unstable_by_key(|span| (span.offset, span.width));
+    let mut merged: Vec<SkipSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.offset < last.offset.saturating_add(last.width) => {
+                let end = last
+                    .offset
+                    .saturating_add(last.width)
+                    .max(span.offset + span.width);
+                last.width = end - last.offset;
+                if span.kind == Skip::Nondeterministic {
+                    last.kind = Skip::Nondeterministic;
+                }
+            }
+            _ => merged.push(span),
+        }
+    }
+    merged
 }
 
 struct Reader<'a> {
@@ -594,6 +667,8 @@ pub fn run(
     excluded: &[ObjectId],
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
     relocated: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
+    nondeterministic: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
+    frame_resources: &std::collections::BTreeSet<ObjectId>,
 ) -> Result<Totals, Error> {
     let (queue, family) = context.upload_queue(capture, frame)?;
     let mut reader = Reader {
@@ -613,25 +688,54 @@ pub fn run(
         .filter_map(|(content_frame, id)| (*content_frame == frame).then_some(*id))
         .filter(|id| !excluded.contains(id))
         .collect();
+    let empty: Vec<Span> = Vec::new();
     for id in ids {
         let Some(content) = capture.resource_content(frame, id) else {
             continue;
         };
-        let (Some(start), Some(end)) = (content.start.as_ref(), content.end.as_ref()) else {
+        let Some(expected) = content.end.as_ref() else {
+            totals.uncovered += 1;
+            totals.uncovered_bytes = totals
+                .uncovered_bytes
+                .saturating_add(content.start.as_ref().map_or(0, ContentSnapshot::byte_len));
+            crate::replay::trace(&format!(
+                "resource #{id} holds no frame end content, so replay cannot compare it"
+            ));
             continue;
         };
-        if !start.complete || !end.complete {
+        if !expected.complete {
+            totals.uncovered += 1;
+            totals.uncovered_bytes = totals.uncovered_bytes.saturating_add(expected.byte_len());
+            crate::replay::trace(&format!(
+                "resource #{id} holds incomplete frame end content, so replay cannot compare it"
+            ));
+            continue;
+        }
+        let restored = content
+            .start
+            .as_ref()
+            .filter(|snapshot| snapshot.complete)
+            .map(|snapshot| &snapshot.content);
+        if restored.is_none() && !frame_resources.contains(&id) {
+            totals.end_only += 1;
+            totals.end_only_bytes = totals.end_only_bytes.saturating_add(expected.byte_len());
+            crate::replay::trace(&format!(
+                "resource #{id} holds no frame start content and the frame never uses it, so replay did not restore it and left it out of the comparison"
+            ));
             continue;
         }
         let mut resource = Totals::default();
-        let empty: Vec<Span> = Vec::new();
+        let skips = skip_spans(
+            relocated.get(&id).map_or(&empty, Vec::as_slice),
+            nondeterministic.get(&id).map_or(&empty, Vec::as_slice),
+        );
         compare(
             &mut reader,
             id,
-            &start.content,
-            &end.content,
+            &expected.content,
+            restored,
             discarded,
-            relocated.get(&id).map_or(&empty, Vec::as_slice),
+            &skips,
             &mut resource,
         )?;
         if resource.differing != 0 {
@@ -640,6 +744,7 @@ pub fn run(
                 differing: resource.differing,
                 compared: resource.compared,
                 max_difference: resource.max_difference,
+                first_difference: resource.first_difference.unwrap_or(0),
             });
             crate::replay::trace(&format!(
                 "resource #{id} differs in {} of {} compared bytes, max {}",
@@ -647,12 +752,13 @@ pub fn run(
             ));
         }
         crate::replay::trace(&format!(
-            "resource #{id} compared {} bytes, unreadable {}, unverified {}, discarded {}, relocated {}",
+            "resource #{id} compared {} bytes, unreadable {}, unverified {}, discarded {}, relocated {}, nondeterministic {}",
             resource.compared,
             resource.unreadable,
             resource.unverified,
             resource.discarded,
-            resource.relocated
+            resource.relocated,
+            resource.nondeterministic
         ));
         resource.resources = 1;
         totals.add(&resource);
@@ -666,46 +772,57 @@ pub fn run(
 fn compare(
     reader: &mut Reader<'_>,
     id: ObjectId,
-    start: &Content,
-    end: &Content,
+    expected: &Content,
+    restored: Option<&Content>,
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
-    spans: &[Span],
+    skips: &[SkipSpan],
     totals: &mut Totals,
 ) -> Result<(), Error> {
-    match (start, end) {
-        (Content::Buffer { data: before, .. }, Content::Buffer { data: after, .. }) => {
-            if after.len() != before.len() {
+    match (expected, restored) {
+        (Content::Buffer { data: after, .. }, restored) => {
+            if let Some(Content::Buffer { data: before, .. }) = restored
+                && before.len() != after.len()
+            {
                 totals.unreadable(after.len() as u64);
                 return Ok(());
             }
             let actual = reader.buffer(id, after.len() as u64)?;
-            totals.relocated_bytes(after, &actual, spans);
+            totals.excluded_bytes(0, after, &actual, skips);
         }
-        (Content::Memory { ranges: before, .. }, Content::Memory { ranges: after, .. }) => {
+        (Content::Memory { ranges: after, .. }, restored) => {
+            let before = match restored {
+                Some(Content::Memory { ranges, .. }) => Some(ranges.as_slice()),
+                _ => None,
+            };
             for (index, range) in after.iter().enumerate() {
-                let matching = before.get(index).filter(|expected| {
-                    expected.offset == range.offset && expected.data.len() == range.data.len()
-                });
-                let Some(expected) = matching else {
+                let matching = before
+                    .and_then(|before| before.get(index))
+                    .filter(|expected| {
+                        expected.offset == range.offset && expected.data.len() == range.data.len()
+                    });
+                if before.is_some() && matching.is_none() {
                     totals.unreadable(range.data.len() as u64);
                     continue;
-                };
+                }
                 let actual = reader.memory(id, range.offset, range.data.len() as u64)?;
-                debug_assert_eq!(expected.offset, range.offset);
-                totals.bytes(&range.data, &actual);
+                totals.excluded_bytes(range.offset, &range.data, &actual, skips);
             }
         }
         (
             Content::Image {
                 format,
                 extent,
-                layers: before,
+                layers: after,
                 samples,
                 source_samples,
                 ..
             },
-            Content::Image { layers: after, .. },
+            restored,
         ) => {
+            let before = match restored {
+                Some(Content::Image { layers, .. }) => Some(layers.as_slice()),
+                _ => None,
+            };
             if samples.stored_samples() > 1 || *source_samples > 1 {
                 compare_samples(
                     reader,
@@ -719,6 +836,7 @@ fn compare(
                         source_samples: *source_samples,
                     },
                     discarded,
+                    skips,
                     totals,
                 )?;
                 return Ok(());
@@ -728,22 +846,23 @@ fn compare(
                     totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
                     continue;
                 }
-                let matching = before.iter().find(|candidate| {
-                    candidate.mip_level == layer.mip_level
-                        && candidate.array_layer == layer.array_layer
-                        && candidate.sample == layer.sample
-                        && candidate.aspect == layer.aspect
-                        && candidate.data.len() == layer.data.len()
+                let matching = before.is_none_or(|before| {
+                    before.iter().any(|candidate| {
+                        candidate.mip_level == layer.mip_level
+                            && candidate.array_layer == layer.array_layer
+                            && candidate.sample == layer.sample
+                            && candidate.aspect == layer.aspect
+                            && candidate.data.len() == layer.data.len()
+                    })
                 });
-                if matching.is_none() {
+                if !matching {
                     totals.unreadable(layer.data.len() as u64);
                     continue;
                 }
                 let actual = reader.image(id, layer, *format, *extent)?;
-                totals.bytes(&layer.data, &actual);
+                totals.excluded_bytes(0, &layer.data, &actual, skips);
             }
         }
-        _ => totals.unreadable(end.byte_len()),
     }
     Ok(())
 }
@@ -752,7 +871,7 @@ struct SampleRequest<'a> {
     id: ObjectId,
     format: PixelFormat,
     extent: [u32; 3],
-    before: &'a [ContentLayer],
+    before: Option<&'a [ContentLayer]>,
     after: &'a [ContentLayer],
     samples: ContentSamples,
     source_samples: u32,
@@ -762,6 +881,7 @@ fn compare_samples(
     reader: &mut Reader<'_>,
     request: SampleRequest<'_>,
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    skips: &[SkipSpan],
     totals: &mut Totals,
 ) -> Result<(), Error> {
     let SampleRequest {
@@ -781,18 +901,20 @@ fn compare_samples(
             totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
             continue;
         }
-        let matching = before.iter().any(|candidate| {
-            candidate.mip_level == layer.mip_level
-                && candidate.array_layer == layer.array_layer
-                && candidate.sample == layer.sample
-                && candidate.aspect == layer.aspect
-                && candidate.data.len() == layer.data.len()
+        let matching = before.is_none_or(|before| {
+            before.iter().any(|candidate| {
+                candidate.mip_level == layer.mip_level
+                    && candidate.array_layer == layer.array_layer
+                    && candidate.sample == layer.sample
+                    && candidate.aspect == layer.aspect
+                    && candidate.data.len() == layer.data.len()
+            })
         });
         if !matching {
             totals.unreadable(layer.data.len() as u64);
             continue;
         }
-        totals.bytes(&layer.data, read);
+        totals.excluded_bytes(0, &layer.data, read, skips);
     }
     let stored = samples.stored_samples();
     if stored < source_samples {

@@ -317,12 +317,19 @@ pub struct Image {
     pub image_type: u32,
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
+    pub view_formats: Vec<u32>,
+    pub stencil_usage: Option<u32>,
+    pub external_handle_types: u32,
     pub memory: MemoryBinding,
 }
 
 impl Image {
     pub fn sparse(&self) -> bool {
         self.flags & SPARSE_BINDING_FLAG != 0
+    }
+
+    pub fn mutable_format(&self) -> bool {
+        !self.view_formats.is_empty()
     }
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
@@ -342,6 +349,18 @@ impl Image {
             writer.u32(*value);
             Ok(())
         })?;
+        put_vec(writer, &self.view_formats, |writer, value| {
+            writer.u32(*value);
+            Ok(())
+        })?;
+        match self.stencil_usage {
+            Some(usage) => {
+                writer.u8(1);
+                writer.u32(usage);
+            }
+            None => writer.u8(0),
+        }
+        writer.u32(self.external_handle_types);
         self.memory.encode(writer);
         Ok(())
     }
@@ -371,6 +390,19 @@ impl Image {
             image_type: reader.u32()?,
             sharing_mode: reader.u32()?,
             queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            view_formats: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            stencil_usage: match reader.u8()? {
+                0 => None,
+                1 => Some(reader.u32()?),
+                tag => {
+                    return Err(Error::OutOfRange {
+                        kind: "image stencil usage tag",
+                        value: u64::from(tag),
+                        limit: 1,
+                    });
+                }
+            },
+            external_handle_types: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
         })
     }

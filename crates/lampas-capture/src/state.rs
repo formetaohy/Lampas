@@ -1304,6 +1304,29 @@ pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64) {
     }
 }
 
+pub fn probe_buffer_address_shared(device: vk::Device, buffer: vk::Buffer) {
+    let Some(next) = device_next(device) else {
+        return;
+    };
+    let Some(address_of) = next.get_buffer_device_address else {
+        return;
+    };
+    let handle = buffer.as_raw() as usize;
+    let id = object_id_of(ObjectKind::Buffer, handle);
+    let Some(Object::Buffer(object)) = object_clone_of(id) else {
+        return;
+    };
+    let flags = vk::BufferCreateFlags::from_raw(object.flags);
+    if object.usage & vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw() == 0
+        || flags.contains(vk::BufferCreateFlags::SPARSE_BINDING)
+    {
+        return;
+    }
+    let query = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+    let address = unsafe { address_of(device, &query) };
+    register_buffer_address_shared(handle, address);
+}
+
 pub fn register_buffer_address_shared(handle: usize, address: u64) {
     if address == 0 {
         return;

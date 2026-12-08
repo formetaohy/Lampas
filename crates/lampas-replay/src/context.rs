@@ -520,10 +520,7 @@ impl Context {
                 .collect();
         let (enabled_extensions, missing_extensions) = profile.extensions(&available);
         if capture_needs_ray_tracing(capture) {
-            for required in [
-                "VK_KHR_acceleration_structure",
-                "VK_KHR_ray_tracing_pipeline",
-            ] {
+            for required in required_ray_tracing_extensions(capture) {
                 if !enabled_extensions.iter().any(|name| name == required) {
                     abandon_instance(&instance, validation.as_ref());
                     return Err(Error::MissingExtension(required));
@@ -1170,6 +1167,26 @@ fn capture_needs_ray_tracing(capture: &Capture) -> bool {
                 | lampas_model::vulkan::Object::RayTracingPipeline(_)
         )
     })
+}
+
+fn required_ray_tracing_extensions(capture: &Capture) -> Vec<&'static str> {
+    let mut required = Vec::new();
+    let mut structures = false;
+    let mut pipelines = false;
+    for entry in capture.objects.iter() {
+        match &entry.object {
+            lampas_model::vulkan::Object::AccelerationStructure(_) => structures = true,
+            lampas_model::vulkan::Object::RayTracingPipeline(_) => pipelines = true,
+            _ => {}
+        }
+    }
+    if structures {
+        required.push("VK_KHR_acceleration_structure");
+    }
+    if pipelines {
+        required.push("VK_KHR_ray_tracing_pipeline");
+    }
+    required
 }
 
 impl Context {

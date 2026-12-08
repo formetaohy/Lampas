@@ -45,6 +45,7 @@ pub struct Patcher {
     handle_size: usize,
     positions: BTreeMap<ObjectId, Vec<PatchPosition>>,
     references: BTreeMap<u64, u64>,
+    reference_buffers: BTreeSet<ObjectId>,
     relocated: BTreeMap<ObjectId, Vec<Span>>,
 }
 
@@ -96,6 +97,7 @@ impl Patcher {
             }
         }
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::new();
+        let mut reference_buffers: BTreeSet<ObjectId> = BTreeSet::new();
         for recording in recordings {
             if !capture.recordings.contains_key(recording) {
                 continue;
@@ -119,14 +121,14 @@ impl Patcher {
                 }
                 if let Command::BuildAccelerationStructures { builds } = &command {
                     for build in builds {
-                        instance_positions(build, &mut positions);
+                        instance_positions(build, &mut positions, &mut reference_buffers);
                     }
                 }
             }
         }
         for chain in capture.acceleration_builds.values() {
             for build in chain {
-                instance_positions(build, &mut positions);
+                instance_positions(build, &mut positions, &mut reference_buffers);
             }
         }
         propagate_copies(capture, recordings, &mut positions)?;
@@ -137,6 +139,7 @@ impl Patcher {
             handle_size,
             positions,
             references,
+            reference_buffers,
             relocated: BTreeMap::new(),
         })
     }
@@ -148,6 +151,7 @@ impl Patcher {
             handle_size,
             positions,
             references,
+            reference_buffers,
             relocated,
         } = self;
         let mut spans: Vec<Span> = Vec::new();
@@ -163,6 +167,9 @@ impl Patcher {
                     &mut spans,
                 );
             }
+        }
+        if reference_buffers.contains(&buffer) {
+            relocate_references(references, base, data, &mut spans);
         }
         if *handle_size != 0 {
             relocate_tokens(*handle_size, tokens, prefixes, base, data, &mut spans);
@@ -278,12 +285,16 @@ fn relocate_tokens(
 fn instance_positions(
     build: &lampas_model::vulkan::AccelerationStructureBuild,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+    reference_buffers: &mut BTreeSet<ObjectId>,
 ) {
-    for geometry in &build.geometries {
-        let BuildGeometry::Instances {
-            instances, range, ..
-        } = geometry
-        else {
+    for (index, geometry) in build.geometries.iter().enumerate() {
+        let BuildGeometry::Instances { instances, .. } = geometry else {
+            continue;
+        };
+        let Some(range) = build.ranges.range(index) else {
+            if !instances.buffer.is_none() {
+                reference_buffers.insert(instances.buffer);
+            }
             continue;
         };
         let base = instances.offset + u64::from(range.primitive_offset);
@@ -293,6 +304,34 @@ fn instance_positions(
                 kind: PatchKind::Reference,
             }),
         );
+    }
+}
+
+fn relocate_references(
+    references: &BTreeMap<u64, u64>,
+    base: u64,
+    data: &mut [u8],
+    spans: &mut Vec<Span>,
+) {
+    if references.is_empty() || data.len() < INSTANCE_REFERENCE_BYTES as usize {
+        return;
+    }
+    let mut offset = 0usize;
+    while offset + INSTANCE_REFERENCE_BYTES as usize <= data.len() {
+        let mut word = [0u8; INSTANCE_REFERENCE_BYTES as usize];
+        word.copy_from_slice(&data[offset..offset + INSTANCE_REFERENCE_BYTES as usize]);
+        let value = u64::from_le_bytes(word);
+        let Some(replacement) = references.get(&value) else {
+            offset += INSTANCE_REFERENCE_BYTES as usize;
+            continue;
+        };
+        data[offset..offset + INSTANCE_REFERENCE_BYTES as usize]
+            .copy_from_slice(&replacement.to_le_bytes());
+        spans.push(Span {
+            offset: base.saturating_add(offset as u64),
+            width: INSTANCE_REFERENCE_BYTES,
+        });
+        offset += INSTANCE_REFERENCE_BYTES as usize;
     }
 }
 

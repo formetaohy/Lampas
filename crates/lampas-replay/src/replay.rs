@@ -6,9 +6,9 @@ use lampas_frame::Capture;
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Attachment, BufferBarrier, BuildGeometry, Command, Content,
-    DescriptorBindingContent, DescriptorContent, DynamicState, ImageBarrier, MemoryBarrier, Object,
-    SbtRegion, SemaphoreSignal, Submission, SubresourceRange,
+    AccelerationStructureBuild, Attachment, BufferBarrier, BuildGeometry, BuildRange, BuildRanges,
+    Command, Content, DescriptorBindingContent, DescriptorContent, DynamicState, ImageBarrier,
+    MemoryBarrier, Object, SbtRegion, SemaphoreSignal, Submission, SubresourceRange,
 };
 
 use crate::context::{Context, image_layout, raw_clear};
@@ -49,14 +49,21 @@ impl Default for Options {
 #[derive(Clone, Debug, Default)]
 pub struct Comparison {
     pub identical: bool,
+    pub proven: bool,
     pub total_bytes: u64,
     pub differing_bytes: u64,
     pub unreadable_bytes: u64,
     pub unverified_bytes: u64,
     pub discarded_bytes: u64,
     pub relocated_bytes: u64,
+    pub nondeterministic_bytes: u64,
+    pub uncovered_resources: usize,
+    pub uncovered_bytes: u64,
+    pub end_only_resources: usize,
+    pub end_only_bytes: u64,
+    pub compared_resources: usize,
     pub max_difference: u8,
-    pub first_difference: Option<u64>,
+    pub first_difference: Option<(ObjectId, u64)>,
     pub unordered: Vec<ObjectId>,
     pub differences: Vec<crate::verify::Difference>,
 }
@@ -143,11 +150,16 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let target = options
         .target
         .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
-    let mut readback = replayer.readback(capture, frame, options.compare, target, &unordered)?;
-    if let Some(comparison) = readback.comparison.as_mut()
+    let readback = replayer.readback(capture, frame, target)?;
+    let mut comparison = match options.compare && replayer.remaining.is_none() {
+        true => replayer.verify_resources(capture, frame, &unordered)?,
+        false => None,
+    };
+    if let Some(comparison) = comparison.as_mut()
         && !comparison.unordered.is_empty()
     {
         comparison.identical = false;
+        comparison.proven = false;
         replayer.warnings.push(format!(
             "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe and cannot prove those resources match",
             comparison
@@ -158,7 +170,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
                 .join(",")
         ));
     }
-    if !unordered.is_empty() && readback.comparison.is_none() {
+    if !unordered.is_empty() && comparison.is_none() {
         replayer.warnings.push(format!(
             "the capture leaves resource(s) {} written on one queue and read or written on another with no semaphore ordering them, so replay reproduced the interleaving the capture happened to observe",
             unordered
@@ -188,7 +200,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         format: readback.format,
         aspect: readback.aspect,
         pixels: readback.pixels,
-        comparison: readback.comparison,
+        comparison,
         queries,
         warnings: std::mem::take(&mut replayer.warnings),
         submissions: capture
@@ -406,6 +418,8 @@ fn execute(
         profile_data: None,
         probe,
         discarded: model.discarded_aspects(),
+        nondeterministic: BTreeMap::new(),
+        frame_resources: frame_resources(&model),
     };
     trace("acceleration prestate");
     replayer.execute_prestate(capture, frame, &prestate)?;
@@ -416,6 +430,32 @@ fn execute(
     Ok((replayer, model))
 }
 
+fn frame_resources(model: &lampas_frame::Frame) -> BTreeSet<ObjectId> {
+    let mut resources = BTreeSet::new();
+    for event in &model.events {
+        for edge in &event.edges {
+            if !edge.resource.is_none() {
+                resources.insert(edge.resource);
+            }
+        }
+        for attachment in &event.attachments {
+            if !attachment.image.is_none() {
+                resources.insert(attachment.image);
+            }
+        }
+        if let Some(target) = event.depth_target
+            && !target.is_none()
+        {
+            resources.insert(target);
+        }
+        for target in &event.targets {
+            if !target.is_none() {
+                resources.insert(*target);
+            }
+        }
+    }
+    resources
+}
 fn profile_events(model: &lampas_frame::Frame) -> BTreeMap<u32, ProfileEvent> {
     let mut events = BTreeMap::new();
     for event in &model.events {
@@ -557,6 +597,8 @@ struct Replayer {
     profile_data: Option<crate::profile::ProfileData>,
     probe: Option<ProbeState>,
     discarded: BTreeSet<(ObjectId, lampas_image::ImageAspect)>,
+    nondeterministic: BTreeMap<ObjectId, Vec<crate::patch::Span>>,
+    frame_resources: BTreeSet<ObjectId>,
 }
 
 struct SuspendedInstance {
@@ -2248,6 +2290,15 @@ impl Replayer {
                 stride,
                 flags,
             } => {
+                self.note_query_result_spans(
+                    capture,
+                    *pool,
+                    *count,
+                    *destination,
+                    *offset,
+                    *stride,
+                    *flags,
+                );
                 if let Some(handle) = self.scene.query_pool(*pool)? {
                     let target = *self
                         .scene
@@ -4009,7 +4060,10 @@ impl Replayer {
             ));
         };
         let kind = self.acceleration_structure_kind(capture, source)?;
-        let (geometries, counts) = self.scene.build_geometry_infos(&build.geometries)?;
+        let (geometries, counts) = (
+            self.scene.build_geometry_infos(&build.geometries)?,
+            build.ranges.counts(),
+        );
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(kind)
             .geometries(&geometries);
@@ -4895,6 +4949,47 @@ impl Replayer {
         }
     }
 
+    fn note_query_result_spans(
+        &mut self,
+        capture: &Capture,
+        pool: ObjectId,
+        count: u32,
+        destination: ObjectId,
+        offset: u64,
+        stride: u64,
+        flags: u32,
+    ) {
+        let Some(Object::QueryPool(query_pool)) =
+            capture.objects.get(pool).map(|entry| &entry.object)
+        else {
+            return;
+        };
+        if self.query_provenance(query_pool.kind) == QueryProvenance::Compared {
+            return;
+        }
+        let result = vk::QueryResultFlags::from_raw(flags);
+        let element = match result.contains(vk::QueryResultFlags::TYPE_64) {
+            true => 8,
+            false => 4,
+        };
+        let counters = u64::from(query_pool.counters().max(1));
+        let availability = result.contains(vk::QueryResultFlags::WITH_AVAILABILITY);
+        let packed = counters
+            .saturating_add(u64::from(availability))
+            .saturating_mul(element);
+        let stride = match stride {
+            0 => packed,
+            value => value,
+        };
+        let spans = self.nondeterministic.entry(destination).or_default();
+        for index in 0..u64::from(count) {
+            spans.push(crate::patch::Span {
+                offset: offset.saturating_add(index.saturating_mul(stride)),
+                width: packed,
+            });
+        }
+    }
+
     fn family_of(&self, capture: &Capture, queue: u32) -> Result<u32, Error> {
         capture
             .queues
@@ -5160,9 +5255,7 @@ impl Replayer {
         &mut self,
         capture: &Capture,
         frame: u32,
-        compare: bool,
         target: Option<ObjectId>,
-        unordered: &[ObjectId],
     ) -> Result<Readback, Error> {
         let image = match target {
             Some(image) => image,
@@ -5198,19 +5291,13 @@ impl Replayer {
             if *source_samples > samples.stored_samples() {
                 return Err(Error::MultisampledReadback(image));
             }
-            return self.readback_multisample(
-                capture, frame, compare, image, format, extent, layers, unordered,
-            );
+            return self.readback_multisample(capture, frame, image, format, extent, layers);
         }
-        let comparison_enabled = compare && self.remaining.is_none();
-        let mut comparison = None;
         let mut offsets = Vec::with_capacity(layers.len());
         let mut total = 0u64;
-        let mut expected_total = 0u64;
         for layer in layers {
             offsets.push(total);
             total = align(total + layer.data.len() as u64);
-            expected_total += layer.data.len() as u64;
         }
         let buffer = create_readback_buffer(&self.context, total.max(1))?;
         let handle = self.scene.image(image)?;
@@ -5254,7 +5341,14 @@ impl Replayer {
                     );
                 }
                 for (layer, offset) in layers.iter().zip(offsets.iter()) {
-                    let mip = lampas_image::mip_extent(*extent, layer.mip_level);
+                    let layout =
+                        format
+                            .aspect_layout(layer.aspect)
+                            .ok_or(Error::UnreadableFormat {
+                                id: image,
+                                format: format.name(),
+                            })?;
+                    let geometry = layout.geometry(*extent, layer.mip_level);
                     let copy = vk::BufferImageCopy::default()
                         .buffer_offset(*offset)
                         .buffer_row_length(0)
@@ -5270,9 +5364,9 @@ impl Replayer {
                         )
                         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
                         .image_extent(vk::Extent3D {
-                            width: mip[0],
-                            height: mip[1],
-                            depth: mip[2],
+                            width: geometry.copy_extent[0],
+                            height: geometry.copy_extent[1],
+                            depth: geometry.copy_extent[2],
                         });
                     self.context.device.cmd_copy_image_to_buffer(
                         command_buffer,
@@ -5315,59 +5409,6 @@ impl Replayer {
             self.context.device.destroy_buffer(buffer.buffer, None);
             self.context.device.free_memory(buffer.memory, None);
         }
-        let target_comparison = if comparison_enabled {
-            let mut differing = 0u64;
-            let mut max_difference = 0u8;
-            let mut first_difference = None;
-            for (cursor, layer) in layers.iter().enumerate() {
-                let expected = &layer.data;
-                let actual =
-                    &data[offsets[cursor] as usize..offsets[cursor] as usize + expected.len()];
-                for (index, (left, right)) in expected.iter().zip(actual.iter()).enumerate() {
-                    if left != right {
-                        differing += 1;
-                        max_difference = max_difference.max(left.abs_diff(*right));
-                        if first_difference.is_none() {
-                            first_difference = Some(offsets[cursor] + index as u64);
-                        }
-                    }
-                }
-            }
-            Some(crate::verify::Totals {
-                compared: expected_total,
-                differing,
-                unreadable: 0,
-                unverified: 0,
-                discarded: 0,
-                relocated: 0,
-                max_difference,
-                first_difference,
-                resources: 1,
-                unordered: Vec::new(),
-                differences: Vec::new(),
-            })
-        } else {
-            None
-        };
-        if let Some(target) = &target_comparison {
-            let mut totals = target.clone();
-            if let Some(resources) = self.verify_resources(capture, frame, unordered)? {
-                totals.add(&resources);
-            }
-            comparison = Some(Comparison {
-                identical: totals.differing == 0 && totals.unreadable == 0,
-                total_bytes: totals.compared,
-                differing_bytes: totals.differing,
-                unreadable_bytes: totals.unreadable,
-                unverified_bytes: totals.unverified,
-                discarded_bytes: totals.discarded,
-                relocated_bytes: totals.relocated,
-                differences: totals.differences.clone(),
-                max_difference: totals.max_difference,
-                first_difference: totals.first_difference,
-                unordered: totals.unordered.clone(),
-            });
-        }
         let first = layers.first().ok_or(Error::MissingContent(image))?;
         let mip = lampas_image::mip_extent(*extent, first.mip_level);
         Ok(Readback {
@@ -5377,7 +5418,6 @@ impl Replayer {
             format: *format,
             aspect: first.aspect,
             pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
-            comparison,
         })
     }
 
@@ -5386,7 +5426,7 @@ impl Replayer {
         capture: &Capture,
         frame: u32,
         unordered: &[ObjectId],
-    ) -> Result<Option<crate::verify::Totals>, Error> {
+    ) -> Result<Option<Comparison>, Error> {
         let totals = crate::verify::run(
             &self.scene,
             &self.context,
@@ -5395,34 +5435,58 @@ impl Replayer {
             unordered,
             &self.discarded,
             self.patcher.relocated(),
+            &self.nondeterministic,
+            &self.frame_resources,
         )?;
-        if totals.resources == 0 && totals.unordered.is_empty() {
+        if totals.resources == 0 && totals.unordered.is_empty() && totals.uncovered == 0 {
             return Ok(None);
         }
-        Ok(Some(totals))
+        let proven = totals.differing == 0
+            && totals.unreadable == 0
+            && totals.unverified == 0
+            && totals.uncovered == 0
+            && totals.unordered.is_empty();
+        Ok(Some(Comparison {
+            identical: totals.differing == 0 && totals.unreadable == 0,
+            proven,
+            total_bytes: totals.compared,
+            differing_bytes: totals.differing,
+            unreadable_bytes: totals.unreadable,
+            unverified_bytes: totals.unverified,
+            discarded_bytes: totals.discarded,
+            relocated_bytes: totals.relocated,
+            nondeterministic_bytes: totals.nondeterministic,
+            uncovered_resources: totals.uncovered,
+            uncovered_bytes: totals.uncovered_bytes,
+            end_only_resources: totals.end_only,
+            end_only_bytes: totals.end_only_bytes,
+            compared_resources: totals.resources,
+            differences: totals.differences.clone(),
+            max_difference: totals.max_difference,
+            first_difference: totals
+                .differences
+                .first()
+                .map(|difference| (difference.resource, difference.first_difference)),
+            unordered: totals.unordered.clone(),
+        }))
     }
 
     fn readback_multisample(
         &mut self,
         capture: &Capture,
         frame: u32,
-        compare: bool,
         image: ObjectId,
         format: &PixelFormat,
         extent: &[u32; 3],
         layers: &[lampas_model::vulkan::ContentLayer],
-        unordered: &[ObjectId],
     ) -> Result<Readback, Error> {
-        let comparison_enabled = compare && self.remaining.is_none();
         let width = extent[0].max(1);
         let height = extent[1].max(1);
         let mut offsets = Vec::with_capacity(layers.len());
         let mut total = 0u64;
-        let mut expected_total = 0u64;
         for layer in layers {
             offsets.push(total);
             total = align(total + layer.data.len() as u64);
-            expected_total += layer.data.len() as u64;
         }
         let buffer = create_extraction_buffer(&self.context, total.max(1))?;
         let handle = self.scene.image(image)?;
@@ -5482,7 +5546,7 @@ impl Replayer {
                         .subresource_range(
                             vk::ImageSubresourceRange::default()
                                 .aspect_mask(aspect_flags)
-                                .base_mip_level(0)
+                                .base_mip_level(layer.mip_level)
                                 .level_count(1)
                                 .base_array_layer(layer.array_layer)
                                 .layer_count(1),
@@ -5562,14 +5626,15 @@ impl Replayer {
                         &mut buffer_info,
                     );
                     device.update_descriptor_sets(&writes, &[]);
+                    let mip = lampas_image::mip_extent(*extent, layer.mip_level);
                     extractor.record(
                         device,
                         command_buffer,
                         *set,
                         *packing,
                         [0, 0],
-                        width,
-                        height,
+                        mip[0].max(1),
+                        mip[1].max(1),
                         layer.sample,
                         offsets[*index],
                     );
@@ -5627,55 +5692,6 @@ impl Replayer {
             device.destroy_buffer(buffer.buffer, None);
             device.free_memory(buffer.memory, None);
         }
-        let mut comparison = None;
-        if comparison_enabled {
-            let mut differing = 0u64;
-            let mut max_difference = 0u8;
-            let mut first_difference = None;
-            for (cursor, layer) in layers.iter().enumerate() {
-                let expected = &layer.data;
-                let actual =
-                    &data[offsets[cursor] as usize..offsets[cursor] as usize + expected.len()];
-                for (index, (left, right)) in expected.iter().zip(actual.iter()).enumerate() {
-                    if left != right {
-                        differing += 1;
-                        max_difference = max_difference.max(left.abs_diff(*right));
-                        if first_difference.is_none() {
-                            first_difference = Some(offsets[cursor] + index as u64);
-                        }
-                    }
-                }
-            }
-            let mut totals = crate::verify::Totals {
-                compared: expected_total,
-                differing,
-                unreadable: 0,
-                unverified: 0,
-                discarded: 0,
-                relocated: 0,
-                max_difference,
-                first_difference,
-                resources: 1,
-                unordered: Vec::new(),
-                differences: Vec::new(),
-            };
-            if let Some(resources) = self.verify_resources(capture, frame, unordered)? {
-                totals.add(&resources);
-            }
-            comparison = Some(Comparison {
-                identical: totals.differing == 0 && totals.unreadable == 0,
-                total_bytes: totals.compared,
-                differing_bytes: totals.differing,
-                unreadable_bytes: totals.unreadable,
-                unverified_bytes: totals.unverified,
-                discarded_bytes: totals.discarded,
-                relocated_bytes: totals.relocated,
-                differences: totals.differences.clone(),
-                max_difference: totals.max_difference,
-                first_difference: totals.first_difference,
-                unordered: totals.unordered.clone(),
-            });
-        }
         let first = layers.first().ok_or(Error::MissingContent(image))?;
         Ok(Readback {
             image,
@@ -5684,7 +5700,6 @@ impl Replayer {
             format: *format,
             aspect: first.aspect,
             pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
-            comparison,
         })
     }
 }
@@ -5747,7 +5762,6 @@ struct Readback {
     format: PixelFormat,
     aspect: lampas_image::ImageAspect,
     pixels: Vec<u8>,
-    comparison: Option<Comparison>,
 }
 
 pub(crate) struct ReadbackBuffer {
@@ -5994,12 +6008,7 @@ pub(crate) fn trace(message: &str) {
     }
 }
 
-fn range_info(geometry: &BuildGeometry) -> vk::AccelerationStructureBuildRangeInfoKHR {
-    let range = match geometry {
-        BuildGeometry::Triangles { range, .. }
-        | BuildGeometry::Aabbs { range, .. }
-        | BuildGeometry::Instances { range, .. } => *range,
-    };
+fn range_info(range: &BuildRange) -> vk::AccelerationStructureBuildRangeInfoKHR {
     vk::AccelerationStructureBuildRangeInfoKHR::default()
         .primitive_count(range.primitive_count)
         .primitive_offset(range.primitive_offset)
@@ -6025,9 +6034,8 @@ fn record_acceleration_build(
         }
         _ => return Err(Error::MissingObject(build.destination.raw())),
     };
-    let (geometries, counts) = scene.build_geometry_infos(&build.geometries)?;
-    let ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> =
-        build.geometries.iter().map(range_info).collect();
+    let geometries = scene.build_geometry_infos(&build.geometries)?;
+    let counts = build.ranges.counts();
     let source = match build.source {
         Some(source) => scene.acceleration_structure(source)?.handle,
         None => vk::AccelerationStructureKHR::null(),
@@ -6058,14 +6066,48 @@ fn record_acceleration_build(
     info = info.scratch_data(vk::DeviceOrHostAddressKHR {
         device_address: address,
     });
-    let ranges = [ranges.as_slice()];
-    unsafe {
-        context.acceleration.cmd_build_acceleration_structures(
-            buffer,
-            std::slice::from_ref(&info),
-            &ranges,
-        )
-    };
+    match &build.ranges {
+        BuildRanges::Direct(ranges) => {
+            let ranges = ranges.iter().map(range_info).collect::<Vec<_>>();
+            let ranges = [ranges.as_slice()];
+            unsafe {
+                context.acceleration.cmd_build_acceleration_structures(
+                    buffer,
+                    std::slice::from_ref(&info),
+                    &ranges,
+                )
+            };
+        }
+        BuildRanges::Indirect {
+            indirect,
+            max_primitive_counts,
+        } => {
+            if indirect.geometry_count as usize != build.geometries.len()
+                || max_primitive_counts.len() != build.geometries.len()
+            {
+                return Err(Error::UnsupportedCapture(format!(
+                    "acceleration structure #{0} was built indirectly with {1} geometries but the capture carries {2}",
+                    build.destination,
+                    indirect.geometry_count,
+                    build.geometries.len()
+                )));
+            }
+            let addresses = [scene.slice_address(&indirect.address)?];
+            let strides = [indirect.stride];
+            let counts = [max_primitive_counts.as_slice()];
+            unsafe {
+                context
+                    .acceleration
+                    .cmd_build_acceleration_structures_indirect(
+                        buffer,
+                        std::slice::from_ref(&info),
+                        &addresses,
+                        &strides,
+                        &counts,
+                    )
+            };
+        }
+    }
     Ok(())
 }
 
@@ -6082,7 +6124,8 @@ fn build_scratch_size(
     else {
         return Ok(0);
     };
-    let (geometries, counts) = scene.build_geometry_infos(&build.geometries)?;
+    let geometries = scene.build_geometry_infos(&build.geometries)?;
+    let counts = build.ranges.counts();
     let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::from_raw(
             structure.kind as i32,
@@ -6177,11 +6220,23 @@ fn instance_references(build: &AccelerationStructureBuild, content: Option<&[u8]
     let Some(data) = content else {
         return references;
     };
-    for geometry in &build.geometries {
-        let BuildGeometry::Instances {
-            instances, range, ..
-        } = geometry
-        else {
+    for (index, geometry) in build.geometries.iter().enumerate() {
+        let BuildGeometry::Instances { instances, .. } = geometry else {
+            continue;
+        };
+        let Some(range) = build.ranges.range(index) else {
+            for position in (instances.offset + 56..(data.len() as u64)).step_by(64) {
+                let Ok(position) = usize::try_from(position) else {
+                    continue;
+                };
+                let Some(bytes) = data.get(position..position + 8) else {
+                    continue;
+                };
+                let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+                if reference != 0 {
+                    references.push(reference);
+                }
+            }
             continue;
         };
         for index in 0..u64::from(range.primitive_count) {

@@ -13,11 +13,17 @@ struct ImageRestore {
     id: ObjectId,
     format: vk::Format,
     pixel: lampas_image::PixelFormat,
-    width: u32,
-    height: u32,
+    extent: [u32; 3],
     samples: u32,
     layers: Vec<(lampas_model::vulkan::ContentLayer, u64)>,
     layouts: Vec<LayoutRange>,
+}
+
+impl ImageRestore {
+    fn layer_extent(&self, layer: &lampas_model::vulkan::ContentLayer) -> [u32; 2] {
+        let mip = lampas_image::mip_extent(self.extent, layer.mip_level);
+        [mip[0].max(1), mip[1].max(1)]
+    }
 }
 
 pub fn restore_multisampled(
@@ -62,8 +68,7 @@ pub fn restore_multisampled(
                 id: *id,
                 format: vk::Format::from_raw(format.vulkan_code() as i32),
                 pixel: *format,
-                width: extent[0],
-                height: extent[1],
+                extent: *extent,
                 samples: *stored,
                 layers: layers
                     .iter()
@@ -128,7 +133,7 @@ fn restore_image(
             .device
             .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
     })?;
-    let mut offsets: BTreeMap<(u32, u32, ImageAspect), u64> = BTreeMap::new();
+    let mut offsets: BTreeMap<(u32, u32, u32, ImageAspect), u64> = BTreeMap::new();
     let mut cursor = 0u64;
     let base = pointer.cast::<u8>();
     for (layer, len) in &image.layers {
@@ -141,7 +146,15 @@ fn restore_image(
                 );
             }
         }
-        offsets.insert((layer.array_layer, layer.sample, layer.aspect), cursor);
+        offsets.insert(
+            (
+                layer.mip_level,
+                layer.array_layer,
+                layer.sample,
+                layer.aspect,
+            ),
+            cursor,
+        );
         cursor += len.div_ceil(16) * 16;
     }
     unsafe { context.device.unmap_memory(staging.memory) };
@@ -183,7 +196,7 @@ fn record_image(
     image: &ImageRestore,
     handle: vk::Image,
     staging: vk::Buffer,
-    offsets: &BTreeMap<(u32, u32, ImageAspect), u64>,
+    offsets: &BTreeMap<(u32, u32, u32, ImageAspect), u64>,
     restorer: &mut lampas_multisample::Restorer,
     pool: vk::DescriptorPool,
     transient_views: &mut Vec<vk::ImageView>,
@@ -223,7 +236,12 @@ fn record_image(
             continue;
         };
         let offset = offsets
-            .get(&(layer.array_layer, layer.sample, layer.aspect))
+            .get(&(
+                layer.mip_level,
+                layer.array_layer,
+                layer.sample,
+                layer.aspect,
+            ))
             .copied()
             .unwrap_or(0);
         match packing {
@@ -303,6 +321,7 @@ fn record_color_pass(
     transient_views: &mut Vec<vk::ImageView>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
+    let [width, height] = image.layer_extent(layer);
     let Some(bits) = lampas_multisample::color_view_format(texel_bytes) else {
         warnings.push(format!(
             "image #{} texels of {texel_bytes} bytes cannot be written through a color attachment",
@@ -317,6 +336,7 @@ fn record_color_pass(
         view_format,
         vk::ImageAspectFlags::COLOR,
         layer.array_layer,
+        layer.mip_level,
     )?;
     transient_views.push(view);
     let pipeline = restorer
@@ -339,10 +359,7 @@ fn record_color_pass(
     let info = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D {
-                width: image.width,
-                height: image.height,
-            },
+            extent: vk::Extent2D { width, height },
         })
         .layer_count(1)
         .color_attachments(std::slice::from_ref(&attachment));
@@ -354,8 +371,8 @@ fn record_color_pass(
         command_buffer,
         pipeline,
         set,
-        image.width,
-        image.height,
+        width,
+        height,
         lampas_multisample::SamplePacking::Color { texel_bytes },
         offset,
         layer.sample,
@@ -375,7 +392,7 @@ fn record_color_pass(
         .subresource_range(
             vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .base_mip_level(0)
+                .base_mip_level(layer.mip_level)
                 .level_count(1)
                 .base_array_layer(layer.array_layer)
                 .layer_count(1),
@@ -400,6 +417,7 @@ fn create_view(
     format: vk::Format,
     aspect: vk::ImageAspectFlags,
     array_layer: u32,
+    mip_level: u32,
 ) -> Result<vk::ImageView, Error> {
     check("vkCreateImageView", unsafe {
         device.create_image_view(
@@ -410,7 +428,7 @@ fn create_view(
                 .subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(aspect)
-                        .base_mip_level(0)
+                        .base_mip_level(mip_level)
                         .level_count(1)
                         .base_array_layer(array_layer)
                         .layer_count(1),
@@ -449,12 +467,14 @@ fn record_depth_pass(
     pool: vk::DescriptorPool,
     transient_views: &mut Vec<vk::ImageView>,
 ) -> Result<(), Error> {
+    let [width, height] = image.layer_extent(layer);
     let view = create_view(
         device,
         handle,
         image.format,
         vk::ImageAspectFlags::DEPTH,
         layer.array_layer,
+        layer.mip_level,
     )?;
     transient_views.push(view);
     let pipeline = restorer
@@ -477,10 +497,7 @@ fn record_depth_pass(
     let info = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D {
-                width: image.width,
-                height: image.height,
-            },
+            extent: vk::Extent2D { width, height },
         })
         .layer_count(1)
         .depth_attachment(&attachment);
@@ -492,8 +509,8 @@ fn record_depth_pass(
         command_buffer,
         pipeline,
         set,
-        image.width,
-        image.height,
+        width,
+        height,
         packing,
         offset,
         layer.sample,
@@ -508,6 +525,7 @@ fn record_depth_pass(
         handle,
         write_aspect_mask(image.pixel, vk::ImageAspectFlags::DEPTH),
         layer.array_layer,
+        layer.mip_level,
     );
     Ok(())
 }
@@ -536,12 +554,14 @@ fn record_stencil_passes(
     pool: vk::DescriptorPool,
     transient_views: &mut Vec<vk::ImageView>,
 ) -> Result<(), Error> {
+    let [width, height] = image.layer_extent(layer);
     let view = create_view(
         device,
         handle,
         image.format,
         vk::ImageAspectFlags::STENCIL,
         layer.array_layer,
+        layer.mip_level,
     )?;
     transient_views.push(view);
     let pipeline = restorer
@@ -570,10 +590,7 @@ fn record_stencil_passes(
         let info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: image.width,
-                    height: image.height,
-                },
+                extent: vk::Extent2D { width, height },
             })
             .layer_count(1)
             .stencil_attachment(&attachment);
@@ -585,8 +602,8 @@ fn record_stencil_passes(
             command_buffer,
             pipeline,
             set,
-            image.width,
-            image.height,
+            width,
+            height,
             lampas_multisample::SamplePacking::Stencil8,
             offset,
             layer.sample,
@@ -601,6 +618,7 @@ fn record_stencil_passes(
             handle,
             write_aspect_mask(image.pixel, vk::ImageAspectFlags::STENCIL),
             layer.array_layer,
+            layer.mip_level,
         );
     }
     Ok(())
@@ -612,6 +630,7 @@ fn attachment_write_barrier(
     image: vk::Image,
     aspect: vk::ImageAspectFlags,
     array_layer: u32,
+    mip_level: u32,
 ) {
     let barrier = vk::ImageMemoryBarrier::default()
         .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -624,7 +643,7 @@ fn attachment_write_barrier(
         .subresource_range(
             vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect)
-                .base_mip_level(0)
+                .base_mip_level(mip_level)
                 .level_count(1)
                 .base_array_layer(array_layer)
                 .layer_count(1),

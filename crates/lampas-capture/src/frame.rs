@@ -2262,6 +2262,11 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
                 for geometry in &build.geometries {
                     collect_geometry_resources(geometry, used);
                 }
+                if let Some((indirect, _)) = build.ranges.indirect()
+                    && !indirect.address.buffer.is_none()
+                {
+                    used.insert(indirect.address.buffer);
+                }
             }
         }
         Command::CopyAccelerationStructure {

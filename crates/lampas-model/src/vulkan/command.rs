@@ -147,19 +147,68 @@ pub enum BuildGeometry {
         index: Option<BufferSlice>,
         index_type: u32,
         transform: Option<BufferSlice>,
-        range: BuildRange,
     },
     Aabbs {
         flags: u32,
         aabbs: BufferSlice,
         stride: u64,
-        range: BuildRange,
     },
     Instances {
         flags: u32,
         instances: BufferSlice,
-        range: BuildRange,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IndirectBuild {
+    pub address: BufferSlice,
+    pub stride: u32,
+    pub geometry_count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum BuildRanges {
+    Direct(Vec<BuildRange>),
+    Indirect {
+        indirect: IndirectBuild,
+        max_primitive_counts: Vec<u32>,
+    },
+}
+
+impl BuildRanges {
+    pub fn counts(&self) -> Vec<u32> {
+        match self {
+            Self::Direct(ranges) => ranges.iter().map(|range| range.primitive_count).collect(),
+            Self::Indirect {
+                max_primitive_counts,
+                ..
+            } => max_primitive_counts.clone(),
+        }
+    }
+
+    pub fn direct(&self) -> Option<&[BuildRange]> {
+        match self {
+            Self::Direct(ranges) => Some(ranges),
+            Self::Indirect { .. } => None,
+        }
+    }
+
+    pub fn indirect(&self) -> Option<(IndirectBuild, &[u32])> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Indirect {
+                indirect,
+                max_primitive_counts,
+            } => Some((*indirect, max_primitive_counts.as_slice())),
+        }
+    }
+
+    pub fn range(&self, index: usize) -> Option<BuildRange> {
+        match self {
+            Self::Direct(ranges) => ranges.get(index).copied(),
+            Self::Indirect { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +218,7 @@ pub struct AccelerationStructureBuild {
     pub flags: u32,
     pub mode: u32,
     pub geometries: Vec<BuildGeometry>,
+    pub ranges: BuildRanges,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1072,7 +1122,6 @@ fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) {
             index,
             index_type,
             transform,
-            range,
         } => {
             writer.u8(0);
             writer.u32(*flags);
@@ -1083,29 +1132,21 @@ fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) {
             put_optional_slice(writer, index);
             writer.u32(*index_type);
             put_optional_slice(writer, transform);
-            put_build_range(writer, range);
         }
         BuildGeometry::Aabbs {
             flags,
             aabbs,
             stride,
-            range,
         } => {
             writer.u8(1);
             writer.u32(*flags);
             put_buffer_slice(writer, aabbs);
             writer.u64(*stride);
-            put_build_range(writer, range);
         }
-        BuildGeometry::Instances {
-            flags,
-            instances,
-            range,
-        } => {
+        BuildGeometry::Instances { flags, instances } => {
             writer.u8(2);
             writer.u32(*flags);
             put_buffer_slice(writer, instances);
-            put_build_range(writer, range);
         }
     }
 }
@@ -1121,18 +1162,15 @@ fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
             index: get_optional_slice(reader)?,
             index_type: reader.u32()?,
             transform: get_optional_slice(reader)?,
-            range: get_build_range(reader)?,
         },
         1 => BuildGeometry::Aabbs {
             flags: reader.u32()?,
             aabbs: get_buffer_slice(reader)?,
             stride: reader.u64()?,
-            range: get_build_range(reader)?,
         },
         2 => BuildGeometry::Instances {
             flags: reader.u32()?,
             instances: get_buffer_slice(reader)?,
-            range: get_build_range(reader)?,
         },
         value => {
             return Err(Error::UnknownTag {
@@ -1151,6 +1189,53 @@ pub(crate) fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild)
     put_vec(writer, &build.geometries, |writer, geometry| {
         put_geometry(writer, geometry);
         Ok(())
+    })?;
+    put_build_ranges(writer, &build.ranges)
+}
+
+fn put_build_ranges(writer: &mut Writer, ranges: &BuildRanges) -> Result<()> {
+    match ranges {
+        BuildRanges::Direct(ranges) => {
+            writer.u8(0);
+            writer.count(ranges.len())?;
+            for range in ranges {
+                put_build_range(writer, range);
+            }
+        }
+        BuildRanges::Indirect {
+            indirect,
+            max_primitive_counts,
+        } => {
+            writer.u8(1);
+            put_buffer_slice(writer, &indirect.address);
+            writer.u32(indirect.stride);
+            writer.u32(indirect.geometry_count);
+            writer.count(max_primitive_counts.len())?;
+            for count in max_primitive_counts {
+                writer.u32(*count);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn get_build_ranges(reader: &mut Reader<'_>) -> Result<BuildRanges> {
+    Ok(match reader.u8()? {
+        0 => BuildRanges::Direct(get_vec(reader, get_build_range)?),
+        1 => BuildRanges::Indirect {
+            indirect: IndirectBuild {
+                address: get_buffer_slice(reader)?,
+                stride: reader.u32()?,
+                geometry_count: reader.u32()?,
+            },
+            max_primitive_counts: get_vec(reader, |reader| Ok(reader.u32()?))?,
+        },
+        value => {
+            return Err(Error::UnknownTag {
+                kind: "acceleration structure build ranges",
+                value: u32::from(value),
+            });
+        }
     })
 }
 
@@ -1161,6 +1246,7 @@ pub(crate) fn get_build(reader: &mut Reader<'_>) -> Result<AccelerationStructure
         flags: reader.u32()?,
         mode: reader.u32()?,
         geometries: get_vec(reader, get_geometry)?,
+        ranges: get_build_ranges(reader)?,
     })
 }
 
