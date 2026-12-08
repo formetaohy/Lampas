@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
-use lampas_model::vulkan::{Object, SubresourceRange};
+use lampas_model::vulkan::{Object, Submission, SubresourceRange};
 
 use crate::capture::{Capture, FrameOp};
 use crate::frame::{Event, HOST_QUEUE, ResourceEdge, SyncPoint};
@@ -129,6 +129,22 @@ struct Barrier {
     end: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Transfer {
+    index: usize,
+    queue: u32,
+    start: u64,
+    end: u64,
+    source_family: u32,
+    destination_family: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TransferPair {
+    release: Transfer,
+    acquire: Transfer,
+}
+
 #[derive(Clone, Debug)]
 struct Cell {
     end: u64,
@@ -141,6 +157,8 @@ struct Track {
     space: Space,
     cells: BTreeMap<u64, Cell>,
     barriers: BTreeMap<u32, Vec<Barrier>>,
+    transfers: Vec<Transfer>,
+    pairs: Vec<TransferPair>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -176,6 +194,8 @@ impl Track {
             space,
             cells,
             barriers: BTreeMap::new(),
+            transfers: Vec::new(),
+            pairs: Vec::new(),
         }
     }
 
@@ -185,7 +205,50 @@ impl Track {
                 .entry(event.queue)
                 .or_default()
                 .push(Barrier { index, start, end });
+            if let Some(ownership) = point.ownership {
+                self.transfers.push(Transfer {
+                    index,
+                    queue: event.queue,
+                    start,
+                    end,
+                    source_family: ownership.source_family,
+                    destination_family: ownership.destination_family,
+                });
+            }
         }
+    }
+
+    fn resolve_transfers(&mut self, families: &BTreeMap<u32, u32>) {
+        let mut pairs = Vec::new();
+        for acquire in &self.transfers {
+            let Some(family) = families.get(&acquire.queue).copied() else {
+                continue;
+            };
+            if family != acquire.destination_family {
+                continue;
+            }
+            let mut releases = self
+                .transfers
+                .iter()
+                .filter(|release| {
+                    release.index < acquire.index
+                        && release.source_family == acquire.source_family
+                        && release.destination_family == acquire.destination_family
+                        && release.start < acquire.end
+                        && acquire.start < release.end
+                        && families.get(&release.queue).copied() == Some(release.source_family)
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            releases.sort_by_key(|release| release.index);
+            if let Some(release) = releases.last() {
+                pairs.push(TransferPair {
+                    release: *release,
+                    acquire: *acquire,
+                });
+            }
+        }
+        self.pairs = pairs;
     }
 
     fn access(
@@ -194,6 +257,7 @@ impl Track {
         event: &Event,
         edge: &ResourceEdge,
         order: &SubmissionOrder,
+        families: &BTreeMap<u32, u32>,
         conflicts: &mut Vec<Conflict>,
         seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
         resource: ObjectId,
@@ -207,9 +271,53 @@ impl Track {
         let writes = edge.access.writes();
         for (start, end) in self.space.intervals(edge.span) {
             self.align(start, end);
-            let unresolved =
-                self.inspect(start, end, access, writes, order, resource, conflicts, seen);
-            self.apply(start, end, access, writes, unresolved);
+            let covered: Vec<u64> = self.cells.range(start..end).map(|(key, _)| *key).collect();
+            for key in covered {
+                let Some(cell) = self.cells.get(&key) else {
+                    continue;
+                };
+                let stop = cell.end;
+                let previous_writers = cell.writers.clone();
+                let previous_readers = cell.readers.clone();
+                let mut cell_unresolved = false;
+                let mut candidates = previous_writers.clone();
+                if writes {
+                    candidates.extend(previous_readers.iter().copied());
+                }
+                for previous in candidates {
+                    if !self.unordered(previous, access, key, stop, order, families) {
+                        continue;
+                    }
+                    cell_unresolved = true;
+                    if !seen.insert((resource.raw(), previous.event, access.event)) {
+                        continue;
+                    }
+                    conflicts.push(Conflict {
+                        resource,
+                        earlier: previous,
+                        later: access,
+                        start: key,
+                        end: stop,
+                        kind: match previous.queue == HOST_QUEUE || access.queue == HOST_QUEUE {
+                            true => ConflictKind::Host,
+                            false => match previous.queue == access.queue {
+                                true => ConflictKind::SameQueue,
+                                false => ConflictKind::CrossQueue,
+                            },
+                        },
+                    });
+                }
+                if let Some(cell) = self.cells.get_mut(&key) {
+                    if writes {
+                        cell.writers = vec![access];
+                        cell.readers = Vec::new();
+                        cell.ambiguous = cell_unresolved;
+                    } else {
+                        cell.readers.push(access);
+                        cell.ambiguous |= cell_unresolved;
+                    }
+                }
+            }
         }
     }
 
@@ -244,82 +352,33 @@ impl Track {
         }
     }
 
-    fn inspect(
+    fn transfer_ordered(
         &self,
+        previous: Access,
+        current: Access,
         start: u64,
         end: u64,
-        access: Access,
-        writes: bool,
-        order: &SubmissionOrder,
-        resource: ObjectId,
-        conflicts: &mut Vec<Conflict>,
-        seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
+        families: &BTreeMap<u32, u32>,
     ) -> bool {
-        let mut unresolved = false;
-        for (key, cell) in self.cells.range(start..end) {
-            let (key, stop) = (*key, cell.end);
-            let mut check = |previous: Access| {
-                if !self.unordered(previous, access, key, stop, order) {
-                    return;
-                }
-                unresolved = true;
-                if !seen.insert((resource.raw(), previous.event, access.event)) {
-                    return;
-                }
-                conflicts.push(Conflict {
-                    resource,
-                    earlier: previous,
-                    later: access,
-                    start: key,
-                    end: stop,
-                    kind: match previous.queue == HOST_QUEUE || access.queue == HOST_QUEUE {
-                        true => ConflictKind::Host,
-                        false => match previous.queue == access.queue {
-                            true => ConflictKind::SameQueue,
-                            false => ConflictKind::CrossQueue,
-                        },
-                    },
-                });
-            };
-            for previous in &cell.writers {
-                check(*previous);
-            }
-            if writes {
-                for previous in &cell.readers {
-                    check(*previous);
-                }
-            }
-        }
-        unresolved
-    }
-
-    fn apply(&mut self, start: u64, end: u64, access: Access, writes: bool, ambiguous: bool) {
-        match writes {
-            true => {
-                let covered: Vec<u64> = self.cells.range(start..end).map(|(key, _)| *key).collect();
-                for key in covered {
-                    self.cells.remove(&key);
-                }
-                self.cells.insert(
-                    start,
-                    Cell {
-                        end,
-                        writers: vec![access],
-                        readers: Vec::new(),
-                        ambiguous,
-                    },
-                );
-            }
-            false => {
-                let covered: Vec<u64> = self.cells.range(start..end).map(|(key, _)| *key).collect();
-                for key in covered {
-                    if let Some(cell) = self.cells.get_mut(&key) {
-                        cell.readers.push(access);
-                        cell.ambiguous |= ambiguous;
-                    }
-                }
-            }
-        }
+        let (Some(previous_family), Some(current_family)) = (
+            families.get(&previous.queue).copied(),
+            families.get(&current.queue).copied(),
+        ) else {
+            return false;
+        };
+        self.pairs.iter().any(|pair| {
+            pair.acquire.queue == current.queue
+                && pair.acquire.source_family == previous_family
+                && pair.acquire.destination_family == current_family
+                && pair.release.queue == previous.queue
+                && previous.index < pair.release.index
+                && pair.release.index < pair.acquire.index
+                && pair.acquire.index < current.index
+                && pair.release.start <= start
+                && end <= pair.release.end
+                && pair.acquire.start <= start
+                && end <= pair.acquire.end
+        })
     }
 
     fn unordered(
@@ -329,12 +388,16 @@ impl Track {
         start: u64,
         end: u64,
         order: &SubmissionOrder,
+        families: &BTreeMap<u32, u32>,
     ) -> bool {
         if previous.queue == HOST_QUEUE || current.queue == HOST_QUEUE {
             if previous.queue == HOST_QUEUE && current.queue == HOST_QUEUE {
                 return false;
             }
-            return !(previous.queue == HOST_QUEUE && current.queue != HOST_QUEUE);
+            if previous.queue == HOST_QUEUE && current.queue != HOST_QUEUE {
+                return false;
+            }
+            return !order.ordered_after_wait(previous.submission, current.submission);
         }
         if previous.queue == current.queue {
             if previous.submission == current.submission {
@@ -352,8 +415,12 @@ impl Track {
                 })
             });
         }
-        !order.ordered(previous.submission, current.submission)
-            && !order.ordered(current.submission, previous.submission)
+        if order.ordered(previous.submission, current.submission)
+            || order.ordered(current.submission, previous.submission)
+        {
+            return false;
+        }
+        !self.transfer_ordered(previous, current, start, end, families)
     }
 
     fn unproven(&self) -> Vec<(u64, u64)> {
@@ -378,9 +445,12 @@ pub fn analyze(
     warnings: &mut Vec<String>,
 ) -> Vec<UnorderedSpan> {
     let order = SubmissionOrder::build(capture, frame);
+    let families: BTreeMap<u32, u32> = capture
+        .queues
+        .values()
+        .map(|info| (info.id, info.family))
+        .collect();
     let mut tracks: BTreeMap<ObjectId, Track> = BTreeMap::new();
-    let mut conflicts: Vec<Conflict> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
     for (index, event) in events.iter().enumerate() {
         for point in &event.syncs {
             if point.resource.is_none() {
@@ -391,6 +461,13 @@ pub fn analyze(
                 .or_insert_with(|| Track::new(space_of(capture, point.resource)))
                 .sync(index, event, point);
         }
+    }
+    for track in tracks.values_mut() {
+        track.resolve_transfers(&families);
+    }
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, event) in events.iter().enumerate() {
         for edge in &event.edges {
             if edge.resource.is_none() {
                 continue;
@@ -403,6 +480,7 @@ pub fn analyze(
                     event,
                     edge,
                     &order,
+                    &families,
                     &mut conflicts,
                     &mut seen,
                     edge.resource,
@@ -501,10 +579,80 @@ fn space_of(capture: &Capture, resource: ObjectId) -> Space {
 struct SubmissionOrder {
     index_of: BTreeMap<u64, usize>,
     reachable: Vec<Vec<bool>>,
+    host_coverage: BTreeMap<u64, u64>,
 }
 
 impl SubmissionOrder {
     fn build(capture: &Capture, frame: u32) -> Self {
+        let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();
+        {
+            let mut covers = |submission: u64, wait: u64| {
+                host_coverage
+                    .entry(submission)
+                    .and_modify(|covered| *covered = (*covered).min(wait))
+                    .or_insert(wait);
+            };
+            let submissions: Vec<&Submission> = capture
+                .frame_ops_for(frame)
+                .filter_map(|operation| match operation {
+                    FrameOp::Submit(submission) => Some(submission),
+                    _ => None,
+                })
+                .collect();
+            for operation in capture.frame_ops_for(frame) {
+                let FrameOp::HostEvent(event) = operation else {
+                    continue;
+                };
+                match &event.kind {
+                    lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
+                        for submission in &submissions {
+                            if submission.queue == *queue && submission.sequence < event.sequence {
+                                covers(submission.sequence, event.sequence);
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::FenceWait { fences, .. } => {
+                        for fence in fences {
+                            let latest = submissions
+                                .iter()
+                                .filter(|submission| {
+                                    submission.fence == *fence
+                                        && submission.sequence < event.sequence
+                                })
+                                .max_by_key(|submission| submission.sequence);
+                            if let Some(submission) = latest {
+                                covers(submission.sequence, event.sequence);
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
+                        for (semaphore, value) in semaphores {
+                            let timeline = capture.objects.iter().any(|entry| {
+                                entry.id == *semaphore
+                                    && matches!(&entry.object, Object::Semaphore(object) if object.timeline)
+                            });
+                            if !timeline {
+                                continue;
+                            }
+                            let candidates: Vec<u64> = submissions
+                                .iter()
+                                .filter(|submission| {
+                                    submission.sequence < event.sequence
+                                        && submission.signals.iter().any(|signal| {
+                                            signal.semaphore == *semaphore && signal.value >= *value
+                                        })
+                                })
+                                .map(|submission| submission.sequence)
+                                .collect();
+                            if let [submission] = candidates.as_slice() {
+                                covers(*submission, event.sequence);
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::Event { .. } => {}
+                }
+            }
+        }
         let timeline: std::collections::BTreeSet<ObjectId> = capture
             .objects
             .iter()
@@ -618,7 +766,14 @@ impl SubmissionOrder {
         Self {
             index_of,
             reachable,
+            host_coverage,
         }
+    }
+
+    fn ordered_after_wait(&self, producer: u64, consumer: u64) -> bool {
+        self.host_coverage
+            .get(&producer)
+            .is_some_and(|wait| *wait < consumer)
     }
 
     fn ordered(&self, producer: u64, consumer: u64) -> bool {

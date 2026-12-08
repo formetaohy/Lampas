@@ -151,12 +151,140 @@ impl ContentSamples {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum ContentGap {
+    UnpackableSamples,
+    UnsampledMsaa,
+    UnmutableMsaa,
+    ExtractorUnavailable,
+    ExtractionViewFormat,
+    ExtractionViewFailed,
+    DescriptorExhausted,
+    AliasFailed,
+    HostUnreachable,
+    Unexplained,
+}
+
+impl ContentGap {
+    pub const ALL: [Self; 10] = [
+        Self::UnpackableSamples,
+        Self::UnsampledMsaa,
+        Self::UnmutableMsaa,
+        Self::ExtractorUnavailable,
+        Self::ExtractionViewFormat,
+        Self::ExtractionViewFailed,
+        Self::DescriptorExhausted,
+        Self::AliasFailed,
+        Self::HostUnreachable,
+        Self::Unexplained,
+    ];
+
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::UnpackableSamples => 0,
+            Self::UnsampledMsaa => 1,
+            Self::UnmutableMsaa => 2,
+            Self::ExtractorUnavailable => 3,
+            Self::ExtractionViewFormat => 4,
+            Self::ExtractionViewFailed => 5,
+            Self::DescriptorExhausted => 6,
+            Self::AliasFailed => 7,
+            Self::HostUnreachable => 8,
+            Self::Unexplained => 9,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::UnpackableSamples),
+            1 => Some(Self::UnsampledMsaa),
+            2 => Some(Self::UnmutableMsaa),
+            3 => Some(Self::ExtractorUnavailable),
+            4 => Some(Self::ExtractionViewFormat),
+            5 => Some(Self::ExtractionViewFailed),
+            6 => Some(Self::DescriptorExhausted),
+            7 => Some(Self::AliasFailed),
+            8 => Some(Self::HostUnreachable),
+            9 => Some(Self::Unexplained),
+            _ => None,
+        }
+    }
+
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::UnpackableSamples => {
+                "its multisampled format is not extractable sample by sample"
+            }
+            Self::UnsampledMsaa => {
+                "it was created before capture without sampled usage, so its multisampled content could not be extracted"
+            }
+            Self::UnmutableMsaa => {
+                "it was created before capture without mutable format, so its multisampled color content could not be extracted"
+            }
+            Self::ExtractorUnavailable => {
+                "the multisample extraction pipelines could not be created on the capture device"
+            }
+            Self::ExtractionViewFormat => "an aspect has no per-sample extraction view format",
+            Self::ExtractionViewFailed => "a multisample extraction view could not be created",
+            Self::DescriptorExhausted => {
+                "the capture ran out of multisample extraction descriptors"
+            }
+            Self::AliasFailed => "a sparse memory range could not be aliased for readback",
+            Self::HostUnreachable => {
+                "host written content could not be read from the memory the application mapped"
+            }
+            Self::Unexplained => {
+                "its content misses bytes the capture cannot attribute to a known cause"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completeness {
+    pub gaps: Vec<ContentGap>,
+}
+
+impl Completeness {
+    pub const fn complete() -> Self {
+        Self { gaps: Vec::new() }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.gaps.is_empty()
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_vec(writer, &self.gaps, |writer, gap| {
+            writer.u8(gap.code());
+            Ok(())
+        })
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let gaps = get_vec(reader, |reader| {
+            let code = reader.u8()?;
+            ContentGap::from_code(code).ok_or(Error::UnknownTag {
+                kind: "content gap",
+                value: u32::from(code),
+            })
+        })?;
+        Ok(Self { gaps })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ContentSnapshot {
     pub stage: ContentStage,
     pub layouts: Vec<LayoutRange>,
     pub content: Content,
-    pub complete: bool,
+    pub completeness: Completeness,
+}
+
+impl ContentSnapshot {
+    pub fn is_complete(&self) -> bool {
+        self.completeness.is_complete()
+    }
 }
 
 pub trait LayerData {
@@ -218,7 +346,7 @@ impl ContentSnapshot {
             sink,
             self.stage,
             &self.layouts,
-            self.complete,
+            &self.completeness,
             &self.content,
             data,
         )
@@ -228,7 +356,7 @@ impl ContentSnapshot {
         sink: &mut dyn PayloadSink,
         stage: ContentStage,
         layouts: &[LayoutRange],
-        complete: bool,
+        completeness: &Completeness,
         content: &Content,
         data: &dyn LayerData,
     ) -> Result<()> {
@@ -238,7 +366,7 @@ impl ContentSnapshot {
             layout.encode(writer);
             Ok(())
         })?;
-        header.u8(u8::from(complete));
+        completeness.encode(&mut header)?;
         sink.bytes(&header.finish());
         match content {
             Content::Buffer { buffer, .. } => {
@@ -294,12 +422,12 @@ impl ContentSnapshot {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let stage = ContentStage::decode(reader)?;
         let layouts = get_vec(reader, LayoutRange::decode)?;
-        let complete = reader.u8()? != 0;
+        let completeness = Completeness::decode(reader)?;
         Ok(Self {
             stage,
             layouts,
             content: Content::decode(reader)?,
-            complete,
+            completeness,
         })
     }
 }
@@ -310,6 +438,7 @@ enum VerifyPhase {
     LayoutCount,
     Layouts,
     Complete,
+    Gap,
     Tag,
     BufferId,
     BufferLength,
@@ -355,6 +484,7 @@ impl VerifyPhase {
             Self::LayerLength => "a captured layer length",
             Self::MemoryId | Self::MemoryRangeCount => "the captured memory header",
             Self::MemoryRangeOffset | Self::MemoryRangeLength => "a captured memory range header",
+            Self::Gap => "a content gap",
             Self::Done => "the content payload",
         }
     }
@@ -373,6 +503,7 @@ pub struct ContentVerifier {
     samples: Option<ContentSamples>,
     layers_left: u32,
     ranges_left: u32,
+    gaps_left: u32,
     failure: Option<Error>,
 }
 
@@ -397,6 +528,7 @@ impl ContentVerifier {
             samples: None,
             layers_left: 0,
             ranges_left: 0,
+            gaps_left: 0,
             failure: None,
         }
     }
@@ -527,16 +659,31 @@ impl ContentVerifier {
                 self.layouts_left -= 1;
             }
             VerifyPhase::Complete => {
+                let Some(count) = self.u32() else {
+                    return Ok(false);
+                };
+                self.gaps_left = count;
+                self.phase = if count == 0 {
+                    VerifyPhase::Tag
+                } else {
+                    VerifyPhase::Gap
+                };
+            }
+            VerifyPhase::Gap => {
+                if self.gaps_left == 0 {
+                    self.phase = VerifyPhase::Tag;
+                    return Ok(true);
+                }
                 let Some(value) = self.u8() else {
                     return Ok(false);
                 };
-                if value > 1 {
+                if ContentGap::from_code(value).is_none() {
                     return Err(Error::UnknownTag {
-                        kind: "content completeness",
+                        kind: "content gap",
                         value: u32::from(value),
                     });
                 }
-                self.phase = VerifyPhase::Tag;
+                self.gaps_left -= 1;
             }
             VerifyPhase::Tag => {
                 let Some(tag) = self.u8() else {

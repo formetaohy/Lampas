@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use lampas_format::{ChunkId, ChunkSpool, Encoded};
 
-const BLOCKPIPE_WORKERS: usize = 2;
-const BLOCKPIPE_DEPTH: usize = 24;
+const BLOCKPIPE_DEPTH_PER_LANE: usize = 8;
 
 struct Job {
     recording: u32,
@@ -20,6 +19,22 @@ struct Job {
 struct Slot {
     next: u64,
     completed: BTreeMap<u64, Vec<Encoded>>,
+}
+
+struct Lane {
+    sender: SyncSender<Job>,
+    pending: Arc<Mutex<BTreeMap<u32, Slot>>>,
+}
+
+fn worker_count() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZero::get)
+        .unwrap_or(2);
+    cores.div_ceil(4).clamp(2, 8)
+}
+
+fn lane_of(recording: u32, lanes: usize) -> usize {
+    (recording as usize) % lanes
 }
 
 #[derive(Clone)]
@@ -81,15 +96,9 @@ impl BlockSink {
     }
 }
 
-fn serve(receiver: &Arc<Mutex<Receiver<Job>>>, pending: &Arc<Mutex<BTreeMap<u32, Slot>>>) {
+fn serve(receiver: Receiver<Job>, pending: Arc<Mutex<BTreeMap<u32, Slot>>>) {
     loop {
-        let job = {
-            let locked = receiver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            locked.recv()
-        };
-        let Ok(job) = job else {
+        let Ok(job) = receiver.recv() else {
             return;
         };
         let encoded = lampas_format::ChunkSpool::encode(job.id, job.category, &job.payload)
@@ -105,32 +114,32 @@ fn serve(receiver: &Arc<Mutex<Receiver<Job>>>, pending: &Arc<Mutex<BTreeMap<u32,
 }
 
 pub struct BlockPipe {
-    sender: SyncSender<Job>,
-    pending: Arc<Mutex<BTreeMap<u32, Slot>>>,
+    lanes: Vec<Lane>,
 }
 
 impl BlockPipe {
     pub fn new() -> Self {
-        let (sender, receiver) = sync_channel::<Job>(BLOCKPIPE_DEPTH);
-        let receiver = Arc::new(Mutex::new(receiver));
-        let pending = Arc::new(Mutex::new(BTreeMap::new()));
-        for index in 0..BLOCKPIPE_WORKERS {
+        let mut lanes = Vec::new();
+        for index in 0..worker_count() {
+            let (sender, receiver) = sync_channel::<Job>(BLOCKPIPE_DEPTH_PER_LANE);
+            let pending = Arc::new(Mutex::new(BTreeMap::new()));
             let local = Arc::clone(&pending);
-            let local_receiver = Arc::clone(&receiver);
             std::thread::Builder::new()
                 .name(format!("lampas-blockpipe-{index}"))
-                .spawn(move || serve(&local_receiver, &local))
+                .spawn(move || serve(receiver, local))
                 .expect("lampas block pipeline worker must start");
+            lanes.push(Lane { sender, pending });
         }
-        Self { sender, pending }
+        Self { lanes }
     }
 
     pub fn sink(&self, recording: u32) -> BlockSink {
+        let lane = &self.lanes[lane_of(recording, self.lanes.len())];
         BlockSink {
             recording,
-            sender: self.sender.clone(),
+            sender: lane.sender.clone(),
             submitted: Arc::new(AtomicU64::new(0)),
-            pending: Arc::clone(&self.pending),
+            pending: Arc::clone(&lane.pending),
         }
     }
 }

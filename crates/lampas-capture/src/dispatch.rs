@@ -510,6 +510,14 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkQueueSubmit" => entry(crate::queue::submit as *const ()),
         b"vkQueueBindSparse" => entry(crate::queue::bind_sparse as *const ()),
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => entry(crate::queue::submit2 as *const ()),
+        b"vkQueueWaitIdle" => entry(crate::wait::queue_wait_idle as *const ()),
+        b"vkDeviceWaitIdle" => entry(crate::wait::device_wait_idle as *const ()),
+        b"vkCreateFence" => entry(crate::wait::create_fence as *const ()),
+        b"vkDestroyFence" => entry(crate::wait::destroy_fence as *const ()),
+        b"vkWaitForFences" => entry(crate::wait::wait_for_fences as *const ()),
+        b"vkWaitSemaphores" | b"vkWaitSemaphoresKHR" => {
+            entry(crate::wait::wait_semaphores as *const ())
+        }
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),
         b"vkSetDebugUtilsObjectNameEXT" => {
             entry(crate::object::set_debug_utils_object_name as *const ())

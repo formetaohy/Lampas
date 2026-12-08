@@ -549,7 +549,7 @@ fn start_buffer(capture: &Capture, frame: u32, buffer: ObjectId) -> Result<&[u8]
         .resource_content(frame, buffer)
         .and_then(|content| content.start.as_ref())
         .ok_or(Error::MissingContent(buffer))?;
-    if !snapshot.complete {
+    if !snapshot.is_complete() {
         return Err(Error::IncompleteContent(buffer));
     }
     let Content::Buffer { data, .. } = &snapshot.content else {
@@ -568,7 +568,7 @@ fn verify_contents(
         let snapshot = capture
             .resource_content(frame, *buffer)
             .and_then(|content| content.start.as_ref());
-        if !snapshot.is_some_and(|snapshot| snapshot.complete) {
+        if !snapshot.is_some_and(|snapshot| snapshot.is_complete()) {
             return Err(Error::MissingContent(*buffer));
         }
         let Content::Buffer { data, .. } = &snapshot.expect("checked content").content else {

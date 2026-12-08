@@ -36,7 +36,7 @@ pub fn restore_multisampled(
 ) -> Result<(), Error> {
     let mut images: BTreeMap<ObjectId, ImageRestore> = BTreeMap::new();
     for (id, snapshot) in contents {
-        if !snapshot.complete {
+        if !snapshot.is_complete() {
             continue;
         }
         let Content::Image {

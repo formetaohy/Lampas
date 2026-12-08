@@ -257,8 +257,10 @@ pub unsafe extern "system" fn submit(
         ));
         return result;
     }
+    let fence_id =
+        crate::state::object_id_of(lampas_core::ObjectKind::Fence, fence.as_raw() as usize);
     let mut layer = state::layer();
-    layer.record_submit(&mut plan, captures);
+    layer.record_submit(&mut plan, captures, fence_id);
     drop(layer);
     drop(ticket);
     result
@@ -307,8 +309,10 @@ pub unsafe extern "system" fn submit2(
         ));
         return result;
     }
+    let fence_id =
+        crate::state::object_id_of(lampas_core::ObjectKind::Fence, fence.as_raw() as usize);
     let mut layer = state::layer();
-    layer.record_submit(&mut plan, captures);
+    layer.record_submit(&mut plan, captures, fence_id);
     drop(layer);
     drop(ticket);
     result

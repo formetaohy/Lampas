@@ -21,8 +21,8 @@ pub use command::{
     Viewport,
 };
 pub use content::{
-    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, ContentVerifier,
-    LayerData, MemoryContentRange,
+    Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,
+    ContentVerifier, LayerData, MemoryContentRange,
 };
 pub use host::{
     HostImageEvent, HostImageOp, HostWrite, ImageCopyRegion, ImageWrite,
@@ -51,8 +51,8 @@ pub use object::{
     VertexBinding, pipeline_state,
 };
 pub use query::{
-    EventObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange,
-    QueryResult, TimeDomain, statistics_names,
+    EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,
+    QueryRange, QueryResult, TimeDomain, statistics_names,
 };
 pub use sparse::{SparseBufferMemory, SparseImageAspect, SparseImageMemory};
 pub use state::{
@@ -62,7 +62,8 @@ pub use state::{
 };
 pub use stats::CaptureOverhead;
 pub use submit::{
-    Acquire, HostEvent, Present, PresentSwapchain, QueryPoolReset, Recording, RecordingBegin,
-    RecordingInheritance, RenderingInheritance, SemaphoreSignal, SparseBind, SparseBindBatch,
-    SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission, SubmissionKind,
+    Acquire, HostEvent, HostEventKind, Present, PresentSwapchain, QueryPoolReset, Recording,
+    RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal, SparseBind,
+    SparseBindBatch, SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission,
+    SubmissionKind,
 };

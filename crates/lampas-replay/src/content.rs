@@ -127,9 +127,16 @@ impl Plan {
         };
         let mut chunk = Chunk::new();
         for (id, snapshot) in contents {
-            if !snapshot.complete {
+            if !snapshot.is_complete() {
+                let reasons = snapshot
+                    .completeness
+                    .gaps
+                    .iter()
+                    .map(|gap| gap.describe())
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 warnings.push(format!(
-                    "resource #{id} was captured with incomplete content, so replay starts without it"
+                    "resource #{id} was captured with incomplete content because {reasons}, so replay starts without it"
                 ));
                 continue;
             }

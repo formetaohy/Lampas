@@ -168,18 +168,14 @@ pub unsafe extern "system" fn create_instance(
     let created = unsafe { *instance };
     let info = unsafe { &*create_info };
     let api_version = application_api_version(info);
-    let api = crate::ffi::InstanceApi {
-        properties2: supports_properties2(info),
-    };
     let next = unsafe {
         crate::ffi::InstanceNext::load(
             next_get_instance_proc_addr,
             next_get_physical_device_proc_addr,
             created,
-            api,
         )
     };
-    state::register_instance_shared(created, next, api.properties2, api_version);
+    state::register_instance_shared(created, next, api_version);
     state::tables().push_meta_record(Record::Instance(InstanceInfo {
         api_version,
         enabled_layers: crate::translate::instance_layers(info),
@@ -195,28 +191,6 @@ fn application_api_version(info: &vk::InstanceCreateInfo<'_>) -> u32 {
     } else {
         unsafe { (*info.p_application_info).api_version }
     }
-}
-
-const PROPERTIES2_EXTENSION: &std::ffi::CStr = c"VK_KHR_get_physical_device_properties2";
-
-fn supports_properties2(info: &vk::InstanceCreateInfo<'_>) -> bool {
-    if application_api_version(info) >= vk::make_api_version(0, 1, 1, 0) {
-        return true;
-    }
-    if info.pp_enabled_extension_names.is_null() {
-        return false;
-    }
-    unsafe {
-        std::slice::from_raw_parts(
-            info.pp_enabled_extension_names,
-            info.enabled_extension_count as usize,
-        )
-    }
-    .iter()
-    .any(|pointer| {
-        !pointer.is_null()
-            && unsafe { CStr::from_ptr(*pointer) }.to_bytes() == PROPERTIES2_EXTENSION.to_bytes()
-    })
 }
 
 fn capture_info(info: &vk::InstanceCreateInfo<'_>) -> CaptureInfo {
@@ -371,13 +345,16 @@ pub unsafe extern "system" fn get_physical_device_properties2(
     let Some(next) = state::instance_next(instance) else {
         return;
     };
-    let Some(call) = state::next_function(
-        next.get_physical_device_properties2,
-        "vkGetPhysicalDeviceProperties2",
-    ) else {
-        return;
-    };
-    unsafe { call(physical_device, properties) };
+    match next.get_physical_device_properties2 {
+        Some(call) => unsafe { call(physical_device, properties) },
+        None => {
+            if properties.is_null() {
+                return;
+            }
+            let info = unsafe { &mut *properties.cast::<vk::PhysicalDeviceProperties2<'static>>() };
+            unsafe { (next.get_physical_device_properties)(physical_device, &mut info.properties) };
+        }
+    }
     if properties.is_null() {
         return;
     }
@@ -410,10 +387,7 @@ fn record_resolve_modes(physical_device: vk::PhysicalDevice, chain: *mut c_void)
 }
 
 fn probe_resolve_modes(physical_device: vk::PhysicalDevice, next: &crate::ffi::InstanceNext) {
-    let Some(get_properties2) = state::next_function(
-        next.get_physical_device_properties2,
-        "vkGetPhysicalDeviceProperties2",
-    ) else {
+    let Some(get_properties2) = next.get_physical_device_properties2 else {
         return;
     };
     let mut resolve = vk::PhysicalDeviceDepthStencilResolveProperties::default();
@@ -459,13 +433,22 @@ pub unsafe extern "system" fn get_physical_device_memory_properties2(
     let Some(next) = state::instance_next(instance) else {
         return;
     };
-    let Some(call) = state::next_function(
-        next.get_physical_device_memory_properties2,
-        "vkGetPhysicalDeviceMemoryProperties2",
-    ) else {
-        return;
-    };
-    unsafe { call(physical_device, properties) };
+    match next.get_physical_device_memory_properties2 {
+        Some(call) => unsafe { call(physical_device, properties) },
+        None => {
+            if properties.is_null() {
+                return;
+            }
+            let info =
+                unsafe { &mut *properties.cast::<vk::PhysicalDeviceMemoryProperties2<'static>>() };
+            unsafe {
+                (next.get_physical_device_memory_properties)(
+                    physical_device,
+                    &mut info.memory_properties,
+                )
+            };
+        }
+    }
     if properties.is_null() {
         return;
     }
@@ -506,26 +489,63 @@ pub unsafe extern "system" fn get_physical_device_queue_family_properties2(
     let Some(next) = state::instance_next(instance) else {
         return;
     };
-    let Some(call) = state::next_function(
-        next.get_physical_device_queue_family_properties2,
-        "vkGetPhysicalDeviceQueueFamilyProperties2",
-    ) else {
-        return;
+    let families: Vec<vk::QueueFamilyProperties> = match next
+        .get_physical_device_queue_family_properties2
+    {
+        Some(call) => {
+            unsafe { call(physical_device, count, properties) };
+            if properties.is_null() || count.is_null() {
+                return;
+            }
+            let entries = unsafe {
+                std::slice::from_raw_parts(
+                    properties.cast::<vk::QueueFamilyProperties2<'static>>(),
+                    *count as usize,
+                )
+            };
+            entries
+                .iter()
+                .map(|entry| entry.queue_family_properties)
+                .collect()
+        }
+        None => {
+            if count.is_null() {
+                return;
+            }
+            if properties.is_null() {
+                unsafe {
+                    (next.get_physical_device_queue_family_properties)(
+                        physical_device,
+                        count,
+                        std::ptr::null_mut(),
+                    )
+                };
+                return;
+            }
+            let mut plain = vec![vk::QueueFamilyProperties::default(); unsafe { *count } as usize];
+            unsafe {
+                (next.get_physical_device_queue_family_properties)(
+                    physical_device,
+                    count,
+                    plain.as_mut_ptr(),
+                )
+            };
+            plain.truncate(unsafe { *count } as usize);
+            let entries = unsafe {
+                std::slice::from_raw_parts_mut(
+                    properties.cast::<vk::QueueFamilyProperties2<'static>>(),
+                    plain.len(),
+                )
+            };
+            for (entry, family) in entries.iter_mut().zip(plain.iter().copied()) {
+                entry.queue_family_properties = family;
+            }
+            plain
+        }
     };
-    unsafe { call(physical_device, count, properties) };
-    if properties.is_null() || count.is_null() {
+    if families.is_empty() {
         return;
     }
-    let entries = unsafe {
-        std::slice::from_raw_parts(
-            properties.cast::<vk::QueueFamilyProperties2<'static>>(),
-            *count as usize,
-        )
-    };
-    let families: Vec<vk::QueueFamilyProperties> = entries
-        .iter()
-        .map(|entry| entry.queue_family_properties)
-        .collect();
     record_queue_families(physical_device, &families);
 }
 

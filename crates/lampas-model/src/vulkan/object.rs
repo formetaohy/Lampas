@@ -72,6 +72,7 @@ pub enum Object {
     CommandPool(CommandPool),
     QueryPool(crate::vulkan::query::QueryPool),
     Event(EventObject),
+    Fence(crate::vulkan::query::FenceObject),
     SamplerYcbcrConversion(SamplerYcbcrConversion),
     AccelerationStructure(AccelerationStructure),
     RayTracingPipeline(RayTracingPipeline),
@@ -118,6 +119,7 @@ impl Object {
             Self::QueryPool(_) => ObjectKind::QueryPool,
             Self::SamplerYcbcrConversion(_) => ObjectKind::SamplerYcbcrConversion,
             Self::Event(_) => ObjectKind::Event,
+            Self::Fence(_) => ObjectKind::Fence,
             Self::AccelerationStructure(_) => ObjectKind::AccelerationStructure,
             Self::RayTracingPipeline(_) => ObjectKind::RayTracingPipeline,
             Self::ShaderObject(_) => ObjectKind::ShaderObject,
@@ -225,6 +227,11 @@ impl Object {
                 writer.u8(23);
                 value.encode(writer)
             }
+            Self::Fence(value) => {
+                writer.u8(24);
+                value.encode(writer);
+                Ok(())
+            }
         }
     }
 
@@ -254,6 +261,7 @@ impl Object {
             21 => Self::AccelerationStructure(AccelerationStructure::decode(reader)?),
             22 => Self::RayTracingPipeline(RayTracingPipeline::decode(reader)?),
             23 => Self::ShaderObject(ShaderObject::decode(reader)?),
+            24 => Self::Fence(crate::vulkan::query::FenceObject::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",

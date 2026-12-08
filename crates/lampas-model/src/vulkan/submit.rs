@@ -363,6 +363,7 @@ pub struct Submission {
     pub command_buffers: Vec<Recording>,
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
+    pub fence: ObjectId,
 }
 
 impl Submission {
@@ -383,7 +384,9 @@ impl Submission {
         put_vec(writer, &self.signals, |writer, signal| {
             signal.encode(writer);
             Ok(())
-        })
+        })?;
+        writer.u32(self.fence.raw());
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -396,6 +399,7 @@ impl Submission {
             command_buffers: get_vec(reader, Recording::decode)?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,
             signals: get_vec(reader, SemaphoreSignal::decode)?,
+            fence: ObjectId::from_raw(reader.u32()?),
         })
     }
 }
@@ -496,28 +500,98 @@ impl Present {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostEventKind {
+    Event { event: ObjectId, set: bool },
+    FenceWait { fences: Vec<ObjectId>, all: bool },
+    SemaphoreWait { semaphores: Vec<(ObjectId, u64)> },
+    QueueIdle { queue: u32 },
+}
+
+impl HostEventKind {
+    const EVENT: u8 = 0;
+    const FENCE_WAIT: u8 = 1;
+    const SEMAPHORE_WAIT: u8 = 2;
+    const QUEUE_IDLE: u8 = 3;
+
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Event { event, set } => {
+                writer.u8(Self::EVENT);
+                writer.u32(event.raw());
+                writer.bool(*set);
+            }
+            Self::FenceWait { fences, all } => {
+                writer.u8(Self::FENCE_WAIT);
+                writer.bool(*all);
+                put_vec(writer, fences, |writer, fence| {
+                    writer.u32(fence.raw());
+                    Ok(())
+                })?;
+            }
+            Self::SemaphoreWait { semaphores } => {
+                writer.u8(Self::SEMAPHORE_WAIT);
+                put_vec(writer, semaphores, |writer, (semaphore, value)| {
+                    writer.u32(semaphore.raw());
+                    writer.u64(*value);
+                    Ok(())
+                })?;
+            }
+            Self::QueueIdle { queue } => {
+                writer.u8(Self::QUEUE_IDLE);
+                writer.u32(*queue);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(match reader.u8()? {
+            Self::EVENT => Self::Event {
+                event: ObjectId::from_raw(reader.u32()?),
+                set: reader.bool()?,
+            },
+            Self::FENCE_WAIT => Self::FenceWait {
+                all: reader.bool()?,
+                fences: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            },
+            Self::SEMAPHORE_WAIT => Self::SemaphoreWait {
+                semaphores: get_vec(reader, |reader| {
+                    Ok((ObjectId::from_raw(reader.u32()?), reader.u64()?))
+                })?,
+            },
+            Self::QUEUE_IDLE => Self::QueueIdle {
+                queue: reader.u32()?,
+            },
+            kind => {
+                return Err(crate::error::Error::UnknownTag {
+                    kind: "host event",
+                    value: u32::from(kind),
+                });
+            }
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostEvent {
     pub sequence: u64,
-    pub event: ObjectId,
     pub frame_index: u32,
-    pub set: bool,
+    pub kind: HostEventKind,
 }
 
 impl HostEvent {
-    pub fn encode(&self, writer: &mut Writer) {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
-        writer.u32(self.event.raw());
         writer.u32(self.frame_index);
-        writer.bool(self.set);
+        self.kind.encode(writer)
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             sequence: reader.u64()?,
-            event: ObjectId::from_raw(reader.u32()?),
             frame_index: reader.u32()?,
-            set: reader.bool()?,
+            kind: HostEventKind::decode(reader)?,
         })
     }
 }

@@ -383,7 +383,7 @@ impl Record {
             Self::Submit(submission) => submission.encode(&mut writer)?,
             Self::Acquire(acquire) => acquire.encode(&mut writer)?,
             Self::Present(present) => present.encode(&mut writer)?,
-            Self::HostEvent(event) => event.encode(&mut writer),
+            Self::HostEvent(event) => event.encode(&mut writer)?,
             Self::QueryPoolReset(reset) => reset.encode(&mut writer),
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
             Self::QueryResult(result) => result.encode(&mut writer)?,

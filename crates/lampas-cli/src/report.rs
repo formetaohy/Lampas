@@ -1565,6 +1565,7 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             query_pool.statistics
         ),
         Object::Event(event) => format!("flags={:#x}", event.flags),
+        Object::Fence(fence) => format!("signaled={}", fence.signaled),
         Object::SamplerYcbcrConversion(conversion) => format!(
             "format={} model={} range={} chroma={}",
             names::format(conversion.format).unwrap_or("?"),
@@ -1927,12 +1928,34 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 rows += 1;
             }
             FrameOp::HostEvent(event) => {
-                out.push_str(&format!(
-                    "{} host {} {}\n",
-                    event.sequence,
-                    if event.set { "set" } else { "reset" },
-                    label(capture, event.event)
-                ));
+                let detail = match &event.kind {
+                    lampas_model::vulkan::HostEventKind::Event { event: target, set } => format!(
+                        "{} {}",
+                        if *set { "set" } else { "reset" },
+                        label(capture, *target)
+                    ),
+                    lampas_model::vulkan::HostEventKind::FenceWait { fences, all } => format!(
+                        "wait {} fence(s) {}",
+                        if *all { "all" } else { "any" },
+                        fences
+                            .iter()
+                            .map(|fence| fence.raw().to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                    lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => format!(
+                        "wait semaphore(s) {}",
+                        semaphores
+                            .iter()
+                            .map(|(semaphore, value)| format!("{}@{}", semaphore.raw(), value))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                    lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
+                        format!("wait queue {queue} idle")
+                    }
+                };
+                out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;
             }
             FrameOp::HostImage(event) => {

@@ -23,6 +23,7 @@ mod readback;
 mod sparse;
 mod state;
 mod translate;
+mod wait;
 
 pub use host::{
     CAPTURE_ACTIVE_ENV, CAPTURE_FRAME_ENV, CAPTURE_PATH_ENV, CaptureRequest, Error,

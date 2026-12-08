@@ -776,18 +776,25 @@ pub fn run(
             ));
             continue;
         };
-        if !expected.complete {
+        if !expected.is_complete() {
             totals.uncovered += 1;
             totals.uncovered_bytes = totals.uncovered_bytes.saturating_add(expected.byte_len());
+            let reasons = expected
+                .completeness
+                .gaps
+                .iter()
+                .map(|gap| gap.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
             crate::replay::trace(&format!(
-                "resource #{id} holds incomplete frame end content, so replay cannot compare it"
+                "resource #{id} holds incomplete frame end content because {reasons}, so replay cannot compare it"
             ));
             continue;
         }
         let restored = content
             .start
             .as_ref()
-            .filter(|snapshot| snapshot.complete)
+            .filter(|snapshot| snapshot.is_complete())
             .map(|snapshot| &snapshot.content);
         if restored.is_none() && !frame_resources.contains(&id) {
             totals.end_only += 1;

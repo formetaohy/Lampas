@@ -85,6 +85,7 @@ pub struct ImageRequest {
     pub host: Vec<LayoutRange>,
     pub memory: Option<HostMemory>,
     pub subresources: Option<Arc<lampas_model::vulkan::LinearImageMemory>>,
+    pub host_unreachable: bool,
 }
 
 impl ImageRequest {
@@ -113,7 +114,7 @@ pub struct Snapshot {
 pub struct Captured {
     pub content: Content,
     pub layouts: Vec<LayoutRange>,
-    pub complete: bool,
+    pub completeness: lampas_model::vulkan::Completeness,
 }
 
 pub struct CaptureJob {
@@ -342,10 +343,11 @@ struct Item {
     captured: Captured,
     layers: Vec<Option<LayerFeed>>,
     buffer: Option<Feed>,
+    gaps: Vec<lampas_model::vulkan::ContentGap>,
 }
 
 impl Item {
-    fn complete(&self) -> bool {
+    fn structurally_complete(&self) -> bool {
         match &self.captured.content {
             Content::Buffer { .. } => self.buffer.is_some(),
             Content::Image { layers, .. } => {
@@ -360,6 +362,22 @@ impl Item {
             }
             Content::Memory { .. } => self.layers.iter().all(Option::is_some),
         }
+    }
+
+    fn push_gap(&mut self, gap: lampas_model::vulkan::ContentGap) {
+        if !self.gaps.contains(&gap) {
+            self.gaps.push(gap);
+        }
+    }
+
+    fn completeness(&self) -> lampas_model::vulkan::Completeness {
+        let mut gaps = self.gaps.clone();
+        if !self.structurally_complete() && gaps.is_empty() {
+            gaps.push(lampas_model::vulkan::ContentGap::Unexplained);
+        }
+        gaps.sort();
+        gaps.dedup();
+        lampas_model::vulkan::Completeness { gaps }
     }
 
     fn byte_len(&self) -> u64 {
@@ -466,6 +484,12 @@ struct Failure {
     items: Vec<usize>,
 }
 
+struct Recorded {
+    positions: BTreeMap<ObjectId, BTreeSet<usize>>,
+    memories: BTreeSet<(ObjectId, usize)>,
+    extraction_gaps: Vec<(ObjectId, lampas_model::vulkan::ContentGap)>,
+}
+
 struct ItemData<'a> {
     item: &'a Item,
     reads: &'a [Option<PreparedRead>],
@@ -562,7 +586,7 @@ impl Pending {
         let mut bytes = 0u64;
         for item in self.items.into_iter().flatten() {
             let mut item = item;
-            item.captured.complete = item.complete();
+            item.captured.completeness = item.completeness();
             let resource = item.captured.content.resource();
             bytes = bytes.saturating_add(item.byte_len());
             push_record(
@@ -589,7 +613,7 @@ impl Pending {
                 &mut record,
                 stage,
                 &item.captured.layouts,
-                item.captured.complete,
+                &item.captured.completeness,
                 &item.captured.content,
                 &ItemData {
                     item: &item,
@@ -722,7 +746,7 @@ impl Snapshot {
             items.push(Some(Item {
                 read: 0,
                 captured: Captured {
-                    complete: false,
+                    completeness: lampas_model::vulkan::Completeness::complete(),
                     content: Content::Buffer {
                         buffer: placement.request.id,
                         data: Vec::new(),
@@ -731,6 +755,7 @@ impl Snapshot {
                 },
                 layers: Vec::new(),
                 buffer: None,
+                gaps: Vec::new(),
             }));
         }
         let mut memory_items: Vec<(ObjectId, usize)> = Vec::new();
@@ -739,7 +764,7 @@ impl Snapshot {
             items.push(Some(Item {
                 read: 0,
                 captured: Captured {
-                    complete: false,
+                    completeness: lampas_model::vulkan::Completeness::complete(),
                     content: Content::Memory {
                         memory: request.id,
                         ranges: request
@@ -757,6 +782,7 @@ impl Snapshot {
                 },
                 layers: vec![None; request.ranges.len()],
                 buffer: None,
+                gaps: Vec::new(),
             }));
             memory_items.push((request.id, first));
         }
@@ -789,6 +815,7 @@ impl Snapshot {
         };
         let groups = group_images(&images);
         let mut extractable: BTreeMap<ObjectId, bool> = BTreeMap::new();
+        let mut group_gaps: BTreeMap<ObjectId, lampas_model::vulkan::ContentGap> = BTreeMap::new();
         for (id, group) in &groups {
             if group.request.samples <= 1 || !group.has_device() {
                 continue;
@@ -813,16 +840,19 @@ impl Snapshot {
                         "image #{id} is multisampled with {samples} samples and its format is not extractable sample by sample, so its content was not captured",
                         samples = group.request.samples
                     ));
+                    group_gaps.insert(*id, lampas_model::vulkan::ContentGap::UnpackableSamples);
                 } else if !group.request.sampled {
                     warnings.push(format!(
                         "image #{id} is multisampled with {samples} samples and was created before capture without sampled usage, so its content was not captured",
                         samples = group.request.samples
                     ));
+                    group_gaps.insert(*id, lampas_model::vulkan::ContentGap::UnsampledMsaa);
                 } else {
                     warnings.push(format!(
                         "image #{id} is multisampled with {samples} samples and was created before capture without mutable format, so its color content was not captured",
                         samples = group.request.samples
                     ));
+                    group_gaps.insert(*id, lampas_model::vulkan::ContentGap::UnmutableMsaa);
                 }
             }
         }
@@ -851,10 +881,17 @@ impl Snapshot {
                     samples: group.request.samples,
                 }
             };
+            let mut gaps = Vec::new();
+            if let Some(gap) = group_gaps.get(id) {
+                gaps.push(*gap);
+            }
+            if group.request.host_unreachable {
+                gaps.push(lampas_model::vulkan::ContentGap::HostUnreachable);
+            }
             items.push(Some(Item {
                 read: 0,
                 captured: Captured {
-                    complete: false,
+                    completeness: lampas_model::vulkan::Completeness::complete(),
                     content: Content::Image {
                         image: *id,
                         format: group.request.format,
@@ -867,6 +904,7 @@ impl Snapshot {
                 },
                 layers: vec![None; group.placements.len()],
                 buffer: None,
+                gaps,
             }));
             group_items.insert(*id, (first, group));
         }
@@ -885,6 +923,14 @@ impl Snapshot {
                 "multisample extraction pipelines could not be created on vk device 0x{:x}, so multisampled content was not captured",
                 self.device.as_raw()
             ));
+            for (id, (first, group)) in &group_items {
+                let extractable_msaa = group.request.samples > 1
+                    && group.has_device()
+                    && extractable.get(id).copied().unwrap_or(false);
+                if extractable_msaa && let Some(Some(item)) = items.get_mut(*first) {
+                    item.push_gap(lampas_model::vulkan::ContentGap::ExtractorUnavailable);
+                }
+            }
         }
         let recorded = if needs_extraction {
             let extractor = pool
@@ -925,6 +971,21 @@ impl Snapshot {
                 }
             }
             for placement in &memories {
+                if !recorded
+                    .memories
+                    .contains(&(placement.request.id, placement.request.index))
+                {
+                    let Some((_, first)) = memory_items
+                        .iter()
+                        .find(|(id, _)| *id == placement.request.id)
+                    else {
+                        continue;
+                    };
+                    if let Some(Some(item)) = items.get_mut(*first) {
+                        item.push_gap(lampas_model::vulkan::ContentGap::AliasFailed);
+                    }
+                    continue;
+                }
                 let Some((_, first)) = memory_items
                     .iter()
                     .find(|(id, _)| *id == placement.request.id)
@@ -942,8 +1003,16 @@ impl Snapshot {
                     }));
                 }
             }
+            for (gap_id, gap) in &recorded.extraction_gaps {
+                let Some((first, _)) = group_items.get(gap_id) else {
+                    continue;
+                };
+                if let Some(Some(item)) = items.get_mut(*first) {
+                    item.push_gap(*gap);
+                }
+            }
             for (id, (first, group)) in &group_items {
-                let positions = recorded.get(id);
+                let positions = recorded.positions.get(id);
                 for (position, placement) in group.placements.iter().enumerate() {
                     let Some(Some(item)) = items.get_mut(*first) else {
                         continue;
@@ -1296,7 +1365,7 @@ impl Snapshot {
         groups: &BTreeMap<ObjectId, (usize, &ImageGroup<'_>)>,
         extractable: &BTreeMap<ObjectId, bool>,
         warnings: &mut Vec<String>,
-    ) -> Option<BTreeMap<ObjectId, BTreeSet<usize>>> {
+    ) -> Option<Recorded> {
         let commands = slot
             .commands
             .as_ref()
@@ -1347,6 +1416,8 @@ impl Snapshot {
                 )
             };
         }
+        let mut extraction_gaps: Vec<(ObjectId, lampas_model::vulkan::ContentGap)> = Vec::new();
+        let mut memory_positions: BTreeSet<(ObjectId, usize)> = BTreeSet::new();
         for placement in memories {
             let Some((alias, head)) = self.alias_buffer(
                 device,
@@ -1370,6 +1441,7 @@ impl Snapshot {
                     &[region],
                 )
             };
+            memory_positions.insert((placement.request.id, placement.request.index));
         }
         let mut recorded: BTreeMap<ObjectId, BTreeSet<usize>> = BTreeMap::new();
         for (id, (_, group)) in groups {
@@ -1381,7 +1453,16 @@ impl Snapshot {
                 Self::device_positions(group).collect()
             } else if extractable.get(id).copied().unwrap_or(false) {
                 if let Some(extractor) = extractor {
-                    self.record_extraction(device, extractor, command_buffer, slot, group, warnings)
+                    let (positions, mut gaps) = self.record_extraction(
+                        device,
+                        extractor,
+                        command_buffer,
+                        slot,
+                        group,
+                        warnings,
+                    );
+                    extraction_gaps.append(&mut gaps);
+                    positions
                 } else {
                     BTreeSet::new()
                 }
@@ -1410,7 +1491,11 @@ impl Snapshot {
             warnings.push("content snapshot could not be submitted".to_owned());
             return None;
         }
-        Some(recorded)
+        Some(Recorded {
+            positions: recorded,
+            memories: memory_positions,
+            extraction_gaps,
+        })
     }
 
     fn alias_buffer(
@@ -1564,7 +1649,10 @@ impl Snapshot {
         slot: &mut Slot,
         group: &ImageGroup<'_>,
         warnings: &mut Vec<String>,
-    ) -> BTreeSet<usize> {
+    ) -> (
+        BTreeSet<usize>,
+        Vec<(ObjectId, lampas_model::vulkan::ContentGap)>,
+    ) {
         let request = group.request;
         let depth_or_stencil = group
             .aspects
@@ -1584,6 +1672,7 @@ impl Snapshot {
             true,
         );
         let mut recorded = BTreeSet::new();
+        let mut gaps: Vec<(ObjectId, lampas_model::vulkan::ContentGap)> = Vec::new();
         for position in Self::device_positions(group) {
             let placement = group.placements[position];
             let Some(packing) = lampas_multisample::SamplePacking::of(
@@ -1593,6 +1682,10 @@ impl Snapshot {
                 warnings.push(format!(
                     "image #{} sample {} layer {} has no multisample packing for its aspect, so it was not extracted",
                     request.id, placement.sample, placement.array_layer
+                ));
+                gaps.push((
+                    request.id,
+                    lampas_model::vulkan::ContentGap::UnpackableSamples,
                 ));
                 continue;
             };
@@ -1608,6 +1701,10 @@ impl Snapshot {
                     placement.request.aspect.name(),
                     placement.sample,
                     placement.array_layer
+                ));
+                gaps.push((
+                    request.id,
+                    lampas_model::vulkan::ContentGap::ExtractionViewFormat,
                 ));
                 continue;
             };
@@ -1637,6 +1734,10 @@ impl Snapshot {
                         "image #{} extraction view failed: {error}, so sample {} layer {} was not captured",
                         request.id, placement.sample, placement.array_layer
                     ));
+                    gaps.push((
+                        request.id,
+                        lampas_model::vulkan::ContentGap::ExtractionViewFailed,
+                    ));
                     continue;
                 }
             };
@@ -1654,6 +1755,10 @@ impl Snapshot {
                     warnings.push(format!(
                         "content snapshot descriptor allocation failed: {error}, so sample {} layer {} of image #{} was not captured",
                         placement.sample, placement.array_layer, request.id
+                    ));
+                    gaps.push((
+                        request.id,
+                        lampas_model::vulkan::ContentGap::DescriptorExhausted,
                     ));
                     unsafe { device.destroy_image_view(view, None) };
                     break;
@@ -1693,7 +1798,7 @@ impl Snapshot {
             vk::AccessFlags::SHADER_READ,
             false,
         );
-        recorded
+        (recorded, gaps)
     }
 
     fn record_group_layouts(
@@ -1838,10 +1943,16 @@ impl Snapshot {
                 warnings.push(format!(
                     "image #{id} has no device layout yet and its memory is not host visible, so its content could not be captured"
                 ));
+                if let Some(Some(item)) = items.get_mut(*first) {
+                    item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+                }
                 continue;
             };
             let Some((view, owned)) = self.map_host(device, mappings, &host, group, warnings, *id)
             else {
+                if let Some(Some(item)) = items.get_mut(*first) {
+                    item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+                }
                 continue;
             };
             for (index, placement) in group.placements.iter().enumerate() {
@@ -1850,6 +1961,16 @@ impl Snapshot {
                 }
                 match read_host_placement(&view, &host, placement) {
                     Some(data) => {
+                        let length_match = data.len() as u64 == placement.size;
+                        if !length_match {
+                            warnings.push(format!(
+                                "image #{id} subresource mip {} layer {} was read from host memory with a length that does not match its footprint",
+                                placement.mip_level, placement.array_layer
+                            ));
+                            if let Some(Some(item)) = items.get_mut(*first) {
+                                item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+                            }
+                        }
                         if let Some(Some(item)) = items.get_mut(*first)
                             && let Content::Image { layers, .. } = &mut item.captured.content
                             && let Some(layer) = layers.get_mut(index)
@@ -1857,10 +1978,15 @@ impl Snapshot {
                             layer.data = data;
                         }
                     }
-                    None => warnings.push(format!(
-                        "image #{id} subresource mip {} layer {} could not be read from host memory",
-                        placement.mip_level, placement.array_layer
-                    )),
+                    None => {
+                        warnings.push(format!(
+                            "image #{id} subresource mip {} layer {} could not be read from host memory",
+                            placement.mip_level, placement.array_layer
+                        ));
+                        if let Some(Some(item)) = items.get_mut(*first) {
+                            item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
+                        }
+                    }
                 }
             }
             if owned {

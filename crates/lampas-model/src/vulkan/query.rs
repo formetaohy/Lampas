@@ -616,3 +616,20 @@ impl EventObject {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct FenceObject {
+    pub signaled: bool,
+}
+
+impl FenceObject {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.bool(self.signaled);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            signaled: reader.bool()?,
+        })
+    }
+}

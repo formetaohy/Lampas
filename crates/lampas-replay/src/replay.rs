@@ -1008,7 +1008,6 @@ impl Replayer {
         buffer: vk::CommandBuffer,
         recording: u32,
         family: u32,
-        preamble: Option<usize>,
     ) -> Result<(), Error> {
         let info = capture
             .recordings
@@ -1032,10 +1031,6 @@ impl Replayer {
                 .device
                 .begin_command_buffer(buffer, &begin_info)
         })?;
-        if let Some(index) = preamble {
-            let staging = &self.host_write_staging[index];
-            record_host_write_copies(&self.context.device, &self.scene, buffer, staging)?;
-        }
         let mut visited = BTreeSet::new();
         let mut passes = Vec::new();
         self.record_recording(
@@ -4802,8 +4797,11 @@ impl Replayer {
     }
 
     fn apply_host_event(&self, event: &lampas_model::vulkan::HostEvent) -> Result<(), Error> {
-        let handle = self.scene.event(event.event)?;
-        if event.set {
+        let lampas_model::vulkan::HostEventKind::Event { event: target, set } = &event.kind else {
+            return Ok(());
+        };
+        let handle = self.scene.event(*target)?;
+        if *set {
             check("vkSetEvent", unsafe {
                 self.context.device.set_event(handle)
             })?;
@@ -4951,35 +4949,50 @@ impl Replayer {
             let count = submission.command_buffers.len() as u32;
             let family = self.family_of(capture, submission.queue)?;
             let pool = self.context.pool(family)?;
-            let buffers = if count == 0 {
+            self.descriptor_sequence = submission.descriptor_sequence;
+            let pending =
+                pending_writes.partition_point(|write| write.sequence < submission.sequence);
+            let batch: Vec<lampas_model::vulkan::HostWrite> =
+                pending_writes.drain(..pending).collect();
+            let staging = if batch.is_empty() {
+                None
+            } else {
+                self.stage_host_writes(&batch)?
+            };
+            let lead = u32::from(staging.is_some());
+            let total = count + lead;
+            let buffers = if total == 0 {
                 Vec::new()
             } else {
                 let allocate = vk::CommandBufferAllocateInfo::default()
                     .command_pool(pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(count);
+                    .command_buffer_count(total);
                 let buffers = check("vkAllocateCommandBuffers", unsafe {
                     self.context.device.allocate_command_buffers(&allocate)
                 })?;
                 self.command_buffer_count += buffers.len();
                 buffers
             };
-            self.descriptor_sequence = submission.descriptor_sequence;
-            let pending =
-                pending_writes.partition_point(|write| write.sequence < submission.sequence);
-            let batch: Vec<lampas_model::vulkan::HostWrite> =
-                pending_writes.drain(..pending).collect();
-            let mut preamble = None;
-            for (position, (buffer, recording)) in buffers
+            if let Some(index) = staging {
+                let copies = &self.host_write_staging[index];
+                let begin_info = vk::CommandBufferBeginInfo::default();
+                check("vkBeginCommandBuffer", unsafe {
+                    self.context
+                        .device
+                        .begin_command_buffer(buffers[0], &begin_info)
+                })?;
+                record_host_write_copies(&self.context.device, &self.scene, buffers[0], copies)?;
+                check("vkEndCommandBuffer", unsafe {
+                    self.context.device.end_command_buffer(buffers[0])
+                })?;
+            }
+            for (buffer, recording) in buffers
                 .iter()
+                .skip(lead as usize)
                 .zip(submission.command_buffers.iter())
-                .enumerate()
             {
-                if position == 0 && !batch.is_empty() {
-                    preamble = self.stage_host_writes(&batch)?;
-                }
-                self.record_primary(capture, *buffer, recording.recording, family, preamble)?;
-                preamble = None;
+                self.record_primary(capture, *buffer, recording.recording, family)?;
             }
             if self.suspended.is_some() {
                 return Err(Error::UnresumedRendering);
@@ -4988,6 +5001,7 @@ impl Replayer {
                 submission,
                 pool,
                 buffers,
+                host_writes: staging.is_some(),
             }));
             trace(&format!("recorded {count} command buffers"));
         }
@@ -5001,7 +5015,7 @@ impl Replayer {
         let mut host_ops: Vec<HostOp> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
-                lampas_frame::FrameOp::HostEvent(event) => Some(HostOp::Event(*event)),
+                lampas_frame::FrameOp::HostEvent(event) => Some(HostOp::Event(event.clone())),
                 lampas_frame::FrameOp::QueryPoolReset(reset) => Some(HostOp::QueryReset(*reset)),
                 _ => None,
             })
@@ -5028,6 +5042,9 @@ impl Replayer {
                     let item = recorded[*index]
                         .as_ref()
                         .expect("lampas recorded operation matches its submission");
+                    if item.host_writes {
+                        self.drain_device()?;
+                    }
                     self.submit(item, &plan.waits[*index])?;
                 }
                 crate::schedule::Operation::SparseBind(bind) => {
@@ -5138,6 +5155,7 @@ impl Replayer {
         let Some(index) = self.stage_host_writes(writes)? else {
             return Ok(());
         };
+        self.drain_device()?;
         let (queue, family) = self.context.upload_queue(capture, frame)?;
         let staging = &self.host_write_staging[index];
         let device = &self.context.device;
@@ -5843,7 +5861,7 @@ impl Replayer {
         let snapshot = capture
             .content_at(frame, image, lampas_model::vulkan::ContentStage::End)
             .ok_or(Error::MissingContent(image))?;
-        if !snapshot.complete {
+        if !snapshot.is_complete() {
             return Err(Error::IncompleteContent(image));
         }
         let Content::Image {
@@ -6338,6 +6356,7 @@ struct Recorded<'a> {
     submission: &'a Submission,
     pool: vk::CommandPool,
     buffers: Vec<vk::CommandBuffer>,
+    host_writes: bool,
 }
 
 struct Readback {

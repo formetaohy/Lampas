@@ -266,9 +266,21 @@ impl Layer {
         let sequence = self.next_sequence();
         self.extend_frame_stream(Record::HostEvent(HostEvent {
             sequence,
-            event,
             frame_index: self.frame_index,
-            set,
+            kind: lampas_model::vulkan::HostEventKind::Event { event, set },
+        }));
+    }
+
+    pub fn record_host_wait(&mut self, kind: lampas_model::vulkan::HostEventKind) {
+        if !self.capturing() || self.boundary_taken {
+            return;
+        }
+        self.ensure_frame_open();
+        let sequence = self.next_sequence();
+        self.extend_frame_stream(Record::HostEvent(HostEvent {
+            sequence,
+            frame_index: self.frame_index,
+            kind,
         }));
     }
 
@@ -572,7 +584,12 @@ impl Layer {
         }));
     }
 
-    pub fn record_submit(&mut self, plan: &mut SubmitPlan, submits: Vec<SubmitCapture>) {
+    pub fn record_submit(
+        &mut self,
+        plan: &mut SubmitPlan,
+        submits: Vec<SubmitCapture>,
+        fence: ObjectId,
+    ) {
         let resources = plan.take_resources();
         let SubmitPlan::Reserved {
             sequences,
@@ -595,8 +612,13 @@ impl Layer {
             );
             return;
         }
+        let last = sequences.len().saturating_sub(1);
         let mut recordings = Vec::new();
-        for (submit, sequence) in submits.into_iter().zip(sequences.iter().copied()) {
+        for (position, (submit, sequence)) in submits
+            .into_iter()
+            .zip(sequences.iter().copied())
+            .enumerate()
+        {
             recordings.extend(submit.recordings.iter().copied());
             self.extend_frame_stream(Record::Submit(Submission {
                 sequence,
@@ -607,6 +629,11 @@ impl Layer {
                 command_buffers: submit.recordings,
                 waits: submit.waits,
                 signals: submit.signals,
+                fence: if position == last {
+                    fence
+                } else {
+                    ObjectId::NONE
+                },
             }));
         }
         let mut reachable = BTreeSet::new();
@@ -994,6 +1021,7 @@ impl Layer {
                     for (aspect, layout) in aspects {
                         let mut device = Vec::new();
                         let mut host = Vec::new();
+                        let mut host_unreachable = false;
                         for range in layouts.runs(
                             aspect_flag(aspect),
                             0,
@@ -1009,7 +1037,8 @@ impl Layer {
                                 continue;
                             } else if host_memory.is_some() {
                                 host.push(range);
-                            } else {
+                            } else if !host_unreachable {
+                                host_unreachable = true;
                                 warnings.push(format!(
                                     "image #{id} holds host written content that lampas can only read from host visible linear memory, so it was captured without content"
                                 ));
@@ -1018,7 +1047,7 @@ impl Layer {
                         if device.is_empty() && host.is_empty() {
                             continue;
                         }
-                        requests.push((aspect, layout, device, host));
+                        requests.push((aspect, layout, device, host, host_unreachable));
                     }
                     if requests.is_empty() {
                         continue;
@@ -1026,7 +1055,7 @@ impl Layer {
                     let group = grouped.entry((device, family)).or_default();
                     group.note_owner(owner);
                     group.resources.insert(id);
-                    for (aspect, layout, ranges, host) in requests {
+                    for (aspect, layout, ranges, host, host_unreachable) in requests {
                         group.images.push(ImageRequest {
                             id,
                             image: vk::Image::from_raw(handle as u64),
@@ -1049,6 +1078,7 @@ impl Layer {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                                 .get(&id)
                                 .cloned(),
+                            host_unreachable,
                         });
                     }
                 }
@@ -2026,29 +2056,38 @@ pub fn begin_recording_shared(
         submitted: false,
     }));
     tables().recordings_write().insert(recording, entry.clone());
-    if let Some(data) = tables().command_buffers_write().get_mut(&handle) {
-        data.recording = recording;
-        data.descriptor_buffers.clear();
-        data.entry = Some(entry);
+    {
+        let mut write = tables().command_buffers_write();
+        if let Some(data) = write.get_mut(&handle) {
+            data.recording = recording;
+            data.descriptor_buffers.clear();
+            data.entry = Some(entry);
+        }
+        crate::state::invalidate_command_buffer(handle);
     }
 }
 
 pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
-    if let Some(data) = tables()
-        .command_buffers_write()
-        .get_mut(&(command_buffer.as_raw() as usize))
+    let handle = command_buffer.as_raw() as usize;
     {
-        data.recording = 0;
-        data.descriptor_buffers.clear();
-        data.entry = None;
+        let mut write = tables().command_buffers_write();
+        if let Some(data) = write.get_mut(&handle) {
+            data.recording = 0;
+            data.descriptor_buffers.clear();
+            data.entry = None;
+        }
+        crate::state::invalidate_command_buffer(handle);
     }
     crate::state::layer().retain_recordings();
 }
 
 pub fn free_command_buffer_shared(command_buffer: vk::CommandBuffer) {
-    tables()
-        .command_buffers_write()
-        .remove(&(command_buffer.as_raw() as usize));
+    let handle = command_buffer.as_raw() as usize;
+    {
+        let mut write = tables().command_buffers_write();
+        write.remove(&handle);
+        crate::state::invalidate_command_buffer(handle);
+    }
 }
 
 pub fn recording_of_shared(command_buffer: vk::CommandBuffer) -> Option<Recording> {

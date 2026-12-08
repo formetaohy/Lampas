@@ -254,6 +254,16 @@ pub type FnGetPhysicalDeviceSparseImageFormatProperties = unsafe extern "system"
     *mut vk::SparseImageFormatProperties,
 );
 
+pub type FnGetPhysicalDeviceImageFormatProperties = unsafe extern "system" fn(
+    vk::PhysicalDevice,
+    vk::Format,
+    vk::ImageType,
+    vk::ImageTiling,
+    vk::ImageUsageFlags,
+    vk::ImageCreateFlags,
+    *mut vk::ImageFormatProperties,
+) -> vk::Result;
+
 #[derive(Clone, Copy)]
 pub struct InstanceNext {
     pub instance: vk::Instance,
@@ -267,6 +277,7 @@ pub struct InstanceNext {
     pub get_physical_device_queue_family_properties2:
         Option<FnGetPhysicalDeviceQueueFamilyProperties2>,
     pub get_physical_device_format_properties: FnGetPhysicalDeviceFormatProperties,
+    pub get_physical_device_image_format_properties: FnGetPhysicalDeviceImageFormatProperties,
     pub get_physical_device_sparse_image_format_properties:
         FnGetPhysicalDeviceSparseImageFormatProperties,
     pub get_physical_device_image_format_properties2:
@@ -278,17 +289,11 @@ pub struct InstanceNext {
     pub get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
 }
 
-#[derive(Clone, Copy)]
-pub struct InstanceApi {
-    pub properties2: bool,
-}
-
 impl InstanceNext {
     pub unsafe fn load(
         get_instance_proc_addr: GetInstanceProcAddr,
         get_physical_device_proc_addr: Option<GetPhysicalDeviceProcAddr>,
         instance: vk::Instance,
-        api: InstanceApi,
     ) -> Self {
         unsafe {
             macro_rules! load_alias {
@@ -298,18 +303,6 @@ impl InstanceNext {
                         instance_function_optional(get_instance_proc_addr, instance, $rest)
                     });)*
                     pointer
-                }};
-            }
-            macro_rules! load_promoted {
-                ($core:literal, $extension:literal) => {{
-                    if api.properties2 {
-                        instance_function_optional(get_instance_proc_addr, instance, $extension)
-                            .or_else(|| {
-                                instance_function_optional(get_instance_proc_addr, instance, $core)
-                            })
-                    } else {
-                        None
-                    }
                 }};
             }
             Self {
@@ -340,31 +333,36 @@ impl InstanceNext {
                     instance,
                     c"vkGetPhysicalDeviceQueueFamilyProperties",
                 ),
-                get_physical_device_properties2: load_promoted!(
-                    c"vkGetPhysicalDeviceProperties2",
-                    c"vkGetPhysicalDeviceProperties2KHR"
+                get_physical_device_properties2: load_alias!(
+                    c"vkGetPhysicalDeviceProperties2KHR",
+                    c"vkGetPhysicalDeviceProperties2"
                 ),
-                get_physical_device_memory_properties2: load_promoted!(
-                    c"vkGetPhysicalDeviceMemoryProperties2",
-                    c"vkGetPhysicalDeviceMemoryProperties2KHR"
+                get_physical_device_memory_properties2: load_alias!(
+                    c"vkGetPhysicalDeviceMemoryProperties2KHR",
+                    c"vkGetPhysicalDeviceMemoryProperties2"
                 ),
-                get_physical_device_queue_family_properties2: load_promoted!(
-                    c"vkGetPhysicalDeviceQueueFamilyProperties2",
-                    c"vkGetPhysicalDeviceQueueFamilyProperties2KHR"
+                get_physical_device_queue_family_properties2: load_alias!(
+                    c"vkGetPhysicalDeviceQueueFamilyProperties2KHR",
+                    c"vkGetPhysicalDeviceQueueFamilyProperties2"
                 ),
                 get_physical_device_format_properties: instance_function(
                     get_instance_proc_addr,
                     instance,
                     c"vkGetPhysicalDeviceFormatProperties",
                 ),
+                get_physical_device_image_format_properties: instance_function(
+                    get_instance_proc_addr,
+                    instance,
+                    c"vkGetPhysicalDeviceImageFormatProperties",
+                ),
                 get_physical_device_sparse_image_format_properties: instance_function(
                     get_instance_proc_addr,
                     instance,
                     c"vkGetPhysicalDeviceSparseImageFormatProperties",
                 ),
-                get_physical_device_image_format_properties2: load_promoted!(
-                    c"vkGetPhysicalDeviceImageFormatProperties2",
-                    c"vkGetPhysicalDeviceImageFormatProperties2KHR"
+                get_physical_device_image_format_properties2: load_alias!(
+                    c"vkGetPhysicalDeviceImageFormatProperties2KHR",
+                    c"vkGetPhysicalDeviceImageFormatProperties2"
                 ),
                 get_physical_device_surface_capabilities: load_alias!(
                     c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
@@ -1104,6 +1102,25 @@ pub type FnQueueSubmit2 = for<'a> unsafe extern "system" fn(
 pub type FnQueuePresent =
     for<'a> unsafe extern "system" fn(vk::Queue, *const vk::PresentInfoKHR<'a>) -> vk::Result;
 pub type FnQueueWaitIdle = unsafe extern "system" fn(vk::Queue) -> vk::Result;
+pub type FnDeviceWaitIdle = unsafe extern "system" fn(vk::Device) -> vk::Result;
+pub type FnCreateFence = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::FenceCreateInfo<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::Fence,
+) -> vk::Result;
+pub type FnDestroyFence =
+    for<'a> unsafe extern "system" fn(vk::Device, vk::Fence, *const vk::AllocationCallbacks<'a>);
+pub type FnWaitForFences =
+    unsafe extern "system" fn(vk::Device, u32, *const vk::Fence, vk::Bool32, u64) -> vk::Result;
+pub type FnWaitSemaphores = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::SemaphoreWaitInfo<'a>,
+    u64,
+) -> vk::Result;
+pub type FnGetFenceStatus = unsafe extern "system" fn(vk::Device, vk::Fence) -> vk::Result;
+pub type FnGetSemaphoreCounterValue =
+    unsafe extern "system" fn(vk::Device, vk::Semaphore, *mut u64) -> vk::Result;
 pub type FnSetDebugUtilsObjectName = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::DebugUtilsObjectNameInfoEXT<'a>,
@@ -1492,6 +1509,13 @@ pub struct DeviceNext {
     pub queue_bind_sparse: FnQueueBindSparse,
     pub queue_submit2: Option<FnQueueSubmit2>,
     pub queue_wait_idle: Option<FnQueueWaitIdle>,
+    pub device_wait_idle: FnDeviceWaitIdle,
+    pub create_fence: FnCreateFence,
+    pub destroy_fence: FnDestroyFence,
+    pub wait_for_fences: FnWaitForFences,
+    pub wait_semaphores: Option<FnWaitSemaphores>,
+    pub get_fence_status: FnGetFenceStatus,
+    pub get_semaphore_counter_value: Option<FnGetSemaphoreCounterValue>,
     pub queue_present: Option<FnQueuePresent>,
     pub set_debug_utils_object_name: Option<FnSetDebugUtilsObjectName>,
     pub debug_marker_set_object_name: Option<FnDebugMarkerSetObjectName>,
@@ -1826,6 +1850,16 @@ impl DeviceNext {
                 queue_bind_sparse: load!(c"vkQueueBindSparse"),
                 queue_submit2: load_alias!(c"vkQueueSubmit2", c"vkQueueSubmit2KHR"),
                 queue_wait_idle: load_optional!(c"vkQueueWaitIdle"),
+                device_wait_idle: load!(c"vkDeviceWaitIdle"),
+                create_fence: load!(c"vkCreateFence"),
+                destroy_fence: load!(c"vkDestroyFence"),
+                wait_for_fences: load!(c"vkWaitForFences"),
+                wait_semaphores: load_alias!(c"vkWaitSemaphores", c"vkWaitSemaphoresKHR"),
+                get_fence_status: load!(c"vkGetFenceStatus"),
+                get_semaphore_counter_value: load_alias!(
+                    c"vkGetSemaphoreCounterValue",
+                    c"vkGetSemaphoreCounterValueKHR"
+                ),
                 queue_present: load_optional!(c"vkQueuePresentKHR"),
                 set_debug_utils_object_name: load_optional!(c"vkSetDebugUtilsObjectNameEXT"),
                 debug_marker_set_object_name: load_optional!(c"vkDebugMarkerSetObjectNameEXT"),

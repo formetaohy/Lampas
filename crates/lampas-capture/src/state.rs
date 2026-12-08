@@ -54,7 +54,6 @@ use crate::host::CaptureRequest;
 #[derive(Clone, Copy)]
 pub struct InstanceData {
     pub next: InstanceNext,
-    pub properties2: bool,
     pub api_version: u32,
 }
 
@@ -1166,7 +1165,6 @@ impl Tables {
     pub fn command_buffers_write(
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, HashMap<usize, CommandBufferData>> {
-        command_buffer_epoch().fetch_add(1, std::sync::atomic::Ordering::Release);
         self.command_buffers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1443,7 +1441,11 @@ pub fn destroy_command_pool_shared(pool: usize) {
         .map(|(handle, _)| *handle)
         .collect();
     for handle in command_buffers {
-        tables().command_buffers_write().remove(&handle);
+        {
+            let mut write = tables().command_buffers_write();
+            write.remove(&handle);
+            invalidate_command_buffer(handle);
+        }
         destroy_object_shared(ObjectKind::CommandBuffer, handle);
     }
     destroy_object_shared(ObjectKind::CommandPool, pool);
@@ -2657,10 +2659,18 @@ impl Layer {
     }
 
     pub fn reset_command_pool(&mut self, pool: usize) {
-        for data in tables().command_buffers_write().values_mut() {
-            if data.pool == pool {
-                data.recording = 0;
-                data.entry = None;
+        {
+            let mut write = tables().command_buffers_write();
+            let mut invalidated = Vec::new();
+            for (handle, data) in write.iter_mut() {
+                if data.pool == pool {
+                    data.recording = 0;
+                    data.entry = None;
+                    invalidated.push(*handle);
+                }
+            }
+            for handle in invalidated {
+                invalidate_command_buffer(handle);
             }
         }
         self.retain_recordings();
@@ -2713,7 +2723,11 @@ impl Layer {
             .map(|(handle, _)| *handle)
             .collect();
         for handle in command_buffers {
-            tables().command_buffers_write().remove(&handle);
+            {
+                let mut write = tables().command_buffers_write();
+                write.remove(&handle);
+                invalidate_command_buffer(handle);
+            }
             self.destroy_object(ObjectKind::CommandBuffer, handle);
         }
         self.destroy_object(ObjectKind::CommandPool, pool);
@@ -3608,17 +3622,6 @@ pub fn image_format_supports_shared(
     let Some(next) = instance_next(instance) else {
         return false;
     };
-    let properties2 = tables()
-        .registry_read()
-        .instances
-        .get(&(instance.as_raw() as usize))
-        .is_some_and(|data| data.properties2);
-    if !properties2 {
-        return format_supports_transfer_shared(device, info.format, info.tiling);
-    }
-    let Some(query) = next.get_physical_device_image_format_properties2 else {
-        return format_supports_transfer_shared(device, info.format, info.tiling);
-    };
     let key = FormatQuery {
         physical: physical.as_raw() as usize,
         format: info.format.as_raw(),
@@ -3636,20 +3639,40 @@ pub fn image_format_supports_shared(
             return *answer;
         }
     }
-    let mut properties = vk::ImageFormatProperties2::default();
-    let query_info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(info.format)
-        .ty(info.image_type)
-        .tiling(info.tiling)
-        .usage(usage)
-        .flags(info.flags);
-    let answer = unsafe {
-        query(
-            physical,
-            (&raw const query_info).cast(),
-            (&raw mut properties).cast(),
-        )
-    } == vk::Result::SUCCESS;
+    let answer = match next.get_physical_device_image_format_properties2 {
+        Some(query) => {
+            let mut properties = vk::ImageFormatProperties2::default();
+            let query_info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(info.format)
+                .ty(info.image_type)
+                .tiling(info.tiling)
+                .usage(usage)
+                .flags(info.flags);
+            let result = unsafe {
+                query(
+                    physical,
+                    (&raw const query_info).cast(),
+                    (&raw mut properties).cast(),
+                )
+            };
+            result == vk::Result::SUCCESS
+        }
+        None => {
+            let mut properties = vk::ImageFormatProperties::default();
+            let result = unsafe {
+                (next.get_physical_device_image_format_properties)(
+                    physical,
+                    info.format,
+                    info.image_type,
+                    info.tiling,
+                    usage,
+                    info.flags,
+                    &mut properties,
+                )
+            };
+            result == vk::Result::SUCCESS
+        }
+    };
     tables()
         .format_caches
         .write()
@@ -3657,49 +3680,6 @@ pub fn image_format_supports_shared(
         .image_format
         .insert(key, answer);
     answer
-}
-
-fn format_supports_transfer_shared(
-    device: vk::Device,
-    format: vk::Format,
-    tiling: vk::ImageTiling,
-) -> bool {
-    let Some(properties) = format_properties_shared(device, format) else {
-        return false;
-    };
-    let features = match tiling {
-        vk::ImageTiling::LINEAR => properties.linear_tiling_features,
-        _ => properties.optimal_tiling_features,
-    };
-    features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
-}
-
-fn format_properties_shared(
-    device: vk::Device,
-    format: vk::Format,
-) -> Option<vk::FormatProperties> {
-    let physical = physical_device_of_shared(device)?;
-    let key = (physical.as_raw() as usize, format.as_raw());
-    {
-        let caches = tables()
-            .format_caches
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(properties) = caches.format_properties.get(&key) {
-            return Some(*properties);
-        }
-    }
-    let instance = instance_for_physical_device(physical)?;
-    let next = instance_next(instance)?;
-    let mut properties = vk::FormatProperties::default();
-    unsafe { (next.get_physical_device_format_properties)(physical, format, &mut properties) };
-    tables()
-        .format_caches
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .format_properties
-        .insert(key, properties);
-    Some(properties)
 }
 
 pub fn record_shader_group_handles_shared(
@@ -3728,19 +3708,10 @@ pub fn destroy_resource_shared(kind: ObjectKind, id: ObjectId) {
     }
 }
 
-pub fn register_instance_shared(
-    instance: vk::Instance,
-    next: InstanceNext,
-    properties2: bool,
-    api_version: u32,
-) {
+pub fn register_instance_shared(instance: vk::Instance, next: InstanceNext, api_version: u32) {
     tables().registry_write().instances.insert(
         instance.as_raw() as usize,
-        InstanceData {
-            next,
-            properties2,
-            api_version,
-        },
+        InstanceData { next, api_version },
     );
 }
 
@@ -4096,10 +4067,9 @@ pub fn queue_data_of(queue: vk::Queue) -> Option<QueueData> {
 
 pub fn command_buffer_next(command_buffer: vk::CommandBuffer) -> Option<Arc<DeviceNext>> {
     let handle = command_buffer.as_raw() as usize;
-    let epoch = command_buffer_epoch().load(std::sync::atomic::Ordering::Acquire);
     let hit = COMMAND_BUFFER_CACHE.with(|cache| {
         let slot = cache.borrow();
-        if slot.0 == epoch && slot.1 == handle {
+        if slot.1 == handle && slot.0 == command_buffer_epoch(handle) {
             slot.2.as_ref().map(|(next, _)| Arc::clone(next))
         } else {
             None
@@ -4118,19 +4088,40 @@ thread_local! {
         const { std::cell::RefCell::new((u64::MAX, 0, None)) };
 }
 
-pub fn command_buffer_epoch() -> &'static std::sync::atomic::AtomicU64 {
-    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    &EPOCH
+const COMMAND_BUFFER_EPOCH_SHARDS: usize = 256;
+
+#[repr(align(64))]
+struct EpochShard(std::sync::atomic::AtomicU64);
+
+fn epoch_shards() -> &'static [EpochShard; COMMAND_BUFFER_EPOCH_SHARDS] {
+    static SHARDS: [EpochShard; COMMAND_BUFFER_EPOCH_SHARDS] =
+        [const { EpochShard(std::sync::atomic::AtomicU64::new(0)) }; COMMAND_BUFFER_EPOCH_SHARDS];
+    &SHARDS
+}
+
+fn epoch_shard_of(handle: usize) -> &'static EpochShard {
+    &epoch_shards()[(handle >> 4) % COMMAND_BUFFER_EPOCH_SHARDS]
+}
+
+fn command_buffer_epoch(handle: usize) -> u64 {
+    epoch_shard_of(handle)
+        .0
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn invalidate_command_buffer(handle: usize) {
+    epoch_shard_of(handle)
+        .0
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 pub fn command_buffer_entry(
     command_buffer: vk::CommandBuffer,
 ) -> Option<Option<Arc<Mutex<RecordingBuffer>>>> {
     let handle = command_buffer.as_raw() as usize;
-    let epoch = command_buffer_epoch().load(std::sync::atomic::Ordering::Acquire);
     let hit = COMMAND_BUFFER_CACHE.with(|cache| {
         let slot = cache.borrow();
-        if slot.0 == epoch && slot.1 == handle {
+        if slot.1 == handle && slot.0 == command_buffer_epoch(handle) {
             slot.2.as_ref().map(|(_, entry)| entry.clone())
         } else {
             None
@@ -4144,7 +4135,7 @@ pub fn command_buffer_entry(
 
 fn command_buffer_fill(command_buffer: vk::CommandBuffer) -> Option<CommandBufferCacheValue> {
     let handle = command_buffer.as_raw() as usize;
-    let epoch = command_buffer_epoch().load(std::sync::atomic::Ordering::Acquire);
+    let epoch = command_buffer_epoch(handle);
     let value = tables()
         .command_buffers_read()
         .get(&handle)

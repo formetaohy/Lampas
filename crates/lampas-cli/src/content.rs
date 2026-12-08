@@ -77,7 +77,7 @@ fn snapshot(
     let content = capture
         .content_at(frame, id, stage)
         .ok_or(Error::MissingContent(id.raw(), stage))?;
-    if !content.complete {
+    if !content.is_complete() {
         return Err(Error::IncompleteContent(id.raw()));
     }
     Ok(content)

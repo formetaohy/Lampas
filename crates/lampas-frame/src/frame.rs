@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::{EventId, ObjectId};
-use lampas_image::ImageAspect;
+use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, BufferSlice, BuildGeometry, Command, DescriptorBindingContent,
@@ -652,10 +652,17 @@ pub struct LayoutTransition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OwnershipTransfer {
+    pub source_family: u32,
+    pub destination_family: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SyncPoint {
     pub resource: ObjectId,
     pub span: ResourceSpan,
     pub transition: Option<LayoutTransition>,
+    pub ownership: Option<OwnershipTransfer>,
 }
 
 impl SyncPoint {
@@ -664,6 +671,7 @@ impl SyncPoint {
             resource,
             span,
             transition: None,
+            ownership: None,
         }
     }
 
@@ -677,8 +685,45 @@ impl SyncPoint {
             resource,
             span,
             transition: Some(LayoutTransition { previous, next }),
+            ownership: None,
         }
     }
+
+    pub const fn transferring(
+        resource: ObjectId,
+        span: ResourceSpan,
+        source_family: u32,
+        destination_family: u32,
+    ) -> Self {
+        Self {
+            resource,
+            span,
+            transition: None,
+            ownership: Some(OwnershipTransfer {
+                source_family,
+                destination_family,
+            }),
+        }
+    }
+}
+
+const QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
+
+fn ownership_transfer(source: u32, destination: u32) -> Option<OwnershipTransfer> {
+    if source == QUEUE_FAMILY_IGNORED
+        || destination == QUEUE_FAMILY_IGNORED
+        || source == destination
+        || source == u32::MAX - 1
+        || destination == u32::MAX - 1
+        || source == u32::MAX - 2
+        || destination == u32::MAX - 2
+    {
+        return None;
+    }
+    Some(OwnershipTransfer {
+        source_family: source,
+        destination_family: destination,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -809,6 +854,129 @@ fn buffer_span(
         }
         _ => ResourceSpan::Whole,
     }
+}
+
+fn copy_aspects(capture: &Capture, image: ObjectId, mask: u32) -> Vec<u32> {
+    let format = match capture.objects.get(image).map(|entry| &entry.object) {
+        Some(Object::Image(record)) => PixelFormat::from_vulkan_raw(record.format),
+        _ => None,
+    };
+    let Some(format) = format else {
+        return Vec::new();
+    };
+    let joint = format.combines_depth_stencil()
+        && mask & lampas_model::vulkan::layout::ASPECT_DEPTH_STENCIL
+            == lampas_model::vulkan::layout::ASPECT_DEPTH_STENCIL;
+    let mut aspects = Vec::new();
+    if joint {
+        aspects.push(lampas_model::vulkan::layout::ASPECT_DEPTH_STENCIL);
+    }
+    for aspect in lampas_image::ImageAspect::ALL {
+        let flag = lampas_model::vulkan::layout::aspect_flag(aspect);
+        if mask & flag == 0 {
+            continue;
+        }
+        if joint
+            && matches!(
+                aspect,
+                lampas_image::ImageAspect::Depth | lampas_image::ImageAspect::Stencil
+            )
+        {
+            continue;
+        }
+        aspects.push(flag);
+    }
+    aspects
+}
+
+fn copy_buffer_region_span(
+    capture: &Capture,
+    buffer: ObjectId,
+    image: ObjectId,
+    region: &lampas_model::vulkan::BufferImageCopy,
+) -> ResourceSpan {
+    let Some(format) = (match capture.objects.get(image).map(|entry| &entry.object) {
+        Some(Object::Image(record)) => PixelFormat::from_vulkan_raw(record.format),
+        _ => None,
+    }) else {
+        return ResourceSpan::Whole;
+    };
+    let aspects = copy_aspects(capture, image, region.image_subresource.aspect);
+    if aspects.is_empty() {
+        return ResourceSpan::Whole;
+    }
+    let mut end: u64 = 0;
+    for aspect in aspects {
+        let plane_count = if aspect == lampas_model::vulkan::layout::ASPECT_DEPTH_STENCIL {
+            2
+        } else {
+            1
+        };
+        for plane in 0..plane_count {
+            let plane_aspect = match (aspect, plane) {
+                (lampas_model::vulkan::layout::ASPECT_DEPTH_STENCIL, 0) => {
+                    lampas_image::ImageAspect::Depth
+                }
+                (lampas_model::vulkan::layout::ASPECT_DEPTH_STENCIL, _) => {
+                    lampas_image::ImageAspect::Stencil
+                }
+                _ => {
+                    let mut found = None;
+                    for candidate in lampas_image::ImageAspect::ALL {
+                        if lampas_model::vulkan::layout::aspect_flag(candidate) == aspect {
+                            found = Some(candidate);
+                        }
+                    }
+                    match found {
+                        Some(candidate) => candidate,
+                        None => continue,
+                    }
+                }
+            };
+            let Some(layout) = format.aspect_layout(plane_aspect) else {
+                continue;
+            };
+            let block = if layout.plane().is_some() {
+                [1, 1, 1]
+            } else {
+                [
+                    layout.subsample_width,
+                    layout.subsample_height,
+                    layout.element_depth,
+                ]
+            };
+            let row_len = if region.buffer_row_length == 0 {
+                region.image_extent[0]
+            } else {
+                region.buffer_row_length.max(region.image_extent[0])
+            };
+            let image_height = if region.buffer_image_height == 0 {
+                region.image_extent[1]
+            } else {
+                region.buffer_image_height.max(region.image_extent[1])
+            };
+            let row_blocks = u64::from(row_len.div_ceil(block[0]));
+            let height_blocks = u64::from(image_height.div_ceil(block[1]));
+            let depth_blocks = u64::from(region.image_extent[2].div_ceil(block[2]));
+            let element = u64::from(layout.element_bytes);
+            let row_bytes = row_blocks.saturating_mul(element);
+            let slice_bytes = row_bytes.saturating_mul(height_blocks);
+            let layer_bytes = slice_bytes.saturating_mul(depth_blocks);
+            let layers = u64::from(region.image_subresource.layer_count.max(1));
+            let last = layer_bytes
+                .saturating_mul(layers.saturating_sub(1))
+                .saturating_add(slice_bytes.saturating_mul(depth_blocks.saturating_sub(1)))
+                .saturating_add(row_bytes.saturating_mul(height_blocks.saturating_sub(1)))
+                .saturating_add(
+                    u64::from(region.image_extent[0].div_ceil(block[0])).saturating_mul(element),
+                );
+            end = end.max(last);
+        }
+    }
+    if end == 0 {
+        return ResourceSpan::Whole;
+    }
+    buffer_span(capture, buffer, region.buffer_offset, Some(end))
 }
 
 fn image_span(capture: &Capture, image: ObjectId, range: Option<SubresourceRange>) -> ResourceSpan {
@@ -1231,10 +1399,48 @@ impl Frame {
                 }
                 FrameOp::HostEvent(event) => {
                     walker.begin_command_buffer();
-                    let action = if event.set { "SetEvent" } else { "ResetEvent" };
-                    let label =
-                        format!("{action} {} on the host", capture.object_label(event.event));
-                    walker.push_leaf_with(EventKind::Event, label, Vec::new());
+                    let (kind, label) = match &event.kind {
+                        lampas_model::vulkan::HostEventKind::Event { event: target, set } => {
+                            let action = if *set { "SetEvent" } else { "ResetEvent" };
+                            (
+                                EventKind::Event,
+                                format!("{action} {} on the host", capture.object_label(*target)),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::FenceWait { fences, all } => {
+                            let names = fences
+                                .iter()
+                                .filter(|fence| !fence.is_none())
+                                .map(|fence| capture.object_label(*fence))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (
+                                EventKind::Event,
+                                format!(
+                                    "Wait for {} fence(s) {names} on the host",
+                                    if *all { "all" } else { "any" }
+                                ),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
+                            let names = semaphores
+                                .iter()
+                                .map(|(semaphore, value)| {
+                                    format!("{} to {}", capture.object_label(*semaphore), value)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (
+                                EventKind::Event,
+                                format!("Wait for semaphore(s) {names} on the host"),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::QueueIdle { queue } => (
+                            EventKind::Event,
+                            format!("Wait for queue {queue} idle on the host"),
+                        ),
+                    };
+                    walker.push_leaf_with(kind, label, Vec::new());
                 }
                 FrameOp::HostImage(event) => {
                     walker.begin_command_buffer();
@@ -2679,14 +2885,15 @@ impl<'a> Walker<'a> {
                         *image,
                         Some(SubresourceRange::of_layers(region.image_subresource)),
                     );
+                    let bytes = copy_buffer_region_span(self.capture, *buffer, *image, region);
                     match *to_image {
                         true => {
-                            edges.push(ResourceEdge::accessed(*buffer, ResourceAccess::Read));
+                            edges.push(ResourceEdge::read_span(*buffer, bytes));
                             edges.push(ResourceEdge::write_span(*image, span));
                         }
                         false => {
                             edges.push(ResourceEdge::read_span(*image, span));
-                            edges.push(ResourceEdge::accessed(*buffer, ResourceAccess::Write));
+                            edges.push(ResourceEdge::write_span(*buffer, bytes));
                         }
                     }
                 }
@@ -2866,10 +3073,22 @@ impl<'a> Walker<'a> {
                     if let Some(buffer) = barrier.buffer
                         && !buffer.is_none()
                     {
-                        syncs.push(SyncPoint::of(
-                            buffer,
-                            buffer_span(self.capture, buffer, barrier.offset, Some(barrier.size)),
-                        ));
+                        let span =
+                            buffer_span(self.capture, buffer, barrier.offset, Some(barrier.size));
+                        syncs.push(
+                            match ownership_transfer(
+                                barrier.source_queue_family,
+                                barrier.destination_queue_family,
+                            ) {
+                                Some(transfer) => SyncPoint::transferring(
+                                    buffer,
+                                    span,
+                                    transfer.source_family,
+                                    transfer.destination_family,
+                                ),
+                                None => SyncPoint::of(buffer, span),
+                            },
+                        );
                     }
                 }
                 for barrier in image_barriers {
@@ -2877,14 +3096,24 @@ impl<'a> Walker<'a> {
                         && !image.is_none()
                     {
                         let span = image_span(self.capture, image, Some(barrier.range));
-                        syncs.push(match barrier.old_layout != barrier.new_layout {
-                            true => SyncPoint::transition(
+                        let transfer = ownership_transfer(
+                            barrier.source_queue_family,
+                            barrier.destination_queue_family,
+                        );
+                        syncs.push(match (transfer, barrier.old_layout != barrier.new_layout) {
+                            (Some(transfer), _) => SyncPoint::transferring(
+                                image,
+                                span,
+                                transfer.source_family,
+                                transfer.destination_family,
+                            ),
+                            (None, true) => SyncPoint::transition(
                                 image,
                                 span,
                                 barrier.old_layout,
                                 barrier.new_layout,
                             ),
-                            false => SyncPoint::of(image, span),
+                            (None, false) => SyncPoint::of(image, span),
                         });
                     }
                 }
@@ -2996,15 +3225,26 @@ impl<'a> Walker<'a> {
                         if let Some(buffer) = barrier.buffer
                             && !buffer.is_none()
                         {
-                            syncs.push(SyncPoint::of(
+                            let span = buffer_span(
+                                self.capture,
                                 buffer,
-                                buffer_span(
-                                    self.capture,
-                                    buffer,
-                                    barrier.offset,
-                                    Some(barrier.size),
-                                ),
-                            ));
+                                barrier.offset,
+                                Some(barrier.size),
+                            );
+                            syncs.push(
+                                match ownership_transfer(
+                                    barrier.source_queue_family,
+                                    barrier.destination_queue_family,
+                                ) {
+                                    Some(transfer) => SyncPoint::transferring(
+                                        buffer,
+                                        span,
+                                        transfer.source_family,
+                                        transfer.destination_family,
+                                    ),
+                                    None => SyncPoint::of(buffer, span),
+                                },
+                            );
                         }
                     }
                     for barrier in &dependency.image_barriers {
@@ -3012,15 +3252,27 @@ impl<'a> Walker<'a> {
                             && !image.is_none()
                         {
                             let span = image_span(self.capture, image, Some(barrier.range));
-                            syncs.push(match barrier.old_layout != barrier.new_layout {
-                                true => SyncPoint::transition(
-                                    image,
-                                    span,
-                                    barrier.old_layout,
-                                    barrier.new_layout,
-                                ),
-                                false => SyncPoint::of(image, span),
-                            });
+                            let transfer = ownership_transfer(
+                                barrier.source_queue_family,
+                                barrier.destination_queue_family,
+                            );
+                            syncs.push(
+                                match (transfer, barrier.old_layout != barrier.new_layout) {
+                                    (Some(transfer), _) => SyncPoint::transferring(
+                                        image,
+                                        span,
+                                        transfer.source_family,
+                                        transfer.destination_family,
+                                    ),
+                                    (None, true) => SyncPoint::transition(
+                                        image,
+                                        span,
+                                        barrier.old_layout,
+                                        barrier.new_layout,
+                                    ),
+                                    (None, false) => SyncPoint::of(image, span),
+                                },
+                            );
                         }
                     }
                 }
