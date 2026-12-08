@@ -301,7 +301,7 @@ impl Capture {
 
     pub fn load_content(path: &Path, resources: &BTreeSet<ObjectId>) -> Result<Self, Error> {
         let mut capture = Self::load_catalog(path)?;
-        capture.attach_content(path, |resource, _stage| resources.contains(&resource))?;
+        capture.attach_content(path, |_, resource, _stage| resources.contains(&resource))?;
         Ok(capture)
     }
 
@@ -311,14 +311,14 @@ impl Capture {
     ) -> Result<Self, Error> {
         let mut capture = Self::load_catalog(path)?;
         let resource = choose(&capture);
-        capture.attach_content(path, |candidate, _stage| candidate == resource)?;
+        capture.attach_content(path, |_, candidate, _stage| candidate == resource)?;
         Ok(capture)
     }
 
     pub fn attach_content(
         &mut self,
         path: &Path,
-        filter: impl Fn(ObjectId, ContentStage) -> bool,
+        filter: impl Fn(u32, ObjectId, ContentStage) -> bool,
     ) -> Result<(), Error> {
         let mut reader = CaptureReader::open(path, Verification::Content)?;
         let locations = reader.collect_content()?.to_vec();
@@ -327,7 +327,7 @@ impl Capture {
             let Some(stage) = ContentStage::from_code(location.stage) else {
                 continue;
             };
-            if !filter(resource, stage) {
+            if !filter(location.frame, resource, stage) {
                 continue;
             }
             let chunk = reader.read_record_at(location.offset)?;

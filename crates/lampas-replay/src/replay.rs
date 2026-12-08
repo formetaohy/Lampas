@@ -223,6 +223,46 @@ pub fn read_buffers(
     replayer.read_buffers(capture, model.frame, ranges)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PixelProbe {
+    pub image: ObjectId,
+    pub x: u32,
+    pub y: u32,
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub aspect: lampas_image::ImageAspect,
+}
+
+#[derive(Clone, Debug)]
+pub struct PixelValue {
+    pub probe: PixelProbe,
+    pub bytes: Vec<u8>,
+}
+
+pub fn read_pixels(
+    capture: &Capture,
+    options: &Options,
+    probes: &[PixelProbe],
+) -> Result<Vec<PixelValue>, Error> {
+    let (mut replayer, model) = execute(capture, options)?;
+    let errors = replayer
+        .context
+        .validation
+        .as_ref()
+        .map(|validation| {
+            validation
+                .messages()
+                .iter()
+                .filter(|message| message.starts_with("error"))
+                .count()
+        })
+        .unwrap_or(0);
+    if errors > 0 {
+        return Err(Error::Validation { count: errors });
+    }
+    replayer.read_pixels(capture, model.frame, probes)
+}
+
 pub fn profile_frame(
     capture: &Capture,
     options: &Options,
@@ -250,8 +290,9 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
             Some(frame) => Error::MissingFrame { frame },
             None => Error::NoFrames,
         })?;
+    let scan = crate::scan::FrameScan::load(capture, frame)?;
     let model = lampas_frame::Frame::build(capture, frame)?;
-    verify_acceleration_structures(capture, frame)?;
+    verify_acceleration_structures(capture, &scan)?;
     trace("create context");
     let context = Context::create(capture, options.validate)?;
     trace("create scene");
@@ -263,8 +304,7 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
         scene.transition_dummy(&context.device, command_buffer);
         Ok::<(), Error>(())
     })??;
-    let recordings = frame_recordings(capture, frame)?;
-    let patcher = crate::patch::Patcher::build(capture, frame, &scene, &recordings)?;
+    let patcher = crate::patch::Patcher::build(capture, frame, &scene, scan.recordings())?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &context, capture)?;
     trace("upload contents");
@@ -286,8 +326,8 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
         .map(|boundary| locate(&model, boundary))
         .transpose()?;
     trace("reserve acceleration scratch");
-    let prestate = prestate_order(capture, frame, &frame_built_structures(capture, frame)?)?;
-    if let Some(scratch) = scratch_requirement(&scene, &context, capture, frame, &prestate)? {
+    let prestate = prestate_order(capture, &scan.built(), &scan)?;
+    if let Some(scratch) = scratch_requirement(&scene, &context, capture, &prestate, &scan)? {
         scene.reserve_scratch(&context, scratch)?;
     }
     let mut replayer = Replayer {
@@ -306,7 +346,7 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
         in_rendering: false,
         open_queries: Vec::new(),
         skipped_query_commands: 0,
-        builds: collect_builds(capture, frame)?,
+        builds: collect_builds(capture, &scan)?,
         scratch_mark: 0,
         pending_host_images,
         host_image_queue: (upload_queue, upload_family),
@@ -1882,7 +1922,7 @@ impl Replayer {
                     buffer_barriers,
                     image_barriers,
                 )?;
-                if barrier_orders_builds(memory_barriers, buffer_barriers, image_barriers) {
+                if crate::scan::orders_builds(memory_barriers, buffer_barriers, image_barriers) {
                     let mark = self.scratch_mark;
                     self.scene.scratch_rewind(mark);
                 }
@@ -4326,6 +4366,117 @@ impl Replayer {
         Ok(reads)
     }
 
+    fn read_pixels(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        probes: &[PixelProbe],
+    ) -> Result<Vec<PixelValue>, Error> {
+        let mut values = Vec::with_capacity(probes.len());
+        for probe in probes {
+            let Some(Object::Image(image)) =
+                capture.objects.get(probe.image).map(|entry| &entry.object)
+            else {
+                return Err(Error::UnreadablePixel(probe.image));
+            };
+            let format = PixelFormat::from_vulkan_code(image.format)
+                .ok_or(Error::UnreadablePixel(probe.image))?;
+            let texel = format
+                .aspect_bytes(probe.aspect)
+                .ok_or(Error::UnreadablePixel(probe.image))?;
+            let total = u64::from(texel);
+            let staging = create_readback_buffer(&self.context, total)?;
+            let handle = self.scene.image(probe.image)?;
+            let range = SubresourceRange {
+                aspect: aspect_flag(probe.aspect),
+                base_mip_level: probe.mip_level,
+                level_count: 1,
+                base_array_layer: probe.array_layer,
+                layer_count: 1,
+            };
+            let transitions = self.scene.transitions(
+                probe.image,
+                &range,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            )?;
+            let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
+            for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
+                let entry = (transition.range, image_layout(transition.from));
+                if merged.contains(&entry) {
+                    continue;
+                }
+                merged.push(entry);
+            }
+            let (queue, family) = self.context.upload_queue(capture, frame)?;
+            self.context.one_shot(queue, family, |command_buffer| {
+                for (range, current) in &merged {
+                    barrier(
+                        &self.context.device,
+                        command_buffer,
+                        handle,
+                        *current,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        subresource_range(range),
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                }
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::from_raw(aspect_flag(probe.aspect)))
+                            .mip_level(probe.mip_level)
+                            .base_array_layer(probe.array_layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: probe.x as i32,
+                        y: probe.y as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    });
+                unsafe {
+                    self.context.device.cmd_copy_image_to_buffer(
+                        command_buffer,
+                        handle,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        staging.buffer,
+                        &[copy],
+                    );
+                }
+                Ok::<(), Error>(())
+            })??;
+            let pointer = check("vkMapMemory", unsafe {
+                self.context.device.map_memory(
+                    staging.memory,
+                    0,
+                    total,
+                    vk::MemoryMapFlags::empty(),
+                )
+            })?;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize).to_vec()
+            };
+            unsafe {
+                self.context.device.unmap_memory(staging.memory);
+                self.context.device.destroy_buffer(staging.buffer, None);
+                self.context.device.free_memory(staging.memory, None);
+            }
+            values.push(PixelValue {
+                probe: *probe,
+                bytes,
+            });
+        }
+        Ok(values)
+    }
+
     fn readback(
         &mut self,
         capture: &Capture,
@@ -5251,8 +5402,8 @@ fn scratch_requirement(
     scene: &Scene,
     context: &Context,
     capture: &Capture,
-    frame: u32,
     prestate: &[(ObjectId, Vec<AccelerationStructureBuild>)],
+    scan: &crate::scan::FrameScan,
 ) -> Result<Option<u64>, Error> {
     let mut total = 0u64;
     let mut any = false;
@@ -5264,16 +5415,12 @@ fn scratch_requirement(
         }
         total = total.saturating_add(largest);
     }
-    for recording in frame_recordings(capture, frame)? {
-        if !capture.recordings.contains_key(&recording) {
-            continue;
-        }
+    for events in scan.events().values() {
         let mut used = 0u64;
         let mut largest = 0u64;
-        for command in capture.command_stream(recording)? {
-            let command = command?;
-            match &command {
-                Command::BuildAccelerationStructures { builds } => {
+        for event in events {
+            match event {
+                crate::scan::BuildEvent::Build(builds) => {
                     for build in builds {
                         let size = build_scratch_size(scene, context, capture, build)?;
                         used = crate::object::scratch_align(used).saturating_add(size);
@@ -5281,15 +5428,7 @@ fn scratch_requirement(
                         any = true;
                     }
                 }
-                Command::Barrier {
-                    memory_barriers,
-                    buffer_barriers,
-                    image_barriers,
-                    ..
-                } if barrier_orders_builds(memory_barriers, buffer_barriers, image_barriers) => {
-                    used = 0;
-                }
-                _ => {}
+                crate::scan::BuildEvent::Barrier => used = 0,
             }
         }
         total = total.saturating_add(largest);
@@ -5297,27 +5436,9 @@ fn scratch_requirement(
     Ok(any.then_some(total))
 }
 
-fn barrier_orders_builds(
-    memory: &[MemoryBarrier],
-    buffers: &[BufferBarrier],
-    images: &[ImageBarrier],
-) -> bool {
-    let build = vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw();
-    let ordered = |barrier: &MemoryBarrier| {
-        barrier.source_stage & build != 0 && barrier.destination_stage & build != 0
-    };
-    memory.iter().any(ordered)
-        || buffers.iter().any(|barrier| {
-            barrier.source_stage & build != 0 && barrier.destination_stage & build != 0
-        })
-        || images.iter().any(|barrier| {
-            barrier.source_stage & build != 0 && barrier.destination_stage & build != 0
-        })
-}
-
 fn collect_builds(
     capture: &Capture,
-    frame: u32,
+    scan: &crate::scan::FrameScan,
 ) -> Result<HashMap<ObjectId, AccelerationStructureBuild>, Error> {
     let mut builds = HashMap::new();
     for chain in capture.acceleration_builds.values() {
@@ -5325,34 +5446,8 @@ fn collect_builds(
             builds.insert(build.destination, build.clone());
         }
     }
-    for recording in frame_recordings(capture, frame)? {
-        if !capture.recordings.contains_key(&recording) {
-            continue;
-        }
-        for command in capture.command_stream(recording)? {
-            let command = command?;
-            if let Command::BuildAccelerationStructures { builds: group } = &command {
-                for build in group {
-                    builds.insert(build.destination, build.clone());
-                }
-            }
-        }
-    }
-    Ok(builds)
-}
-
-fn frame_built_structures(capture: &Capture, frame: u32) -> Result<BTreeSet<ObjectId>, Error> {
-    let mut builds = BTreeSet::new();
-    for recording in frame_recordings(capture, frame)? {
-        if !capture.recordings.contains_key(&recording) {
-            continue;
-        }
-        for command in capture.command_stream(recording)? {
-            let command = command?;
-            if let Command::BuildAccelerationStructures { builds: group } = &command {
-                builds.extend(group.iter().map(|build| build.destination));
-            }
-        }
+    for build in scan.builds() {
+        builds.insert(build.destination, build.clone());
     }
     Ok(builds)
 }
@@ -5421,35 +5516,24 @@ fn instance_contents<'a>(
 
 fn acceleration_dependencies(
     capture: &Capture,
-    frame: u32,
+    scan: &crate::scan::FrameScan,
 ) -> Result<BTreeMap<ObjectId, BTreeSet<ObjectId>>, Error> {
     let addresses = acceleration_addresses(capture);
     let mut builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
     for (structure, chain) in &capture.acceleration_builds {
         builds.insert(*structure, chain.clone());
     }
-    for recording in frame_recordings(capture, frame)? {
-        if !capture.recordings.contains_key(&recording) {
-            continue;
-        }
-        for command in capture.command_stream(recording)? {
-            let command = command?;
-            let Command::BuildAccelerationStructures { builds: group } = &command else {
-                continue;
-            };
-            for build in group {
-                builds
-                    .entry(build.destination)
-                    .or_default()
-                    .push(build.clone());
-            }
-        }
+    for build in scan.builds() {
+        builds
+            .entry(build.destination)
+            .or_default()
+            .push(build.clone());
     }
     let mut dependencies: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
     for (structure, chain) in &builds {
         let mut needed = BTreeSet::new();
         for build in chain {
-            let content = instance_contents(capture, frame, build);
+            let content = instance_contents(capture, scan.frame(), build);
             for reference in instance_references(build, content) {
                 let Some(id) = addresses.get(&reference).copied() else {
                     return Err(Error::UnsupportedCapture(format!(
@@ -5468,10 +5552,10 @@ fn acceleration_dependencies(
 
 fn prestate_order(
     capture: &Capture,
-    frame: u32,
     built: &BTreeSet<ObjectId>,
+    scan: &crate::scan::FrameScan,
 ) -> Result<Vec<(ObjectId, Vec<AccelerationStructureBuild>)>, Error> {
-    let dependencies = acceleration_dependencies(capture, frame)?;
+    let dependencies = acceleration_dependencies(capture, scan)?;
     let mut reachable: BTreeSet<ObjectId> = BTreeSet::new();
     let mut walking: Vec<ObjectId> = Vec::new();
     for bindings in capture.descriptor_snapshots.values() {
@@ -5562,9 +5646,15 @@ fn prestate_order(
     Ok(order)
 }
 
-fn verify_acceleration_structures(capture: &Capture, frame: u32) -> Result<(), Error> {
-    let built = frame_built_structures(capture, frame)?;
-    let prestate: BTreeSet<ObjectId> = prestate_order(capture, frame, &built)?
+fn verify_acceleration_structures(
+    capture: &Capture,
+    scan: &crate::scan::FrameScan,
+) -> Result<(), Error> {
+    if scan.empty() {
+        return Ok(());
+    }
+    let built = scan.built();
+    let prestate: BTreeSet<ObjectId> = prestate_order(capture, &built, scan)?
         .into_iter()
         .map(|(structure, _)| structure)
         .collect();
@@ -5587,60 +5677,23 @@ fn verify_acceleration_structures(capture: &Capture, frame: u32) -> Result<(), E
         }
     }
     let addresses = acceleration_addresses(capture);
-    for recording in frame_recordings(capture, frame)? {
-        if !capture.recordings.contains_key(&recording) {
-            continue;
-        }
-        for command in capture.command_stream(recording)? {
-            let command = command?;
-            let Command::BuildAccelerationStructures { builds: group } = &command else {
-                continue;
+    for build in scan.builds() {
+        let content = instance_contents(capture, scan.frame(), build);
+        for reference in instance_references(build, content) {
+            let Some(id) = addresses.get(&reference).copied() else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",
+                    build.destination
+                )));
             };
-            for build in group {
-                let content = instance_contents(capture, frame, build);
-                for reference in instance_references(build, content) {
-                    let Some(id) = addresses.get(&reference).copied() else {
-                        return Err(Error::UnsupportedCapture(format!(
-                            "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",
-                            build.destination
-                        )));
-                    };
-                    if available.contains(&id) {
-                        continue;
-                    }
-                    return Err(Error::UnsupportedCapture(format!(
-                        "an instance in acceleration structure #{} refers to acceleration structure #{id}, which the capture never built inside its frame or before it",
-                        build.destination
-                    )));
-                }
+            if available.contains(&id) {
+                continue;
             }
+            return Err(Error::UnsupportedCapture(format!(
+                "an instance in acceleration structure #{} refers to acceleration structure #{id}, which the capture never built inside its frame or before it",
+                build.destination
+            )));
         }
     }
     Ok(())
-}
-fn frame_recordings(capture: &Capture, frame: u32) -> Result<BTreeSet<u32>, Error> {
-    let mut recordings = BTreeSet::new();
-    let mut pending: Vec<u32> = capture
-        .frame_ops_for(frame)
-        .filter_map(|operation| match operation {
-            lampas_frame::FrameOp::Submit(submission) => Some(submission),
-            _ => None,
-        })
-        .flat_map(|submission| submission.command_buffers.iter())
-        .map(|recording| recording.recording)
-        .collect();
-    while let Some(recording) = pending.pop() {
-        if !recordings.insert(recording) || !capture.recordings.contains_key(&recording) {
-            continue;
-        }
-        for command in capture.command_stream(recording)? {
-            let command = command?;
-            if let Command::ExecuteCommands { command_buffers } = &command {
-                for child in command_buffers {
-                    pending.push(child.recording);
-                }
-            }
-        }
-    }
-    Ok(recordings)
 }

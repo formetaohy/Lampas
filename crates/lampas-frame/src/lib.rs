@@ -1,6 +1,8 @@
 pub mod capture;
+pub mod digest;
 pub mod frame;
 pub mod geometry;
+pub mod history;
 pub mod stream;
 pub mod timing;
 

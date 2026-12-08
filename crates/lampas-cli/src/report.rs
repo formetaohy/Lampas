@@ -2090,165 +2090,98 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     out
 }
 
-#[derive(Clone, Debug)]
-pub struct ResourceKey {
-    pub kind: &'static str,
-    pub name: String,
-    pub ordinal: u32,
-}
-
-impl ResourceKey {
-    pub fn label(&self) -> String {
-        if self.name.is_empty() {
-            format!("{}:{}", self.kind, self.ordinal)
-        } else {
-            format!("{}:{}", self.kind, quote(&self.name))
-        }
-    }
-}
-
-pub struct Difference {
-    pub submissions: (usize, usize),
-    pub events: (usize, usize),
-    pub draws: (usize, usize),
-    pub dispatches: (usize, usize),
-    pub resources: (usize, usize),
-    pub shader_bytes: (u64, u64),
-    pub content_bytes: (u64, u64),
-    pub warnings: (usize, usize),
-    pub resources_only_left: Vec<ResourceKey>,
-    pub resources_only_right: Vec<ResourceKey>,
-}
-
-fn resource_keys(capture: &Capture) -> BTreeMap<(&'static str, String), ResourceKey> {
-    let mut ordinals: BTreeMap<&'static str, u32> = BTreeMap::new();
-    let mut keys = BTreeMap::new();
-    for entry in capture.objects.iter() {
-        let kind = entry.object.kind().name();
-        let ordinal = ordinals.entry(kind).or_insert(0);
-        *ordinal = ordinal.saturating_add(1);
-        let identity = if entry.name.is_empty() {
-            format!("{kind}#{ordinal}")
-        } else {
-            format!("{kind}:{}", entry.name)
-        };
-        keys.insert(
-            (kind, identity),
-            ResourceKey {
-                kind,
-                name: entry.name.clone(),
-                ordinal: *ordinal,
-            },
-        );
-    }
-    keys
-}
-
-pub fn difference(
-    left: &Capture,
-    left_frame: &Frame,
-    right: &Capture,
-    right_frame: &Frame,
-) -> Difference {
-    let left_stats = left_frame.stats();
-    let right_stats = right_frame.stats();
-    let shader_bytes = |capture: &Capture| -> u64 {
-        capture
-            .objects
-            .iter()
-            .filter_map(|entry| match &entry.object {
-                Object::Shader(shader) => Some((shader.code.len() * 4) as u64),
-                _ => None,
-            })
-            .sum()
-    };
-    let frame_submissions = |capture: &Capture, frame: &Frame| -> usize {
-        capture
-            .frame_ops_for(frame.frame)
-            .filter(|operation| matches!(operation, FrameOp::Submit(_)))
-            .count()
-    };
-    let left_keys = resource_keys(left);
-    let right_keys = resource_keys(right);
-    Difference {
-        submissions: (
-            frame_submissions(left, left_frame),
-            frame_submissions(right, right_frame),
-        ),
-        events: (left_stats.events, right_stats.events),
-        draws: (left_stats.draws, right_stats.draws),
-        dispatches: (left_stats.dispatches, right_stats.dispatches),
-        resources: (left.objects.len(), right.objects.len()),
-        shader_bytes: (shader_bytes(left), shader_bytes(right)),
-        content_bytes: (left.content_bytes(), right.content_bytes()),
-        warnings: (left.warnings.len(), right.warnings.len()),
-        resources_only_left: only_left(&left_keys, &right_keys),
-        resources_only_right: only_left(&right_keys, &left_keys),
-    }
-}
-
-fn only_left(
-    left: &BTreeMap<(&'static str, String), ResourceKey>,
-    right: &BTreeMap<(&'static str, String), ResourceKey>,
-) -> Vec<ResourceKey> {
-    left.iter()
-        .filter(|(identity, _)| !right.contains_key(*identity))
-        .map(|(_, key)| key.clone())
-        .collect()
-}
-
 pub fn diff(
-    left: &Capture,
     left_path: &Path,
-    right: &Capture,
     right_path: &Path,
-    difference: &Difference,
+    difference: &lampas_frame::digest::Difference,
 ) -> String {
     let mut out = format!(
         "left {}\nright {}\n",
         left_path.display(),
         right_path.display()
     );
-    out.push_str("field left right same\n");
-    let mut row = |field: &str, left: String, right: String, same: bool| {
-        out.push_str(&format!("{field} {left} {right} {}\n", flag(same)));
+    out.push_str(&format!("identical {}\n", flag(difference.identical)));
+    let pair = |values: (usize, usize)| {
+        (
+            values.0.to_string(),
+            values.1.to_string(),
+            flag(values.0 == values.1),
+        )
     };
-    row(
-        "api",
-        left.api.name().to_owned(),
-        right.api.name().to_owned(),
-        left.api == right.api,
-    );
-    let pair = |pair: (usize, usize)| (pair.0.to_string(), pair.1.to_string(), pair.0 == pair.1);
-    let (left_value, right_value, same) = pair(difference.submissions);
-    row("submits", left_value, right_value, same);
-    let (left_value, right_value, same) = pair(difference.events);
-    row("events", left_value, right_value, same);
-    let (left_value, right_value, same) = pair(difference.draws);
-    row("draws", left_value, right_value, same);
-    let (left_value, right_value, same) = pair(difference.dispatches);
-    row("dispatches", left_value, right_value, same);
-    let (left_value, right_value, same) = pair(difference.resources);
-    row("resources", left_value, right_value, same);
-    row(
-        "shaderBytes",
-        bytes(difference.shader_bytes.0),
-        bytes(difference.shader_bytes.1),
-        difference.shader_bytes.0 == difference.shader_bytes.1,
-    );
-    row(
-        "contentBytes",
-        bytes(difference.content_bytes.0),
-        bytes(difference.content_bytes.1),
-        difference.content_bytes.0 == difference.content_bytes.1,
-    );
-    let (left_value, right_value, same) = pair(difference.warnings);
-    row("warnings", left_value, right_value, same);
-    for key in &difference.resources_only_left {
-        out.push_str(&format!("onlyLeft {}\n", key.label()));
+    let mut row = |field: &str, values: (usize, usize)| {
+        let (left, right, same) = pair(values);
+        out.push_str(&format!("{field} {left} {right} {same}\n"));
+    };
+    row("events", difference.events);
+    row("resources", difference.resources);
+    row("operations", difference.operations);
+    out.push_str(&format!(
+        "eventDivergences {}\nresourceDivergences {}\ncontentDivergences {}\n",
+        difference.event_count, difference.resource_count, difference.content_count
+    ));
+    for message in &difference.structure {
+        out.push_str(&format!("structure {}\n", quote(message)));
     }
-    for key in &difference.resources_only_right {
-        out.push_str(&format!("onlyRight {}\n", key.label()));
+    if let Some(event) = &difference.first_event {
+        out.push_str(&format!(
+            "firstEvent {} {}\n",
+            event.index,
+            quote(&event.left)
+        ));
+        if event.left != event.right {
+            out.push_str(&format!("rightLabel {}\n", quote(&event.right)));
+        }
+        for field in &event.fields {
+            out.push_str(&format!(
+                "field {} left={} right={}\n",
+                field.field,
+                quote(&field.left),
+                quote(&field.right)
+            ));
+        }
+    }
+    for key in &difference.only_left {
+        out.push_str(&format!("onlyLeft {}\n", quote(key)));
+    }
+    for key in &difference.only_right {
+        out.push_str(&format!("onlyRight {}\n", quote(key)));
+    }
+    for resource in &difference.resource_divergences {
+        out.push_str(&format!("resource {}\n", quote(&resource.key)));
+        for field in &resource.fields {
+            out.push_str(&format!(
+                "field {} left={} right={}\n",
+                field.field,
+                quote(&field.left),
+                quote(&field.right)
+            ));
+        }
+    }
+    for content in &difference.content_divergences {
+        let Some(slot) = &content.slot else {
+            out.push_str(&format!(
+                "content {} {} absent left={} right={}\n",
+                quote(&content.key),
+                content.stage,
+                content.left,
+                content.right
+            ));
+            continue;
+        };
+        let (first, left, right) = match content.first_difference {
+            Some((offset, left, right)) => (
+                offset.to_string(),
+                format!("0x{left:02x}"),
+                format!("0x{right:02x}"),
+            ),
+            None => ("-".to_owned(), content.left.clone(), content.right.clone()),
+        };
+        out.push_str(&format!(
+            "content {} {} {} firstByte={first} left={left} right={right}\n",
+            quote(&content.key),
+            content.stage,
+            quote(slot),
+        ));
     }
     out
 }
@@ -2526,6 +2459,141 @@ pub fn geometry(geometry: &lampas_frame::geometry::Geometry) -> String {
             out.push_str(&parts.join(","));
         }
         out.push('\n');
+    }
+    out
+}
+
+fn history_value(
+    reading: Option<&lampas_frame::history::Reading>,
+    aspect: lampas_image::ImageAspect,
+) -> String {
+    let Some(reading) = reading else {
+        return "unknown".to_owned();
+    };
+    let value = reading.value();
+    match aspect {
+        lampas_image::ImageAspect::Color => format!(
+            "({},{},{},{})",
+            short(value[0]),
+            short(value[1]),
+            short(value[2]),
+            short(value[3])
+        ),
+        lampas_image::ImageAspect::Depth => short(value[0]),
+        lampas_image::ImageAspect::Stencil => {
+            format!("{}", (value[0] * 255.0).round() as u32)
+        }
+        lampas_image::ImageAspect::Plane0
+        | lampas_image::ImageAspect::Plane1
+        | lampas_image::ImageAspect::Plane2 => short(value[0]),
+    }
+}
+
+fn history_snapshot(
+    snapshot: &lampas_frame::history::Snapshot,
+    aspect: lampas_image::ImageAspect,
+) -> String {
+    history_value(snapshot.value.as_ref(), aspect)
+}
+
+fn history_tests(tests: &lampas_frame::history::Tests) -> String {
+    let compare = lampas_model::vulkan::names::compare_op(tests.depth_compare).unwrap_or("?");
+    let cull = lampas_model::vulkan::names::cull_mode(tests.cull_mode);
+    let topology = lampas_model::vulkan::names::primitive_topology(tests.topology).unwrap_or("?");
+    let mask = tests
+        .color_write_mask
+        .map(|mask| format!("{mask:#x}"))
+        .unwrap_or_else(|| "-".to_owned());
+    let mut text = format!(
+        "depthTest={} depthWrite={} depthCompare={compare} stencilTest={} cull={cull} topology={topology} writeMask={mask} blend={} rasterizerDiscard={} discardRectangle={} sampleMaskZero={}",
+        flag(tests.depth_test),
+        flag(tests.depth_write),
+        flag(tests.stencil_test),
+        flag(tests.blend),
+        flag(tests.rasterizer_discard),
+        flag(tests.discard_rectangle),
+        flag(tests.sample_mask_zero),
+    );
+    if !tests.viewport_known || !tests.scissor_known {
+        text.push_str(&format!(
+            " viewportKnown={} scissorKnown={}",
+            flag(tests.viewport_known),
+            flag(tests.scissor_known)
+        ));
+    }
+    text
+}
+
+pub fn history(history: &lampas_frame::history::History) -> String {
+    let plan = &history.plan;
+    let aspect = plan.aspect;
+    let mut out = format!(
+        "image {} {} {}x{} pixel {},{}\n",
+        plan.image.raw(),
+        plan.format,
+        plan.extent[0],
+        plan.extent[1],
+        plan.x,
+        plan.y
+    );
+    out.push_str(&format!(
+        "mip={} layer={} aspect={} writers={}\n",
+        plan.mip_level,
+        plan.array_layer,
+        aspect.name(),
+        plan.writers.len()
+    ));
+    out.push_str(&format!(
+        "initial {}\n",
+        history_snapshot(&history.initial, aspect)
+    ));
+    for entry in &history.entries {
+        out.push_str(&format!(
+            "event {} {} {}",
+            entry.writer.event,
+            entry.writer.kind.name(),
+            quote(&entry.writer.label)
+        ));
+        if entry.writer.kind.carries_value() {
+            if entry.changed {
+                out.push_str(&format!(
+                    " {}>{} changed=1",
+                    history_snapshot(&entry.before, aspect),
+                    history_snapshot(&entry.after, aspect)
+                ));
+            } else {
+                out.push_str(&format!(
+                    " {} changed=0",
+                    history_snapshot(&entry.after, aspect)
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                " changed=- resolution={:?}",
+                entry.writer.resolution
+            ));
+        }
+        if let Some(clear) = entry.writer.clear
+            && entry.changed
+        {
+            out.push_str(&format!(" clear={}", clear.summary()));
+        }
+        if let Some(tests) = &entry.writer.tests
+            && !entry.changed
+        {
+            out.push_str(&format!(" tests=({})", history_tests(tests)));
+        }
+        out.push('\n');
+    }
+    match history.first_change {
+        Some(index) => out.push_str(&format!("firstChange {index}\n")),
+        None => out.push_str("firstChange -\n"),
+    }
+    if plan.truncated {
+        out.push_str("truncated 1\n");
+    }
+    for note in &plan.notes {
+        out.push_str(&format!("note {}\n", quote(note)));
     }
     out
 }

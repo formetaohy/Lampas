@@ -103,6 +103,8 @@ pub enum Error {
         "replay compared {resources} resource(s) whose cross-queue ordering the capture cannot prove, so equality is unproven"
     )]
     ReplayUnproven { resources: usize },
+    #[error("the captures differ")]
+    CapturesDiffer,
 }
 
 impl Error {
@@ -110,7 +112,8 @@ impl Error {
         match self {
             Self::ReplayMismatch { .. }
             | Self::ReplayUnproven { .. }
-            | Self::ReplayUnreadable { .. } => 3,
+            | Self::ReplayUnreadable { .. }
+            | Self::CapturesDiffer => 3,
             _ => 1,
         }
     }
@@ -141,6 +144,23 @@ enum AspectArg {
     Plane2,
     /// Recombine every plane of a multi-planar image into RGB.
     Planes,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ImageAspectArg {
+    Color,
+    Depth,
+    Stencil,
+}
+
+impl From<ImageAspectArg> for lampas_image::ImageAspect {
+    fn from(value: ImageAspectArg) -> Self {
+        match value {
+            ImageAspectArg::Color => Self::Color,
+            ImageAspectArg::Depth => Self::Depth,
+            ImageAspectArg::Stencil => Self::Stencil,
+        }
+    }
 }
 
 impl From<AspectArg> for content::AspectChoice {
@@ -401,6 +421,40 @@ enum Command {
         )]
         frame: Option<u32>,
     },
+    #[command(about = "Trace every event that wrote one pixel")]
+    History {
+        capture: PathBuf,
+        #[arg(long, default_value_t = 0, help = "Pixel x coordinate")]
+        x: u32,
+        #[arg(long, default_value_t = 0, help = "Pixel y coordinate")]
+        y: u32,
+        #[arg(long, help = "Image to trace; defaults to the presented image")]
+        id: Option<u32>,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "color",
+            help = "Image aspect to trace"
+        )]
+        aspect: ImageAspectArg,
+        #[arg(long, default_value_t = 0, help = "Mip level of the pixel")]
+        mip: u32,
+        #[arg(long, default_value_t = 0, help = "Array layer of the pixel")]
+        layer: u32,
+        #[arg(
+            long,
+            default_value_t = 64,
+            help = "Stop after this many candidate writers"
+        )]
+        events: usize,
+        #[arg(long, help = "Enable the Vulkan validation layer during replay")]
+        validate: bool,
+        #[arg(
+            long,
+            help = "Frame index to inspect; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+    },
     #[command(about = "List shader modules")]
     Shaders {
         capture: PathBuf,
@@ -437,6 +491,16 @@ enum Command {
     Diff {
         left: PathBuf,
         right: PathBuf,
+        #[arg(long, help = "Compare captured resource content byte by byte as well")]
+        content: bool,
+        #[arg(
+            long,
+            default_value_t = 16,
+            help = "Keep at most this many divergences per report category"
+        )]
+        limit: usize,
+        #[arg(long, help = "Exit with code 3 when the captures differ")]
+        fail_on_difference: bool,
         #[arg(
             long,
             help = "Frame index to inspect; defaults to the last captured frame"
@@ -601,7 +665,9 @@ pub fn run() -> Result<(), Error> {
             let mut data = Capture::load_catalog(&capture)?;
             let index = select_frame(&data, &capture, frame)?;
             let target = content::target(&data, &capture, index, id)?;
-            data.attach_content(&capture, |candidate, _stage| candidate == target)?;
+            data.attach_content(&capture, |frame, candidate, _stage| {
+                frame == index && candidate == target
+            })?;
             if let Some(directory) = dir {
                 let exported = content::export_all(
                     &data,
@@ -657,7 +723,9 @@ pub fn run() -> Result<(), Error> {
             let target = data
                 .presented_image(index)
                 .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?;
-            data.attach_content(&capture, |candidate, _stage| candidate == target)?;
+            data.attach_content(&capture, |frame, candidate, _stage| {
+                frame == index && candidate == target
+            })?;
             let exported = content::export_presented(&data, &capture, index, &out, force)?;
             format!(
                 "wrote {} {} {}\n",
@@ -712,9 +780,12 @@ pub fn run() -> Result<(), Error> {
                     None => return Err(Error::NoPresentedImage(capture.clone())),
                 },
             };
-            data.attach_content(&capture, |id, stage| match stage {
-                ContentStage::Start => true,
-                ContentStage::End => !skip_compare || id == readback,
+            data.attach_content(&capture, |frame, id, stage| {
+                frame == index
+                    && match stage {
+                        ContentStage::Start => true,
+                        ContentStage::End => !skip_compare || id == readback,
+                    }
             })?;
             let report = lampas_replay::replay(
                 &data,
@@ -776,7 +847,9 @@ pub fn run() -> Result<(), Error> {
         } => {
             let mut data = Capture::load_metadata(&capture)?;
             let index = select_frame(&data, &capture, frame)?;
-            data.attach_content(&capture, |_, stage| stage == ContentStage::Start)?;
+            data.attach_content(&capture, |frame, _, stage| {
+                frame == index && stage == ContentStage::Start
+            })?;
             let (profile, messages) = lampas_replay::profile_frame(
                 &data,
                 &lampas_replay::Options {
@@ -827,7 +900,9 @@ pub fn run() -> Result<(), Error> {
                     event,
                 })?;
             let plan = lampas_frame::geometry::Plan::of(&data, &model, event)?;
-            data.attach_content(&capture, |_, stage| stage == ContentStage::Start)?;
+            data.attach_content(&capture, |frame, _, stage| {
+                frame == index && stage == ContentStage::Start
+            })?;
             let ranges: Vec<lampas_replay::BufferRange> = plan
                 .ranges()
                 .iter()
@@ -867,6 +942,53 @@ pub fn run() -> Result<(), Error> {
                 },
             )?;
             report::geometry(&geometry)
+        }
+        Command::History {
+            capture,
+            x,
+            y,
+            id,
+            aspect,
+            mip,
+            layer,
+            events,
+            validate,
+            frame,
+        } => {
+            let mut data = Capture::load_metadata(&capture)?;
+            let index = select_frame(&data, &capture, frame)?;
+            let image = match id {
+                Some(id) => lampas_core::ObjectId::from_raw(id),
+                None => data
+                    .presented_image(index)
+                    .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?,
+            };
+            if data.objects.get(image).is_none() {
+                return Err(Error::MissingResource {
+                    path: capture,
+                    resource: image.raw(),
+                });
+            }
+            data.attach_content(&capture, |candidate, _, stage| {
+                candidate == index && stage == ContentStage::Start
+            })?;
+            let history = lampas_replay::history::history(
+                &data,
+                lampas_replay::history::Args {
+                    request: lampas_frame::history::Request {
+                        image,
+                        x,
+                        y,
+                        mip_level: mip,
+                        array_layer: layer,
+                        aspect: aspect.into(),
+                    },
+                    frame: index,
+                    limit: events.max(1),
+                    validate,
+                },
+            )?;
+            report::history(&history)
         }
         Command::Shaders {
             capture,
@@ -913,17 +1035,43 @@ pub fn run() -> Result<(), Error> {
             report::issues(&frame);
             report::timing(&data, &frame)
         }
-        Command::Diff { left, right, frame } => {
-            let left_data = Capture::load_metadata(&left)?;
-            let right_data = Capture::load_metadata(&right)?;
+        Command::Diff {
+            left,
+            right,
+            content,
+            limit,
+            fail_on_difference,
+            frame,
+        } => {
+            let mut left_data = Capture::load_metadata(&left)?;
+            let mut right_data = Capture::load_metadata(&right)?;
             let left_index = select_frame(&left_data, &left, frame)?;
             let right_index = select_frame(&right_data, &right, frame)?;
             let left_frame = Frame::build(&left_data, left_index)?;
             let right_frame = Frame::build(&right_data, right_index)?;
+            if content {
+                left_data.attach_content(&left, |candidate, _, _| candidate == left_index)?;
+                right_data.attach_content(&right, |candidate, _, _| candidate == right_index)?;
+            }
             report::issues(&left_frame);
             report::issues(&right_frame);
-            let difference = report::difference(&left_data, &left_frame, &right_data, &right_frame);
-            report::diff(&left_data, &left, &right_data, &right, &difference)
+            let left_digest = lampas_frame::digest::FrameDigest::build(&left_data, &left_frame);
+            let right_digest = lampas_frame::digest::FrameDigest::build(&right_data, &right_frame);
+            let difference = lampas_frame::digest::compare(
+                &left_digest,
+                &right_digest,
+                &left_data,
+                &right_data,
+                lampas_frame::digest::Limits {
+                    divergences: limit.max(1),
+                },
+            );
+            let text = report::diff(&left, &right, &difference);
+            if fail_on_difference && !difference.identical {
+                print!("{text}");
+                return Err(Error::CapturesDiffer);
+            }
+            text
         }
         Command::Layer { command } => match command {
             LayerCommand::Path => {

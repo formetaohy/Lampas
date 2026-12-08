@@ -156,6 +156,10 @@ pub enum Error {
     },
     #[error("image {0} is multisampled and replay cannot read it back")]
     MultisampledReadback(ObjectId),
+    #[error("image {0} cannot be read pixel by pixel")]
+    UnreadablePixel(ObjectId),
+    #[error("pixel history failed: {0}")]
+    History(#[from] lampas_frame::history::Error),
     #[error("multisample restore: {0}")]
     MultisampleRestore(String),
     #[error(

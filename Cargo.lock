@@ -418,6 +418,7 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "thiserror",
+ "xxhash-rust",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@ pub mod context;
 pub mod descriptor;
 pub mod device;
 pub mod error;
+pub mod history;
 pub mod hostimage;
 pub mod multisample;
 pub mod object;
@@ -10,6 +11,7 @@ pub mod patch;
 pub mod pipeline;
 pub mod profile;
 pub mod replay;
+pub mod scan;
 pub mod schedule;
 pub mod verify;
 
