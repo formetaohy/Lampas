@@ -1209,6 +1209,26 @@ fn get_dependency(reader: &mut Reader<'_>) -> Result<EventDependency> {
 }
 
 impl Command {
+    pub fn sbt_regions(&self) -> Option<[&SbtRegion; 4]> {
+        match self {
+            Self::TraceRays {
+                raygen,
+                miss,
+                hit,
+                callable,
+                ..
+            }
+            | Self::TraceRaysIndirect {
+                raygen,
+                miss,
+                hit,
+                callable,
+                ..
+            } => Some([raygen, miss, hit, callable]),
+            _ => None,
+        }
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
             Self::BeginRenderPass {

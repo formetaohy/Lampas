@@ -2078,6 +2078,13 @@ fn collect_binding_resources(
 }
 
 fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
+    if let Some(regions) = command.sbt_regions() {
+        for region in regions {
+            if !region.buffer.is_none() {
+                used.insert(region.buffer);
+            }
+        }
+    }
     match command {
         Command::BindShaders { shaders, .. } => {
             used.extend(shaders.iter().copied().filter(|id| !id.is_none()));
@@ -2245,31 +2252,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
         Command::ConditionalRenderingBegin { buffer, .. } => {
             used.insert(*buffer);
         }
-        Command::TraceRays {
-            raygen,
-            miss,
-            hit,
-            callable,
-            ..
-        } => {
-            for region in [raygen, miss, hit, callable] {
-                if !region.buffer.is_none() {
-                    used.insert(region.buffer);
-                }
-            }
-        }
-        Command::TraceRaysIndirect {
-            raygen,
-            miss,
-            hit,
-            callable,
-            dispatch,
-        } => {
-            for region in [raygen, miss, hit, callable] {
-                if !region.buffer.is_none() {
-                    used.insert(region.buffer);
-                }
-            }
+        Command::TraceRaysIndirect { dispatch, .. } => {
             if !dispatch.buffer.is_none() {
                 used.insert(dispatch.buffer);
             }
@@ -2302,6 +2285,7 @@ fn collect_command_resources(command: &Command, used: &mut BTreeSet<ObjectId>) {
         | Command::EndRenderPass
         | Command::EndRendering
         | Command::BindPipeline { .. }
+        | Command::TraceRays { .. }
         | Command::ExecuteCommands { .. }
         | Command::PushConstants { .. }
         | Command::SetViewport { .. }

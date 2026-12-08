@@ -88,6 +88,13 @@ pub const fn color_view_format(texel_bytes: u32) -> Option<u32> {
     }
 }
 
+pub fn sample_view_format(format: PixelFormat, aspect: ImageAspect, native: u32) -> Option<u32> {
+    match SamplePacking::of(format, aspect)? {
+        SamplePacking::Color { texel_bytes } => color_view_format(texel_bytes),
+        _ => Some(native),
+    }
+}
+
 pub const DEPTH_KIND16: u32 = 0;
 pub const DEPTH_KIND24: u32 = 1;
 pub const DEPTH_KIND32F: u32 = 2;

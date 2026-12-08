@@ -1531,14 +1531,14 @@ fn record_push_constants(
     size: u32,
     values: *const std::ffi::c_void,
 ) {
+    if !state::tables().capturing() {
+        return;
+    }
     let data = if values.is_null() || size == 0 {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(values.cast::<u8>(), size as usize) }.to_vec()
     };
-    if !state::tables().capturing() {
-        return;
-    }
     let layout = state::object_id_of(ObjectKind::PipelineLayout, handle_of(layout));
     crate::frame::record_command(
         command_buffer,
@@ -1617,6 +1617,9 @@ pub fn record_scissor(
     if scissors.is_null() && scissor_count != 0 {
         return;
     }
+    if !state::tables().capturing() {
+        return;
+    }
     let values: Vec<Rect> = unsafe { scissor_slice(scissors, scissor_count) }
         .iter()
         .map(|scissor| {
@@ -1626,9 +1629,6 @@ pub fn record_scissor(
             )
         })
         .collect();
-    if !state::tables().capturing() {
-        return;
-    }
     crate::frame::record_command(
         command_buffer,
         Command::SetScissor {

@@ -53,7 +53,7 @@ pub fn nanos_between(start: u64, end: u64) -> u64 {
 
 thread_local! {
     static RECORD_COMMANDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static RECORD_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RECORD_TICKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub struct RecordClock {
@@ -69,8 +69,9 @@ impl RecordClock {
     #[inline]
     pub fn charge(self) {
         let end = tick();
-        RECORD_COMMANDS.with(|commands| commands.set(commands.get() + 1));
-        RECORD_NANOS.with(|nanos| nanos.set(nanos.get() + nanos_between(self.start, end)));
+        let elapsed = end.wrapping_sub(self.start);
+        RECORD_COMMANDS.with(|commands| commands.set(commands.get().saturating_add(1)));
+        RECORD_TICKS.with(|ticks| ticks.set(ticks.get().wrapping_add(elapsed)));
     }
 }
 
@@ -88,8 +89,8 @@ thread_local! {
 
 pub fn flush_thread_clock() {
     let commands = RECORD_COMMANDS.with(|commands| commands.replace(0));
-    let nanos = RECORD_NANOS.with(|nanos| nanos.replace(0));
-    if commands == 0 && nanos == 0 {
+    let ticks = RECORD_TICKS.with(|ticks| ticks.replace(0));
+    if commands == 0 && ticks == 0 {
         return;
     }
     crate::state::tables()
@@ -97,7 +98,7 @@ pub fn flush_thread_clock() {
         .fetch_add(commands, Ordering::Relaxed);
     crate::state::tables()
         .overhead_record_nanos
-        .fetch_add(nanos, Ordering::Relaxed);
+        .fetch_add(nanos_between(0, ticks), Ordering::Relaxed);
 }
 
 pub fn prime_flush_guard() {

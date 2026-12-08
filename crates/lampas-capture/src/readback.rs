@@ -1406,7 +1406,7 @@ impl Snapshot {
             return None;
         }
         if unsafe {
-            let _call = crate::gate::driver().enter();
+            let _call = crate::gate::driver().enter(self.queue);
             device.queue_submit(self.queue, &submits, fence)
         }
         .is_err()
@@ -1594,19 +1594,21 @@ impl Snapshot {
                 continue;
             };
             let aspect = aspect_flags(placement.request.aspect);
-            let view_format = match packing {
-                lampas_multisample::SamplePacking::Color { texel_bytes } => {
-                    let Some(bits) = lampas_multisample::color_view_format(texel_bytes) else {
-                        warnings.push(format!(
-                            "image #{} color texels of {texel_bytes} bytes have no bitcast view format, so sample {} layer {} was not extracted",
-                            request.id, placement.sample, placement.array_layer
-                        ));
-                        continue;
-                    };
-                    vk::Format::from_raw(bits as i32)
-                }
-                _ => request.vk_format,
+            let Some(view_format) = lampas_multisample::sample_view_format(
+                placement.request.format,
+                placement.request.aspect,
+                placement.request.vk_format.as_raw() as u32,
+            ) else {
+                warnings.push(format!(
+                    "image #{} {} aspect has no per-sample extraction view format, so sample {} layer {} was not extracted",
+                    request.id,
+                    placement.request.aspect.name(),
+                    placement.sample,
+                    placement.array_layer
+                ));
+                continue;
             };
+            let view_format = vk::Format::from_raw(view_format as i32);
             let extent = mip_extent(request.extent, placement.mip_level);
             let view = unsafe {
                 device.create_image_view(

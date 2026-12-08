@@ -5553,7 +5553,10 @@ impl Replayer {
     }
 }
 
-fn create_extraction_buffer(context: &Context, size: u64) -> Result<ReadbackBuffer, Error> {
+pub(crate) fn create_extraction_buffer(
+    context: &Context,
+    size: u64,
+) -> Result<ReadbackBuffer, Error> {
     let info = vk::BufferCreateInfo::default()
         .size(size)
         .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER)

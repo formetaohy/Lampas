@@ -190,7 +190,7 @@ pub fn drain_queues(waits: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)>) -> Vec
     let mut warnings = Vec::new();
     for (queue, wait) in waits {
         let result = unsafe {
-            let _call = crate::gate::driver().enter();
+            let _call = crate::gate::driver().enter(queue);
             wait(queue)
         };
         if result != vk::Result::SUCCESS {
@@ -242,7 +242,7 @@ pub unsafe extern "system" fn submit(
     };
     let staged = stage_job(plan.take_job());
     let result = unsafe {
-        let _call = crate::gate::driver().enter();
+        let _call = crate::gate::driver().enter(queue);
         (next.queue_submit)(queue, submit_count, submits, fence)
     };
     if result != vk::Result::SUCCESS {
@@ -292,7 +292,7 @@ pub unsafe extern "system" fn submit2(
     };
     let staged = stage_job(plan.take_job());
     let result = unsafe {
-        let _call = crate::gate::driver().enter();
+        let _call = crate::gate::driver().enter(queue);
         next_submit(queue, submit_count, submits, fence)
     };
     if result != vk::Result::SUCCESS {
@@ -461,7 +461,7 @@ pub unsafe extern "system" fn bind_sparse(
         }
     };
     let result = unsafe {
-        let _call = crate::gate::driver().enter();
+        let _call = crate::gate::driver().enter(queue);
         (next.queue_bind_sparse)(queue, bind_count, bind_info, fence)
     };
     if result != vk::Result::SUCCESS {
@@ -625,7 +625,7 @@ pub unsafe extern "system" fn present(
     let final_frame = boundary.is_some();
     let staged = stage_job(job);
     let result = unsafe {
-        let _call = crate::gate::driver().enter();
+        let _call = crate::gate::driver().enter(queue);
         next_present(queue, present_info)
     };
     let presented = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);

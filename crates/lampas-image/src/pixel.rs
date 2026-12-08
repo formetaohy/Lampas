@@ -85,7 +85,8 @@ pixel_formats! {
     103 => Rg32Float,
     109 => Rgba32Float,
     107 => Rgba32Uint,
-    58 => Rgb10a2Unorm,
+    58 => A2r10g10b10Unorm,
+    64 => A2b10g10r10Unorm,
     122 => R11g11b10Float,
     124 => Depth16Unorm,
     126 => Depth32Float,
@@ -413,7 +414,8 @@ impl PixelFormat {
             Self::Rg32Float => "VK_FORMAT_R32G32_SFLOAT",
             Self::Rgba32Float => "VK_FORMAT_R32G32B32A32_SFLOAT",
             Self::Rgba32Uint => "VK_FORMAT_R32G32B32A32_UINT",
-            Self::Rgb10a2Unorm => "VK_FORMAT_A2B10G10R10_UNORM_PACK32",
+            Self::A2r10g10b10Unorm => "VK_FORMAT_A2R10G10B10_UNORM_PACK32",
+            Self::A2b10g10r10Unorm => "VK_FORMAT_A2B10G10R10_UNORM_PACK32",
             Self::R11g11b10Float => "VK_FORMAT_B10G11R11_UFLOAT_PACK32",
             Self::Depth16Unorm => "VK_FORMAT_D16_UNORM",
             Self::Depth32Float => "VK_FORMAT_D32_SFLOAT",
@@ -508,7 +510,8 @@ impl PixelFormat {
             | Self::R32Uint
             | Self::R32Sint
             | Self::R32Float
-            | Self::Rgb10a2Unorm
+            | Self::A2r10g10b10Unorm
+            | Self::A2b10g10r10Unorm
             | Self::R11g11b10Float
             | Self::Depth32Float
             | Self::Depth24UnormStencil8
@@ -876,7 +879,16 @@ impl PixelFormat {
                     uint32_to_unorm8(u32_at(pixel, 3)),
                 ]
             }),
-            Self::Rgb10a2Unorm => Ok(|pixel| {
+            Self::A2r10g10b10Unorm => Ok(|pixel| {
+                let packed = u32_at(pixel, 0);
+                [
+                    unorm10_to_unorm8((packed >> 20) & 0x03ff),
+                    unorm10_to_unorm8((packed >> 10) & 0x03ff),
+                    unorm10_to_unorm8(packed & 0x03ff),
+                    unorm2_to_unorm8(packed >> 30),
+                ]
+            }),
+            Self::A2b10g10r10Unorm => Ok(|pixel| {
                 let packed = u32_at(pixel, 0);
                 [
                     unorm10_to_unorm8(packed & 0x03ff),
@@ -1108,7 +1120,16 @@ impl PixelFormat {
                     u32_at(pixel, 3) as f32,
                 ]
             }),
-            Self::Rgb10a2Unorm => Ok(|pixel| {
+            Self::A2r10g10b10Unorm => Ok(|pixel| {
+                let packed = u32_at(pixel, 0);
+                [
+                    unorm10_to_float((packed >> 20) & 0x03ff),
+                    unorm10_to_float((packed >> 10) & 0x03ff),
+                    unorm10_to_float(packed & 0x03ff),
+                    unorm2_to_float(packed >> 30),
+                ]
+            }),
+            Self::A2b10g10r10Unorm => Ok(|pixel| {
                 let packed = u32_at(pixel, 0);
                 [
                     unorm10_to_float(packed & 0x03ff),

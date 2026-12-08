@@ -770,10 +770,7 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
     let Some(state) = event.state.as_ref() else {
         return Some(out);
     };
-    let pipeline = match event.kind {
-        EventKind::Dispatch => state.compute_pipeline,
-        _ => state.pipeline,
-    };
+    let pipeline = event.pipeline;
     match pipeline
         .and_then(|pipeline| capture.objects.get(pipeline))
         .map(|entry| &entry.object)
@@ -876,9 +873,7 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 "pipeline {} compute stage={}:{}@{} layout={}\n",
                 label(
                     capture,
-                    state
-                        .compute_pipeline
-                        .unwrap_or(lampas_core::ObjectId::NONE)
+                    event.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
                 ),
                 names::shader_stage(pipeline.stage.stage),
                 pipeline.stage.entry_point,
@@ -904,7 +899,7 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 "pipeline {} rt stages={stages} groups={} layout={} recursion={} flags={:#x}\n",
                 label(
                     capture,
-                    state.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
+                    event.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
                 ),
                 pipeline.groups.len(),
                 label(capture, pipeline.layout),
@@ -1106,14 +1101,7 @@ pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<
             queue_text(capture, event.queue),
             event.submission
         );
-        let pipeline = event
-            .state
-            .as_ref()
-            .and_then(|state| match event.kind {
-                EventKind::Dispatch => state.compute_pipeline,
-                _ => state.pipeline,
-            })
-            .map(|pipeline| label(capture, pipeline));
+        let pipeline = event.pipeline.map(|pipeline| label(capture, pipeline));
         if let Some(pipeline) = pipeline {
             line.push_str(&format!(" p={pipeline}"));
         }
@@ -2363,7 +2351,7 @@ pub fn replay(report: &lampas_replay::Report, output: Option<&Path>) -> String {
                     comparison.unverified_bytes
                 ));
                 out.push_str(&format!(
-                    "w {} byte(s) belong to multisampled resources, whose per-sample content replay restored and re-read but the byte comparison does not cover, so equality of those bytes is unproven\n",
+                    "w {} byte(s) belong to multisampled content whose capture stored fewer samples than the image holds, so those samples were not compared\n",
                     comparison.unverified_bytes
                 ));
             }

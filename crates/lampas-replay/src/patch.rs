@@ -42,6 +42,12 @@ impl Patcher {
             if table.handle_size == 0 {
                 continue;
             }
+            if handle_size != 0 && handle_size != table.handle_size {
+                return Err(Error::UnsupportedCapture(format!(
+                    "ray tracing pipelines report shader group handles of {handle_size} and {} bytes, which replay cannot rewrite with one table",
+                    table.handle_size
+                )));
+            }
             handle_size = table.handle_size;
             for (shot, replay) in table
                 .captured
@@ -69,32 +75,25 @@ impl Patcher {
             }
             for command in capture.command_stream(*recording)? {
                 let command = command?;
-                match &command {
-                    Command::TraceRays {
-                        raygen,
-                        miss,
-                        hit,
-                        callable,
-                        ..
-                    } => {
-                        for region in [raygen, miss, hit, callable] {
-                            let Some(table) = table_positions(region) else {
-                                continue;
-                            };
-                            positions.entry(region.buffer).or_default().extend(
-                                table.into_iter().map(|offset| PatchPosition {
-                                    offset,
-                                    kind: PatchKind::Handle,
-                                }),
-                            );
-                        }
+                if let Some(regions) = command.sbt_regions() {
+                    for region in regions {
+                        let Some(table) = table_positions(region) else {
+                            continue;
+                        };
+                        positions
+                            .entry(region.buffer)
+                            .or_default()
+                            .extend(table.into_iter().map(|offset| PatchPosition {
+                                offset,
+                                kind: PatchKind::Handle,
+                            }));
                     }
-                    Command::BuildAccelerationStructures { builds } => {
-                        for build in builds {
-                            instance_positions(build, &mut positions);
-                        }
+                    continue;
+                }
+                if let Command::BuildAccelerationStructures { builds } = &command {
+                    for build in builds {
+                        instance_positions(build, &mut positions);
                     }
-                    _ => {}
                 }
             }
         }

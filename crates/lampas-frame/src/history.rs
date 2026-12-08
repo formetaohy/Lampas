@@ -852,10 +852,7 @@ fn descriptor_writes(event: &Event, capture: &Capture, image: ObjectId) -> bool 
     let Some(state) = event.state.as_ref() else {
         return false;
     };
-    let slots = match event.kind {
-        EventKind::Dispatch => &state.compute_descriptor_sets,
-        _ => &state.descriptor_sets,
-    };
+    let slots = state.slots_at(event.bind_point);
     event.descriptors(capture).iter().any(|binding| {
         if binding.resource != Some(image) {
             return false;

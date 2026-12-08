@@ -1,4 +1,6 @@
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use ash::vk::Handle;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 #[derive(Default)]
 pub struct Gate {
@@ -61,21 +63,32 @@ impl Drop for Ticket {
 
 #[derive(Default)]
 pub struct DriverGate {
-    state: Mutex<()>,
+    queues: RwLock<HashMap<usize, &'static Mutex<()>>>,
 }
 
-pub struct DriverCall<'a> {
-    _state: MutexGuard<'a, ()>,
-}
+pub type DriverCall = MutexGuard<'static, ()>;
 
 impl DriverGate {
-    pub fn enter(&self) -> DriverCall<'_> {
-        DriverCall {
-            _state: self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        }
+    pub fn enter(&self, queue: ash::vk::Queue) -> DriverCall {
+        let key = queue.as_raw() as usize;
+        let known = self
+            .queues
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .copied();
+        let mutex = known.unwrap_or_else(|| {
+            let mut queues = self
+                .queues
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *queues
+                .entry(key)
+                .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+        });
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

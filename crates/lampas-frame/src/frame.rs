@@ -9,6 +9,24 @@ use lampas_model::vulkan::{
 };
 
 const GRAPHICS_BIND_POINT: u32 = 0;
+const COMPUTE_BIND_POINT: u32 = 1;
+const RAY_TRACING_BIND_POINT: u32 = 1_000_169_000;
+
+pub const fn bind_point_name(bind_point: u32) -> &'static str {
+    match bind_point {
+        GRAPHICS_BIND_POINT => "graphics",
+        COMPUTE_BIND_POINT => "compute",
+        RAY_TRACING_BIND_POINT => "ray tracing",
+        _ => "unknown",
+    }
+}
+
+const fn binds_descriptors(bind_point: u32) -> bool {
+    matches!(
+        bind_point,
+        GRAPHICS_BIND_POINT | COMPUTE_BIND_POINT | RAY_TRACING_BIND_POINT
+    )
+}
 
 use crate::capture::{Capture, FrameOp};
 
@@ -296,9 +314,11 @@ pub enum StateSource {
 pub struct DrawState {
     pub pipeline: Option<ObjectId>,
     pub compute_pipeline: Option<ObjectId>,
+    pub ray_tracing_pipeline: Option<ObjectId>,
     pub shader_objects: BTreeMap<u32, ObjectId>,
     pub descriptor_sets: Vec<DescriptorSlotState>,
     pub compute_descriptor_sets: Vec<DescriptorSlotState>,
+    pub ray_tracing_descriptor_sets: Vec<DescriptorSlotState>,
     pub vertex_buffers: Vec<VertexBindingState>,
     pub index_buffer: Option<IndexBindingState>,
     pub viewports: Vec<Viewport>,
@@ -347,8 +367,39 @@ impl DrawState {
         self.bindings(&self.descriptor_sets, capture, sequence)
     }
 
-    pub fn compute_descriptors(&self, capture: &Capture, sequence: u64) -> Vec<ResolvedBinding> {
-        self.bindings(&self.compute_descriptor_sets, capture, sequence)
+    pub fn descriptors_at(
+        &self,
+        bind_point: u32,
+        capture: &Capture,
+        sequence: u64,
+    ) -> Vec<ResolvedBinding> {
+        self.bindings(self.slots_at(bind_point), capture, sequence)
+    }
+
+    pub fn pipeline_at(&self, bind_point: u32) -> Option<ObjectId> {
+        match bind_point {
+            GRAPHICS_BIND_POINT => self.pipeline,
+            COMPUTE_BIND_POINT => self.compute_pipeline,
+            RAY_TRACING_BIND_POINT => self.ray_tracing_pipeline,
+            _ => None,
+        }
+    }
+
+    pub fn slots_at(&self, bind_point: u32) -> &[DescriptorSlotState] {
+        match bind_point {
+            COMPUTE_BIND_POINT => &self.compute_descriptor_sets,
+            RAY_TRACING_BIND_POINT => &self.ray_tracing_descriptor_sets,
+            _ => &self.descriptor_sets,
+        }
+    }
+
+    fn slots_at_mut(&mut self, bind_point: u32) -> Option<&mut Vec<DescriptorSlotState>> {
+        match bind_point {
+            GRAPHICS_BIND_POINT => Some(&mut self.descriptor_sets),
+            COMPUTE_BIND_POINT => Some(&mut self.compute_descriptor_sets),
+            RAY_TRACING_BIND_POINT => Some(&mut self.ray_tracing_descriptor_sets),
+            _ => None,
+        }
     }
 
     fn bindings(
@@ -595,6 +646,7 @@ pub struct Event {
     pub queue: u32,
     pub submission: u64,
     pub pipeline: Option<ObjectId>,
+    pub bind_point: u32,
     pub targets: Vec<ObjectId>,
     pub depth_target: Option<ObjectId>,
     pub attachments: Vec<EventAttachment>,
@@ -819,11 +871,7 @@ impl Event {
             return Vec::new();
         };
         let sequence = capture.descriptor_sequence(self.submission);
-        if self.kind == EventKind::Dispatch {
-            state.compute_descriptors(capture, sequence)
-        } else {
-            state.descriptors(capture, sequence)
-        }
+        state.descriptors_at(self.bind_point, capture, sequence)
     }
 }
 
@@ -1400,10 +1448,8 @@ impl<'a> Walker<'a> {
             label,
             queue: self.queue,
             submission: self.submission,
-            pipeline: match kind {
-                EventKind::Dispatch => self.state.compute_pipeline,
-                _ => self.state.pipeline,
-            },
+            pipeline: None,
+            bind_point: GRAPHICS_BIND_POINT,
             targets: if carries_pass(kind) {
                 self.targets.clone()
             } else {
@@ -1447,10 +1493,20 @@ impl<'a> Walker<'a> {
     }
 
     fn push_leaf(&mut self, kind: EventKind, label: String) -> usize {
+        let bind_point = match kind {
+            EventKind::Dispatch => COMPUTE_BIND_POINT,
+            _ => GRAPHICS_BIND_POINT,
+        };
+        self.push_leaf_at(kind, label, bind_point)
+    }
+
+    fn push_leaf_at(&mut self, kind: EventKind, label: String, bind_point: u32) -> usize {
         let index = self.push_event(kind, label);
+        self.events[index].bind_point = bind_point;
         if kind == EventKind::Draw || kind == EventKind::Dispatch {
             self.draws.push(index);
             let snapshot = self.snapshot();
+            self.events[index].pipeline = snapshot.pipeline_at(bind_point);
             self.events[index].state = Some(snapshot);
         }
         index
@@ -1477,6 +1533,18 @@ impl<'a> Walker<'a> {
         edges: Vec<ResourceEdge>,
     ) -> usize {
         let index = self.push_leaf(kind, label);
+        self.events[index].edges = edges;
+        index
+    }
+
+    fn push_leaf_with_at(
+        &mut self,
+        kind: EventKind,
+        label: String,
+        edges: Vec<ResourceEdge>,
+        bind_point: u32,
+    ) -> usize {
+        let index = self.push_leaf_at(kind, label, bind_point);
         self.events[index].edges = edges;
         index
     }
@@ -1757,14 +1825,19 @@ impl<'a> Walker<'a> {
             Command::BindPipeline {
                 bind_point,
                 pipeline,
-            } => {
-                if *bind_point == GRAPHICS_BIND_POINT {
+            } => match *bind_point {
+                GRAPHICS_BIND_POINT => {
                     self.state.pipeline = Some(*pipeline);
                     self.seed_viewport_state(*pipeline);
-                } else {
-                    self.state.compute_pipeline = Some(*pipeline);
                 }
-            }
+                COMPUTE_BIND_POINT => self.state.compute_pipeline = Some(*pipeline),
+                RAY_TRACING_BIND_POINT => self.state.ray_tracing_pipeline = Some(*pipeline),
+                _ => self.warning(format!(
+                    "BindPipeline used {} bind point {}, which the frame model does not hold",
+                    *bind_point,
+                    bind_point_name(*bind_point)
+                )),
+            },
             Command::BindDescriptorSets {
                 bind_point,
                 first_set,
@@ -1772,7 +1845,14 @@ impl<'a> Walker<'a> {
                 dynamic_offsets,
                 ..
             } => {
-                let compute = *bind_point != GRAPHICS_BIND_POINT;
+                if !binds_descriptors(*bind_point) {
+                    self.warning(format!(
+                        "BindDescriptorSets used {} bind point {}, which the frame model does not hold",
+                        *bind_point,
+                        bind_point_name(*bind_point)
+                    ));
+                    return Ok(());
+                }
                 let counts: Option<Vec<u32>> = sets
                     .iter()
                     .map(|set| self.capture.dynamic_count(*set))
@@ -1807,11 +1887,10 @@ impl<'a> Walker<'a> {
                     let end = (consumed + count).min(dynamic_offsets.len());
                     let offsets = dynamic_offsets[consumed..end].to_vec();
                     consumed = end;
-                    let target = if compute {
-                        &mut self.state.compute_descriptor_sets
-                    } else {
-                        &mut self.state.descriptor_sets
-                    };
+                    let target = self
+                        .state
+                        .slots_at_mut(*bind_point)
+                        .expect("lampas validated the descriptor bind point");
                     target.retain(|existing| existing.slot != slot);
                     let position = target.partition_point(|existing| existing.slot < slot);
                     target.insert(
@@ -1828,14 +1907,20 @@ impl<'a> Walker<'a> {
             Command::SetDescriptorBufferOffsets {
                 bind_point, sets, ..
             } => {
-                let compute = *bind_point != GRAPHICS_BIND_POINT;
+                if !binds_descriptors(*bind_point) {
+                    self.warning(format!(
+                        "SetDescriptorBufferOffsets used {} bind point {}, which the frame model does not hold",
+                        *bind_point,
+                        bind_point_name(*bind_point)
+                    ));
+                    return Ok(());
+                }
                 for set in sets.iter() {
                     let slot = set.set;
-                    let target = if compute {
-                        &mut self.state.compute_descriptor_sets
-                    } else {
-                        &mut self.state.descriptor_sets
-                    };
+                    let target = self
+                        .state
+                        .slots_at_mut(*bind_point)
+                        .expect("lampas validated the descriptor bind point");
                     target.retain(|existing| existing.slot != slot);
                     let position = target.partition_point(|existing| existing.slot < slot);
                     target.insert(
@@ -1859,13 +1944,19 @@ impl<'a> Walker<'a> {
                 bindings,
                 ..
             } => {
-                let compute = *bind_point != GRAPHICS_BIND_POINT;
+                if !binds_descriptors(*bind_point) {
+                    self.warning(format!(
+                        "PushDescriptorSet used {} bind point {}, which the frame model does not hold",
+                        *bind_point,
+                        bind_point_name(*bind_point)
+                    ));
+                    return Ok(());
+                }
                 let slot = *set;
-                let target = if compute {
-                    &mut self.state.compute_descriptor_sets
-                } else {
-                    &mut self.state.descriptor_sets
-                };
+                let target = self
+                    .state
+                    .slots_at_mut(*bind_point)
+                    .expect("lampas validated the descriptor bind point");
                 match target.iter_mut().find(|existing| existing.slot == slot) {
                     Some(existing) => {
                         for write in bindings {
@@ -2234,9 +2325,13 @@ impl<'a> Walker<'a> {
                 self.push_dispatch(label);
             }
             Command::DispatchIndirect { buffer, .. } => {
-                let mut edges = self.dispatch_edges();
+                let mut edges = self.dispatch_edges(COMPUTE_BIND_POINT);
                 edges.push(ResourceEdge::read(*buffer));
-                let index = self.push_leaf(EventKind::Dispatch, "DispatchIndirect".to_owned());
+                let index = self.push_leaf_at(
+                    EventKind::Dispatch,
+                    "DispatchIndirect".to_owned(),
+                    COMPUTE_BIND_POINT,
+                );
                 self.events[index].edges = edges;
             }
             Command::TraceRays {
@@ -2248,15 +2343,16 @@ impl<'a> Walker<'a> {
                 height,
                 depth,
             } => {
-                let mut edges = self.dispatch_edges();
+                let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT);
                 for region in [raygen, miss, hit, callable] {
                     if !region.buffer.is_none() {
                         edges.push(ResourceEdge::read(region.buffer));
                     }
                 }
-                let index = self.push_leaf(
+                let index = self.push_leaf_at(
                     EventKind::Dispatch,
                     format!("TraceRays({width} x {height} x {depth})"),
+                    RAY_TRACING_BIND_POINT,
                 );
                 self.events[index].edges = merge_edges(edges);
             }
@@ -2267,7 +2363,7 @@ impl<'a> Walker<'a> {
                 callable,
                 dispatch,
             } => {
-                let mut edges = self.dispatch_edges();
+                let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT);
                 for region in [raygen, miss, hit, callable] {
                     if !region.buffer.is_none() {
                         edges.push(ResourceEdge::read(region.buffer));
@@ -2276,12 +2372,13 @@ impl<'a> Walker<'a> {
                 if !dispatch.buffer.is_none() {
                     edges.push(ResourceEdge::read(dispatch.buffer));
                 }
-                let index = self.push_leaf(
+                let index = self.push_leaf_at(
                     EventKind::Dispatch,
                     format!(
                         "TraceRaysIndirect(#{}, +{})",
                         dispatch.buffer, dispatch.offset
                     ),
+                    RAY_TRACING_BIND_POINT,
                 );
                 self.events[index].edges = merge_edges(edges);
             }
@@ -2735,13 +2832,17 @@ impl<'a> Walker<'a> {
     }
 
     fn push_dispatch(&mut self, label: String) {
-        let edges = self.dispatch_edges();
-        self.push_leaf_with(EventKind::Dispatch, label, edges);
+        self.push_dispatch_at(COMPUTE_BIND_POINT, label);
     }
 
-    fn dispatch_edges(&self) -> Vec<ResourceEdge> {
+    fn push_dispatch_at(&mut self, bind_point: u32, label: String) {
+        let edges = self.dispatch_edges(bind_point);
+        self.push_leaf_with_at(EventKind::Dispatch, label, edges, bind_point);
+    }
+
+    fn dispatch_edges(&self, bind_point: u32) -> Vec<ResourceEdge> {
         let mut edges = Vec::new();
-        for slot in &self.state.compute_descriptor_sets {
+        for slot in self.state.slots_at(bind_point) {
             self.slot_edges(slot, &mut edges);
         }
         edges

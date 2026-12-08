@@ -125,16 +125,15 @@ impl Plan {
                     None
                 };
                 let view_format = match packing {
-                    Some(lampas_multisample::SamplePacking::Color { texel_bytes }) => {
-                        lampas_multisample::color_view_format(texel_bytes).ok_or(
-                            Error::UnreadableSample {
+                    Some(_) => {
+                        lampas_multisample::sample_view_format(format, source.aspect, image.format)
+                            .ok_or(Error::UnreadableSample {
                                 id: source.image,
                                 format: format.name(),
                                 aspect: source.aspect.name(),
-                            },
-                        )?
+                            })?
                     }
-                    _ => image.format,
+                    None => image.format,
                 };
                 targets.push(Target {
                     source: *source,
