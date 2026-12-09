@@ -116,6 +116,16 @@ impl Layer {
         for (memory, start, bytes) in sweep.writes() {
             attribute_segment(*memory, *start, bytes, &mut attributed);
         }
+        {
+            let mut ranges = tables().host_write_ranges_write();
+            for write in &attributed {
+                ranges.insert(
+                    write.memory,
+                    write.memory_offset,
+                    write.memory_offset.saturating_add(write.data.len() as u64),
+                );
+            }
+        }
         for write in attributed {
             self.record_host_write(
                 write.resource,

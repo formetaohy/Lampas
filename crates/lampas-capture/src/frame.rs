@@ -20,6 +20,7 @@ use crate::state::{
     ResourceEntry, tables,
 };
 
+type MemoryRanges = BTreeMap<usize, BTreeMap<ObjectId, Vec<(u64, u64)>>>;
 pub enum PresentOutcome {
     Ignored,
     RecordOnly,
@@ -1171,7 +1172,6 @@ impl Layer {
                 | None => {}
             }
         }
-        const MEMORY_RANGE_CHUNK: u64 = 1 << 30;
         let mut folded = BTreeMap::new();
         if has_sparse {
             let table = tables()
@@ -1207,44 +1207,37 @@ impl Layer {
                 .clone();
             folded = crate::sparse::resident_ranges(&table, &images, &memories);
         }
-        let mut claimed_devices = std::collections::BTreeSet::new();
+        let memory_plans = self.memory_snapshot_plans(&folded);
+        for device in memory_plans.keys() {
+            grouped.entry((*device, None)).or_default();
+        }
+        let mut emitted_devices = std::collections::BTreeSet::new();
         let mut snapshots = Vec::new();
         for ((device_handle, owner), group) in grouped {
             let buffers = group.buffers;
             let images = group.images;
             let mut memory_requests = Vec::new();
-            if !group.sparse.is_empty() && claimed_devices.insert(device_handle) {
-                for (memory, ranges) in folded.get(&device_handle).cloned().unwrap_or_default() {
-                    let Some(object) = tables()
-                        .memory_objects
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get(&memory)
-                        .copied()
-                    else {
-                        continue;
-                    };
-                    let mut chunks = Vec::new();
-                    for (offset, size) in ranges {
-                        if offset >= object.size {
-                            continue;
-                        }
-                        let mut position = offset;
-                        let mut remaining = size.min(object.size - offset);
-                        while remaining > 0 {
-                            let chunk = remaining.min(MEMORY_RANGE_CHUNK);
-                            chunks.push((position, chunk));
-                            position += chunk;
-                            remaining -= chunk;
-                        }
-                    }
+            if emitted_devices.insert(device_handle)
+                && let Some(memories) = memory_plans.get(&device_handle)
+            {
+                for (memory, chunks) in memories {
                     if chunks.is_empty() {
                         continue;
                     }
+                    let handle = {
+                        let objects = tables()
+                            .memory_objects
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        objects.get(memory).map(|object| object.handle)
+                    };
+                    let Some(handle) = handle else {
+                        continue;
+                    };
                     memory_requests.push(crate::readback::MemoryRequest {
-                        id: memory,
-                        memory: vk::DeviceMemory::from_raw(object.handle as u64),
-                        ranges: chunks,
+                        id: *memory,
+                        memory: vk::DeviceMemory::from_raw(handle as u64),
+                        ranges: chunks.clone(),
                     });
                 }
             }
@@ -1325,6 +1318,70 @@ impl Layer {
             stage,
             frame_index,
         }
+    }
+
+    fn memory_snapshot_plans(&self, folded: &MemoryRanges) -> MemoryRanges {
+        const MEMORY_RANGE_CHUNK: u64 = 1 << 30;
+        let host_writes = tables().host_write_ranges_read();
+        let objects = tables()
+            .memory_objects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ranges_of: BTreeMap<ObjectId, Vec<(u64, u64)>> = BTreeMap::new();
+        for memories in folded.values() {
+            for (memory, ranges) in memories {
+                ranges_of.entry(*memory).or_default().extend(ranges);
+            }
+        }
+        for (memory, object) in objects.iter() {
+            if ranges_of.contains_key(memory) {
+                continue;
+            }
+            let accumulated = host_writes.of(*memory);
+            if accumulated.is_empty() {
+                continue;
+            }
+            let ranges: Vec<(u64, u64)> = accumulated
+                .iter()
+                .filter_map(|&(start, end)| {
+                    let end = end.min(object.size);
+                    let start = start.min(end);
+                    (end > start).then_some((start, end - start))
+                })
+                .collect();
+            if !ranges.is_empty() {
+                ranges_of.entry(*memory).or_default().extend(ranges);
+            }
+        }
+        let mut per_device: MemoryRanges = BTreeMap::new();
+        for (memory, mut ranges) in ranges_of {
+            let Some(object) = objects.get(&memory) else {
+                continue;
+            };
+            crate::sparse::merge_ranges(&mut ranges);
+            let mut chunks = Vec::new();
+            for (offset, size) in ranges {
+                if offset >= object.size {
+                    continue;
+                }
+                let mut position = offset;
+                let mut remaining = size.min(object.size - offset);
+                while remaining > 0 {
+                    let chunk = remaining.min(MEMORY_RANGE_CHUNK);
+                    chunks.push((position, chunk));
+                    position += chunk;
+                    remaining -= chunk;
+                }
+            }
+            if chunks.is_empty() {
+                continue;
+            }
+            per_device
+                .entry(object.device)
+                .or_default()
+                .insert(memory, chunks);
+        }
+        per_device
     }
 
     fn readback_queue(
@@ -2299,16 +2356,21 @@ pub fn begin_recording_shared(
 
 pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
     let handle = command_buffer.as_raw() as usize;
-    {
+    let recording = {
         let mut write = tables().command_buffers_write();
+        let recording = write.get(&handle).map(|data| data.recording).unwrap_or(0);
         if let Some(data) = write.get_mut(&handle) {
             data.recording = 0;
             data.descriptor_buffers.clear();
             data.entry = None;
         }
         crate::state::invalidate_command_buffer(handle);
+        recording
+    };
+    let mut layer = crate::state::layer();
+    if layer.references_recording(recording) {
+        layer.retain_recordings();
     }
-    crate::state::layer().retain_recordings();
 }
 
 pub fn free_command_buffer_shared(command_buffer: vk::CommandBuffer) {

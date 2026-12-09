@@ -5,6 +5,7 @@ pub mod device;
 pub mod error;
 pub mod history;
 pub mod hostimage;
+pub mod mesh;
 pub mod multisample;
 pub mod object;
 pub mod patch;

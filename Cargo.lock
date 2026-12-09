@@ -442,6 +442,7 @@ dependencies = [
  "lampas-format",
  "lampas-image",
  "lampas-model",
+ "lampas-shader",
  "thiserror",
  "xxhash-rust",
 ]
@@ -488,6 +489,7 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "lampas-multisample",
+ "lampas-shader",
  "thiserror",
 ]
 

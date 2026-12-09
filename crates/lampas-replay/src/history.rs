@@ -1,7 +1,8 @@
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_frame::history::{
-    History, Observation, Plan, Reading, Request, Snapshot, VariantResult, Writer, WriterKind,
+    History, Observation, Plan, Probe, Reading, Request, Snapshot, VariantResult, Writer,
+    WriterKind,
 };
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::Object;
@@ -32,8 +33,10 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
         frame: Some(args.frame),
         variant: None,
     };
+    let mut groups: std::collections::BTreeMap<(u32, u32, u32), Vec<usize>> =
+        std::collections::BTreeMap::new();
     let mut observations = Vec::with_capacity(plan.writers.len());
-    for writer in &plan.writers {
+    for (position, writer) in plan.writers.iter().enumerate() {
         if !writer.kind.carries_value() {
             observations.push(Observation {
                 writer: writer.clone(),
@@ -52,13 +55,26 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
             });
             continue;
         }
-        let after = read_writer(capture, &plan, writer, None, &options)?;
         observations.push(Observation {
             writer: writer.clone(),
-            after,
+            after: Snapshot::default(),
             probed: true,
             variants: Vec::new(),
         });
+        groups
+            .entry((writer.probe, writer.event, writer.depth))
+            .or_default()
+            .push(position);
+    }
+    for ((probe, event, depth), positions) in groups {
+        let writers: Vec<&Writer> = positions
+            .iter()
+            .map(|position| &plan.writers[*position])
+            .collect();
+        let afters = read_group(capture, &plan, &writers, probe, event, depth, &options)?;
+        for (position, after) in positions.iter().zip(afters) {
+            observations[*position].after = after;
+        }
     }
     let mut history = History::build(plan, initial, observations);
     let multisampled = history.plan.samples > 1;
@@ -123,15 +139,8 @@ fn merged_differs(probed: &Snapshot, after: &Snapshot) -> bool {
     candidate.differs(after)
 }
 
-fn read_writer(
-    capture: &Capture,
-    plan: &Plan,
-    writer: &Writer,
-    variant: Option<lampas_frame::history::VariantKind>,
-    options: &Options,
-) -> Result<Snapshot, Error> {
-    let probes: Vec<PixelProbe> = writer
-        .probes
+fn probe_pixels(plan: &Plan, probes: &[Probe]) -> Vec<PixelProbe> {
+    probes
         .iter()
         .map(|probe| PixelProbe {
             image: probe.image,
@@ -141,7 +150,117 @@ fn read_writer(
             array_layer: probe.array_layer,
             aspect: probe.aspect,
         })
-        .collect();
+        .collect()
+}
+
+fn decode_probe(
+    capture: &Capture,
+    probe: &PixelProbe,
+    value: &replay::PixelValue,
+) -> Result<Vec<Reading>, Error> {
+    let Some(format) = image_format(capture, probe.image) else {
+        return Ok(Vec::new());
+    };
+    value
+        .samples
+        .iter()
+        .map(|bytes| Reading::of(probe.image, bytes, format, probe.aspect, value.window))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Error::from)
+}
+
+fn assemble(
+    capture: &Capture,
+    plan: &Plan,
+    writer: &Writer,
+    probes: &[PixelProbe],
+    values: &[replay::PixelValue],
+) -> Result<Snapshot, Error> {
+    let mut snapshot = Snapshot::default();
+    let mut per_sample = Vec::new();
+    for probe in &writer.probes {
+        let pixel = probe_pixels(plan, std::slice::from_ref(probe))
+            .into_iter()
+            .next()
+            .expect("lampas pixel probe conversion preserves one probe");
+        let Some(index) = probes.iter().position(|candidate| {
+            candidate.image == pixel.image
+                && candidate.aspect == pixel.aspect
+                && candidate.mip_level == pixel.mip_level
+                && candidate.array_layer == pixel.array_layer
+        }) else {
+            continue;
+        };
+        let decoded = decode_probe(capture, &pixel, &values[index])?;
+        if pixel.image == plan.image && pixel.aspect == plan.aspect {
+            snapshot.value = decoded.first().copied();
+            if decoded.len() > 1 {
+                per_sample = decoded;
+            }
+        } else if pixel.aspect == ImageAspect::Depth {
+            snapshot.depth = decoded;
+        } else if pixel.aspect == ImageAspect::Stencil {
+            snapshot.stencil = decoded;
+        }
+    }
+    snapshot.samples = per_sample;
+    Ok(snapshot)
+}
+
+fn read_group(
+    capture: &Capture,
+    plan: &Plan,
+    writers: &[&Writer],
+    probe_ordinal: u32,
+    event: u32,
+    depth: u32,
+    options: &Options,
+) -> Result<Vec<Snapshot>, Error> {
+    let mut probes: Vec<PixelProbe> = Vec::new();
+    for writer in writers {
+        for pixel in probe_pixels(plan, &writer.probes) {
+            if !probes.iter().any(|existing| {
+                existing.image == pixel.image
+                    && existing.aspect == pixel.aspect
+                    && existing.mip_level == pixel.mip_level
+                    && existing.array_layer == pixel.array_layer
+            }) {
+                probes.push(pixel);
+            }
+        }
+    }
+    let values = replay::read_pixels(
+        capture,
+        &Options {
+            compare: false,
+            validate: options.validate,
+            profile: false,
+            boundary: Some(Boundary {
+                event,
+                depth,
+                resource: None,
+                probe: Some(probe_ordinal),
+            }),
+            target: None,
+            frame: options.frame,
+            variant: None,
+        },
+        &probes,
+    )?;
+    writers
+        .iter()
+        .map(|writer| assemble(capture, plan, writer, &probes, &values))
+        .collect()
+}
+
+fn read_writer(
+    capture: &Capture,
+    plan: &Plan,
+    writer: &Writer,
+    variant: Option<lampas_frame::history::VariantKind>,
+    options: &Options,
+) -> Result<Snapshot, Error> {
+    let probes: Vec<PixelProbe> = probe_pixels(plan, &writer.probes);
     let values = replay::read_pixels(
         capture,
         &Options {
@@ -152,6 +271,7 @@ fn read_writer(
                 event: writer.event,
                 depth: writer.depth,
                 resource: None,
+                probe: Some(writer.probe),
             }),
             target: None,
             frame: options.frame,

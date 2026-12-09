@@ -880,6 +880,42 @@ impl FrameResources {
 }
 
 #[derive(Default)]
+pub struct HostWriteRanges {
+    ranges: BTreeMap<ObjectId, Vec<(u64, u64)>>,
+}
+
+impl HostWriteRanges {
+    pub fn insert(&mut self, memory: ObjectId, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let ranges = self.ranges.entry(memory).or_default();
+        let mut first = start;
+        let mut last = end;
+        let mut kept = Vec::with_capacity(ranges.len() + 1);
+        for &(lo, hi) in ranges.iter() {
+            if hi < first || lo > last {
+                kept.push((lo, hi));
+            } else {
+                first = first.min(lo);
+                last = last.max(hi);
+            }
+        }
+        kept.push((first, last));
+        kept.sort_unstable();
+        *ranges = kept;
+    }
+
+    pub fn of(&self, memory: ObjectId) -> &[(u64, u64)] {
+        self.ranges.get(&memory).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn remove(&mut self, memory: ObjectId) {
+        self.ranges.remove(&memory);
+    }
+}
+
+#[derive(Default)]
 pub struct AddressTable {
     pub buffer_addresses: BTreeMap<u64, usize>,
     pub buffer_address_of_handle: HashMap<usize, u64>,
@@ -918,6 +954,7 @@ pub struct Tables {
     pub sparse_buffers: RwLock<HashMap<ObjectId, lampas_model::vulkan::SparseBufferMemory>>,
     pub memory_objects: RwLock<HashMap<ObjectId, MemoryObject>>,
     pub memory_owners: RwLock<HashMap<ObjectId, Vec<MemoryOwner>>>,
+    pub host_write_ranges: RwLock<HostWriteRanges>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
@@ -980,6 +1017,7 @@ impl Tables {
             sparse_buffers: RwLock::new(HashMap::new()),
             memory_objects: RwLock::new(HashMap::new()),
             memory_owners: RwLock::new(HashMap::new()),
+            host_write_ranges: RwLock::new(HostWriteRanges::default()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
             update_templates: RwLock::new(HashMap::new()),
             warnings: Mutex::new((HashSet::new(), Vec::new())),
@@ -1201,6 +1239,18 @@ impl Tables {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub fn host_write_ranges_read(&self) -> std::sync::RwLockReadGuard<'_, HostWriteRanges> {
+        self.host_write_ranges
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn host_write_ranges_write(&self) -> std::sync::RwLockWriteGuard<'_, HostWriteRanges> {
+        self.host_write_ranges
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn memory_owners_read(
         &self,
     ) -> std::sync::RwLockReadGuard<'_, HashMap<ObjectId, Vec<MemoryOwner>>> {
@@ -1360,6 +1410,7 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
         let mut owners = tables().memory_owners_write();
         if kind == ObjectKind::Memory {
             owners.remove(&id);
+            tables().host_write_ranges_write().remove(id);
         }
         if matches!(kind, ObjectKind::Buffer | ObjectKind::Image) {
             for list in owners.values_mut() {
@@ -2422,6 +2473,14 @@ impl Layer {
             }
         }
         self.retain_recordings();
+    }
+
+    pub fn references_recording(&self, recording: u32) -> bool {
+        recording != 0
+            && (self.frame_recordings.contains(&recording)
+                || self.last_frame_recordings.contains(&recording)
+                || self.submitted_recordings.contains(&recording)
+                || self.last_submitted_recordings.contains(&recording))
     }
 
     pub fn retain_recordings(&mut self) {

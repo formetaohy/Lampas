@@ -39,6 +39,7 @@ pub struct Boundary {
     pub event: u32,
     pub depth: u32,
     pub resource: Option<ObjectId>,
+    pub probe: Option<u32>,
 }
 
 impl Default for Options {
@@ -164,7 +165,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
     let readback = replayer.readback(capture, frame, target)?;
     let mut comparison = match options.compare && replayer.remaining.is_none() {
-        true => replayer.verify_resources(capture, frame, &unordered)?,
+        true => Some(replayer.verify_resources(capture, frame, &unordered)?),
         false => None,
     };
     if let Some(comparison) = comparison.as_mut()
@@ -313,7 +314,31 @@ pub fn profile_frame(
     Ok((profile_report(&model, data), messages))
 }
 
+pub fn execute_instrumented(
+    capture: &Capture,
+    options: &Options,
+    instrumentation: &crate::mesh::MeshInstrumentation,
+    patch: Option<&crate::mesh::MeshPatch>,
+) -> Result<Vec<u8>, Error> {
+    let (_, _, bytes) = execute_core(capture, options, Some((instrumentation, patch)))?;
+    bytes.ok_or(Error::UnsupportedCapture(
+        "mesh extraction replay produced no output".to_owned(),
+    ))
+}
+
 fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_frame::Frame), Error> {
+    let (replayer, model, _) = execute_core(capture, options, None)?;
+    Ok((replayer, model))
+}
+
+fn execute_core(
+    capture: &Capture,
+    options: &Options,
+    instrumentation: Option<(
+        &crate::mesh::MeshInstrumentation,
+        Option<&crate::mesh::MeshPatch>,
+    )>,
+) -> Result<(Replayer, lampas_frame::Frame, Option<Vec<u8>>), Error> {
     if !capture.blockers.is_empty() {
         return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
     }
@@ -338,7 +363,7 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
     let model = lampas_frame::Frame::build(capture, frame)?;
     verify_acceleration_structures(capture, &scan)?;
     trace("create context");
-    let context = Context::create(capture, options.validate)?;
+    let context = Context::create_with(capture, options.validate, instrumentation.is_some())?;
     trace("create scene");
     let mut warnings = capture.warnings.clone();
     warnings.extend(context.warnings.iter().cloned());
@@ -360,6 +385,9 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
         &mut warnings,
         &mut patcher,
     )?;
+    if let Some((_, Some(patch))) = instrumentation {
+        write_mesh_patch(&mut scene, &context, upload_queue, upload_family, patch)?;
+    }
     trace("upload host image copies");
     let pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> = capture
         .frame_ops_for(frame)
@@ -415,13 +443,94 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
         nondeterministic: BTreeMap::new(),
         frame_resources: frame_resources(&model),
     };
+    let extraction = match instrumentation {
+        Some((instrumentation, _)) => Some(crate::mesh::apply_instrumentation(
+            &mut replayer.scene,
+            &replayer.context,
+            capture,
+            instrumentation,
+        )?),
+        None => None,
+    };
     trace("acceleration prestate");
     replayer.execute_prestate(capture, frame, &prestate)?;
     trace("load sparse binds");
     let sparse_binds = sparse_binds(capture, frame);
     trace("execute");
     replayer.execute(capture, frame, &sparse_binds, &model, options.profile)?;
-    Ok((replayer, model))
+    let bytes = match (instrumentation, extraction) {
+        (Some((instrumentation, _)), Some(state)) => {
+            check("vkDeviceWaitIdle", unsafe {
+                replayer.context.device.device_wait_idle()
+            })?;
+            let size = instrumentation.size;
+            let bytes = crate::mesh::read_output(&replayer.context, &state, size)?;
+            crate::mesh::destroy_output(&replayer.context, state);
+            Some(bytes)
+        }
+        _ => None,
+    };
+    Ok((replayer, model, bytes))
+}
+
+fn write_mesh_patch(
+    scene: &mut Scene,
+    context: &Context,
+    queue: vk::Queue,
+    family: u32,
+    patch: &crate::mesh::MeshPatch,
+) -> Result<(), Error> {
+    for write in &patch.writes {
+        let target = scene.buffer(write.buffer)?;
+        let staging = crate::content::create_staging(context, write.bytes.len() as u64)?;
+        let pointer = check("vkMapMemory", unsafe {
+            context.device.map_memory(
+                staging.memory,
+                0,
+                write.bytes.len() as u64,
+                vk::MemoryMapFlags::empty(),
+            )
+        })?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                write.bytes.as_ptr(),
+                pointer.cast::<u8>(),
+                write.bytes.len(),
+            );
+            context.device.unmap_memory(staging.memory);
+        }
+        context.one_shot(queue, family, |command_buffer| {
+            let region = vk::BufferCopy::default()
+                .src_offset(0)
+                .dst_offset(write.offset)
+                .size(write.bytes.len() as u64);
+            unsafe {
+                context
+                    .device
+                    .cmd_copy_buffer(command_buffer, staging.buffer, target, &[region])
+            };
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            unsafe {
+                context.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                )
+            };
+            Ok::<(), Error>(())
+        })??;
+        unsafe {
+            context.device.destroy_buffer(staging.buffer, None);
+            context.device.free_memory(staging.memory, None);
+        }
+    }
+    Ok(())
 }
 
 fn frame_resources(model: &lampas_frame::Frame) -> BTreeSet<ObjectId> {
@@ -583,7 +692,7 @@ fn locate(model: &lampas_frame::Frame, boundary: Boundary) -> Result<Remaining, 
         });
     }
     Ok(Remaining {
-        commands: event.command_end as usize,
+        commands: boundary.probe.unwrap_or(event.command_end) as usize,
     })
 }
 
@@ -5748,7 +5857,7 @@ impl Replayer {
         capture: &Capture,
         frame: u32,
         unordered: &[lampas_frame::UnorderedSpan],
-    ) -> Result<Option<Comparison>, Error> {
+    ) -> Result<Comparison, Error> {
         let totals = crate::verify::run(
             &self.scene,
             &self.context,
@@ -5765,7 +5874,10 @@ impl Replayer {
             && totals.uncovered == 0
             && totals.uncaptured == 0
         {
-            return Ok(None);
+            self.warnings.push(
+                "the capture holds no resource whose content replay could compare, so replay compared nothing and proves nothing about equality"
+                    .to_owned(),
+            );
         }
         let compared = totals.compared != 0;
         if !compared {
@@ -5781,7 +5893,7 @@ impl Replayer {
             && totals.uncovered == 0
             && totals.uncaptured == 0
             && totals.unordered.is_empty();
-        Ok(Some(Comparison {
+        Ok(Comparison {
             identical: compared && totals.differing == 0 && totals.unreadable == 0,
             proven,
             total_bytes: totals.compared,
@@ -5806,7 +5918,7 @@ impl Replayer {
                 .first()
                 .map(|difference| (difference.resource, difference.first_difference)),
             unordered: totals.unordered.clone(),
-        }))
+        })
     }
 
     fn readback_multisample(

@@ -341,7 +341,18 @@ unsafe extern "system" fn validation_message(
 
 impl Context {
     pub fn create(capture: &Capture, validate: bool) -> Result<Self, Error> {
-        let profile = Profile::of(capture)?;
+        Self::create_with(capture, validate, false)
+    }
+
+    pub fn create_with(
+        capture: &Capture,
+        validate: bool,
+        buffer_device_address: bool,
+    ) -> Result<Self, Error> {
+        let mut profile = Profile::of(capture)?;
+        if buffer_device_address {
+            profile.require_buffer_device_address();
+        }
         let entry =
             unsafe { ash::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
         trace("entry loaded");

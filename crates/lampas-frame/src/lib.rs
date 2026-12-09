@@ -3,6 +3,7 @@ pub mod digest;
 pub mod frame;
 pub mod geometry;
 pub mod history;
+pub mod meshgeom;
 pub mod order;
 pub mod span;
 pub mod stream;

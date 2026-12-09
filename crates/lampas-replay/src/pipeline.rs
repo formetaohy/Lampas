@@ -238,7 +238,7 @@ impl Scene {
         Ok(Some(handle))
     }
 
-    fn build_graphics_pipeline(
+    pub(crate) fn build_graphics_pipeline(
         &mut self,
         context: &Context,
         id: ObjectId,

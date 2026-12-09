@@ -103,6 +103,10 @@ impl Drop for Watch {
             .is_some_and(|existing| std::ptr::eq(Arc::as_ptr(existing), self))
         {
             registry.remove(&base);
+            memory_index()
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.memory);
         }
     }
 }
@@ -110,6 +114,20 @@ impl Drop for Watch {
 fn registry() -> &'static RwLock<BTreeMap<usize, Arc<Watch>>> {
     static REGISTRY: OnceLock<RwLock<BTreeMap<usize, Arc<Watch>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn memory_index() -> &'static RwLock<std::collections::HashMap<ObjectId, usize>> {
+    static INDEX: OnceLock<RwLock<std::collections::HashMap<ObjectId, usize>>> = OnceLock::new();
+    INDEX.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
+}
+
+fn open_watches() -> &'static AtomicUsize {
+    static OPEN: AtomicUsize = AtomicUsize::new(0);
+    &OPEN
+}
+
+pub fn any_open() -> bool {
+    open_watches().load(Ordering::Acquire) != 0
 }
 
 fn fault_lock() -> &'static Mutex<()> {
@@ -137,12 +155,14 @@ fn lookup(address: usize) -> Option<(Arc<Watch>, usize)> {
 }
 
 fn find(memory: ObjectId) -> Option<Arc<Watch>> {
-    let registry = registry()
+    let base = *memory_index()
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    registry
-        .values()
-        .find(|watch| watch.memory == memory)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&memory)?;
+    registry()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&base)
         .cloned()
 }
 
@@ -165,7 +185,9 @@ fn faulted(address: usize) -> bool {
             watch.refresh_page(page, &mappings);
             drop(mappings);
             state.store(OPEN, Ordering::Release);
-            watch.open.fetch_add(1, Ordering::AcqRel);
+            if watch.open.fetch_add(1, Ordering::AcqRel) == 0 {
+                open_watches().fetch_add(1, Ordering::AcqRel);
+            }
             watch.queue_dirty(page);
             true
         }
@@ -216,18 +238,20 @@ pub fn map(
                 mappings: Mutex::new(Vec::new()),
                 dirty: Mutex::new(Vec::new()),
             });
+            let base = watch.shadow.app() as usize;
             let mut registry = registry()
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = registry
-                .values()
-                .find(|existing| existing.memory == memory)
-                .cloned()
-            {
-                existing
-            } else {
-                registry.insert(watch.shadow.app() as usize, Arc::clone(&watch));
-                watch
+            match registry.get(&base).cloned() {
+                Some(existing) => existing,
+                None => {
+                    registry.insert(base, Arc::clone(&watch));
+                    memory_index()
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(memory, base);
+                    watch
+                }
             }
         }
     };
@@ -263,6 +287,9 @@ impl Sweep {
 }
 
 pub fn scan() -> Sweep {
+    if !any_open() {
+        return Sweep::empty();
+    }
     let watches: Vec<Arc<Watch>> = {
         let registry = registry()
             .read()
@@ -312,6 +339,10 @@ pub fn finish(memory: ObjectId) -> Sweep {
             .is_some_and(|existing| Arc::ptr_eq(existing, &watch))
         {
             registry.remove(&base);
+            memory_index()
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&memory);
         }
     }
     sweep
@@ -385,7 +416,6 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     if claimed.is_empty() {
         return;
     }
-    let page_size = platform::page_size() as usize;
     let mut segments: Vec<(u64, Vec<u8>)> = Vec::new();
     for page in &claimed {
         let start = *page as u64 * platform::page_size();
@@ -394,21 +424,17 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         if length == 0 {
             continue;
         }
-        let mut snapshot = vec![0u8; length];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                watch.shadow.ops().add(*page * page_size),
-                snapshot.as_mut_ptr(),
-                length,
-            );
-        }
+        let page_size = platform::page_size() as usize;
+        let shadow = unsafe {
+            std::slice::from_raw_parts(watch.shadow.ops().add(*page * page_size), length)
+        };
         let baseline = unsafe {
             std::slice::from_raw_parts(watch.baseline.ops().add(*page * page_size), length)
         };
         let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-        collect_diff(&snapshot, baseline, start, &mut spans);
+        collect_diff(shadow, baseline, start, &mut spans);
         for (base, first, last) in spans {
-            segments.push((base, snapshot[first..last].to_vec()));
+            segments.push((base, shadow[first..last].to_vec()));
         }
     }
     let mappings = watch
@@ -457,7 +483,9 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             match state.load(Ordering::Acquire) {
                 SCANNING => {
                     state.store(PROTECTED, Ordering::Release);
-                    watch.open.fetch_sub(1, Ordering::AcqRel);
+                    if watch.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        open_watches().fetch_sub(1, Ordering::AcqRel);
+                    }
                     reprotect.push(page);
                 }
                 DIRTY => {

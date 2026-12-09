@@ -2452,6 +2452,12 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                 "compare resources={} uncovered={}\n",
                 comparison.compared_resources, comparison.uncovered_resources
             ));
+            if comparison.total_bytes == 0 {
+                out.push_str("compare comparedBytes=0\n");
+                out.push_str(
+                    "w replay compared zero bytes, so nothing is proven; the warnings below name the reason\n",
+                );
+            }
             if comparison.end_only_resources > 0 {
                 out.push_str(&format!(
                     "compare endOnly={} endOnlyBytes={}\n",
@@ -2703,6 +2709,97 @@ pub fn geometry(geometry: &lampas_frame::geometry::Geometry) -> String {
             out.push_str(&parts.join(","));
         }
         out.push('\n');
+    }
+    out
+}
+
+pub fn mesh_geometry(geometry: &lampas_frame::meshgeom::MeshGeometry) -> String {
+    let mut out = format!(
+        "event {} meshlets={}\n",
+        geometry.event,
+        geometry.meshlets.len()
+    );
+    for column in &geometry.vertex_columns {
+        out.push_str(&format!(
+            "vertexColumn name={} location={} builtin={} components={}\n",
+            quote(&column.name),
+            column
+                .location
+                .map(|location| location.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            column.built_in.clone().unwrap_or_else(|| "-".to_owned()),
+            column.components
+        ));
+    }
+    for column in &geometry.primitive_columns {
+        out.push_str(&format!(
+            "primitiveColumn name={} location={} builtin={} components={}\n",
+            quote(&column.name),
+            column
+                .location
+                .map(|location| location.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            column.built_in.clone().unwrap_or_else(|| "-".to_owned()),
+            column.components
+        ));
+    }
+    for meshlet in &geometry.meshlets {
+        out.push_str(&format!(
+            "meshlet {} vertices={} primitives={}\n",
+            meshlet.meshlet, meshlet.vertex_count, meshlet.primitive_count
+        ));
+        out.push_str("vertex");
+        for column in &geometry.vertex_columns {
+            out.push_str(&format!(" {}", column.name));
+        }
+        out.push('\n');
+        for vertex in &meshlet.vertices {
+            out.push_str(&vertex.vertex.to_string());
+            for (column, values) in geometry.vertex_columns.iter().zip(vertex.values.iter()) {
+                out.push(' ');
+                let shown = usize::from(column.components).max(1);
+                let parts: Vec<String> = values[..shown.min(values.len())]
+                    .iter()
+                    .map(|value| short(*value))
+                    .collect();
+                out.push_str(&parts.join(","));
+            }
+            out.push('\n');
+        }
+        out.push_str("primitive indices");
+        for column in &geometry.primitive_columns {
+            out.push_str(&format!(" {}", column.name));
+        }
+        out.push('\n');
+        for primitive in &meshlet.primitives {
+            out.push_str(&primitive.primitive.to_string());
+            out.push(' ');
+            out.push_str(
+                &primitive
+                    .indices
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            for (column, values) in geometry
+                .primitive_columns
+                .iter()
+                .zip(primitive.values.iter())
+            {
+                out.push(' ');
+                let shown = usize::from(column.components).max(1);
+                let parts: Vec<String> = values[..shown.min(values.len())]
+                    .iter()
+                    .map(|value| short(*value))
+                    .collect();
+                out.push_str(&parts.join(","));
+            }
+            if primitive.culled {
+                out.push_str(" culled");
+            }
+            out.push('\n');
+        }
     }
     out
 }

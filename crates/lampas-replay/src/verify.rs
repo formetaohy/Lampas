@@ -821,7 +821,11 @@ pub fn run(
             .as_ref()
             .filter(|snapshot| snapshot.is_complete())
             .map(|snapshot| &snapshot.content);
-        if restored.is_none() && !frame_resources.contains(&id) {
+        let memory_backed = matches!(
+            expected.content,
+            lampas_model::vulkan::Content::Memory { .. }
+        );
+        if restored.is_none() && !memory_backed && !frame_resources.contains(&id) {
             totals.end_only += 1;
             totals.end_only_bytes = totals.end_only_bytes.saturating_add(expected.byte_len());
             crate::replay::trace(&format!(
