@@ -14,6 +14,17 @@ use crate::error::{Error, check};
 
 const ARENA_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 const ARENA_ALIGNMENT: u64 = 256;
+
+const STORE_OP_STORE: u32 = 0;
+const STORE_OP_DONT_CARE: u32 = 1;
+const STORE_OP_NONE: u32 = 1_000_400_000;
+
+pub fn preserved_store(op: u32) -> u32 {
+    match op {
+        STORE_OP_DONT_CARE | STORE_OP_NONE => STORE_OP_STORE,
+        other => other,
+    }
+}
 const PORTABLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
         | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
@@ -1732,13 +1743,16 @@ impl Scene {
                     .format(vk::Format::from_raw(attachment.format as i32))
                     .samples(vk::SampleCountFlags::from_raw(attachment.samples))
                     .load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
-                    .store_op(vk::AttachmentStoreOp::from_raw(attachment.store_op as i32))
+                    .store_op(vk::AttachmentStoreOp::from_raw(
+                        preserved_store(attachment.store_op) as i32,
+                    ))
                     .stencil_load_op(vk::AttachmentLoadOp::from_raw(
                         attachment.stencil_load_op as i32,
                     ))
-                    .stencil_store_op(vk::AttachmentStoreOp::from_raw(
-                        attachment.stencil_store_op as i32,
-                    ))
+                    .stencil_store_op(vk::AttachmentStoreOp::from_raw(preserved_store(
+                        attachment.stencil_store_op,
+                    )
+                        as i32))
                     .initial_layout(image_layout(attachment.initial_layout))
                     .final_layout(image_layout(attachment.final_layout));
                 match stencil {
@@ -1964,13 +1978,16 @@ impl Scene {
                     .format(vk::Format::from_raw(attachment.format as i32))
                     .samples(vk::SampleCountFlags::from_raw(attachment.samples))
                     .load_op(vk::AttachmentLoadOp::from_raw(attachment.load_op as i32))
-                    .store_op(vk::AttachmentStoreOp::from_raw(attachment.store_op as i32))
+                    .store_op(vk::AttachmentStoreOp::from_raw(
+                        preserved_store(attachment.store_op) as i32,
+                    ))
                     .stencil_load_op(vk::AttachmentLoadOp::from_raw(
                         attachment.stencil_load_op as i32,
                     ))
-                    .stencil_store_op(vk::AttachmentStoreOp::from_raw(
-                        attachment.stencil_store_op as i32,
-                    ))
+                    .stencil_store_op(vk::AttachmentStoreOp::from_raw(preserved_store(
+                        attachment.stencil_store_op,
+                    )
+                        as i32))
                     .initial_layout(image_layout(attachment.initial_layout))
                     .final_layout(image_layout(attachment.final_layout))
             })

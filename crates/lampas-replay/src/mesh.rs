@@ -7,8 +7,8 @@ use lampas_model::vulkan::{GraphicsPipeline, Object, PipelineStage, Specializati
 use crate::error::{Error, check};
 use crate::replay::{Boundary, Options};
 
-const STAGE_MESH_EXT: u32 = 0x40;
-const STAGE_TASK_EXT: u32 = 0x80;
+const STAGE_MESH_EXT: u32 = lampas_shader::ShaderStage::Mesh.vulkan_flag();
+const STAGE_TASK_EXT: u32 = lampas_shader::ShaderStage::Task.vulkan_flag();
 
 #[derive(Clone, Debug)]
 pub struct MeshDraw {
@@ -46,6 +46,7 @@ pub struct MeshInstrumentation {
     pub mesh_output: Option<lampas_shader::meshout::MeshOutput>,
     pub task_output: Option<lampas_shader::meshout::TaskOutput>,
     pub slots: u64,
+    pub prefixes: Vec<u64>,
 }
 
 pub(crate) struct ExtractionState {
@@ -101,46 +102,109 @@ pub(crate) fn instrument_pipeline(
             ));
         }
     }
+    let relay_words = match (task, mesh) {
+        (Some(task_stage), Some(_)) if !task_only => {
+            let task_entry = capture
+                .objects
+                .get(task_stage.module)
+                .ok_or(Error::MissingObject(task_stage.module.raw()))?;
+            let Object::Shader(task_shader) = &task_entry.object else {
+                return Err(Error::MissingObject(task_stage.module.raw()));
+            };
+            Some(task_shader.code.clone())
+        }
+        _ => None,
+    };
+    let relay_stage = match task_only {
+        true => None,
+        false => task,
+    };
+    let has_relay = relay_words.is_some();
     let instrumented = lampas_shader::meshout::instrument(
         &shader.code,
         &lampas_shader::meshout::InstrumentConfig {
             spec_id: None,
             spec_value,
+            relay: relay_words,
+            slots,
         },
     )
     .map_err(|error| Error::UnsupportedCapture(format!("mesh instrumentation: {error}")))?;
+    let relay_module = match (has_relay, relay_stage) {
+        (true, Some(task_stage)) => {
+            let task_entry = capture
+                .objects
+                .get(task_stage.module)
+                .ok_or(Error::MissingObject(task_stage.module.raw()))?;
+            let Object::Shader(task_shader) = &task_entry.object else {
+                return Err(Error::MissingObject(task_stage.module.raw()));
+            };
+            let relayed = lampas_shader::meshout::instrument(
+                &task_shader.code,
+                &lampas_shader::meshout::InstrumentConfig {
+                    spec_id: None,
+                    spec_value: Vec::new(),
+                    relay: Some(shader.code.clone()),
+                    slots,
+                },
+            )
+            .map_err(|error| Error::UnsupportedCapture(format!("mesh instrumentation: {error}")))?;
+            Some(InstrumentedModule {
+                pipeline: pipeline_id,
+                stage: task_stage.stage,
+                module: ObjectId::from_raw(0x7fff_1000 + pipeline_id.raw()),
+                original: task_stage.module,
+                spirv: relayed.spirv,
+                spec_id: relayed
+                    .task_output
+                    .as_ref()
+                    .map(|output| output.spec_id)
+                    .unwrap_or(lampas_shader::meshout::DEFAULT_SPEC_ID),
+            })
+        }
+        _ => None,
+    };
     let module = ObjectId::from_raw(0x7fff_0000 + pipeline_id.raw());
     let (mesh_output, task_output) = (
         instrumented.mesh_output.clone(),
         instrumented.task_output.clone(),
     );
-    let size = mesh_output
+    let prefix_bytes = (slots.saturating_add(1)).saturating_mul(4);
+    let mesh_size = mesh_output
         .as_ref()
         .map(|output| slots.saturating_mul(u64::from(output.meshlet_stride)))
-        .unwrap_or(0)
-        .max(
-            task_output
-                .as_ref()
-                .map(|output| slots.saturating_mul(u64::from(output.slot_stride)))
-                .unwrap_or(0),
-        );
+        .unwrap_or(0);
+    let task_size = task_output
+        .as_ref()
+        .map(|output| slots.saturating_mul(u64::from(output.slot_stride)))
+        .unwrap_or(0);
+    let size = if relay_module.is_some() {
+        mesh_size.saturating_add(prefix_bytes)
+    } else {
+        mesh_size.max(task_size).max(prefix_bytes)
+    };
+    let mut modules = vec![InstrumentedModule {
+        pipeline: pipeline_id,
+        stage: stage.stage,
+        module,
+        original: stage.module,
+        spirv: instrumented.spirv,
+        spec_id: mesh_output
+            .as_ref()
+            .map(|output| output.spec_id)
+            .or_else(|| task_output.as_ref().map(|output| output.spec_id))
+            .unwrap_or(lampas_shader::meshout::DEFAULT_SPEC_ID),
+    }];
+    if let Some(relay_module) = relay_module {
+        modules.push(relay_module);
+    }
     Ok(Some(MeshInstrumentation {
-        modules: vec![InstrumentedModule {
-            pipeline: pipeline_id,
-            stage: stage.stage,
-            module,
-            original: stage.module,
-            spirv: instrumented.spirv,
-            spec_id: mesh_output
-                .as_ref()
-                .map(|output| output.spec_id)
-                .or_else(|| task_output.as_ref().map(|output| output.spec_id))
-                .unwrap_or(lampas_shader::meshout::DEFAULT_SPEC_ID),
-        }],
+        modules,
         size: size.max(1),
         mesh_output,
         task_output,
         slots,
+        prefixes: Vec::new(),
     }))
 }
 
@@ -151,6 +215,36 @@ pub(crate) fn apply_instrumentation(
     instrumentation: &MeshInstrumentation,
 ) -> Result<ExtractionState, Error> {
     let state = allocate_output(context, instrumentation.size)?;
+    if !instrumentation.prefixes.is_empty()
+        && let Some(output) = &instrumentation.mesh_output
+    {
+        let stride = u64::from(output.meshlet_stride);
+        let bytes: Vec<u8> = instrumentation
+            .prefixes
+            .iter()
+            .flat_map(|prefix| {
+                u32::try_from(prefix * stride)
+                    .expect("prefix offset fits")
+                    .to_le_bytes()
+            })
+            .collect();
+        let length = bytes.len().min(state.bytes as usize) as u64;
+        if length > 0 {
+            let pointer = check("vkMapMemory", unsafe {
+                context
+                    .device
+                    .map_memory(state.memory, 0, length, vk::MemoryMapFlags::empty())
+            })?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    pointer.cast::<u8>(),
+                    length as usize,
+                );
+                context.device.unmap_memory(state.memory);
+            }
+        }
+    }
     let info = vk::BufferDeviceAddressInfo::default().buffer(state.buffer);
     let address = context.buffer_address(&info)?;
     for module in &instrumentation.modules {
@@ -159,24 +253,39 @@ pub(crate) fn apply_instrumentation(
             context.device.create_shader_module(&create, None)
         })?;
         scene.shaders.insert(module.module, handle);
-        let Some(entry) = capture.objects.get(module.pipeline) else {
-            return Err(Error::MissingObject(module.pipeline.raw()));
+    }
+    let mut by_pipeline: std::collections::BTreeMap<ObjectId, Vec<&InstrumentedModule>> =
+        std::collections::BTreeMap::new();
+    for module in &instrumentation.modules {
+        by_pipeline.entry(module.pipeline).or_default().push(module);
+    }
+    for (pipeline_id, modules) in &by_pipeline {
+        let Some(entry) = capture.objects.get(*pipeline_id) else {
+            return Err(Error::MissingObject(pipeline_id.raw()));
         };
         let Object::GraphicsPipeline(pipeline) = &entry.object else {
-            return Err(Error::MissingObject(module.pipeline.raw()));
+            return Err(Error::MissingObject(pipeline_id.raw()));
         };
         let mut patched: GraphicsPipeline = pipeline.as_ref().clone();
-        for stage in patched.stages.iter_mut() {
-            if stage.stage != module.stage || stage.module != module.original {
-                continue;
+        for module in modules {
+            for stage in patched.stages.iter_mut() {
+                let original_stage =
+                    if stage.stage == module.stage && stage.module == module.original {
+                        Some(stage.module)
+                    } else {
+                        None
+                    };
+                if original_stage.is_none() {
+                    continue;
+                }
+                stage.module = module.module;
+                merge_spec_constant(stage, module.spec_id, address);
             }
-            stage.module = module.module;
-            merge_spec_constant(stage, module.spec_id, address);
         }
-        let previous = scene.graphics_pipelines.get(&module.pipeline).copied();
-        scene.create_graphics_pipeline(context, module.pipeline, &patched)?;
+        let previous = scene.graphics_pipelines.get(pipeline_id).copied();
+        scene.create_graphics_pipeline(context, *pipeline_id, &patched)?;
         if let Some(previous) = previous
-            && Some(previous) != scene.graphics_pipelines.get(&module.pipeline).copied()
+            && Some(previous) != scene.graphics_pipelines.get(pipeline_id).copied()
         {
             unsafe { context.device.destroy_pipeline(previous, None) };
         }
@@ -333,6 +442,7 @@ pub fn extract(
             ));
         }
     };
+    instrumentation.prefixes = task_prefixes(&task_instrumentation, &task_bytes);
     let bytes = run_pass(
         capture,
         event,
@@ -342,12 +452,49 @@ pub fn extract(
         &instrumentation,
         patch,
     )?;
+    let table_bytes = emitted.saturating_add(1).saturating_mul(4) as usize;
+    let bytes = if bytes.len() >= table_bytes {
+        bytes[table_bytes..].to_vec()
+    } else {
+        bytes
+    };
     Ok(MeshExtraction {
         mesh_output: instrumentation.mesh_output.take(),
         task_output: task_instrumentation.task_output.clone(),
         bytes,
         meshlets: emitted,
     })
+}
+
+fn task_prefixes(instrumentation: &MeshInstrumentation, bytes: &[u8]) -> Vec<u64> {
+    let Some(output) = instrumentation.task_output.as_ref() else {
+        return Vec::new();
+    };
+    let stride = u64::from(output.slot_stride);
+    let mut prefixes = Vec::new();
+    let mut total = 0u64;
+    for slot in 0..instrumentation.slots {
+        prefixes.push(total);
+        let base = slot.saturating_mul(stride) as usize + output.counts_offset as usize;
+        let Some(counts) = bytes.get(base..base + 12) else {
+            prefixes.push(total);
+            return prefixes;
+        };
+        let read = |index: usize| {
+            u32::from_le_bytes(
+                counts[index * 4..index * 4 + 4]
+                    .try_into()
+                    .expect("four bytes"),
+            )
+        };
+        total = total.saturating_add(
+            u64::from(read(0))
+                .saturating_mul(u64::from(read(1)))
+                .saturating_mul(u64::from(read(2))),
+        );
+    }
+    prefixes.push(total);
+    prefixes
 }
 
 fn meshlets_of(instrumentation: &MeshInstrumentation, bytes: &[u8]) -> Option<u64> {

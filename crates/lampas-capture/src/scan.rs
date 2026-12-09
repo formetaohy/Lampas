@@ -113,7 +113,7 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
             };
             if let Some((generation, bindings)) = snapshot {
                 let mut used = Vec::new();
-                crate::frame::collect_binding_resources(&bindings, &mut used);
+                crate::emit::collect_binding_resources(&bindings, &mut used);
                 resources.extend(used);
                 descriptor_sets.push((set, generation, bindings));
             }
@@ -122,7 +122,7 @@ fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
             let resolved = crate::state::resolve_descriptor_buffer_cached(buffer, offset, layout);
             if let Ok(resolution) = &resolved {
                 let mut used = Vec::new();
-                crate::frame::collect_binding_resources(&resolution.bindings, &mut used);
+                crate::emit::collect_binding_resources(&resolution.bindings, &mut used);
                 resources.extend(used);
             }
             descriptor_buffers.push(DescriptorBufferScan {
@@ -177,7 +177,7 @@ pub fn resource_set_of(scans: &BTreeMap<u32, Arc<RecordingScan>>) -> BTreeSet<Ob
             continue;
         }
         if let Some(bindings) = crate::state::descriptor_bindings(set) {
-            crate::frame::collect_binding_resources(&bindings, &mut used);
+            crate::emit::collect_binding_resources(&bindings, &mut used);
         }
     }
     for (buffer, offset, layout) in scans
@@ -187,7 +187,7 @@ pub fn resource_set_of(scans: &BTreeMap<u32, Arc<RecordingScan>>) -> BTreeSet<Ob
     {
         if let Ok(resolved) = crate::state::resolve_descriptor_buffer_cached(buffer, offset, layout)
         {
-            crate::frame::collect_binding_resources(&resolved.bindings, &mut used);
+            crate::emit::collect_binding_resources(&resolved.bindings, &mut used);
         }
     }
     used.sort_unstable();

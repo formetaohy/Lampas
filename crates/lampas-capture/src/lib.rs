@@ -4,6 +4,7 @@ mod clock;
 mod command;
 mod coverage;
 mod dispatch;
+mod emit;
 mod entry;
 mod event;
 mod executor;

@@ -15,7 +15,7 @@ use lampas_model::vulkan::{
 use crate::context::{Context, image_layout, raw_clear};
 use crate::descriptor;
 use crate::error::{Error, check};
-use crate::object::Scene;
+use crate::object::{Scene, preserved_store};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -1032,17 +1032,6 @@ enum PassState {
         begin: Box<Command>,
         profile: Option<crate::profile::Mark>,
     },
-}
-
-const STORE_OP_STORE: u32 = 0;
-const STORE_OP_DONT_CARE: u32 = 1;
-const STORE_OP_NONE: u32 = 1_000_400_000;
-
-fn preserved_store(op: u32) -> u32 {
-    match op {
-        STORE_OP_DONT_CARE | STORE_OP_NONE => STORE_OP_STORE,
-        other => other,
-    }
 }
 
 impl PassState {

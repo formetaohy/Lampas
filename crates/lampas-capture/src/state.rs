@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use ash::vk::{self, Handle};
+use lampas_core::binary::Writer;
 use lampas_core::{ObjectAllocator, ObjectId, ObjectKind};
 use lampas_format::{ChunkSpool, SpoolTarget};
 use lampas_image::{ClearValue, PixelFormat};
@@ -559,15 +560,7 @@ pub struct RecordingScan {
     pub shader_writes: bool,
 }
 
-pub struct RecordingBuffer {
-    pub recording: u32,
-    pub id: ObjectId,
-    pub level: u32,
-    pub begin: RecordingBegin,
-    pub stream: ChunkSpool,
-    pub block: lampas_model::CommandBlockEncoder,
-    pub sink: crate::blockpipe::BlockSink,
-    pub commands: u32,
+pub struct RecordingState {
     pub updates: Vec<RecordingUpdate>,
     pub resources: Vec<ObjectId>,
     pub passes: Vec<(ObjectId, ObjectId, Vec<ObjectId>)>,
@@ -580,6 +573,43 @@ pub struct RecordingBuffer {
     pub range_arrays: Vec<(lampas_core::ObjectId, u64, u64)>,
     pub transfer_writes: Vec<(ObjectId, u64, u64)>,
     pub shader_writes: bool,
+    pub commands: u32,
+}
+
+impl RecordingState {
+    pub fn new(colors: ColorState) -> Self {
+        Self {
+            updates: Vec::new(),
+            resources: Vec::new(),
+            passes: Vec::new(),
+            colors,
+            children: BTreeSet::new(),
+            descriptor_sets: BTreeSet::new(),
+            descriptor_buffers: BTreeSet::new(),
+            queries: BTreeMap::new(),
+            indirect2: Vec::new(),
+            range_arrays: Vec::new(),
+            transfer_writes: Vec::new(),
+            shader_writes: false,
+            commands: 0,
+        }
+    }
+
+    pub fn use_resource(&mut self, resource: ObjectId) {
+        self.resources.push(resource);
+    }
+}
+
+pub struct RecordingBuffer {
+    pub recording: u32,
+    pub id: ObjectId,
+    pub level: u32,
+    pub begin: RecordingBegin,
+    pub stream: ChunkSpool,
+    pub block: lampas_model::CommandBlockEncoder,
+    pub sink: crate::blockpipe::BlockSink,
+    pub commands: u32,
+    pub state: RecordingState,
     pub submitted: bool,
     pub scan_cache: Option<Arc<RecordingScan>>,
 }
@@ -593,35 +623,31 @@ impl RecordingBuffer {
         }
         let scan = Arc::new(RecordingScan {
             generation: self.commands,
-            resources: Arc::new(self.resources.clone()),
-            updates: Arc::new(self.updates.clone()),
-            children: Arc::new(self.children.clone()),
-            descriptor_sets: Arc::new(self.descriptor_sets.clone()),
-            descriptor_buffers: Arc::new(self.descriptor_buffers.clone()),
-            queries: Arc::new(self.queries.clone()),
-            indirect2: Arc::new(self.indirect2.clone()),
-            range_arrays: Arc::new(self.range_arrays.clone()),
-            transfer_writes: Arc::new(self.transfer_writes.clone()),
-            shader_writes: self.shader_writes,
+            resources: Arc::new(self.state.resources.clone()),
+            updates: Arc::new(self.state.updates.clone()),
+            children: Arc::new(self.state.children.clone()),
+            descriptor_sets: Arc::new(self.state.descriptor_sets.clone()),
+            descriptor_buffers: Arc::new(self.state.descriptor_buffers.clone()),
+            queries: Arc::new(self.state.queries.clone()),
+            indirect2: Arc::new(self.state.indirect2.clone()),
+            range_arrays: Arc::new(self.state.range_arrays.clone()),
+            transfer_writes: Arc::new(self.state.transfer_writes.clone()),
+            shader_writes: self.state.shader_writes,
         });
         self.scan_cache = Some(Arc::clone(&scan));
         scan
     }
-}
 
-impl RecordingBuffer {
-    pub fn push_command(
-        &mut self,
-        command: &lampas_model::vulkan::Command,
-    ) -> Result<(), lampas_format::Error> {
+    pub fn emit<R>(&mut self, write: impl FnOnce(&mut RecordingState, &mut Writer) -> R) -> R {
         if self.block.commands() > 0 && self.block.bytes() >= crate::io::BLOCK_TARGET_BYTES {
-            self.seal()?;
+            self.seal()
+                .expect("lampas capture stream append must succeed");
         }
-        self.block
-            .push(command)
-            .expect("lampas command encoding must succeed");
+        self.state.commands = self.commands;
+        let state = &mut self.state;
+        let result = self.block.emit(|writer| write(state, writer));
         self.commands = self.commands.saturating_add(1);
-        Ok(())
+        result
     }
 
     pub fn seal(&mut self) -> Result<(), lampas_format::Error> {
@@ -631,7 +657,10 @@ impl RecordingBuffer {
         }
         let block = std::mem::replace(
             &mut self.block,
-            lampas_model::CommandBlockEncoder::new(self.recording),
+            lampas_model::CommandBlockEncoder::with_capacity(
+                self.recording,
+                crate::io::BLOCK_TARGET_BYTES,
+            ),
         );
         let payload = block.finish();
         self.sink.submit(
@@ -2601,6 +2630,7 @@ impl Layer {
                     .get(&recording)
                     .map(|entry| {
                         crate::state::lock_recording(entry)
+                            .state
                             .children
                             .iter()
                             .copied()
@@ -4087,18 +4117,7 @@ pub fn detach_capture(
                     block,
                     sink: buffer.sink.clone(),
                     commands: buffer.commands,
-                    updates: Vec::new(),
-                    resources: Vec::new(),
-                    passes: Vec::new(),
-                    colors: ColorState::Absent,
-                    children: BTreeSet::new(),
-                    descriptor_sets: BTreeSet::new(),
-                    descriptor_buffers: BTreeSet::new(),
-                    queries: BTreeMap::new(),
-                    indirect2: Vec::new(),
-                    range_arrays: Vec::new(),
-                    transfer_writes: Vec::new(),
-                    shader_writes: false,
+                    state: RecordingState::new(ColorState::Absent),
                     submitted: buffer.submitted,
                     scan_cache: None,
                 }

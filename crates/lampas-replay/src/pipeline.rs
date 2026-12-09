@@ -120,43 +120,329 @@ pub struct CompiledPipelines {
     pub ray_tracing: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
 }
 
+#[derive(Clone, Copy)]
+enum CompileTask {
+    Graphics(usize),
+    Compute(usize),
+    RayTracing(usize),
+}
+
+impl CompileTask {
+    fn kind(self) -> usize {
+        match self {
+            Self::Graphics(_) => 0,
+            Self::Compute(_) => 1,
+            Self::RayTracing(_) => 2,
+        }
+    }
+
+    fn position(self) -> usize {
+        match self {
+            Self::Graphics(position) | Self::Compute(position) | Self::RayTracing(position) => {
+                position
+            }
+        }
+    }
+}
+
+struct CompileOutcome {
+    kind: usize,
+    position: usize,
+    result: Result<vk::Pipeline, Error>,
+}
+
+fn depths(ids: &[ObjectId], libraries: &[Vec<ObjectId>]) -> Vec<u32> {
+    let positions: std::collections::HashMap<ObjectId, usize> = ids
+        .iter()
+        .enumerate()
+        .map(|(position, id)| (*id, position))
+        .collect();
+    let mut depths = vec![0u32; ids.len()];
+    for (position, libraries) in libraries.iter().enumerate() {
+        let mut depth = 0u32;
+        for library in libraries {
+            if let Some(library) = positions.get(library).copied()
+                && library < position
+            {
+                depth = depth.max(depths[library] + 1);
+            }
+        }
+        depths[position] = depth;
+    }
+    depths
+}
+
+fn schedule(inputs: &PipelineInputs) -> Vec<Vec<CompileTask>> {
+    let mut waves: std::collections::BTreeMap<u32, Vec<CompileTask>> =
+        std::collections::BTreeMap::new();
+    for position in 0..inputs.compute.len() {
+        waves
+            .entry(0)
+            .or_default()
+            .push(CompileTask::Compute(position));
+    }
+    let graphics_ids: Vec<ObjectId> = inputs.graphics.iter().map(|(id, _)| *id).collect();
+    let graphics_libraries: Vec<Vec<ObjectId>> = inputs
+        .graphics
+        .iter()
+        .map(|(_, pipeline)| pipeline.libraries.clone())
+        .collect();
+    for (position, depth) in depths(&graphics_ids, &graphics_libraries)
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        waves
+            .entry(depth)
+            .or_default()
+            .push(CompileTask::Graphics(position));
+    }
+    let ray_tracing_ids: Vec<ObjectId> = inputs.ray_tracing.iter().map(|(id, _)| *id).collect();
+    let ray_tracing_libraries: Vec<Vec<ObjectId>> = inputs
+        .ray_tracing
+        .iter()
+        .map(|(_, pipeline)| pipeline.libraries.clone())
+        .collect();
+    for (position, depth) in depths(&ray_tracing_ids, &ray_tracing_libraries)
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        waves
+            .entry(depth)
+            .or_default()
+            .push(CompileTask::RayTracing(position));
+    }
+    waves.into_values().collect()
+}
+
+type Linked = std::collections::BTreeMap<ObjectId, vk::Pipeline>;
+
+struct CompileShares<'a> {
+    inputs: &'a PipelineInputs,
+    target: &'a CompileTarget,
+    graphics_positions: std::collections::HashMap<ObjectId, usize>,
+    ray_tracing_positions: std::collections::HashMap<ObjectId, usize>,
+    graphics_linked: std::sync::RwLock<Linked>,
+    ray_tracing_linked: std::sync::RwLock<Linked>,
+}
+
+impl CompileShares<'_> {
+    fn compile(&self, task: CompileTask) -> Result<vk::Pipeline, Error> {
+        match task {
+            CompileTask::Graphics(position) => {
+                let (id, pipeline) = &self.inputs.graphics[position];
+                let linked: Linked = self
+                    .graphics_linked
+                    .read()
+                    .expect("lampas pipeline compilation graphics links lock")
+                    .iter()
+                    .filter(|(id, _)| {
+                        self.graphics_positions
+                            .get(id)
+                            .is_some_and(|earlier| *earlier < position)
+                    })
+                    .map(|(id, handle)| (*id, *handle))
+                    .collect();
+                compile_graphics(
+                    &self.inputs.tables,
+                    &linked,
+                    self.target,
+                    *id,
+                    pipeline,
+                    None,
+                )
+            }
+            CompileTask::Compute(position) => {
+                let (_, pipeline) = &self.inputs.compute[position];
+                compile_compute(&self.inputs.tables, self.target, pipeline)
+            }
+            CompileTask::RayTracing(position) => {
+                let (id, pipeline) = &self.inputs.ray_tracing[position];
+                let linked: Linked = self
+                    .ray_tracing_linked
+                    .read()
+                    .expect("lampas pipeline compilation ray tracing links lock")
+                    .iter()
+                    .filter(|(id, _)| {
+                        self.ray_tracing_positions
+                            .get(id)
+                            .is_some_and(|earlier| *earlier < position)
+                    })
+                    .map(|(id, handle)| (*id, *handle))
+                    .collect();
+                compile_ray_tracing(&self.inputs.tables, &linked, self.target, *id, pipeline)
+            }
+        }
+    }
+}
+
+fn run_wave(
+    shares: &CompileShares,
+    tasks: &[CompileTask],
+    next: &std::sync::atomic::AtomicUsize,
+    results: &std::sync::mpsc::Sender<CompileOutcome>,
+) {
+    loop {
+        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(task) = tasks.get(index).copied() else {
+            break;
+        };
+        let result = shares.compile(task);
+        results
+            .send(CompileOutcome {
+                kind: task.kind(),
+                position: task.position(),
+                result,
+            })
+            .expect("lampas pipeline compilation results channel is open");
+    }
+}
+
 pub fn compile_pipelines(
     inputs: &PipelineInputs,
     target: &CompileTarget,
 ) -> Result<CompiledPipelines, Error> {
+    let start = std::time::Instant::now();
+    let waves = schedule(inputs);
+    let total: usize = waves.iter().map(Vec::len).sum();
+    crate::replay::trace(&format!(
+        "pipeline compilation starts: {total} pipelines in {} waves",
+        waves.len()
+    ));
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZero::get)
+        .unwrap_or(1)
+        .min(total)
+        .max(1);
+    let mut graphics: Vec<Option<Result<vk::Pipeline, Error>>> =
+        (0..inputs.graphics.len()).map(|_| None).collect();
+    let mut compute: Vec<Option<Result<vk::Pipeline, Error>>> =
+        (0..inputs.compute.len()).map(|_| None).collect();
+    let mut ray_tracing: Vec<Option<Result<vk::Pipeline, Error>>> =
+        (0..inputs.ray_tracing.len()).map(|_| None).collect();
+    let mut graphics_compiled: Linked = Linked::new();
+    let mut ray_tracing_compiled: Linked = Linked::new();
+    let counters: Vec<std::sync::atomic::AtomicUsize> = waves
+        .iter()
+        .map(|_| std::sync::atomic::AtomicUsize::new(0))
+        .collect();
+    let (results_tx, results_rx) = std::sync::mpsc::channel::<CompileOutcome>();
+    let shares = CompileShares {
+        inputs,
+        target,
+        graphics_positions: inputs
+            .graphics
+            .iter()
+            .enumerate()
+            .map(|(position, (id, _))| (*id, position))
+            .collect(),
+        ray_tracing_positions: inputs
+            .ray_tracing
+            .iter()
+            .enumerate()
+            .map(|(position, (id, _))| (*id, position))
+            .collect(),
+        graphics_linked: std::sync::RwLock::new(Linked::new()),
+        ray_tracing_linked: std::sync::RwLock::new(Linked::new()),
+    };
+    let barrier = std::sync::Barrier::new(workers);
+    std::thread::scope(|scope| {
+        let barrier = &barrier;
+        let waves = &waves;
+        let counters = &counters;
+        let results_tx = &results_tx;
+        let shares = &shares;
+        for _ in 1..workers {
+            std::thread::Builder::new()
+                .name("lampas pipeline compilation".to_owned())
+                .spawn_scoped(scope, move || {
+                    for (wave, tasks) in waves.iter().enumerate() {
+                        run_wave(shares, tasks, &counters[wave], results_tx);
+                        barrier.wait();
+                    }
+                })
+                .expect("lampas pipeline compilation worker spawns");
+        }
+        for (wave, tasks) in waves.iter().enumerate() {
+            run_wave(shares, tasks, &counters[wave], results_tx);
+            for _ in 0..tasks.len() {
+                let outcome = results_rx
+                    .recv()
+                    .expect("lampas pipeline compilation workers report every task");
+                if let Ok(handle) = outcome.result {
+                    match outcome.kind {
+                        0 => {
+                            graphics_compiled.insert(inputs.graphics[outcome.position].0, handle);
+                        }
+                        2 => {
+                            ray_tracing_compiled
+                                .insert(inputs.ray_tracing[outcome.position].0, handle);
+                        }
+                        _ => {}
+                    }
+                }
+                let slot = match outcome.kind {
+                    0 => &mut graphics[outcome.position],
+                    1 => &mut compute[outcome.position],
+                    _ => &mut ray_tracing[outcome.position],
+                };
+                *slot = Some(outcome.result);
+            }
+            crate::replay::trace(&format!(
+                "pipeline compilation wave {wave} finished ({} tasks)",
+                tasks.len()
+            ));
+            if wave + 1 < waves.len() {
+                *shares
+                    .graphics_linked
+                    .write()
+                    .expect("lampas pipeline compilation graphics links lock") =
+                    graphics_compiled.clone();
+                *shares
+                    .ray_tracing_linked
+                    .write()
+                    .expect("lampas pipeline compilation ray tracing links lock") =
+                    ray_tracing_compiled.clone();
+            }
+            barrier.wait();
+        }
+    });
+    crate::replay::trace(&format!(
+        "compiled {total} pipelines in {}ms",
+        start.elapsed().as_millis()
+    ));
+    for outcomes in [&mut graphics, &mut compute, &mut ray_tracing] {
+        for outcome in outcomes.iter_mut() {
+            if matches!(outcome, Some(Err(_)))
+                && let Some(Err(error)) = outcome.take()
+            {
+                return Err(error);
+            }
+        }
+    }
     let mut compiled = CompiledPipelines::default();
-    let mut graphics_linked = std::collections::BTreeMap::new();
-    let mut ray_tracing_linked = std::collections::BTreeMap::new();
-    for (id, pipeline) in &inputs.graphics {
-        let handle = compile_graphics(
-            &inputs.tables,
-            &mut graphics_linked,
-            target,
-            *id,
-            pipeline,
-            None,
-        )?;
-        graphics_linked.insert(*id, handle);
-        compiled.graphics.insert(*id, handle);
+    for (position, outcome) in graphics.iter().enumerate() {
+        if let Some(Ok(handle)) = outcome {
+            compiled
+                .graphics
+                .insert(inputs.graphics[position].0, *handle);
+        }
     }
-    for (id, pipeline) in &inputs.compute {
-        let handle = compile_compute(&inputs.tables, target, pipeline)?;
-        compiled.compute.insert(*id, handle);
+    for (position, outcome) in compute.iter().enumerate() {
+        if let Some(Ok(handle)) = outcome {
+            compiled.compute.insert(inputs.compute[position].0, *handle);
+        }
     }
-    for (id, pipeline) in &inputs.ray_tracing {
-        let handle = compile_ray_tracing(
-            &inputs.tables,
-            &mut ray_tracing_linked,
-            target,
-            *id,
-            pipeline,
-        )?;
-        ray_tracing_linked.insert(*id, handle);
-        compiled.ray_tracing.insert(*id, handle);
+    for (position, outcome) in ray_tracing.iter().enumerate() {
+        if let Some(Ok(handle)) = outcome {
+            compiled
+                .ray_tracing
+                .insert(inputs.ray_tracing[position].0, *handle);
+        }
     }
     Ok(compiled)
 }
-
 impl Scene {
     pub fn adopt_pipelines(
         &mut self,
@@ -375,14 +661,14 @@ impl Scene {
         pipeline: &GraphicsPipeline,
     ) -> Result<(), Error> {
         let tables = self.tables_view();
-        let mut linked = self
+        let linked = self
             .graphics_pipelines
             .iter()
             .map(|(id, handle)| (*id, *handle))
             .collect();
         let handle = compile_graphics(
             &tables,
-            &mut linked,
+            &linked,
             &CompileTarget::of(context),
             id,
             pipeline,
@@ -426,14 +712,14 @@ impl Scene {
             return Ok(None);
         }
         let tables = self.tables_view();
-        let mut linked = self
+        let linked = self
             .graphics_pipelines
             .iter()
             .map(|(id, handle)| (*id, *handle))
             .collect();
         let handle = compile_graphics(
             &tables,
-            &mut linked,
+            &linked,
             &CompileTarget::of(context),
             id,
             pipeline,
@@ -447,7 +733,7 @@ impl Scene {
 
 pub(crate) fn compile_graphics(
     tables: &PipelineTables,
-    linked: &mut std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    linked: &std::collections::BTreeMap<ObjectId, vk::Pipeline>,
     target: &CompileTarget,
     id: ObjectId,
     pipeline: &GraphicsPipeline,
@@ -1020,7 +1306,7 @@ pub(crate) fn compile_graphics(
 
 fn compile_ray_tracing(
     tables: &PipelineTables,
-    linked: &mut std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    linked: &std::collections::BTreeMap<ObjectId, vk::Pipeline>,
     target: &CompileTarget,
     id: ObjectId,
     pipeline: &lampas_model::vulkan::RayTracingPipeline,

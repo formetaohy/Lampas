@@ -45,8 +45,14 @@ pub struct CommandBlockEncoder {
 }
 
 impl CommandBlockEncoder {
+    pub const HEADER_BYTES: usize = 8;
+
     pub fn new(recording: u32) -> Self {
-        let mut writer = Writer::new();
+        Self::with_capacity(recording, 0)
+    }
+
+    pub fn with_capacity(recording: u32, capacity: usize) -> Self {
+        let mut writer = Writer::with_capacity(capacity.max(Self::HEADER_BYTES));
         writer.u32(recording);
         writer.u32(0);
         Self {
@@ -64,16 +70,18 @@ impl CommandBlockEncoder {
         self.bytes
     }
 
-    pub fn push(&mut self, command: &Command) -> Result<()> {
+    pub fn emit<R>(&mut self, write: impl FnOnce(&mut Writer) -> R) -> R {
         let marker = self.writer.len();
         self.writer.u32(0);
-        command.encode(&mut self.writer)?;
+        let result = write(&mut self.writer);
         let length = self.writer.len() - marker - 4;
         let length = u32::try_from(length).expect("lampas command fits the capture format");
-        self.writer.patch_u32(marker, length)?;
+        self.writer
+            .patch_u32(marker, length)
+            .expect("lampas command length patch must succeed");
         self.bytes += length as usize;
         self.commands += 1;
-        Ok(())
+        result
     }
 
     pub fn finish(mut self) -> Vec<u8> {

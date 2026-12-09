@@ -434,7 +434,17 @@ impl EditModule {
         if let Some(header) = self.module.header.as_mut() {
             header.bound = header.bound.max(self.next);
         }
-        self.module.assemble()
+        let mut words: Vec<u32> = Vec::new();
+        if let Some(header) = &self.module.header {
+            header.assemble_into(&mut words);
+        }
+        for inst in self.module.global_inst_iter() {
+            inst.assemble_into(&mut words);
+        }
+        for fun in &self.module.functions {
+            fun.assemble_into(&mut words);
+        }
+        words
     }
 
     pub fn fresh_id(&mut self) -> Word {

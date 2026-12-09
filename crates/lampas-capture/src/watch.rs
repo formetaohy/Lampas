@@ -181,8 +181,8 @@ fn faulted(address: usize) -> bool {
                 .mappings
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            watch.shadow.open_page(page);
             watch.refresh_page(page, &mappings);
+            watch.shadow.open_page(page);
             drop(mappings);
             state.store(OPEN, Ordering::Release);
             if watch.open.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -393,12 +393,9 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     );
     candidates.sort_unstable();
     candidates.dedup();
+    let _critical = fault_critical();
     let mut claimed = Vec::new();
     for page in candidates {
-        if !matches!(watch.states[page].load(Ordering::Acquire), OPEN | DIRTY) {
-            continue;
-        }
-        let _critical = fault_critical();
         if !matches!(watch.states[page].load(Ordering::Acquire), OPEN | DIRTY) {
             continue;
         }
@@ -474,34 +471,32 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             );
         }
     }
-    {
-        let _critical = fault_critical();
-        let mut reprotect = Vec::new();
-        let mut reopen = Vec::new();
-        for page in claimed {
-            let state = &watch.states[page];
-            match state.load(Ordering::Acquire) {
-                SCANNING => {
-                    state.store(PROTECTED, Ordering::Release);
-                    if watch.open.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        open_watches().fetch_sub(1, Ordering::AcqRel);
-                    }
-                    reprotect.push(page);
+    let mut reprotect = Vec::new();
+    let mut reopen = Vec::new();
+    for page in claimed {
+        let state = &watch.states[page];
+        match state.load(Ordering::Acquire) {
+            SCANNING => {
+                state.store(PROTECTED, Ordering::Release);
+                if watch.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    open_watches().fetch_sub(1, Ordering::AcqRel);
                 }
-                DIRTY => {
-                    state.store(OPEN, Ordering::Release);
-                    reopen.push(page);
-                }
-                _ => {}
+                reprotect.push(page);
             }
+            DIRTY => {
+                state.store(OPEN, Ordering::Release);
+                reopen.push(page);
+            }
+            _ => {}
         }
-        for page in reopen {
-            watch.shadow.open_page(page);
-            watch.queue_dirty(page);
-        }
-        watch.shadow.discard_pages(&reprotect);
-        watch.baseline.release_pages(&reprotect);
     }
+    for page in reopen {
+        watch.shadow.open_page(page);
+        watch.queue_dirty(page);
+    }
+    watch.shadow.discard_pages(&reprotect);
+    watch.baseline.release_pages(&reprotect);
+    drop(_critical);
     for (start, bytes) in segments {
         sweep.writes.push((watch.memory, start, bytes));
     }

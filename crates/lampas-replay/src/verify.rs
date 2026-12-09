@@ -920,6 +920,68 @@ fn resource_bytes(capture: &Capture, id: ObjectId) -> u64 {
     }
 }
 
+struct MemorySegment {
+    offset: u64,
+    data: Vec<u8>,
+    source: usize,
+    source_end: u64,
+}
+
+fn memory_final_segments(
+    ranges: &[lampas_model::vulkan::MemoryContentRange],
+) -> Vec<MemorySegment> {
+    let mut boundaries: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for range in ranges {
+        if range.data.is_empty() {
+            continue;
+        }
+        boundaries.insert(range.offset);
+        boundaries.insert(range.offset.saturating_add(range.data.len() as u64));
+    }
+    let points: Vec<u64> = boundaries.iter().copied().collect();
+    let mut segments: Vec<MemorySegment> = Vec::new();
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let mut selected: Option<usize> = None;
+        for (index, range) in ranges.iter().enumerate() {
+            let range_end = range.offset.saturating_add(range.data.len() as u64);
+            if range.offset <= start && end <= range_end {
+                selected = Some(index);
+            }
+        }
+        let Some(index) = selected else {
+            continue;
+        };
+        let range = &ranges[index];
+        let lower = usize::try_from(start - range.offset).unwrap_or(0);
+        let upper = usize::try_from(end - range.offset).unwrap_or(0);
+        if upper <= lower || upper > range.data.len() {
+            continue;
+        }
+        let bytes = &range.data[lower..upper];
+        let adjacent = segments.last().is_some_and(|last| {
+            last.source == index
+                && last.source_end == start
+                && last.offset.saturating_add(last.data.len() as u64) == start
+        });
+        if adjacent && let Some(last) = segments.last_mut() {
+            last.data.extend_from_slice(bytes);
+            last.source_end = end;
+            continue;
+        }
+        segments.push(MemorySegment {
+            offset: start,
+            data: bytes.to_vec(),
+            source: index,
+            source_end: end,
+        });
+    }
+    segments
+}
+
 fn compare(
     reader: &mut Reader<'_>,
     id: ObjectId,
@@ -941,23 +1003,10 @@ fn compare(
             let actual = reader.buffer(id, after.len() as u64)?;
             totals.excluded_bytes(0, after, &actual, skips);
         }
-        (Content::Memory { ranges: after, .. }, restored) => {
-            let before = match restored {
-                Some(Content::Memory { ranges, .. }) => Some(ranges.as_slice()),
-                _ => None,
-            };
-            for (index, range) in after.iter().enumerate() {
-                let matching = before
-                    .and_then(|before| before.get(index))
-                    .filter(|expected| {
-                        expected.offset == range.offset && expected.data.len() == range.data.len()
-                    });
-                if before.is_some() && matching.is_none() {
-                    totals.unreadable(range.data.len() as u64);
-                    continue;
-                }
-                let actual = reader.memory(id, range.offset, range.data.len() as u64)?;
-                totals.excluded_bytes(range.offset, &range.data, &actual, skips);
+        (Content::Memory { ranges: after, .. }, _) => {
+            for segment in memory_final_segments(after) {
+                let actual = reader.memory(id, segment.offset, segment.data.len() as u64)?;
+                totals.excluded_bytes(segment.offset, &segment.data, &actual, skips);
             }
         }
         (

@@ -2861,7 +2861,7 @@ fn history_value(
         ),
         lampas_image::ImageAspect::Depth => short(value[0]),
         lampas_image::ImageAspect::Stencil => {
-            format!("{}", (value[0] * 255.0).round() as u32)
+            format!("{}", value[0].round() as u32)
         }
         lampas_image::ImageAspect::Plane0
         | lampas_image::ImageAspect::Plane1

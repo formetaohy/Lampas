@@ -38,6 +38,10 @@ pub enum Error {
     RuntimeArray { type_id: u32 },
     #[error("mesh output type nests beyond the {limit} level limit")]
     TypeNestingLimit { limit: u32 },
+    #[error("task shader emits mesh workgroups {count} times; extraction requires a single emit")]
+    MultipleEmits { count: u32 },
+    #[error("payload type %{type_id} cannot be transferred between task and mesh modules")]
+    UntransferablePayload { type_id: u32 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

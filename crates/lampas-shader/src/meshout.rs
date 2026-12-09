@@ -131,6 +131,8 @@ pub struct Instrumented {
 pub struct InstrumentConfig {
     pub spec_id: Option<u32>,
     pub spec_value: Vec<(u32, u32)>,
+    pub relay: Option<Vec<u32>>,
+    pub slots: u64,
 }
 
 fn collect_leaves(shape: &TypeShape) -> Vec<OutputLeaf> {
@@ -286,8 +288,17 @@ pub fn instrument(words: &[u32], config: &InstrumentConfig) -> Result<Instrument
     prepare_module(&mut edit);
     let spec_id = resolve_spec_id(config, &constants)?;
     let base_addr = emit_spec_constant(&mut edit, spec_id);
-    let scan = scan_module(&edit, &interface)?;
     let task = interface.task;
+    let relay_payload = match &config.relay {
+        Some(task_words) if task => {
+            rewrite_task_relay(&mut edit)?;
+            None
+        }
+        Some(task_words) => Some(rewrite_mesh_relay(&mut edit, &interface, task_words)?),
+        None => None,
+    };
+    let scan = scan_module(&edit, &interface)?;
+    let relaying = config.relay.is_some() && task;
     let (mesh_output, task_output) = {
         let mut insertions = Insertions::default();
         let mut emitter = Emitter::new(&mut edit);
@@ -299,14 +310,22 @@ pub fn instrument(words: &[u32], config: &InstrumentConfig) -> Result<Instrument
             base_addr,
             spec_id,
         );
+        context.relay_payload = relay_payload;
+        context.table_bytes = config.slots.saturating_add(1).saturating_mul(4);
         if task {
-            context.generate_task(&mut emitter, &scan, &mut insertions)?;
+            if !relaying {
+                context.generate_task(&mut emitter, &scan, &mut insertions)?;
+            }
         } else {
             context.generate_mesh(&mut emitter, &scan, &mut insertions)?;
         }
         apply_insertions(&mut emitter.edit.module, insertions);
         if task {
-            (None, Some(context.task_layout.expect("task layout")))
+            if relaying {
+                (None, None)
+            } else {
+                (None, Some(context.task_layout.expect("task layout")))
+            }
         } else {
             (Some(context.mesh_layout), None)
         }
@@ -685,6 +704,8 @@ struct GenContext<'a> {
     task_layout: Option<TaskOutput>,
     inputs: HashMap<BuiltIn, Word>,
     entries: Vec<Word>,
+    relay_payload: Option<(Word, u32)>,
+    table_bytes: u64,
 }
 
 impl<'a> GenContext<'a> {
@@ -721,6 +742,8 @@ impl<'a> GenContext<'a> {
             task_layout: None,
             inputs: HashMap::new(),
             entries: Vec::new(),
+            relay_payload: None,
+            table_bytes: 0,
         }
     }
 
@@ -780,14 +803,26 @@ impl<'a> GenContext<'a> {
             let pos = prologue_pos(emitter.edit, *function_index);
             let workgroup_id = self.input(emitter, BuiltIn::WorkgroupId);
             let num_workgroups = self.input(emitter, BuiltIn::NumWorkgroups);
-            let instructions = emit_flat_prologue(
-                emitter,
-                workgroup_id,
-                num_workgroups,
-                out_slot,
-                self.base_addr,
-                meshlet_stride,
-            );
+            let instructions = match self.relay_payload {
+                Some(payload) => emit_relay_prologue(
+                    emitter,
+                    workgroup_id,
+                    num_workgroups,
+                    out_slot,
+                    self.base_addr,
+                    meshlet_stride,
+                    payload,
+                    self.table_bytes,
+                ),
+                None => emit_flat_prologue(
+                    emitter,
+                    workgroup_id,
+                    num_workgroups,
+                    out_slot,
+                    self.base_addr,
+                    meshlet_stride,
+                ),
+            };
             insertions.before(pos.0, pos.1, pos.2, instructions);
         }
         let _ = entry_indexes;
@@ -1884,6 +1919,608 @@ fn emit_flat_prologue(
         vec![Operand::IdRef(out_slot), Operand::IdRef(address)],
     ));
     out
+}
+
+fn emit_relay_prologue(
+    emitter: &mut Emitter,
+    workgroup_id: Word,
+    num_workgroups: Word,
+    out_slot: Word,
+    base_addr: Word,
+    stride: u32,
+    payload: (Word, u32),
+    table_bytes: u64,
+) -> Vec<Instruction> {
+    let mut out = Vec::new();
+    let uint = emitter.edit.type_int(32, false);
+    let uvec3 = emitter.edit.type_vector(uint, 3);
+    let groups = emitter.append(
+        &mut out,
+        Op::Load,
+        uvec3,
+        vec![Operand::IdRef(workgroup_id)],
+    );
+    let dims = emitter.append(
+        &mut out,
+        Op::Load,
+        uvec3,
+        vec![Operand::IdRef(num_workgroups)],
+    );
+    let xsize = emitter.extract_u32(&mut out, dims, 0);
+    let ysize = emitter.extract_u32(&mut out, dims, 1);
+    let x = emitter.extract_u32(&mut out, groups, 0);
+    let y = emitter.extract_u32(&mut out, groups, 1);
+    let z = emitter.extract_u32(&mut out, groups, 2);
+    let xy = emitter.imul_u32(&mut out, xsize, ysize);
+    let yflat = emitter.imul_u32(&mut out, y, xsize);
+    let zflat = emitter.imul_u32(&mut out, z, xy);
+    let flat = emitter.iadd_u32(&mut out, x, yflat);
+    let flat = emitter.iadd_u32(&mut out, flat, zflat);
+    let (payload_variable, meta_member) = payload;
+    let ulong = emitter.ulong();
+    let member = emitter.c32(meta_member);
+    let meta_pointer_type = emitter
+        .edit
+        .type_pointer(StorageClass::TaskPayloadWorkgroupEXT, uint);
+    let meta_pointer =
+        emitter.access_chain(&mut out, meta_pointer_type, payload_variable, &[member]);
+    let parent = emitter.append(&mut out, Op::Load, uint, vec![Operand::IdRef(meta_pointer)]);
+    let parent64 = emitter.uconvert_u64(&mut out, parent);
+    let four64 = emitter.c64(4);
+    let scaled_parent = emitter.imul_u64(&mut out, parent64, four64);
+    let table_address = emitter.append(
+        &mut out,
+        Op::IAdd,
+        ulong,
+        vec![Operand::IdRef(base_addr), Operand::IdRef(scaled_parent)],
+    );
+    let table_pointer_type = emitter
+        .edit
+        .type_pointer(StorageClass::PhysicalStorageBuffer, uint);
+    let table_pointer = emitter.convert_ptr(&mut out, table_pointer_type, table_address);
+    let region32 = emitter.id();
+    out.push(inst(
+        Op::Load,
+        Some(uint),
+        Some(region32),
+        vec![
+            Operand::IdRef(table_pointer),
+            Operand::MemoryAccess(MemoryAccess::ALIGNED),
+            Operand::LiteralBit32(4),
+        ],
+    ));
+    let region = emitter.uconvert_u64(&mut out, region32);
+    let index64 = emitter.uconvert_u64(&mut out, flat);
+    let stride64 = emitter.c64(u64::from(stride));
+    let scaled = emitter.imul_u64(&mut out, stride64, index64);
+    let table_offset = emitter.c64(table_bytes);
+    let with_table = emitter.append(
+        &mut out,
+        Op::IAdd,
+        ulong,
+        vec![Operand::IdRef(region), Operand::IdRef(table_offset)],
+    );
+    let base_plus_region = emitter.append(
+        &mut out,
+        Op::IAdd,
+        ulong,
+        vec![Operand::IdRef(base_addr), Operand::IdRef(with_table)],
+    );
+    let address = emitter.append(
+        &mut out,
+        Op::IAdd,
+        ulong,
+        vec![Operand::IdRef(base_plus_region), Operand::IdRef(scaled)],
+    );
+    out.push(inst(
+        Op::Store,
+        None,
+        None,
+        vec![Operand::IdRef(out_slot), Operand::IdRef(address)],
+    ));
+    out
+}
+
+fn flat_workgroup(emitter: &mut Emitter, out: &mut Vec<Instruction>, entries: &[Word]) -> Word {
+    let decorations = DecorationIndex::collect(&emitter.edit.module);
+    let workgroup_id = acquire_input(emitter, &decorations, BuiltIn::WorkgroupId, entries);
+    let num_workgroups = acquire_input(emitter, &decorations, BuiltIn::NumWorkgroups, entries);
+    let uint = emitter.edit.type_int(32, false);
+    let uvec3 = emitter.edit.type_vector(uint, 3);
+    let groups = emitter.append(out, Op::Load, uvec3, vec![Operand::IdRef(workgroup_id)]);
+    let dims = emitter.append(out, Op::Load, uvec3, vec![Operand::IdRef(num_workgroups)]);
+    let xsize = emitter.extract_u32(out, dims, 0);
+    let ysize = emitter.extract_u32(out, dims, 1);
+    let x = emitter.extract_u32(out, groups, 0);
+    let y = emitter.extract_u32(out, groups, 1);
+    let z = emitter.extract_u32(out, groups, 2);
+    let xy = emitter.imul_u32(out, xsize, ysize);
+    let yflat = emitter.imul_u32(out, y, xsize);
+    let zflat = emitter.imul_u32(out, z, xy);
+    let flat = emitter.iadd_u32(out, x, yflat);
+    emitter.iadd_u32(out, flat, zflat)
+}
+
+struct EmitSite {
+    function: usize,
+    block: usize,
+    instruction: usize,
+    payload: Option<Word>,
+}
+
+fn relay_wrapper_type(edit: &mut EditModule, inner: Option<Word>) -> Word {
+    let uint = edit.type_int(32, false);
+    match inner {
+        Some(inner) => edit.fresh_struct(&[uint, inner]),
+        None => edit.fresh_struct(&[uint]),
+    }
+}
+
+fn emit_sites(module: &rspirv::dr::Module) -> Vec<EmitSite> {
+    let mut sites = Vec::new();
+    for (function_index, function) in module.functions.iter().enumerate() {
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+                if instruction.class.opcode != Op::EmitMeshTasksEXT {
+                    continue;
+                }
+                let operands: Vec<Word> = instruction.operands.iter().filter_map(id_ref).collect();
+                if operands.len() < 3 {
+                    continue;
+                }
+                sites.push(EmitSite {
+                    function: function_index,
+                    block: block_index,
+                    instruction: instruction_index,
+                    payload: operands.get(3).copied(),
+                });
+            }
+        }
+    }
+    sites
+}
+
+fn payload_variable_type(
+    module: &rspirv::dr::Module,
+    types: &TypeIndex,
+    variable: Word,
+) -> Result<Word> {
+    let Some((pointer_type, storage)) = types.variables.get(&variable) else {
+        return Err(Error::PointerEscapes { pointer: variable });
+    };
+    if *storage != StorageClass::TaskPayloadWorkgroupEXT {
+        return Err(Error::PointerEscapes { pointer: variable });
+    }
+    let pointee = types
+        .pointee(*pointer_type)
+        .ok_or(Error::UntransferablePayload {
+            type_id: *pointer_type,
+        })?;
+    let _ = module;
+    Ok(pointee)
+}
+
+fn rewrite_task_relay(edit: &mut EditModule) -> Result<()> {
+    let types = TypeIndex::collect(&edit.module);
+    let sites = emit_sites(&edit.module);
+    if sites.is_empty() {
+        return Ok(());
+    }
+    if sites.len() > 1 {
+        return Err(Error::MultipleEmits {
+            count: sites.len() as u32,
+        });
+    }
+    let site = &sites[0];
+    let entries = entry_functions(edit, ExecutionModel::TaskEXT);
+    let uint;
+    let wrapper;
+    let payload_copy;
+    {
+        let mut emitter = Emitter::new(edit);
+        uint = emitter.uint();
+        let inner = match site.payload {
+            Some(variable) => {
+                let pointee = payload_variable_type(&emitter.edit.module, &types, variable)?;
+                Some((variable, pointee))
+            }
+            None => None,
+        };
+        wrapper = relay_wrapper_type(emitter.edit, inner.map(|(_, pointee)| pointee));
+        payload_copy = inner;
+    }
+    let wrapper_pointer = edit.type_pointer(StorageClass::TaskPayloadWorkgroupEXT, wrapper);
+    let relay_variable =
+        edit.add_global_variable(wrapper_pointer, StorageClass::TaskPayloadWorkgroupEXT);
+    let original_payload = site.payload;
+    for entry in &entries {
+        let Some(operands) = edit.entry_point_interface_mut(*entry) else {
+            continue;
+        };
+        if let Some(original) = original_payload {
+            for operand in operands.iter_mut() {
+                if matches!(operand, Operand::IdRef(id) if *id == original) {
+                    *operand = Operand::IdRef(relay_variable);
+                }
+            }
+        }
+        if !operands
+            .iter()
+            .any(|operand| matches!(operand, Operand::IdRef(id) if *id == relay_variable))
+        {
+            operands.push(Operand::IdRef(relay_variable));
+        }
+    }
+    if let Some((variable, pointee)) = payload_copy {
+        let _ = pointee;
+        let inner_index = edit.constant_u32(1);
+        rewrite_task_payload_redirect(edit, variable, relay_variable, inner_index)?;
+    }
+    let mut emitter = Emitter::new(edit);
+    let mut instructions = Vec::new();
+    let flat = flat_workgroup(&mut emitter, &mut instructions, &entries);
+    let member = emitter.c32(0);
+    let meta_pointer_type = emitter
+        .edit
+        .type_pointer(StorageClass::TaskPayloadWorkgroupEXT, uint);
+    let meta_pointer = emitter.access_chain(
+        &mut instructions,
+        meta_pointer_type,
+        relay_variable,
+        &[member],
+    );
+    instructions.push(inst(
+        Op::Store,
+        None,
+        None,
+        vec![Operand::IdRef(meta_pointer), Operand::IdRef(flat)],
+    ));
+    let function = &mut emitter.edit.module.functions[site.function];
+    let block = &mut function.blocks[site.block];
+    let emit = block.instructions.remove(site.instruction);
+    let mut operands: Vec<Operand> = emit.operands.iter().take(3).cloned().collect();
+    operands.push(Operand::IdRef(relay_variable));
+    let rewritten = inst(Op::EmitMeshTasksEXT, None, None, operands);
+    let mut merged = instructions;
+    merged.push(rewritten);
+    let mut rebuilt: Vec<Instruction> = Vec::with_capacity(block.instructions.len() + merged.len());
+    rebuilt.extend(block.instructions.drain(..site.instruction));
+    rebuilt.extend(merged);
+    rebuilt.append(&mut block.instructions);
+    block.instructions = rebuilt;
+    Ok(())
+}
+
+fn rewrite_task_payload_redirect(
+    edit: &mut EditModule,
+    original: Word,
+    relay: Word,
+    inner_index: Word,
+) -> Result<()> {
+    for function in edit.module.functions.iter_mut() {
+        for block in function.blocks.iter_mut() {
+            for instruction in block.instructions.iter_mut() {
+                match instruction.class.opcode {
+                    Op::AccessChain | Op::InBoundsAccessChain => {
+                        if matches!(
+                            instruction.operands.first(),
+                            Some(Operand::IdRef(base)) if *base == original
+                        ) {
+                            instruction.operands[0] = Operand::IdRef(relay);
+                            instruction.operands.insert(1, Operand::IdRef(inner_index));
+                        }
+                    }
+                    Op::Load | Op::Store | Op::CopyMemory | Op::CopyMemorySized => {
+                        let uses = instruction.operands.iter().any(
+                            |operand| matches!(operand, Operand::IdRef(id) if *id == original),
+                        );
+                        if uses {
+                            return Err(Error::PointerEscapes { pointer: original });
+                        }
+                    }
+                    Op::FunctionCall
+                        if instruction.operands.iter().any(
+                            |operand| matches!(operand, Operand::IdRef(id) if *id == original),
+                        ) =>
+                    {
+                        return Err(Error::PointerEscapes { pointer: original });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_mesh_relay(
+    edit: &mut EditModule,
+    interface: &MeshInterface,
+    task_words: &[u32],
+) -> Result<(Word, u32)> {
+    let task_module = crate::rewrite::load_module(task_words)?;
+    let task_types = TypeIndex::collect(&task_module);
+    let sites = emit_sites(&task_module);
+    if sites.len() > 1 {
+        return Err(Error::MultipleEmits {
+            count: sites.len() as u32,
+        });
+    }
+    let inner_type = match sites.first().and_then(|site| site.payload) {
+        Some(variable) => Some(payload_variable_type(&task_module, &task_types, variable)?),
+        None => None,
+    };
+    let meta_member = 0u32;
+    match interface.payload.clone() {
+        Some(payload) => {
+            let wrapper;
+            {
+                let emitter = Emitter::new(edit);
+                wrapper = relay_wrapper_type(emitter.edit, Some(payload.type_id));
+                if inner_type.is_none() {
+                    return Err(Error::UntransferablePayload {
+                        type_id: payload.type_id,
+                    });
+                }
+            }
+            let wrapper_pointer = edit.type_pointer(StorageClass::TaskPayloadWorkgroupEXT, wrapper);
+            let inner_pointer_type;
+            {
+                let emitter = Emitter::new(edit);
+                inner_pointer_type = emitter
+                    .edit
+                    .type_pointer(StorageClass::TaskPayloadWorkgroupEXT, payload.type_id);
+            }
+            for instruction in edit.module.types_global_values.iter_mut() {
+                if instruction.class.opcode == Op::Variable
+                    && instruction.result_id == Some(payload.variable)
+                {
+                    instruction.result_type = Some(wrapper_pointer);
+                }
+            }
+            {
+                let values = &mut edit.module.types_global_values;
+                if let Some(variable_position) = values.iter().position(|instruction| {
+                    instruction.class.opcode == Op::Variable
+                        && instruction.result_id == Some(payload.variable)
+                }) && let Some(pointer_position) = values
+                    .iter()
+                    .position(|instruction| instruction.result_id == Some(wrapper_pointer))
+                    && variable_position < pointer_position
+                {
+                    let declaration = values.remove(variable_position);
+                    let insert_at = values
+                        .iter()
+                        .position(|instruction| instruction.result_id == Some(wrapper_pointer))
+                        .expect("wrapper pointer definition")
+                        + 1;
+                    values.insert(insert_at, declaration);
+                }
+            }
+            let inner_index = {
+                let mut emitter = Emitter::new(edit);
+                emitter.c32(1)
+            };
+            rewrite_payload_uses(edit, payload.variable, inner_index, inner_pointer_type)?;
+            Ok((payload.variable, meta_member))
+        }
+        None => {
+            let pointee = match inner_type {
+                Some(type_id) => {
+                    let task_decorations = DecorationIndex::collect(&task_module);
+                    let task_constants = ConstantIndex::collect(&task_module, &task_decorations);
+                    Some(clone_type(
+                        edit,
+                        &task_types,
+                        &task_decorations,
+                        &task_constants,
+                        type_id,
+                    )?)
+                }
+                None => None,
+            };
+            let wrapper;
+            {
+                let emitter = Emitter::new(edit);
+                wrapper = relay_wrapper_type(emitter.edit, pointee);
+            }
+            let wrapper_pointer = edit.type_pointer(StorageClass::TaskPayloadWorkgroupEXT, wrapper);
+            let variable =
+                edit.add_global_variable(wrapper_pointer, StorageClass::TaskPayloadWorkgroupEXT);
+            let entries = entry_functions(edit, ExecutionModel::MeshEXT);
+            for entry in &entries {
+                append_interface(edit, &[*entry], variable);
+            }
+            Ok((variable, meta_member))
+        }
+    }
+}
+
+fn rewrite_payload_uses(
+    edit: &mut EditModule,
+    variable: Word,
+    zero: Word,
+    inner_pointer_type: Word,
+) -> Result<()> {
+    for function in edit.module.functions.iter_mut() {
+        for block in function.blocks.iter_mut() {
+            let mut rebuilt: Vec<Instruction> = Vec::with_capacity(block.instructions.len() + 8);
+            for instruction in block.instructions.drain(..) {
+                let mut instruction = instruction;
+                match instruction.class.opcode {
+                    Op::AccessChain | Op::InBoundsAccessChain => {
+                        if matches!(
+                            instruction.operands.first(),
+                            Some(Operand::IdRef(base)) if *base == variable
+                        ) {
+                            instruction.operands.insert(1, Operand::IdRef(zero));
+                        }
+                    }
+                    Op::Load | Op::Store | Op::CopyMemory | Op::CopyMemorySized => {
+                        let uses = instruction.operands.iter().any(
+                            |operand| matches!(operand, Operand::IdRef(id) if *id == variable),
+                        );
+                        if uses {
+                            let _ = inner_pointer_type;
+                            return Err(Error::PointerEscapes { pointer: variable });
+                        }
+                    }
+                    Op::FunctionCall => {
+                        if instruction
+                            .operands
+                            .iter()
+                            .any(|operand| matches!(operand, Operand::IdRef(id) if *id == variable))
+                        {
+                            return Err(Error::PointerEscapes { pointer: variable });
+                        }
+                    }
+                    Op::EmitMeshTasksEXT => {
+                        return Err(Error::PointerEscapes { pointer: variable });
+                    }
+                    _ => {}
+                }
+                rebuilt.push(instruction);
+            }
+            block.instructions = rebuilt;
+        }
+    }
+    Ok(())
+}
+
+fn clone_type(
+    edit: &mut EditModule,
+    source_types: &TypeIndex,
+    source_decorations: &DecorationIndex,
+    source_constants: &ConstantIndex,
+    type_id: Word,
+) -> Result<Word> {
+    let node = source_types
+        .node(type_id)
+        .cloned()
+        .ok_or(Error::UntransferablePayload { type_id })?;
+    let cloned = match node {
+        TypeNode::Int { width, signed } => edit.type_int(width, signed),
+        TypeNode::Float { width } => edit.type_float(width),
+        TypeNode::Bool => edit.type_bool(),
+        TypeNode::Vector { component, count } => {
+            let component = clone_type(
+                edit,
+                source_types,
+                source_decorations,
+                source_constants,
+                component,
+            )?;
+            edit.type_vector(component, count)
+        }
+        TypeNode::Matrix { column, count } => {
+            let column = clone_type(
+                edit,
+                source_types,
+                source_decorations,
+                source_constants,
+                column,
+            )?;
+            edit.intern(
+                Op::TypeMatrix,
+                None,
+                vec![Operand::IdRef(column), Operand::LiteralBit32(count)],
+            )
+        }
+        TypeNode::Array { element, length } => {
+            let element = clone_type(
+                edit,
+                source_types,
+                source_decorations,
+                source_constants,
+                element,
+            )?;
+            let length = clone_constant(edit, source_constants, length)?;
+            let array = edit.type_array(element, length);
+            if let Some(stride) = source_decorations.lit(type_id, Decoration::ArrayStride) {
+                edit.add_decoration(
+                    array,
+                    Decoration::ArrayStride,
+                    vec![Operand::LiteralBit32(stride)],
+                );
+            }
+            array
+        }
+        TypeNode::Struct { members } => {
+            let mut cloned_members = Vec::with_capacity(members.len());
+            for member in &members {
+                cloned_members.push(clone_type(
+                    edit,
+                    source_types,
+                    source_decorations,
+                    source_constants,
+                    *member,
+                )?);
+            }
+            let structure = edit.type_struct(&cloned_members);
+            for (index, _) in members.iter().enumerate() {
+                if let Some(offset) =
+                    source_decorations.member_lit(type_id, index as u32, Decoration::Offset)
+                {
+                    edit.add_member_decoration(
+                        structure,
+                        index as u32,
+                        Decoration::Offset,
+                        vec![Operand::LiteralBit32(offset)],
+                    );
+                }
+            }
+            structure
+        }
+        _ => return Err(Error::UntransferablePayload { type_id }),
+    };
+    Ok(cloned)
+}
+
+fn clone_constant(
+    edit: &mut EditModule,
+    source_constants: &ConstantIndex,
+    id: Word,
+) -> Result<Word> {
+    let value = source_constants
+        .u32(id)
+        .ok_or(Error::UntransferablePayload { type_id: id })?;
+    let spec = source_constants
+        .spec_ids
+        .iter()
+        .find(|(_, constant)| **constant == id)
+        .map(|(spec_id, _)| *spec_id);
+    match spec {
+        Some(spec_id) => {
+            if edit.module.annotations.iter().any(|instruction| {
+                instruction.class.opcode == Op::Decorate
+                    && matches!(
+                        instruction.operands.as_slice(),
+                        [
+                            _,
+                            Operand::Decoration(Decoration::SpecId),
+                            Operand::LiteralBit32(existing),
+                        ] if *existing == spec_id
+                    )
+            }) {
+                return Err(Error::UntransferablePayload { type_id: id });
+            }
+            let ulong = edit.type_int(32, false);
+            let constant = edit.fresh_id();
+            edit.module.types_global_values.push(inst(
+                Op::SpecConstant,
+                Some(ulong),
+                Some(constant),
+                vec![Operand::LiteralBit32(value)],
+            ));
+            edit.add_decoration(
+                constant,
+                Decoration::SpecId,
+                vec![Operand::LiteralBit32(spec_id)],
+            );
+            Ok(constant)
+        }
+        None => Ok(edit.constant_u32(value)),
+    }
 }
 
 fn prologue_pos(edit: &EditModule, function_index: usize) -> Pos {

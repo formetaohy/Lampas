@@ -48,7 +48,7 @@ impl ShaderStage {
         }
     }
 
-    pub fn vulkan_flag(self) -> u32 {
+    pub const fn vulkan_flag(self) -> u32 {
         match self {
             ShaderStage::Vertex => 0x1,
             ShaderStage::TessellationControl => 0x2,
