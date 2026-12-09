@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ash::vk::Handle;
 use lampas_core::ObjectId;
 use lampas_format::{ChunkSpool, SpoolTarget};
 use lampas_model::vulkan::ContentStage;
@@ -11,9 +12,14 @@ use lampas_model::vulkan::ContentStage;
 use crate::readback::Pending;
 pub use crate::readback::Resolved;
 
-struct Shared {
+pub struct Flight {
+    pub resources: BTreeSet<ObjectId>,
+    pub queues: BTreeSet<usize>,
+}
+
+pub struct Shared {
     completed: Mutex<BTreeMap<u64, Resolved>>,
-    in_flight: Mutex<BTreeMap<u64, BTreeSet<ObjectId>>>,
+    in_flight: Mutex<BTreeMap<u64, Flight>>,
     ready: Condvar,
 }
 
@@ -24,11 +30,11 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn reserve(&self, sequence: u64, resources: BTreeSet<ObjectId>) {
+    fn reserve(&self, sequence: u64, flight: Flight) {
         self.in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(sequence, resources);
+            .insert(sequence, flight);
     }
 
     fn deposit(&self, resolved: Resolved) {
@@ -38,6 +44,39 @@ impl Shared {
             .remove(&resolved.sequence);
         self.lock().insert(resolved.sequence, resolved);
         self.ready.notify_all();
+    }
+
+    pub fn blocking_sequences(&self, queue: usize) -> Vec<u64> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, flight)| !flight.queues.contains(&queue))
+            .map(|(sequence, _)| *sequence)
+            .collect()
+    }
+
+    pub fn wait(&self, sequence: u64) {
+        let mut completed = self.lock();
+        loop {
+            if completed.contains_key(&sequence) {
+                return;
+            }
+            let in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tracked = in_flight.contains_key(&sequence);
+            drop(in_flight);
+            if !tracked {
+                return;
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(completed, Duration::from_millis(50))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            completed = guard;
+        }
     }
 }
 
@@ -105,7 +144,18 @@ impl Executor {
         let sequence = self.sequence;
         self.sequence = self.sequence.saturating_add(1);
         pending.sequence = sequence;
-        self.shared.reserve(sequence, pending.resources.clone());
+        let queues = pending
+            .reads
+            .iter()
+            .map(|read| read.queue.as_raw() as usize)
+            .collect();
+        self.shared.reserve(
+            sequence,
+            Flight {
+                resources: pending.resources.clone(),
+                queues,
+            },
+        );
         if let Some(sender) = self.sender.as_ref()
             && let Err(std::sync::mpsc::SendError(returned)) = sender.send(pending)
         {
@@ -114,14 +164,17 @@ impl Executor {
         sequence
     }
 
+    pub fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+
     pub fn in_flight_resources(&self) -> BTreeSet<ObjectId> {
         self.shared
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .flatten()
-            .copied()
+            .flat_map(|flight| flight.resources.iter().copied())
             .collect()
     }
 

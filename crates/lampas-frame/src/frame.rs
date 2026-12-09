@@ -1302,8 +1302,29 @@ fn mark(
 impl Frame {
     pub fn discarded_subresources(&self) -> std::collections::BTreeSet<DiscardedSubresource> {
         use lampas_image::ImageAspect;
-        let mut discarded = std::collections::BTreeSet::new();
+        let mut discarded: std::collections::BTreeSet<DiscardedSubresource> =
+            std::collections::BTreeSet::new();
         for event in &self.events {
+            if matches!(event.kind, EventKind::Clear | EventKind::HostImage) {
+                for edge in &event.edges {
+                    if !edge.access.writes() {
+                        continue;
+                    }
+                    let ResourceSpan::Subresource(range) = edge.span else {
+                        continue;
+                    };
+                    let keys: Vec<DiscardedSubresource> = discarded
+                        .iter()
+                        .filter(|key| {
+                            key.0 == edge.resource && range.covers(aspect_flag(key.1), key.2, key.3)
+                        })
+                        .copied()
+                        .collect();
+                    for key in keys {
+                        discarded.remove(&key);
+                    }
+                }
+            }
             if let EventKind::Pass = event.kind {
                 for attachment in &event.attachments {
                     if attachment.image.is_none() {
@@ -1452,6 +1473,28 @@ impl Frame {
                             EventKind::Event,
                             format!("Wait for queue {queue} idle on the host"),
                         ),
+                        lampas_model::vulkan::HostEventKind::SemaphoreSignal {
+                            semaphore,
+                            value,
+                        } => (
+                            EventKind::Event,
+                            format!(
+                                "Signal semaphore {} to {value} on the host",
+                                capture.object_label(*semaphore)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::FenceReset { fences } => {
+                            let names = fences
+                                .iter()
+                                .filter(|fence| !fence.is_none())
+                                .map(|fence| capture.object_label(*fence))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (
+                                EventKind::Event,
+                                format!("Reset fence(s) {names} on the host"),
+                            )
+                        }
                     };
                     walker.push_leaf_with(kind, label, Vec::new());
                 }

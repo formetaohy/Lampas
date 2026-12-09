@@ -642,6 +642,8 @@ pub type FnMapMemory2 = for<'a> unsafe extern "system" fn(
     *const vk::MemoryMapInfoKHR<'a>,
     *mut *mut c_void,
 ) -> vk::Result;
+pub type FnUnmapMemory2 =
+    for<'a> unsafe extern "system" fn(vk::Device, *const vk::MemoryUnmapInfoKHR<'a>) -> vk::Result;
 pub type FnCreateSemaphore = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::SemaphoreCreateInfo<'a>,
@@ -1124,8 +1126,12 @@ pub type FnWaitSemaphores = for<'a> unsafe extern "system" fn(
     u64,
 ) -> vk::Result;
 pub type FnGetFenceStatus = unsafe extern "system" fn(vk::Device, vk::Fence) -> vk::Result;
+pub type FnResetFences = unsafe extern "system" fn(vk::Device, u32, *const vk::Fence) -> vk::Result;
+pub type FnGetEventStatus = unsafe extern "system" fn(vk::Device, vk::Event) -> vk::Result;
 pub type FnGetSemaphoreCounterValue =
     unsafe extern "system" fn(vk::Device, vk::Semaphore, *mut u64) -> vk::Result;
+pub type FnSignalSemaphore =
+    for<'a> unsafe extern "system" fn(vk::Device, *const vk::SemaphoreSignalInfo<'a>) -> vk::Result;
 pub type FnSetDebugUtilsObjectName = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::DebugUtilsObjectNameInfoEXT<'a>,
@@ -1486,6 +1492,7 @@ pub struct DeviceNext {
     pub flush_mapped_memory_ranges: FnFlushMappedMemoryRanges,
     pub invalidate_mapped_memory_ranges: FnInvalidateMappedMemoryRanges,
     pub map_memory2: Option<FnMapMemory2>,
+    pub unmap_memory2: Option<FnUnmapMemory2>,
     pub create_semaphore: FnCreateSemaphore,
     pub destroy_semaphore: FnDestroySemaphore,
     pub allocate_command_buffers: FnAllocateCommandBuffers,
@@ -1546,9 +1553,12 @@ pub struct DeviceNext {
     pub create_fence: FnCreateFence,
     pub destroy_fence: FnDestroyFence,
     pub wait_for_fences: FnWaitForFences,
+    pub reset_fences: FnResetFences,
     pub wait_semaphores: Option<FnWaitSemaphores>,
     pub get_fence_status: FnGetFenceStatus,
+    pub get_event_status: FnGetEventStatus,
     pub get_semaphore_counter_value: Option<FnGetSemaphoreCounterValue>,
+    pub signal_semaphore: Option<FnSignalSemaphore>,
     pub queue_present: Option<FnQueuePresent>,
     pub set_debug_utils_object_name: Option<FnSetDebugUtilsObjectName>,
     pub debug_marker_set_object_name: Option<FnDebugMarkerSetObjectName>,
@@ -1808,6 +1818,7 @@ impl DeviceNext {
                 flush_mapped_memory_ranges: load!(c"vkFlushMappedMemoryRanges"),
                 invalidate_mapped_memory_ranges: load!(c"vkInvalidateMappedMemoryRanges"),
                 map_memory2: load_alias!(c"vkMapMemory2", c"vkMapMemory2KHR"),
+                unmap_memory2: load_alias!(c"vkUnmapMemory2", c"vkUnmapMemory2KHR"),
                 create_semaphore: load!(c"vkCreateSemaphore"),
                 destroy_semaphore: load!(c"vkDestroySemaphore"),
                 allocate_command_buffers: load!(c"vkAllocateCommandBuffers"),
@@ -1893,12 +1904,15 @@ impl DeviceNext {
                 create_fence: load!(c"vkCreateFence"),
                 destroy_fence: load!(c"vkDestroyFence"),
                 wait_for_fences: load!(c"vkWaitForFences"),
+                reset_fences: load!(c"vkResetFences"),
                 wait_semaphores: load_alias!(c"vkWaitSemaphores", c"vkWaitSemaphoresKHR"),
                 get_fence_status: load!(c"vkGetFenceStatus"),
+                get_event_status: load!(c"vkGetEventStatus"),
                 get_semaphore_counter_value: load_alias!(
                     c"vkGetSemaphoreCounterValue",
                     c"vkGetSemaphoreCounterValueKHR"
                 ),
+                signal_semaphore: load_alias!(c"vkSignalSemaphore", c"vkSignalSemaphoreKHR"),
                 queue_present: load_optional!(c"vkQueuePresentKHR"),
                 set_debug_utils_object_name: load_optional!(c"vkSetDebugUtilsObjectNameEXT"),
                 debug_marker_set_object_name: load_optional!(c"vkDebugMarkerSetObjectNameEXT"),

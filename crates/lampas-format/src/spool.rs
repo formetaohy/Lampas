@@ -214,6 +214,31 @@ impl ChunkSpool {
         Ok(())
     }
 
+    pub fn append_verbatim(
+        &mut self,
+        chunk: &crate::raw::RawChunk,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        if bytes.len() as u64 != CHUNK_HEADER_LEN as u64 + u64::from(chunk.stored_len) {
+            return Err(Error::ChunkTooLarge {
+                id: chunk.id,
+                size: bytes.len() as u64,
+            });
+        }
+        self.append(bytes)?;
+        self.chunks = self
+            .chunks
+            .checked_add(1)
+            .ok_or(Error::TooManyChunks(self.chunks))?;
+        self.stats.account(
+            chunk.category,
+            u64::from(chunk.raw_len),
+            u64::from(chunk.stored_len),
+            chunk.compressed,
+        );
+        Ok(())
+    }
+
     pub fn stream(&mut self, id: ChunkId, category: Category) -> RecordStream<'_> {
         RecordStream {
             spool: self,

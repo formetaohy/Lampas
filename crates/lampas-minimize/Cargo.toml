@@ -1,0 +1,17 @@
+[package]
+name = "lampas-minimize"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lampas-core = { workspace = true }
+lampas-format = { workspace = true }
+lampas-frame = { workspace = true }
+lampas-model = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -64,6 +64,7 @@ pub struct Comparison {
     pub differing_bytes: u64,
     pub unreadable_bytes: u64,
     pub unverified_bytes: u64,
+    pub unproven_bytes: u64,
     pub discarded_bytes: u64,
     pub relocated_bytes: u64,
     pub nondeterministic_bytes: u64,
@@ -165,7 +166,7 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
     let readback = replayer.readback(capture, frame, target)?;
     let mut comparison = match options.compare && replayer.remaining.is_none() {
-        true => Some(replayer.verify_resources(capture, frame, &unordered)?),
+        true => Some(replayer.verify_resources(capture, frame, &model, &unordered)?),
         false => None,
     };
     if let Some(comparison) = comparison.as_mut()
@@ -445,7 +446,6 @@ fn execute_core(
         context,
         warnings,
         bound_layouts: HashMap::new(),
-        bind_points: HashMap::new(),
         bound_pipelines: HashMap::new(),
         secondaries: Vec::new(),
         command_buffer_count: 0,
@@ -741,8 +741,7 @@ struct Replayer {
     context: Context,
     warnings: Vec<String>,
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
-    bind_points: HashMap<vk::CommandBuffer, vk::PipelineBindPoint>,
-    bound_pipelines: HashMap<vk::CommandBuffer, ObjectId>,
+    bound_pipelines: HashMap<(vk::CommandBuffer, u32), ObjectId>,
     secondaries: Vec<(u32, vk::CommandBuffer)>,
     command_buffer_count: usize,
     descriptor_sequence: u64,
@@ -753,7 +752,7 @@ struct Replayer {
     active_attachments: BTreeSet<ObjectId>,
     in_rendering: bool,
     suspended: Option<SuspendedInstance>,
-    open_queries: Vec<(vk::QueryPool, u32)>,
+    open_queries: Vec<(vk::CommandBuffer, vk::QueryPool, u32)>,
     skipped_query_commands: usize,
     builds: HashMap<ObjectId, AccelerationStructureBuild>,
     scratch_mark: u64,
@@ -1164,8 +1163,21 @@ impl Replayer {
         pass_mark: usize,
         query_mark: usize,
     ) -> Result<(), Error> {
-        while self.open_queries.len() > query_mark {
-            let Some((pool, query)) = self.open_queries.pop() else {
+        loop {
+            if self.open_queries.len() <= query_mark {
+                break;
+            }
+            let Some((entry_buffer, _, _)) = self.open_queries.last() else {
+                break;
+            };
+            if *entry_buffer != *buffer {
+                self.warnings.push(
+                    "the capture was cut while a query begun in another command buffer was still active, so replay left that query open and the buffer it belongs to cannot end validly"
+                        .to_owned(),
+                );
+                break;
+            }
+            let Some((_, pool, query)) = self.open_queries.pop() else {
                 break;
             };
             unsafe { self.context.device.cmd_end_query(*buffer, pool, query) };
@@ -1396,7 +1408,10 @@ impl Replayer {
             return Ok(());
         };
         if ordinal == variant.start
-            && let Some(pipeline) = self.bound_pipelines.get(&buffer).copied()
+            && let Some(pipeline) = self
+                .bound_pipelines
+                .get(&(buffer, vk::PipelineBindPoint::GRAPHICS.as_raw() as u32))
+                .copied()
         {
             if let Some(handle) = self.scene.create_graphics_pipeline_variant(
                 &self.context,
@@ -1596,9 +1611,8 @@ impl Replayer {
                 };
                 let layout = self.pipeline_layout_of(capture, *pipeline)?;
                 self.bound_layouts.insert(buffer, layout);
-                self.bound_pipelines.insert(buffer, *pipeline);
-                self.bind_points
-                    .insert(buffer, vk::PipelineBindPoint::from_raw(*bind_point as i32));
+                self.bound_pipelines
+                    .insert((buffer, *bind_point), *pipeline);
                 unsafe {
                     self.context.device.cmd_bind_pipeline(
                         buffer,
@@ -1742,16 +1756,35 @@ impl Replayer {
                 let sizes = optional_column(vertex_bindings.iter().map(|binding| binding.size))?;
                 let strides =
                     optional_column(vertex_bindings.iter().map(|binding| binding.stride))?;
-                unsafe {
-                    self.context.device.cmd_bind_vertex_buffers2(
-                        buffer,
-                        *first_binding,
-                        &handles,
-                        &offsets,
-                        sizes.as_deref(),
-                        strides.as_deref(),
-                    )
-                };
+                if self.context.device_api() >= vk::API_VERSION_1_3
+                    || (sizes.is_none() && strides.is_none())
+                {
+                    if self.context.device_api() >= vk::API_VERSION_1_3 {
+                        unsafe {
+                            self.context.device.cmd_bind_vertex_buffers2(
+                                buffer,
+                                *first_binding,
+                                &handles,
+                                &offsets,
+                                sizes.as_deref(),
+                                strides.as_deref(),
+                            )
+                        };
+                    } else {
+                        unsafe {
+                            self.context.device.cmd_bind_vertex_buffers(
+                                buffer,
+                                *first_binding,
+                                &handles,
+                                &offsets,
+                            )
+                        };
+                    }
+                } else {
+                    return Err(Error::MissingExtension(
+                        "vkCmdBindVertexBuffers2, which the capture binds explicit vertex buffer sizes or strides with",
+                    ));
+                }
             }
             Command::BindIndexBuffer {
                 buffer: index,
@@ -2461,8 +2494,10 @@ impl Replayer {
                 let miss = self.stride_region(miss)?;
                 let hit = self.stride_region(hit)?;
                 let callable = self.stride_region(callable)?;
-                if let Some(pipeline) = self.bound_pipelines.get(&buffer)
-                    && !self.scene.ray_tracing_handles.contains_key(pipeline)
+                if let Some(pipeline) = self.bound_pipelines.get(&(
+                    buffer,
+                    vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32,
+                )) && !self.scene.ray_tracing_handles.contains_key(pipeline)
                 {
                     return Err(Error::MissingShaderGroupHandles(*pipeline));
                 }
@@ -2483,8 +2518,10 @@ impl Replayer {
                 let miss = self.stride_region(miss)?;
                 let hit = self.stride_region(hit)?;
                 let callable = self.stride_region(callable)?;
-                if let Some(pipeline) = self.bound_pipelines.get(&buffer)
-                    && !self.scene.ray_tracing_handles.contains_key(pipeline)
+                if let Some(pipeline) = self.bound_pipelines.get(&(
+                    buffer,
+                    vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32,
+                )) && !self.scene.ray_tracing_handles.contains_key(pipeline)
                 {
                     return Err(Error::MissingShaderGroupHandles(*pipeline));
                 }
@@ -2496,8 +2533,10 @@ impl Replayer {
                 };
             }
             Command::TraceRaysIndirect2 { dispatch } => {
-                if let Some(pipeline) = self.bound_pipelines.get(&buffer)
-                    && !self.scene.ray_tracing_handles.contains_key(pipeline)
+                if let Some(pipeline) = self.bound_pipelines.get(&(
+                    buffer,
+                    vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32,
+                )) && !self.scene.ray_tracing_handles.contains_key(pipeline)
                 {
                     return Err(Error::MissingShaderGroupHandles(*pipeline));
                 }
@@ -2613,7 +2652,7 @@ impl Replayer {
                         };
                         unsafe { begin(buffer, handle, *query, flags, *index) };
                     }
-                    self.open_queries.push((handle, *query));
+                    self.open_queries.push((buffer, handle, *query));
                 } else {
                     self.skipped_query_commands += 1;
                 }
@@ -2631,7 +2670,7 @@ impl Replayer {
                     if let Some(position) = self
                         .open_queries
                         .iter()
-                        .position(|(candidate, index)| *candidate == handle && *index == *query)
+                        .rposition(|(_, candidate, index)| *candidate == handle && *index == *query)
                     {
                         self.open_queries.remove(position);
                     }
@@ -4456,20 +4495,37 @@ impl Replayer {
     }
 
     fn apply_host_event(&self, event: &lampas_model::vulkan::HostEvent) -> Result<(), Error> {
-        let lampas_model::vulkan::HostEventKind::Event { event: target, set } = &event.kind else {
-            return Ok(());
-        };
-        let handle = self.scene.event(*target)?;
-        if *set {
-            check("vkSetEvent", unsafe {
-                self.context.device.set_event(handle)
-            })?;
-        } else {
-            check("vkResetEvent", unsafe {
-                self.context.device.reset_event(handle)
-            })?;
+        match &event.kind {
+            lampas_model::vulkan::HostEventKind::Event { event: target, set } => {
+                let handle = self.scene.event(*target)?;
+                if *set {
+                    check("vkSetEvent", unsafe {
+                        self.context.device.set_event(handle)
+                    })?;
+                } else {
+                    check("vkResetEvent", unsafe {
+                        self.context.device.reset_event(handle)
+                    })?;
+                }
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::SemaphoreSignal { semaphore, value } => {
+                let Some(handle) = self.scene.semaphores.get(semaphore).copied() else {
+                    return Ok(());
+                };
+                let info = ash::vk::SemaphoreSignalInfo::default()
+                    .semaphore(handle)
+                    .value(*value);
+                check("vkSignalSemaphore", unsafe {
+                    self.context.device.signal_semaphore(&info)
+                })?;
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::FenceWait { .. }
+            | lampas_model::vulkan::HostEventKind::SemaphoreWait { .. }
+            | lampas_model::vulkan::HostEventKind::QueueIdle { .. }
+            | lampas_model::vulkan::HostEventKind::FenceReset { .. } => Ok(()),
         }
-        Ok(())
     }
 
     fn apply_host_op(&self, operation: &HostOp) -> Result<(), Error> {
@@ -5875,6 +5931,7 @@ impl Replayer {
         &mut self,
         capture: &Capture,
         frame: u32,
+        model: &lampas_frame::Frame,
         unordered: &[lampas_frame::UnorderedSpan],
     ) -> Result<Comparison, Error> {
         let totals = crate::verify::run(
@@ -5882,6 +5939,7 @@ impl Replayer {
             &self.context,
             capture,
             frame,
+            model,
             unordered,
             &self.discarded,
             self.patcher.relocated(),
@@ -5909,6 +5967,7 @@ impl Replayer {
             && totals.differing == 0
             && totals.unreadable == 0
             && totals.unverified == 0
+            && totals.unproven == 0
             && totals.uncovered == 0
             && totals.uncaptured == 0
             && totals.unordered.is_empty();
@@ -5919,6 +5978,7 @@ impl Replayer {
             differing_bytes: totals.differing,
             unreadable_bytes: totals.unreadable,
             unverified_bytes: totals.unverified,
+            unproven_bytes: totals.unproven,
             discarded_bytes: totals.discarded,
             relocated_bytes: totals.relocated,
             nondeterministic_bytes: totals.nondeterministic,

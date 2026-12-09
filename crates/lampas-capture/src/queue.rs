@@ -274,6 +274,14 @@ pub fn ordered_stage(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
     crate::readback::readback().stage_job(job, warnings)
 }
 
+pub fn gate_readbacks(queue: vk::Queue) {
+    let blocking: Vec<(u64, std::sync::Arc<crate::executor::Shared>)> =
+        { crate::readback::readback().blocking_readbacks(queue.as_raw() as usize) };
+    for (sequence, shared) in blocking {
+        shared.wait(sequence);
+    }
+}
+
 fn discard_staged(staged: Option<u64>) {
     if let Some(sequence) = staged {
         crate::readback::readback().discard(sequence);
@@ -289,6 +297,7 @@ unsafe fn submit_impl(
 ) -> vk::Result {
     let mut scan = crate::scan::scan_submit(&captures);
     state::note_dirty_queue(queue);
+    gate_readbacks(queue);
     let _order = crate::order::submission_order();
     let indirect = crate::scan::scans_of(&mut scan);
     drain_indirect_devices(&indirect, queue);
@@ -539,6 +548,7 @@ pub unsafe extern "system" fn bind_sparse(
     } else {
         None
     };
+    gate_readbacks(queue);
     let _order = crate::order::submission_order();
     state::layer().scan_watches();
     let result = unsafe {
@@ -690,6 +700,7 @@ pub unsafe extern "system" fn present(
         return unsafe { next_present(queue, present_info) };
     };
     state::note_dirty_queue(queue);
+    gate_readbacks(queue);
     let _order = crate::order::submission_order();
     let (present, outcome) = {
         let mut layer = state::layer();

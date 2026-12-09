@@ -1181,6 +1181,8 @@ impl Scene {
                         ));
                     } else if end <= captured.size
                         && requirements.memory_type_bits & (1 << captured.memory_type) != 0
+                        && (requirements.alignment == 0
+                            || binding.offset.is_multiple_of(requirements.alignment.max(1)))
                     {
                         return Ok((captured.handle, binding.offset));
                     } else {

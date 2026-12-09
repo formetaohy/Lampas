@@ -344,6 +344,21 @@ impl Domain {
             .is_some_and(|executor| executor.next_sequence() > self.content_sequence)
     }
 
+    pub fn blocking_readbacks(
+        &self,
+        queue: usize,
+    ) -> Vec<(u64, std::sync::Arc<crate::executor::Shared>)> {
+        match self.executor.as_ref() {
+            Some(executor) => executor
+                .shared()
+                .blocking_sequences(queue)
+                .into_iter()
+                .map(|sequence| (sequence, executor.shared()))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     pub fn drain_content(&mut self) {
         let started = std::time::Instant::now();
         let mut drained = 0usize;
@@ -652,6 +667,7 @@ pub struct DeviceRead {
     blocks: Vec<BlockView>,
     items: Vec<usize>,
     slot: SlotId,
+    pub queue: vk::Queue,
 }
 
 struct MappedBlock {
@@ -697,7 +713,7 @@ pub struct Pending {
     pub warnings: Vec<String>,
     pub resources: BTreeSet<ObjectId>,
     items: Vec<Option<Item>>,
-    reads: Vec<DeviceRead>,
+    pub reads: Vec<DeviceRead>,
 }
 
 struct Failure {
@@ -1315,6 +1331,7 @@ impl Snapshot {
                     .collect(),
                 items: items_by_read,
                 slot,
+                queue: self.queue,
             });
         } else {
             for item in &buffer_items {
@@ -2217,18 +2234,21 @@ impl Snapshot {
     ) {
         let mut mapped: Vec<(vk::DeviceMemory, u64)> = Vec::new();
         let mut memory_view =
-            |memory: vk::DeviceMemory, start: u64, size: u64| -> Option<(usize, usize)> {
+            |memory: vk::DeviceMemory, start: u64, size: u64| -> Option<(usize, (u64, u64))> {
                 if let Some(mapping) = mappings.get(&(memory.as_raw() as usize))
                     && mapping.covers(start, size)
                 {
-                    return Some((mapping.real_at(start) as usize, 0));
+                    return Some((
+                        mapping.real_at(start) as usize,
+                        (mapping.offset, mapping.end()),
+                    ));
                 }
                 let pointer = unsafe {
                     device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
                 }
                 .ok()?;
                 mapped.push((memory, start));
-                Some((pointer as usize + start as usize, 1))
+                Some((pointer as usize + start as usize, (0, u64::MAX)))
             };
         for (position, placement) in buffers.iter().enumerate() {
             if placement.route != Route::Host {
@@ -2237,13 +2257,19 @@ impl Snapshot {
             let Some((memory, bind)) = placement.request.host_read else {
                 continue;
             };
-            let Some((base, _)) = memory_view(memory, bind, placement.size) else {
+            let Some((base, window)) = memory_view(memory, bind, placement.size) else {
                 warnings.push(format!(
                     "buffer #{} lives in host written memory that could not be mapped at the snapshot boundary, so its content was not captured",
                     placement.request.id
                 ));
                 continue;
             };
+            crate::coherence::invalidate_read(
+                memory.as_raw() as usize,
+                bind,
+                bind.saturating_add(placement.size),
+                Some(window),
+            );
             let data = unsafe {
                 std::slice::from_raw_parts(base as *const u8, placement.size as usize).to_vec()
             };
@@ -2257,7 +2283,7 @@ impl Snapshot {
             if placement.route != Route::Host {
                 continue;
             }
-            let Some((base, _)) = memory_view(
+            let Some((base, window)) = memory_view(
                 placement.request.memory,
                 placement.request.range_offset,
                 placement.size,
@@ -2268,6 +2294,15 @@ impl Snapshot {
                 ));
                 continue;
             };
+            crate::coherence::invalidate_read(
+                placement.request.memory.as_raw() as usize,
+                placement.request.range_offset,
+                placement
+                    .request
+                    .range_offset
+                    .saturating_add(placement.size),
+                Some(window),
+            );
             let data = unsafe {
                 std::slice::from_raw_parts(base as *const u8, placement.size as usize).to_vec()
             };
@@ -2422,6 +2457,12 @@ impl Snapshot {
                 )
             }
         };
+        crate::coherence::invalidate_read(
+            host.memory.as_raw() as usize,
+            view.start,
+            view.end,
+            Some((view.start, view.end)),
+        );
         Some((view, owned))
     }
 }

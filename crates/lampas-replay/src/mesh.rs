@@ -477,8 +477,7 @@ fn task_prefixes(instrumentation: &MeshInstrumentation, bytes: &[u8]) -> Vec<u64
         prefixes.push(total);
         let base = slot.saturating_mul(stride) as usize + output.counts_offset as usize;
         let Some(counts) = bytes.get(base..base + 12) else {
-            prefixes.push(total);
-            return prefixes;
+            continue;
         };
         let read = |index: usize| {
             u32::from_le_bytes(

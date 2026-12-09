@@ -439,6 +439,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let mut written: Vec<(u64, u64)> = Vec::new();
     for (start, bytes) in &segments {
         let end = start.saturating_add(bytes.len() as u64);
         for (first, last, real) in watch.real_spans(*start, end, &mappings) {
@@ -454,6 +455,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                     upper - lower,
                 );
             }
+            written.push((first, last));
         }
         let covered = watch
             .real_spans(*start, end, &mappings)
@@ -496,6 +498,15 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     }
     watch.shadow.discard_pages(&reprotect);
     watch.baseline.release_pages(&reprotect);
+    if !written.is_empty()
+        && let Some(domain) = crate::coherence::memory_domain(watch.memory)
+    {
+        let windows: Vec<(u64, u64)> = mappings
+            .iter()
+            .map(|mapping| (mapping.offset, mapping.end()))
+            .collect();
+        domain.flush(written, &windows);
+    }
     drop(_critical);
     for (start, bytes) in segments {
         sweep.writes.push((watch.memory, start, bytes));

@@ -2525,6 +2525,16 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
     let Some(next) = state::device_next(device) else {
         return;
     };
+    finish_unmap(device, memory, |device, memory| unsafe {
+        (next.unmap_memory)(device, memory)
+    });
+}
+
+fn finish_unmap(
+    device: vk::Device,
+    memory: vk::DeviceMemory,
+    driver: impl FnOnce(vk::Device, vk::DeviceMemory),
+) {
     let sweep = if let Some(id) = state::tables()
         .handles()
         .id(ObjectKind::Memory, handle_of(memory))
@@ -2535,7 +2545,7 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
     };
     {
         let mut table = state::tables().memory_maps_write();
-        unsafe { (next.unmap_memory)(device, memory) };
+        driver(device, memory);
         if state::tables().capturing() {
             state::forget_memory_map_locked(&mut table, memory);
         }
@@ -2544,6 +2554,40 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
         let _order = crate::order::submission_order();
         state::layer().commit_sweep(sweep);
     }
+}
+
+pub unsafe extern "system" fn unmap_memory2(
+    device: vk::Device,
+    info: *const vk::MemoryUnmapInfoKHR<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(unmap) = next.unmap_memory2 else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    if info.is_null() {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    let memory = unsafe { (*info).memory };
+    let sweep = if let Some(id) = state::tables()
+        .handles()
+        .id(ObjectKind::Memory, handle_of(memory))
+    {
+        crate::hostwrite::finish_memory(id)
+    } else {
+        crate::watch::Sweep::empty()
+    };
+    let result = unsafe { unmap(device, info) };
+    if result == vk::Result::SUCCESS && state::tables().capturing() {
+        let mut table = state::tables().memory_maps_write();
+        state::forget_memory_map_locked(&mut table, memory);
+    }
+    if !sweep.is_empty() {
+        let _order = crate::order::submission_order();
+        state::layer().commit_sweep(sweep);
+    }
+    result
 }
 
 pub unsafe extern "system" fn flush_mapped_memory_ranges(

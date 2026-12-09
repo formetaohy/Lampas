@@ -466,7 +466,7 @@ pub fn set_event2(
         return;
     }
     let event = state::object_id_of(ObjectKind::Event, handle_of(event));
-    emit_command(entry, |_state, writer| {
+    emit_command(entry, |state, writer| {
         let memories = memory_two_slice(info);
         let buffers = buffer_two_slice(info);
         let images = image_two_slice(info);
@@ -493,6 +493,12 @@ pub fn set_event2(
             .expect("lampas barrier count fits the capture format");
         for barrier in images {
             put_image_barrier(writer, &image_barrier_two(barrier));
+        }
+        for barrier in images {
+            note_image_barrier(state, &image_barrier_two(barrier));
+        }
+        for barrier in buffers {
+            note_buffer_barrier(state, &buffer_barrier_two(barrier));
         }
     });
 }

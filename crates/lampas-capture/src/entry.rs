@@ -280,6 +280,7 @@ fn record_properties(
         data.device_type = device_type;
         data.api_version = api_version;
         data.query_period = limits.timestamp_period;
+        data.noncoherent_atom = limits.non_coherent_atom_size.max(1);
         changed
     });
 }

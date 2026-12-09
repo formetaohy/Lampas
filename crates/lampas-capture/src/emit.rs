@@ -57,14 +57,10 @@ pub fn emit_command(
     };
     let mut buffer = crate::state::lock_recording(entry);
     if buffer.submitted {
-        let warning = buffer.submitted;
         drop(buffer);
-        if warning {
-            crate::state::warning_now(
-                "capture recorded a command on a command buffer that was already submitted"
-                    .to_owned(),
-            );
-        }
+        crate::state::warning_now(
+            "capture recorded a command on a command buffer that was already submitted".to_owned(),
+        );
         clock.charge();
         return;
     }

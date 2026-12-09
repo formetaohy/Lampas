@@ -650,6 +650,8 @@ impl SubmissionOrder {
                         }
                     }
                     lampas_model::vulkan::HostEventKind::Event { .. } => {}
+                    lampas_model::vulkan::HostEventKind::SemaphoreSignal { .. }
+                    | lampas_model::vulkan::HostEventKind::FenceReset { .. } => {}
                 }
             }
         }
@@ -700,8 +702,19 @@ impl SubmissionOrder {
                         waits.push((present.sequence, wait.semaphore, wait.value));
                     }
                 }
-                FrameOp::HostEvent(_)
-                | FrameOp::HostImage(_)
+                FrameOp::HostEvent(event) => {
+                    if let lampas_model::vulkan::HostEventKind::SemaphoreSignal {
+                        semaphore,
+                        value,
+                    } = &event.kind
+                    {
+                        signals
+                            .entry(*semaphore)
+                            .or_default()
+                            .push((event.sequence, *value));
+                    }
+                }
+                FrameOp::HostImage(_)
                 | FrameOp::HostWrite(_)
                 | FrameOp::QueryPoolReset(_)
                 | FrameOp::SparseBind(_) => {}
@@ -720,8 +733,9 @@ impl SubmissionOrder {
                 candidates
                     .iter()
                     .filter(|(sequence, signaled)| sequence != consumer && signaled >= value)
-                    .map(|(sequence, _)| *sequence)
-                    .collect()
+                    .min_by_key(|(sequence, signaled)| (*signaled, *sequence))
+                    .map(|(sequence, _)| vec![*sequence])
+                    .unwrap_or_default()
             } else {
                 let candidate = candidates
                     .iter()

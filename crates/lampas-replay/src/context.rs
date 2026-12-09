@@ -260,6 +260,7 @@ pub struct Context {
     pub buffer_image_granularity: u64,
     pub timestamp_period: f32,
     pub timestamp_valid_bits: BTreeMap<u32, u32>,
+    api_version: u32,
     pub separate_depth_stencil_layouts: bool,
     pub memory_requirements2: bool,
     pub render_pass2: bool,
@@ -411,12 +412,18 @@ impl Context {
         } else {
             Vec::new()
         };
+        let supported_api = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(|source| Error::Vulkan {
+                call: "vkEnumerateInstanceVersion",
+                source,
+            })?
+            .unwrap_or(vk::API_VERSION_1_0);
         let application = vk::ApplicationInfo::default()
             .application_name(c"lampas replay")
             .application_version(1)
             .engine_name(c"lampas")
             .engine_version(1)
-            .api_version(profile.instance_api_version());
+            .api_version(profile.instance_api_version().max(supported_api));
         let mut instance_info = vk::InstanceCreateInfo::default()
             .application_info(&application)
             .enabled_extension_names(&instance_extension_pointers)
@@ -871,6 +878,7 @@ impl Context {
             buffer_image_granularity,
             timestamp_period,
             timestamp_valid_bits,
+            api_version: profile.instance_api_version().max(supported_api),
             separate_depth_stencil_layouts: profile.separate_depth_stencil_layouts(),
             memory_requirements2: profile.memory_requirements2(),
             render_pass2: profile.render_pass2(),
@@ -878,6 +886,10 @@ impl Context {
             warnings,
             validation,
         })
+    }
+
+    pub fn device_api(&self) -> u32 {
+        self.api_version
     }
 
     pub fn queue(&self, id: u32) -> Result<vk::Queue, Error> {

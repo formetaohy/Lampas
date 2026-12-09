@@ -121,6 +121,8 @@ pub enum Error {
     QueryMismatch { count: usize },
     #[error("the captures differ")]
     CapturesDiffer,
+    #[error("{0}")]
+    Minimize(lampas_minimize::oracle::Error),
 }
 
 impl Error {
@@ -144,6 +146,23 @@ impl Error {
 enum ContentStageArg {
     Start,
     End,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PropertyArg {
+    Differs,
+    Fails,
+    Identical,
+}
+
+impl From<PropertyArg> for lampas_minimize::Property {
+    fn from(value: PropertyArg) -> Self {
+        match value {
+            PropertyArg::Differs => Self::Differs,
+            PropertyArg::Fails => Self::Fails,
+            PropertyArg::Identical => Self::Identical,
+        }
+    }
 }
 
 impl From<ContentStageArg> for ContentStage {
@@ -512,6 +531,26 @@ enum Command {
             help = "Frame index to inspect; defaults to the last captured frame"
         )]
         frame: Option<u32>,
+    },
+    #[command(about = "Shrink a capture to the smallest frame that still satisfies an oracle")]
+    Minimize {
+        capture: PathBuf,
+        #[arg(long, help = "Destination of the minimized capture")]
+        out: PathBuf,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = PropertyArg::Fails,
+            help = "Property the minimized capture must preserve"
+        )]
+        property: PropertyArg,
+        #[arg(
+            long,
+            num_args = 1..,
+            allow_hyphen_values = true,
+            help = "Run a custom oracle instead, as the last arguments; {capture} expands to the candidate path, exit code 0 means the property holds"
+        )]
+        oracle: Vec<String>,
     },
     #[command(about = "Compare two captures")]
     Diff {
@@ -889,7 +928,9 @@ pub fn run() -> Result<(), Error> {
                     return Err(Error::ReplayNoBytes);
                 }
                 return Err(Error::ReplayUnverified {
-                    bytes: comparison.unverified_bytes,
+                    bytes: comparison
+                        .unverified_bytes
+                        .saturating_add(comparison.unproven_bytes),
                 });
             }
             if report.queries.mismatched > 0 {
@@ -1138,6 +1179,28 @@ pub fn run() -> Result<(), Error> {
             let frame = Frame::build(&data, index)?;
             report::issues(&frame);
             report::timing(&data, &frame)
+        }
+        Command::Minimize {
+            capture,
+            out,
+            property,
+            oracle,
+        } => {
+            let plan = lampas_minimize::CapturePlan::load(&capture).map_err(Error::Minimize)?;
+            let kind = if oracle.is_empty() {
+                lampas_minimize::OracleKind::Replay {
+                    property: property.into(),
+                    lampas: lampas_minimize::lampas_executable().map_err(Error::Minimize)?,
+                }
+            } else {
+                let mut arguments = oracle;
+                let program = arguments.remove(0);
+                lampas_minimize::OracleKind::Shell { program, arguments }
+            };
+            let mut tester = lampas_minimize::ProcessOracle::new(kind);
+            let outcome = lampas_minimize::minimize(&plan, &capture, &out, &mut tester)
+                .map_err(Error::Minimize)?;
+            report::minimize(&outcome)
         }
         Command::Diff {
             left,

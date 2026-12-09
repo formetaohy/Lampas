@@ -1954,6 +1954,17 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                     lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
                         format!("wait queue {queue} idle")
                     }
+                    lampas_model::vulkan::HostEventKind::SemaphoreSignal { semaphore, value } => {
+                        format!("signal semaphore {} to {value}", semaphore.raw())
+                    }
+                    lampas_model::vulkan::HostEventKind::FenceReset { fences } => format!(
+                        "reset fence(s) {}",
+                        fences
+                            .iter()
+                            .map(|fence| fence.raw().to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;
@@ -2502,6 +2513,13 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                 out.push_str(&format!(
                     "w {} byte(s) belong to multisampled content whose capture stored fewer samples than the image holds, so those samples were not compared\n",
                     comparison.unverified_bytes
+                ));
+            }
+            if comparison.unproven_bytes > 0 {
+                out.push_str(&format!("compare unproven={}\n", comparison.unproven_bytes));
+                out.push_str(&format!(
+                    "w {} byte(s) have no frame start content and no write the frame replays proves their value, so they were not compared\n",
+                    comparison.unproven_bytes
                 ));
             }
             if comparison.discarded_bytes > 0 {
@@ -3133,6 +3151,39 @@ pub fn history(history: &lampas_frame::history::History) -> String {
     }
     for note in &plan.notes {
         out.push_str(&format!("note {}\n", quote(note)));
+    }
+    out
+}
+
+pub fn minimize(outcome: &lampas_minimize::Outcome) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "minimized {}
+",
+        outcome.path.display()
+    ));
+    out.push_str(&format!(
+        "recordings {}/{}
+",
+        outcome.progress.kept, outcome.progress.total
+    ));
+    out.push_str(&format!(
+        "bytes {} of {}
+",
+        bytes(outcome.progress.bytes),
+        bytes(outcome.progress.original_bytes)
+    ));
+    out.push_str(&format!(
+        "iterations {}
+",
+        outcome.progress.iterations
+    ));
+    for line in &outcome.progress.log {
+        out.push_str(&format!(
+            "note {}
+",
+            quote(line)
+        ));
     }
     out
 }

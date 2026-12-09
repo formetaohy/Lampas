@@ -49,7 +49,7 @@ pub struct ContentLocation {
     pub offset: u64,
 }
 
-pub(crate) struct RawHeader {
+pub struct RawHeader {
     pub id: ChunkId,
     pub flags: u8,
     pub category: Category,
@@ -60,7 +60,7 @@ pub(crate) struct RawHeader {
     pub checksum: u64,
 }
 
-pub(crate) fn parse_raw_header(raw_header: &[u8; CHUNK_HEADER_LEN]) -> Result<RawHeader, Error> {
+pub fn parse_raw_header(raw_header: &[u8; CHUNK_HEADER_LEN]) -> Result<RawHeader, Error> {
     let id = ChunkId::from_raw(u32::from_le_bytes([
         raw_header[0],
         raw_header[1],
@@ -112,7 +112,7 @@ pub(crate) fn parse_raw_header(raw_header: &[u8; CHUNK_HEADER_LEN]) -> Result<Ra
     })
 }
 
-pub(crate) fn decode_payload(header: &RawHeader, stored: Vec<u8>) -> Result<Vec<u8>, Error> {
+pub fn decode_payload(header: &RawHeader, stored: Vec<u8>) -> Result<Vec<u8>, Error> {
     let data = if header.flags & FLAG_COMPRESSED != 0 {
         zstd::bulk::decompress(&stored, header.raw_len as usize)
             .map_err(|_| Error::Decompress { id: header.id })?

@@ -410,6 +410,7 @@ dependencies = [
  "lampas-format",
  "lampas-frame",
  "lampas-image",
+ "lampas-minimize",
  "lampas-model",
  "lampas-replay",
  "lampas-shader",
@@ -456,6 +457,17 @@ dependencies = [
  "png",
  "rusty_dds",
  "texture2ddecoder",
+ "thiserror",
+]
+
+[[package]]
+name = "lampas-minimize"
+version = "0.1.0"
+dependencies = [
+ "lampas-core",
+ "lampas-format",
+ "lampas-frame",
+ "lampas-model",
  "thiserror",
 ]
 

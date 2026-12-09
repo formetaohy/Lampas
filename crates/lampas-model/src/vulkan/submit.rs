@@ -506,6 +506,8 @@ pub enum HostEventKind {
     FenceWait { fences: Vec<ObjectId>, all: bool },
     SemaphoreWait { semaphores: Vec<(ObjectId, u64)> },
     QueueIdle { queue: u32 },
+    SemaphoreSignal { semaphore: ObjectId, value: u64 },
+    FenceReset { fences: Vec<ObjectId> },
 }
 
 impl HostEventKind {
@@ -513,6 +515,8 @@ impl HostEventKind {
     const FENCE_WAIT: u8 = 1;
     const SEMAPHORE_WAIT: u8 = 2;
     const QUEUE_IDLE: u8 = 3;
+    const SEMAPHORE_SIGNAL: u8 = 4;
+    const FENCE_RESET: u8 = 5;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -541,6 +545,18 @@ impl HostEventKind {
                 writer.u8(Self::QUEUE_IDLE);
                 writer.u32(*queue);
             }
+            Self::SemaphoreSignal { semaphore, value } => {
+                writer.u8(Self::SEMAPHORE_SIGNAL);
+                writer.u32(semaphore.raw());
+                writer.u64(*value);
+            }
+            Self::FenceReset { fences } => {
+                writer.u8(Self::FENCE_RESET);
+                put_vec(writer, fences, |writer, fence| {
+                    writer.u32(fence.raw());
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -562,6 +578,13 @@ impl HostEventKind {
             },
             Self::QUEUE_IDLE => Self::QueueIdle {
                 queue: reader.u32()?,
+            },
+            Self::SEMAPHORE_SIGNAL => Self::SemaphoreSignal {
+                semaphore: ObjectId::from_raw(reader.u32()?),
+                value: reader.u64()?,
+            },
+            Self::FENCE_RESET => Self::FenceReset {
+                fences: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
             },
             kind => {
                 return Err(crate::error::Error::UnknownTag {

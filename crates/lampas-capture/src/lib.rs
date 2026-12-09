@@ -1,6 +1,7 @@
 mod abi;
 mod blockpipe;
 mod clock;
+mod coherence;
 mod command;
 mod coverage;
 mod dispatch;

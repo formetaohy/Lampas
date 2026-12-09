@@ -63,6 +63,7 @@ pub unsafe extern "system" fn queue_wait_idle(deviceless: vk::Queue) -> vk::Resu
     let Some(wait) = data.next.queue_wait_idle else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    crate::queue::gate_readbacks(deviceless);
     let result = unsafe { wait(deviceless) };
     if result != vk::Result::SUCCESS {
         return result;
@@ -78,6 +79,16 @@ pub unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    let queues: Vec<vk::Queue> = state::tables()
+        .registry_read()
+        .queues
+        .iter()
+        .filter(|(_, data)| data.device == device.as_raw() as usize)
+        .map(|(handle, _)| vk::Queue::from_raw(*handle as u64))
+        .collect();
+    for queue in queues {
+        crate::queue::gate_readbacks(queue);
+    }
     let result = unsafe { (next.device_wait_idle)(device) };
     if result != vk::Result::SUCCESS {
         return result;
@@ -132,6 +143,76 @@ pub unsafe extern "system" fn wait_for_fences(
     }
     let _order = crate::order::submission_order();
     state::layer().record_host_wait(HostEventKind::FenceWait { fences: ids, all });
+    result
+}
+
+pub unsafe extern "system" fn reset_fences(
+    device: vk::Device,
+    fence_count: u32,
+    fences: *const vk::Fence,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.reset_fences)(device, fence_count, fences) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let _order = crate::order::submission_order();
+    state::layer().scan_watches();
+    if fences.is_null() || fence_count == 0 {
+        return result;
+    }
+    let handles: &[vk::Fence] = unsafe { std::slice::from_raw_parts(fences, fence_count as usize) };
+    let ids: Vec<ObjectId> = handles
+        .iter()
+        .filter_map(|fence| fence_id(*fence))
+        .collect();
+    if ids.is_empty() {
+        return result;
+    }
+    state::layer().record_host_wait(HostEventKind::FenceReset { fences: ids });
+    result
+}
+
+pub unsafe extern "system" fn signal_semaphore(
+    device: vk::Device,
+    info: *const vk::SemaphoreSignalInfo<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(signal) = next.signal_semaphore else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { signal(device, info) };
+    if result != vk::Result::SUCCESS || info.is_null() {
+        return result;
+    }
+    let _order = crate::order::submission_order();
+    state::layer().scan_watches();
+    let info = unsafe { &*info };
+    let id = state::object_id_of(ObjectKind::Semaphore, info.semaphore.as_raw() as usize);
+    if id.is_none() {
+        return result;
+    }
+    state::layer().record_host_wait(HostEventKind::SemaphoreSignal {
+        semaphore: id,
+        value: info.value,
+    });
+    result
+}
+
+pub unsafe extern "system" fn get_event_status(device: vk::Device, event: vk::Event) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.get_event_status)(device, event) };
+    if result != vk::Result::EVENT_SET && result != vk::Result::EVENT_RESET {
+        return result;
+    }
+    let _order = crate::order::submission_order();
+    state::layer().scan_watches();
     result
 }
 

@@ -286,6 +286,7 @@ impl Layer {
 
     fn commit_submit(
         &mut self,
+        ordered: &[u32],
         scans: &BTreeMap<u32, std::sync::Arc<crate::state::RecordingScan>>,
         resources: &BTreeSet<ObjectId>,
         family: Option<u32>,
@@ -294,7 +295,7 @@ impl Layer {
         let mut visited = BTreeSet::new();
         let mut updates = Vec::new();
         let mut transfer_raws = Vec::new();
-        for recording in scans.keys() {
+        for recording in ordered {
             crate::scan::collect_recording_updates(
                 scans,
                 *recording,
@@ -703,7 +704,11 @@ impl Layer {
                 },
             }));
         }
-        self.commit_submit(&scans, &resources, family, queue_handle);
+        let ordered: Vec<u32> = recordings
+            .iter()
+            .map(|recording| recording.recording)
+            .collect();
+        self.commit_submit(&ordered, &scans, &resources, family, queue_handle);
         for recording in &recordings {
             let entry = tables()
                 .recordings_read()

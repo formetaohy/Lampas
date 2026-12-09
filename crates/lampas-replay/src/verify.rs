@@ -28,6 +28,7 @@ pub enum Skip {
     Relocated,
     Nondeterministic,
     Unordered,
+    Unproven,
 }
 
 impl Skip {
@@ -36,6 +37,7 @@ impl Skip {
             Self::Relocated => 0,
             Self::Nondeterministic => 1,
             Self::Unordered => 2,
+            Self::Unproven => 3,
         }
     }
 }
@@ -46,6 +48,7 @@ pub struct Totals {
     pub differing: u64,
     pub unreadable: u64,
     pub unverified: u64,
+    pub unproven: u64,
     pub discarded: u64,
     pub relocated: u64,
     pub nondeterministic: u64,
@@ -140,6 +143,9 @@ impl Totals {
                 Skip::Unordered => {
                     self.unordered_bytes = self.unordered_bytes.saturating_add(width);
                 }
+                Skip::Unproven => {
+                    self.unproven = self.unproven.saturating_add(width);
+                }
             }
             index = end;
         }
@@ -169,6 +175,131 @@ pub struct SkipSpan {
     pub offset: u64,
     pub width: u64,
     pub kind: Skip,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Coverage {
+    pub bytes: Vec<(u64, u64)>,
+    pub subresources: Vec<(u32, u32, u32)>,
+}
+
+impl Coverage {
+    fn cover_bytes(&mut self, offset: u64, size: u64) {
+        self.bytes.push((offset, offset.saturating_add(size)));
+    }
+
+    fn cover_span(&mut self, span: &ResourceSpan) {
+        match span {
+            ResourceSpan::Bytes { offset, size } => self.cover_bytes(*offset, *size),
+            ResourceSpan::Subresource(range) => {
+                for mip in range.base_mip_level
+                    ..range
+                        .base_mip_level
+                        .saturating_add(range.level_count.max(1))
+                {
+                    for layer in range.base_array_layer
+                        ..range
+                            .base_array_layer
+                            .saturating_add(range.layer_count.max(1))
+                    {
+                        let mut aspect = range.aspect;
+                        while aspect != 0 {
+                            let flag = aspect.isolate_lowest_one();
+                            aspect &= aspect - 1;
+                            self.subresources.push((flag, mip, layer));
+                        }
+                    }
+                }
+            }
+            ResourceSpan::Whole => {}
+        }
+    }
+
+    fn bytes_covered(&self, offset: u64, size: u64) -> Vec<(u64, u64)> {
+        let end = offset.saturating_add(size);
+        let mut spans: Vec<(u64, u64)> = self
+            .bytes
+            .iter()
+            .filter(|(start, last)| *start < end && *last > offset)
+            .map(|(start, last)| ((*start).max(offset), (*last).min(end)))
+            .collect();
+        spans.sort_unstable();
+        spans.dedup();
+        spans
+    }
+
+    fn covers_subresource(&self, aspect: u32, mip_level: u32, array_layer: u32) -> bool {
+        self.subresources
+            .iter()
+            .any(|(flag, mip, layer)| *flag == aspect && *mip == mip_level && *layer == array_layer)
+    }
+}
+
+pub fn write_coverage(
+    frame: &lampas_frame::Frame,
+) -> std::collections::BTreeMap<ObjectId, Coverage> {
+    let mut coverage: std::collections::BTreeMap<ObjectId, Coverage> =
+        std::collections::BTreeMap::new();
+    for event in &frame.events {
+        match event.kind {
+            lampas_frame::EventKind::Copy
+            | lampas_frame::EventKind::Clear
+            | lampas_frame::EventKind::HostWrite
+            | lampas_frame::EventKind::HostImage => {
+                for edge in &event.edges {
+                    if !edge.access.writes() {
+                        continue;
+                    }
+                    coverage
+                        .entry(edge.resource)
+                        .or_default()
+                        .cover_span(&edge.span);
+                }
+            }
+            lampas_frame::EventKind::Pass => {
+                for attachment in &event.attachments {
+                    if attachment.image.is_none() {
+                        continue;
+                    }
+                    let Some(subresource) = attachment.subresource else {
+                        continue;
+                    };
+                    let mut aspects = subresource.aspect;
+                    while aspects != 0 {
+                        let flag = aspects.isolate_lowest_one();
+                        aspects &= aspects - 1;
+                        let clear = if flag == lampas_model::vulkan::layout::ASPECT_STENCIL {
+                            attachment.stencil_load_op == 1
+                        } else {
+                            attachment.load_op == 1
+                        };
+                        if !clear {
+                            continue;
+                        }
+                        for mip in subresource.base_mip_level
+                            ..subresource
+                                .base_mip_level
+                                .saturating_add(subresource.level_count.max(1))
+                        {
+                            for layer in subresource.base_array_layer
+                                ..subresource
+                                    .base_array_layer
+                                    .saturating_add(subresource.layer_count.max(1))
+                            {
+                                coverage
+                                    .entry(attachment.image)
+                                    .or_default()
+                                    .subresources
+                                    .push((flag, mip, layer));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    coverage
 }
 
 fn skip_spans(
@@ -721,6 +852,7 @@ pub fn run(
     context: &Context,
     capture: &Capture,
     frame: u32,
+    model: &lampas_frame::Frame,
     unproven: &[UnorderedSpan],
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     relocated: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
@@ -769,6 +901,7 @@ pub fn run(
         }
     }
     let nondeterministic = &opaque;
+    let coverages = write_coverage(model);
     let mut ids: std::collections::BTreeSet<ObjectId> = capture
         .contents
         .keys()
@@ -844,6 +977,20 @@ pub fn run(
             ));
             continue;
         }
+        let proven_coverage = if restored.is_none() && !memory_backed {
+            match coverages.get(&id) {
+                Some(coverage) => Some(coverage),
+                None => {
+                    totals.unproven = totals.unproven.saturating_add(expected.byte_len());
+                    crate::replay::trace(&format!(
+                        "resource #{id} holds no frame start content and no frame write replay can prove covers it, so replay left it out of the comparison"
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let mut resource = Totals::default();
         let skips = skip_spans(
             relocated.get(&id).map_or(&empty, Vec::as_slice),
@@ -858,6 +1005,7 @@ pub fn run(
             discarded,
             &skips,
             resource_spans,
+            proven_coverage,
             &mut resource,
         )?;
         if resource.differing != 0 {
@@ -982,6 +1130,52 @@ fn memory_final_segments(
     segments
 }
 
+fn combine_skips(base: &[SkipSpan], extra: Vec<SkipSpan>) -> Vec<SkipSpan> {
+    let mut spans: Vec<SkipSpan> = base.to_vec();
+    spans.extend(extra);
+    spans.sort_unstable_by_key(|span| (span.offset, span.width));
+    let mut merged: Vec<SkipSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.offset < last.offset.saturating_add(last.width) => {
+                let end = last
+                    .offset
+                    .saturating_add(last.width)
+                    .max(span.offset + span.width);
+                last.width = end - last.offset;
+                if span.kind.rank() > last.kind.rank() {
+                    last.kind = span.kind;
+                }
+            }
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+fn unproven_gaps(coverage: &Coverage, size: u64) -> Vec<SkipSpan> {
+    let mut gaps = Vec::new();
+    let mut cursor = 0u64;
+    for (start, end) in coverage.bytes_covered(0, size) {
+        if start > cursor {
+            gaps.push(SkipSpan {
+                offset: cursor,
+                width: start - cursor,
+                kind: Skip::Unproven,
+            });
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < size {
+        gaps.push(SkipSpan {
+            offset: cursor,
+            width: size - cursor,
+            kind: Skip::Unproven,
+        });
+    }
+    gaps
+}
+
 fn compare(
     reader: &mut Reader<'_>,
     id: ObjectId,
@@ -990,6 +1184,7 @@ fn compare(
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     skips: &[SkipSpan],
     spans: &[ResourceSpan],
+    coverage: Option<&Coverage>,
     totals: &mut Totals,
 ) -> Result<(), Error> {
     match (expected, restored) {
@@ -1001,7 +1196,11 @@ fn compare(
                 return Ok(());
             }
             let actual = reader.buffer(id, after.len() as u64)?;
-            totals.excluded_bytes(0, after, &actual, skips);
+            let skips = match coverage {
+                Some(coverage) => combine_skips(skips, unproven_gaps(coverage, after.len() as u64)),
+                None => skips.to_vec(),
+            };
+            totals.excluded_bytes(0, after, &actual, &skips);
         }
         (Content::Memory { ranges: after, .. }, _) => {
             for segment in memory_final_segments(after) {
@@ -1039,6 +1238,7 @@ fn compare(
                     discarded,
                     skips,
                     spans,
+                    coverage,
                     totals,
                 )?;
                 return Ok(());
@@ -1052,6 +1252,16 @@ fn compare(
                 }
                 if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
                     totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
+                    continue;
+                }
+                if coverage.is_some_and(|coverage| {
+                    !coverage.covers_subresource(
+                        lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+                        layer.mip_level,
+                        layer.array_layer,
+                    )
+                }) {
+                    totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
                     continue;
                 }
                 let matching = before.is_none_or(|before| {
@@ -1091,6 +1301,7 @@ fn compare_samples(
     discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     skips: &[SkipSpan],
     spans: &[ResourceSpan],
+    coverage: Option<&Coverage>,
     totals: &mut Totals,
 ) -> Result<(), Error> {
     let SampleRequest {
@@ -1114,6 +1325,16 @@ fn compare_samples(
         }
         if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
             totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
+            continue;
+        }
+        if coverage.is_some_and(|coverage| {
+            !coverage.covers_subresource(
+                lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+                layer.mip_level,
+                layer.array_layer,
+            )
+        }) {
+            totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
             continue;
         }
         let matching = before.is_none_or(|before| {
