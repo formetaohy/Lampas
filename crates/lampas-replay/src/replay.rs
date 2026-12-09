@@ -445,6 +445,7 @@ fn execute(
         pending_host_images,
         host_image_queue: (upload_queue, upload_family),
         host_write_staging: Vec::new(),
+        host_write_aliases: Vec::new(),
         ordinal: 0,
         profile: None,
         profile_events: BTreeMap::new(),
@@ -660,6 +661,7 @@ struct Replayer {
     pending_host_images: Vec<lampas_model::vulkan::HostImageEvent>,
     host_image_queue: (vk::Queue, u32),
     host_write_staging: Vec<HostWriteStaging>,
+    host_write_aliases: Vec<vk::Buffer>,
     ordinal: u32,
     profile: Option<crate::profile::Profiler>,
     profile_events: BTreeMap<u32, ProfileEvent>,
@@ -681,8 +683,8 @@ struct HostWriteStaging {
 }
 
 struct HostWritePlacement {
-    target: ObjectId,
-    offset: u64,
+    memory: ObjectId,
+    memory_offset: u64,
     staged_offset: u64,
     size: u64,
 }
@@ -695,27 +697,65 @@ fn align_host_write(offset: u64) -> u64 {
 
 fn record_host_write_copies(
     device: &ash::Device,
-    scene: &mut Scene,
+    scene: &Scene,
     command_buffer: vk::CommandBuffer,
     staging: &HostWriteStaging,
-    capture: &Capture,
+    aliases: &mut Vec<vk::Buffer>,
 ) -> Result<(), Error> {
     if staging.placements.is_empty() {
         return Ok(());
     }
-    for placement in &staging.placements {
-        if scene.buffer(placement.target).is_ok() {
-            let target = scene.buffer(placement.target)?;
-            let copy = vk::BufferCopy::default()
-                .src_offset(placement.staged_offset)
-                .dst_offset(placement.offset)
-                .size(placement.size);
-            unsafe {
-                device.cmd_copy_buffer(command_buffer, staging.buffer, target, &[copy]);
-            }
+    let mut memories: Vec<ObjectId> = staging
+        .placements
+        .iter()
+        .map(|placement| placement.memory)
+        .collect();
+    memories.sort_unstable();
+    memories.dedup();
+    for memory in memories {
+        let placements: Vec<&HostWritePlacement> = staging
+            .placements
+            .iter()
+            .filter(|placement| placement.memory == memory)
+            .collect();
+        let cover_start = placements
+            .iter()
+            .map(|placement| placement.memory_offset)
+            .min()
+            .unwrap_or(0);
+        let cover_end = placements
+            .iter()
+            .map(|placement| placement.memory_offset.saturating_add(placement.size))
+            .max()
+            .unwrap_or(0);
+        if cover_end <= cover_start {
             continue;
         }
-        record_host_write_image(device, scene, command_buffer, staging, placement, capture)?;
+        let handle = scene.memory(memory)?;
+        let allocation = scene.memory_size(memory)?;
+        let (alias, pad) = crate::content::bind_alias(
+            device,
+            memory,
+            handle,
+            cover_start,
+            cover_end - cover_start,
+            allocation,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        aliases.push(alias);
+        let base = cover_start - pad;
+        let regions: Vec<vk::BufferCopy> = placements
+            .iter()
+            .map(|placement| {
+                vk::BufferCopy::default()
+                    .src_offset(placement.staged_offset)
+                    .dst_offset(placement.memory_offset - base)
+                    .size(placement.size)
+            })
+            .collect();
+        unsafe {
+            device.cmd_copy_buffer(command_buffer, staging.buffer, alias, &regions);
+        }
     }
     let barrier = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -730,62 +770,6 @@ fn record_host_write_copies(
             &[],
             &[],
         );
-    }
-    Ok(())
-}
-
-fn record_host_write_image(
-    device: &ash::Device,
-    scene: &mut Scene,
-    command_buffer: vk::CommandBuffer,
-    staging: &HostWriteStaging,
-    placement: &HostWritePlacement,
-    capture: &Capture,
-) -> Result<(), Error> {
-    let Some(footprint) = crate::hostwrite::lookup(capture, placement.target) else {
-        return Err(Error::MissingObject(placement.target.raw()));
-    };
-    let start = placement.offset;
-    let end = placement.offset.saturating_add(placement.size);
-    let regions = crate::hostwrite::decompose(&footprint, start, end)?;
-    if regions.is_empty() {
-        return Ok(());
-    }
-    let handle = scene.image(placement.target)?;
-    let scopes = crate::hostwrite::scope(&regions);
-    let previous: Vec<(lampas_model::vulkan::SubresourceRange, u32)> = scopes
-        .iter()
-        .map(|range| (*range, scene.layout_of(placement.target, range)))
-        .collect();
-    for range in &scopes {
-        scene.ensure_layout(
-            device,
-            command_buffer,
-            placement.target,
-            range,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        )?;
-    }
-    for region in &regions {
-        let copy = crate::hostwrite::copy_region(region, placement.staged_offset);
-        unsafe {
-            device.cmd_copy_buffer_to_image(
-                command_buffer,
-                staging.buffer,
-                handle,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[copy],
-            );
-        }
-    }
-    for (range, layout) in &previous {
-        scene.ensure_layout(
-            device,
-            command_buffer,
-            placement.target,
-            range,
-            crate::context::image_layout(*layout),
-        )?;
     }
     Ok(())
 }
@@ -1031,19 +1015,21 @@ enum PassState {
 const LOAD_OP_LOAD: u32 = 0;
 const LOAD_OP_CLEAR: u32 = 1;
 const LOAD_OP_DONT_CARE: u32 = 2;
+const LOAD_OP_NONE: u32 = 1_000_400_000;
 const STORE_OP_STORE: u32 = 0;
 const STORE_OP_DONT_CARE: u32 = 1;
+const STORE_OP_NONE: u32 = 1_000_400_000;
 
 fn resumable_load(op: u32) -> u32 {
     match op {
-        LOAD_OP_CLEAR | LOAD_OP_DONT_CARE => LOAD_OP_LOAD,
+        LOAD_OP_CLEAR | LOAD_OP_DONT_CARE | LOAD_OP_NONE => LOAD_OP_LOAD,
         other => other,
     }
 }
 
 fn preserved_store(op: u32) -> u32 {
     match op {
-        STORE_OP_DONT_CARE => STORE_OP_STORE,
+        STORE_OP_DONT_CARE | STORE_OP_NONE => STORE_OP_STORE,
         other => other,
     }
 }
@@ -3392,8 +3378,8 @@ impl Replayer {
         let area = rect(render_area);
         let clears: Vec<vk::ClearValue> = clear_values.iter().copied().map(raw_clear).collect();
         let render_pass_handle = match (self.probe.is_some(), resumed) {
-            (_, Some(_)) => self.scene.probe_render_pass(*render_pass, true)?,
-            (true, None) => self.scene.probe_render_pass(*render_pass, false)?,
+            (_, Some(target)) => self.scene.probe_render_pass(*render_pass, true, target)?,
+            (true, None) => self.scene.probe_render_pass(*render_pass, false, 0)?,
             (false, None) => *self
                 .scene
                 .render_passes
@@ -5060,10 +5046,10 @@ impl Replayer {
                 })?;
                 record_host_write_copies(
                     &self.context.device,
-                    &mut self.scene,
+                    &self.scene,
                     buffers[0],
                     copies,
-                    capture,
+                    &mut self.host_write_aliases,
                 )?;
                 check("vkEndCommandBuffer", unsafe {
                     self.context.device.end_command_buffer(buffers[0])
@@ -5153,6 +5139,11 @@ impl Replayer {
                 self.context.device.free_memory(staging.memory, None);
             }
         }
+        for alias in std::mem::take(&mut self.host_write_aliases) {
+            unsafe {
+                self.context.device.destroy_buffer(alias, None);
+            }
+        }
         if let Some(profiler) = self.profile.take() {
             self.profile_data = Some(profiler.finish(&self.context.device)?);
         }
@@ -5217,8 +5208,8 @@ impl Replayer {
         let placements = placed
             .into_iter()
             .map(|(index, staged_offset)| HostWritePlacement {
-                target: writes[index].resource,
-                offset: writes[index].offset,
+                memory: writes[index].memory,
+                memory_offset: writes[index].memory_offset,
                 staged_offset,
                 size: writes[index].data.len() as u64,
             })
@@ -5242,11 +5233,12 @@ impl Replayer {
         };
         self.drain_device()?;
         let (queue, family) = self.context.upload_queue(capture, frame)?;
-        let staging = &self.host_write_staging[index];
         let device = &self.context.device;
-        let scene = &mut self.scene;
+        let scene = &self.scene;
+        let staging = &self.host_write_staging[index];
+        let aliases = &mut self.host_write_aliases;
         self.context.one_shot(queue, family, |command_buffer| {
-            record_host_write_copies(device, scene, command_buffer, staging, capture)
+            record_host_write_copies(device, scene, command_buffer, staging, aliases)
         })??;
         Ok(())
     }

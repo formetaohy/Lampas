@@ -17,19 +17,55 @@ pub enum RenderPassOps {
     Recorded,
     Load,
     Store,
+    Resume(u32),
+}
+
+const VK_ATTACHMENT_UNUSED: u32 = u32::MAX;
+
+fn first_use(render_pass: &lampas_model::vulkan::RenderPass, index: usize) -> Option<u32> {
+    render_pass
+        .subpasses
+        .iter()
+        .enumerate()
+        .find(|(_, subpass)| {
+            let used = |reference: lampas_model::vulkan::AttachmentReference| {
+                reference.attachment != VK_ATTACHMENT_UNUSED
+                    && reference.attachment as usize == index
+            };
+            subpass.input.iter().any(|reference| used(*reference))
+                || subpass.colors.iter().any(|reference| used(*reference))
+                || subpass.resolves.iter().any(|reference| used(*reference))
+                || subpass.depth_stencil.is_some_and(used)
+                || subpass
+                    .depth_stencil_resolve
+                    .is_some_and(|resolve| used(resolve.reference))
+                || subpass
+                    .shading_rate
+                    .is_some_and(|rate| used(rate.reference))
+        })
+        .map(|(subpass, _)| subpass as u32)
 }
 
 impl RenderPassOps {
-    fn load(self, recorded: u32) -> vk::AttachmentLoadOp {
+    fn load(
+        self,
+        render_pass: &lampas_model::vulkan::RenderPass,
+        index: usize,
+        recorded: u32,
+    ) -> vk::AttachmentLoadOp {
         match self {
             Self::Load => vk::AttachmentLoadOp::LOAD,
+            Self::Resume(target) => match first_use(render_pass, index) {
+                Some(first) if first <= target => vk::AttachmentLoadOp::LOAD,
+                Some(_) | None => vk::AttachmentLoadOp::from_raw(recorded as i32),
+            },
             Self::Recorded | Self::Store => vk::AttachmentLoadOp::from_raw(recorded as i32),
         }
     }
 
     fn store(self, recorded: u32) -> vk::AttachmentStoreOp {
         match self {
-            Self::Store => vk::AttachmentStoreOp::STORE,
+            Self::Store | Self::Resume(_) => vk::AttachmentStoreOp::STORE,
             Self::Recorded | Self::Load => vk::AttachmentStoreOp::from_raw(recorded as i32),
         }
     }
@@ -344,7 +380,7 @@ pub struct Scene {
     pub shaders: HashMap<ObjectId, vk::ShaderModule>,
     pub render_passes: HashMap<ObjectId, vk::RenderPass>,
     probe_begin_passes: HashMap<ObjectId, vk::RenderPass>,
-    probe_resume_passes: HashMap<ObjectId, vk::RenderPass>,
+    probe_resume_passes: HashMap<(ObjectId, u32), vk::RenderPass>,
     pub framebuffers: HashMap<ObjectId, vk::Framebuffer>,
     pub set_layouts: HashMap<ObjectId, vk::DescriptorSetLayout>,
     pub pipeline_layouts: HashMap<ObjectId, vk::PipelineLayout>,
@@ -569,14 +605,18 @@ impl Scene {
                         RenderPassOps::Recorded,
                         RenderPassOps::Store,
                     )?;
-                    let resume = scene.create_render_pass(
-                        context,
-                        render_pass,
-                        RenderPassOps::Load,
-                        RenderPassOps::Store,
-                    )?;
                     scene.probe_begin_passes.insert(entry.id, begin);
-                    scene.probe_resume_passes.insert(entry.id, resume);
+                    for subpass in 0..render_pass.subpasses.len() as u32 {
+                        let resume = scene.create_render_pass(
+                            context,
+                            render_pass,
+                            RenderPassOps::Resume(subpass),
+                            RenderPassOps::Store,
+                        )?;
+                        scene
+                            .probe_resume_passes
+                            .insert((entry.id, subpass), resume);
+                    }
                 }
             }
         }
@@ -1836,9 +1876,9 @@ impl Scene {
                     .flags(vk::AttachmentDescriptionFlags::from_raw(attachment.flags))
                     .format(vk::Format::from_raw(attachment.format as i32))
                     .samples(vk::SampleCountFlags::from_raw(attachment.samples))
-                    .load_op(loads.load(attachment.load_op))
+                    .load_op(loads.load(render_pass, index, attachment.load_op))
                     .store_op(stores.store(attachment.store_op))
-                    .stencil_load_op(loads.load(attachment.stencil_load_op))
+                    .stencil_load_op(loads.load(render_pass, index, attachment.stencil_load_op))
                     .stencil_store_op(stores.store(attachment.stencil_store_op))
                     .initial_layout(image_layout(initial_layout(
                         loads,
@@ -2072,9 +2112,9 @@ impl Scene {
                     .flags(vk::AttachmentDescriptionFlags::from_raw(attachment.flags))
                     .format(vk::Format::from_raw(attachment.format as i32))
                     .samples(vk::SampleCountFlags::from_raw(attachment.samples))
-                    .load_op(loads.load(attachment.load_op))
+                    .load_op(loads.load(render_pass, index, attachment.load_op))
                     .store_op(stores.store(attachment.store_op))
-                    .stencil_load_op(loads.load(attachment.stencil_load_op))
+                    .stencil_load_op(loads.load(render_pass, index, attachment.stencil_load_op))
                     .stencil_store_op(stores.store(attachment.stencil_store_op))
                     .initial_layout(image_layout(initial_layout(
                         loads,
@@ -2262,13 +2302,20 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
-    pub fn probe_render_pass(&self, id: ObjectId, resume: bool) -> Result<vk::RenderPass, Error> {
-        let table = if resume {
-            &self.probe_resume_passes
-        } else {
-            &self.probe_begin_passes
-        };
-        table
+    pub fn probe_render_pass(
+        &self,
+        id: ObjectId,
+        resume: bool,
+        subpass: u32,
+    ) -> Result<vk::RenderPass, Error> {
+        if resume {
+            return self
+                .probe_resume_passes
+                .get(&(id, subpass))
+                .copied()
+                .ok_or(Error::MissingObject(id.raw()));
+        }
+        self.probe_begin_passes
             .get(&id)
             .copied()
             .ok_or(Error::MissingObject(id.raw()))

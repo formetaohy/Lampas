@@ -8,12 +8,19 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_NOACCESS,
-    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile, VirtualProtect,
+    CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+    MEM_RESET, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
+    PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
 };
-
 pub fn page_size() -> u64 {
     4096
+}
+
+fn protect(address: *mut u8, length: usize, flags: PAGE_PROTECTION_FLAGS) {
+    let mut old: PAGE_PROTECTION_FLAGS = 0;
+    unsafe {
+        VirtualProtect(address.cast(), length.max(1), flags, &mut old);
+    }
 }
 
 pub struct Block {
@@ -67,12 +74,14 @@ impl Block {
         }
         let ops = views.pop().expect("lampas watch block views");
         let app = views.pop().expect("lampas watch block views");
-        Some(Self {
+        let block = Self {
             section,
             app,
             ops,
             size,
-        })
+        };
+        block.seal_all();
+        Some(block)
     }
 
     fn page_bounds(&self, page: usize) -> (*mut u8, usize) {
@@ -85,41 +94,25 @@ impl Block {
         )
     }
 
-    pub fn protect_all(&self) {
-        let mut old: PAGE_PROTECTION_FLAGS = 0;
-        unsafe {
-            VirtualProtect(
-                self.app.Value.cast_const(),
-                self.size as usize,
-                PAGE_NOACCESS,
-                &mut old,
-            );
-        }
+    pub fn seal_all(&self) {
+        protect(self.app.Value.cast(), self.size as usize, PAGE_NOACCESS);
     }
 
-    pub fn protect_page(&self, page: usize) {
+    pub fn seal_page(&self, page: usize) {
         let (address, length) = self.page_bounds(page);
-        let mut old: PAGE_PROTECTION_FLAGS = 0;
-        unsafe {
-            VirtualProtect(
-                address.cast::<std::ffi::c_void>().cast_const(),
-                length.max(1),
-                PAGE_NOACCESS,
-                &mut old,
-            );
-        }
+        protect(address, length, PAGE_NOACCESS);
     }
 
-    pub fn unprotect_page(&self, page: usize) {
+    pub fn open_page(&self, page: usize) {
         let (address, length) = self.page_bounds(page);
-        let mut old: PAGE_PROTECTION_FLAGS = 0;
-        unsafe {
-            VirtualProtect(
-                address.cast::<std::ffi::c_void>().cast_const(),
-                length.max(1),
-                PAGE_READWRITE,
-                &mut old,
-            );
+        protect(address, length, PAGE_READWRITE);
+    }
+
+    pub fn discard_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.app()) {
+            unsafe {
+                VirtualAlloc(address.cast(), length, MEM_RESET, PAGE_READWRITE);
+            }
         }
     }
 }
@@ -142,6 +135,91 @@ impl Drop for Block {
 
 unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
+
+pub struct LazyBlock {
+    reservation: *mut u8,
+    size: u64,
+}
+
+impl LazyBlock {
+    pub fn create(size: u64) -> Option<Self> {
+        if size == 0 {
+            return None;
+        }
+        let reservation =
+            unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE, PAGE_READWRITE) };
+        if reservation.is_null() {
+            return None;
+        }
+        Some(Self {
+            reservation: reservation.cast(),
+            size,
+        })
+    }
+
+    pub fn ops(&self) -> *mut u8 {
+        self.reservation
+    }
+
+    fn page_bounds(&self, page: usize) -> (*mut u8, usize) {
+        let start = page as u64 * page_size();
+        let end = (start + page_size()).min(self.size);
+        let length = usize::try_from(end - start).unwrap_or(0);
+        (
+            unsafe { self.reservation.add(page * page_size() as usize) },
+            length,
+        )
+    }
+
+    pub fn commit_page(&self, page: usize) {
+        let (address, length) = self.page_bounds(page);
+        unsafe {
+            VirtualAlloc(address.cast(), length, MEM_COMMIT, PAGE_READWRITE);
+        }
+    }
+
+    pub fn release_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.reservation) {
+            unsafe {
+                VirtualFree(address.cast(), length, MEM_DECOMMIT);
+            }
+        }
+    }
+}
+
+impl Drop for LazyBlock {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.reservation.is_null() {
+                VirtualFree(self.reservation.cast(), 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+unsafe impl Send for LazyBlock {}
+unsafe impl Sync for LazyBlock {}
+
+fn runs(pages: &[usize], size: u64, base: *mut u8) -> Vec<(*mut u8, usize)> {
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < pages.len() {
+        let first = pages[index];
+        let mut last = first;
+        while index + 1 < pages.len() && pages[index + 1] == last + 1 {
+            index += 1;
+            last = pages[index];
+        }
+        let start = first as u64 * page_size();
+        let end = ((last as u64 + 1) * page_size()).min(size);
+        spans.push((
+            unsafe { base.add(start as usize) },
+            usize::try_from(end - start).unwrap_or(0),
+        ));
+        index += 1;
+    }
+    spans
+}
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {

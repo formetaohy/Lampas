@@ -467,7 +467,14 @@ fn unmodeled_chain(subject: &str, next: *const std::ffi::c_void, modeled: &[i32]
 }
 
 pub fn shader(info: &vk::ShaderModuleCreateInfo<'_>) -> Shader {
-    let count = info.code_size / std::mem::size_of::<u32>();
+    let word = std::mem::size_of::<u32>();
+    if !info.code_size.is_multiple_of(word) {
+        crate::state::warning_now(format!(
+            "shader module carries {} code bytes, which is not a multiple of four, so lampas drops the trailing bytes the specification forbids",
+            info.code_size
+        ));
+    }
+    let count = info.code_size / word;
     let code = if info.p_code.is_null() || count == 0 {
         Vec::new()
     } else {

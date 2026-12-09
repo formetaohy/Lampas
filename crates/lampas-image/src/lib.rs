@@ -1,5 +1,7 @@
 pub mod block;
 pub mod clear;
+pub mod dxgi;
+pub mod eac;
 pub mod encode;
 pub mod error;
 pub mod format;

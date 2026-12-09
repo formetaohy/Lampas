@@ -271,21 +271,52 @@ impl<'a> VirtualMemory<'a> {
             return Ok(None);
         };
         let mut content = data.clone();
+        let binding = self.capture.objects.get(buffer).and_then(|entry| {
+            if let lampas_model::vulkan::Object::Buffer(object) = &entry.object {
+                Some(object.memory)
+            } else {
+                None
+            }
+        });
         for operation in self.capture.frame_ops_for(self.frame) {
             let FrameOp::HostWrite(write) = operation else {
                 continue;
             };
-            if write.resource != buffer {
-                continue;
-            }
-            let Ok(start) = usize::try_from(write.offset) else {
+            let (start, source) = if write.resource == buffer {
+                (write.offset, 0u64)
+            } else {
+                let Some(binding) = binding else {
+                    continue;
+                };
+                let memory = match binding.memory {
+                    Some(memory) => memory,
+                    None => continue,
+                };
+                if memory != write.memory || binding.size == 0 {
+                    continue;
+                }
+                let first = write.memory_offset.max(binding.offset);
+                let last = write
+                    .memory_offset
+                    .saturating_add(write.data.len() as u64)
+                    .min(binding.offset.saturating_add(binding.size));
+                if last <= first {
+                    continue;
+                }
+                (first - binding.offset, first - write.memory_offset)
+            };
+            let Ok(start) = usize::try_from(start) else {
                 continue;
             };
-            let end = start.saturating_add(write.data.len());
+            let Ok(source) = usize::try_from(source) else {
+                continue;
+            };
+            let available = write.data.len().saturating_sub(source);
+            let end = start.saturating_add(available);
             if end > content.len() {
                 continue;
             }
-            content[start..end].copy_from_slice(&write.data);
+            content[start..end].copy_from_slice(&write.data[source..source + end - start]);
         }
         Ok(Some(content))
     }

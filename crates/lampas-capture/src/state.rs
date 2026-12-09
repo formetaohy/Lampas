@@ -861,6 +861,10 @@ impl FrameResources {
         self.host.insert(id);
     }
 
+    pub fn drain_host(&mut self) -> BTreeSet<ObjectId> {
+        std::mem::take(&mut self.host)
+    }
+
     pub fn contains(&self, id: ObjectId) -> bool {
         self.recorded.contains(&id) || self.host.contains(&id)
     }
@@ -1514,10 +1518,11 @@ pub fn name_object_shared(kind: ObjectKind, handle: usize, name: String) {
     }
 }
 
-pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64) {
+pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64, size: u64) {
     let binding = MemoryBinding {
         memory: Some(memory),
         offset,
+        size,
     };
     update_object_shared(id, |object| object.set_memory(binding));
     write_object_shared(id);
@@ -2179,9 +2184,9 @@ pub struct Layer {
     pub overhead: lampas_model::vulkan::CaptureOverhead,
     pub gate: Arc<crate::gate::Gate>,
     pub sparse_seed_done: bool,
-    pub host_versions: HashMap<ObjectId, Vec<u8>>,
     pub indirect2_declared: BTreeSet<(u32, u32)>,
     pub indirect_blocked: BTreeSet<u32>,
+    pub host_written: BTreeSet<ObjectId>,
 }
 
 impl Layer {
@@ -2224,8 +2229,8 @@ impl Layer {
             overhead: lampas_model::vulkan::CaptureOverhead::default(),
             gate: Arc::new(crate::gate::Gate::default()),
             sparse_seed_done: false,
-            host_versions: HashMap::new(),
             indirect2_declared: BTreeSet::new(),
+            host_written: BTreeSet::new(),
             indirect_blocked: BTreeSet::new(),
         }
     }

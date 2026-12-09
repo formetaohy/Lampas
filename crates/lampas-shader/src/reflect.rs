@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use rspirv::binary::{Consumer, ParseAction};
-use rspirv::dr::{Instruction, Loader, Module, ModuleHeader, Operand};
+use rspirv::binary::Disassemble;
+use rspirv::dr::Module;
 use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
 use crate::binding::{Binding, BindingKind};
 use crate::error::{Error, Result};
+use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_module};
 
 const MAX_TYPE_DEPTH: u32 = 16;
 
@@ -113,10 +114,10 @@ impl Reflection {
         if module.entry_points.is_empty() {
             return Err(Error::NoEntryPoint);
         }
-        let types = collect_types(&module);
+        let types = TypeIndex::collect(&module);
         let names = collect_names(&module);
-        let constants = collect_constants(&module);
-        let decorations = collect_decorations(&module);
+        let constants = ConstantIndex::collect(&module, &DecorationIndex::collect(&module));
+        let decorations = DecorationIndex::collect(&module);
         let local_sizes = collect_local_sizes(&module, &constants);
         let entry_points = collect_entry_points(&module, &local_sizes);
         let bindings = collect_bindings(&module, &types, &names, &decorations, &constants)?;
@@ -151,232 +152,8 @@ impl Disassembly {
     }
 
     pub fn text(&self) -> String {
-        use rspirv::binary::Disassemble;
         self.0.disassemble()
     }
-}
-
-#[derive(Default)]
-struct ModuleLoader {
-    loader: Loader,
-    execution_mode_ids: Vec<Instruction>,
-}
-
-impl Consumer for ModuleLoader {
-    fn initialize(&mut self) -> ParseAction {
-        self.loader.initialize()
-    }
-
-    fn finalize(&mut self) -> ParseAction {
-        self.loader.finalize()
-    }
-
-    fn consume_header(&mut self, header: ModuleHeader) -> ParseAction {
-        self.loader.consume_header(header)
-    }
-
-    fn consume_instruction(&mut self, instruction: Instruction) -> ParseAction {
-        if instruction.class.opcode == Op::ExecutionModeId {
-            self.execution_mode_ids.push(instruction);
-            return ParseAction::Continue;
-        }
-        self.loader.consume_instruction(instruction)
-    }
-}
-
-fn load_module(words: &[u32]) -> Result<Module> {
-    let mut consumer = ModuleLoader::default();
-    rspirv::binary::parse_words(words, &mut consumer)
-        .map_err(|error| Error::Parse(error.to_string()))?;
-    let mut module = consumer.loader.module();
-    module.execution_modes.extend(consumer.execution_mode_ids);
-    Ok(module)
-}
-
-#[derive(Clone, Copy)]
-enum ImageSampled {
-    Unknown,
-    Sampled,
-    Storage,
-}
-
-impl ImageSampled {
-    fn from_operand(sampled: u32) -> Option<Self> {
-        match sampled {
-            0 => Some(ImageSampled::Unknown),
-            1 => Some(ImageSampled::Sampled),
-            2 => Some(ImageSampled::Storage),
-            _ => None,
-        }
-    }
-}
-
-enum TypeInfo {
-    Image {
-        sampled: ImageSampled,
-        depth: u32,
-        arrayed: bool,
-        multisampled: bool,
-    },
-    Sampler,
-    SampledImage {
-        image: u32,
-    },
-    Pointer {
-        pointee: u32,
-    },
-    Struct {
-        members: Vec<u32>,
-    },
-    Scalar {
-        width: u32,
-    },
-    Vector {
-        component: u32,
-        count: u32,
-    },
-    Matrix {
-        column: u32,
-        count: u32,
-    },
-    Array {
-        element: u32,
-        length: u32,
-    },
-    RuntimeArray {
-        element: u32,
-    },
-    Bool,
-}
-
-#[derive(Default)]
-struct Decorations {
-    descriptor_set: Option<u32>,
-    binding: Option<u32>,
-    non_writable: bool,
-    buffer_block: bool,
-    array_stride: Option<u32>,
-}
-
-#[derive(Default)]
-struct DecorationTable {
-    targets: HashMap<u32, Decorations>,
-    member_offsets: HashMap<(u32, u32), u32>,
-    member_non_writable: HashSet<(u32, u32)>,
-}
-
-fn id_ref(operand: &Operand) -> Option<u32> {
-    match operand {
-        Operand::IdRef(id) => Some(*id),
-        _ => None,
-    }
-}
-
-fn collect_types(module: &Module) -> HashMap<u32, TypeInfo> {
-    let mut types = HashMap::new();
-    for instruction in &module.types_global_values {
-        let Some(result_id) = instruction.result_id else {
-            continue;
-        };
-        let info = match instruction.class.opcode {
-            Op::TypeInt => {
-                let Some(Operand::LiteralBit32(width)) = instruction.operands.first() else {
-                    continue;
-                };
-                TypeInfo::Scalar { width: *width }
-            }
-            Op::TypeFloat => {
-                let Some(Operand::LiteralBit32(width)) = instruction.operands.first() else {
-                    continue;
-                };
-                TypeInfo::Scalar { width: *width }
-            }
-            Op::TypeVector => {
-                let [Operand::IdRef(component), Operand::LiteralBit32(count)] =
-                    instruction.operands.as_slice()
-                else {
-                    continue;
-                };
-                TypeInfo::Vector {
-                    component: *component,
-                    count: *count,
-                }
-            }
-            Op::TypeMatrix => {
-                let [Operand::IdRef(column), Operand::LiteralBit32(count)] =
-                    instruction.operands.as_slice()
-                else {
-                    continue;
-                };
-                TypeInfo::Matrix {
-                    column: *column,
-                    count: *count,
-                }
-            }
-            Op::TypeImage => {
-                let [
-                    Operand::IdRef(_sampled_type),
-                    Operand::Dim(_dim),
-                    Operand::LiteralBit32(depth),
-                    Operand::LiteralBit32(arrayed),
-                    Operand::LiteralBit32(multisampled),
-                    Operand::LiteralBit32(sampled),
-                    _format,
-                    ..,
-                ] = instruction.operands.as_slice()
-                else {
-                    continue;
-                };
-                let Some(sampled) = ImageSampled::from_operand(*sampled) else {
-                    continue;
-                };
-                TypeInfo::Image {
-                    sampled,
-                    depth: *depth,
-                    arrayed: *arrayed != 0,
-                    multisampled: *multisampled != 0,
-                }
-            }
-            Op::TypeSampler => TypeInfo::Sampler,
-            Op::TypeSampledImage => {
-                let [Operand::IdRef(image)] = instruction.operands.as_slice() else {
-                    continue;
-                };
-                TypeInfo::SampledImage { image: *image }
-            }
-            Op::TypePointer => {
-                let [_storage_class, Operand::IdRef(pointee)] = instruction.operands.as_slice()
-                else {
-                    continue;
-                };
-                TypeInfo::Pointer { pointee: *pointee }
-            }
-            Op::TypeStruct => TypeInfo::Struct {
-                members: instruction.operands.iter().filter_map(id_ref).collect(),
-            },
-            Op::TypeArray => {
-                let [Operand::IdRef(element), Operand::IdRef(length)] =
-                    instruction.operands.as_slice()
-                else {
-                    continue;
-                };
-                TypeInfo::Array {
-                    element: *element,
-                    length: *length,
-                }
-            }
-            Op::TypeRuntimeArray => {
-                let [Operand::IdRef(element)] = instruction.operands.as_slice() else {
-                    continue;
-                };
-                TypeInfo::RuntimeArray { element: *element }
-            }
-            Op::TypeBool => TypeInfo::Bool,
-            _ => continue,
-        };
-        types.insert(result_id, info);
-    }
-    types
 }
 
 fn collect_names(module: &Module) -> HashMap<u32, String> {
@@ -385,8 +162,10 @@ fn collect_names(module: &Module) -> HashMap<u32, String> {
         if instruction.class.opcode != Op::Name {
             continue;
         }
-        let [Operand::IdRef(target), Operand::LiteralString(name)] =
-            instruction.operands.as_slice()
+        let [
+            rspirv::dr::Operand::IdRef(target),
+            rspirv::dr::Operand::LiteralString(name),
+        ] = instruction.operands.as_slice()
         else {
             continue;
         };
@@ -395,110 +174,34 @@ fn collect_names(module: &Module) -> HashMap<u32, String> {
     names
 }
 
-fn collect_constants(module: &Module) -> HashMap<u32, u32> {
-    let mut constants = HashMap::new();
-    for instruction in &module.types_global_values {
-        if !matches!(instruction.class.opcode, Op::Constant | Op::SpecConstant) {
-            continue;
-        }
-        let (Some(result_id), [Operand::LiteralBit32(value)]) =
-            (instruction.result_id, instruction.operands.as_slice())
-        else {
-            continue;
-        };
-        constants.insert(result_id, *value);
-    }
-    constants
-}
-
-fn collect_decorations(module: &Module) -> DecorationTable {
-    let mut table = DecorationTable::default();
-    for instruction in &module.annotations {
-        match instruction.class.opcode {
-            Op::Decorate => {
-                let [
-                    Operand::IdRef(target),
-                    Operand::Decoration(decoration),
-                    parameters @ ..,
-                ] = instruction.operands.as_slice()
-                else {
-                    continue;
-                };
-                let entry = table.targets.entry(*target).or_default();
-                match decoration {
-                    Decoration::DescriptorSet => {
-                        if let [Operand::LiteralBit32(value)] = parameters {
-                            entry.descriptor_set = Some(*value);
-                        }
-                    }
-                    Decoration::Binding => {
-                        if let [Operand::LiteralBit32(value)] = parameters {
-                            entry.binding = Some(*value);
-                        }
-                    }
-                    Decoration::NonWritable => entry.non_writable = true,
-                    Decoration::BufferBlock => entry.buffer_block = true,
-                    Decoration::ArrayStride => {
-                        if let [Operand::LiteralBit32(value)] = parameters {
-                            entry.array_stride = Some(*value);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Op::MemberDecorate => {
-                let [
-                    Operand::IdRef(structure),
-                    Operand::LiteralBit32(member),
-                    Operand::Decoration(decoration),
-                    parameters @ ..,
-                ] = instruction.operands.as_slice()
-                else {
-                    continue;
-                };
-                match decoration {
-                    Decoration::Offset => {
-                        if let [Operand::LiteralBit32(offset)] = parameters {
-                            table.member_offsets.insert((*structure, *member), *offset);
-                        }
-                    }
-                    Decoration::NonWritable => {
-                        table.member_non_writable.insert((*structure, *member));
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-    table
-}
-
-fn collect_local_sizes(module: &Module, constants: &HashMap<u32, u32>) -> HashMap<u32, [u32; 3]> {
+fn collect_local_sizes(module: &Module, constants: &ConstantIndex) -> HashMap<u32, [u32; 3]> {
     let mut literals = HashMap::new();
     let mut identifiers = HashMap::new();
     for instruction in &module.execution_modes {
         match instruction.operands.as_slice() {
             [
-                Operand::IdRef(entry_point),
-                Operand::ExecutionMode(ExecutionMode::LocalSize),
-                Operand::LiteralBit32(x),
-                Operand::LiteralBit32(y),
-                Operand::LiteralBit32(z),
+                rspirv::dr::Operand::IdRef(entry_point),
+                rspirv::dr::Operand::ExecutionMode(ExecutionMode::LocalSize),
+                rspirv::dr::Operand::LiteralBit32(x),
+                rspirv::dr::Operand::LiteralBit32(y),
+                rspirv::dr::Operand::LiteralBit32(z),
             ] => {
                 literals.insert(*entry_point, [*x, *y, *z]);
             }
             [
-                Operand::IdRef(entry_point),
-                Operand::ExecutionMode(ExecutionMode::LocalSizeId),
-                Operand::IdRef(x),
-                Operand::IdRef(y),
-                Operand::IdRef(z),
+                rspirv::dr::Operand::IdRef(entry_point),
+                rspirv::dr::Operand::ExecutionMode(ExecutionMode::LocalSizeId),
+                rest @ ..,
             ] => {
-                if let (Some(x), Some(y), Some(z)) =
-                    (constants.get(x), constants.get(y), constants.get(z))
+                let ids: Vec<u32> = rest.iter().filter_map(id_ref).collect();
+                if ids.len() == 3
+                    && let (Some(x), Some(y), Some(z)) = (
+                        constants.u32(ids[0]),
+                        constants.u32(ids[1]),
+                        constants.u32(ids[2]),
+                    )
                 {
-                    identifiers.insert(*entry_point, [*x, *y, *z]);
+                    identifiers.insert(*entry_point, [x, y, z]);
                 }
             }
             _ => {}
@@ -514,9 +217,9 @@ fn collect_entry_points(module: &Module, local_sizes: &HashMap<u32, [u32; 3]>) -
         .iter()
         .filter_map(|instruction| {
             let [
-                Operand::ExecutionModel(model),
-                Operand::IdRef(entry_point),
-                Operand::LiteralString(name),
+                rspirv::dr::Operand::ExecutionModel(model),
+                rspirv::dr::Operand::IdRef(entry_point),
+                rspirv::dr::Operand::LiteralString(name),
                 rest @ ..,
             ] = instruction.operands.as_slice()
             else {
@@ -534,27 +237,23 @@ fn collect_entry_points(module: &Module, local_sizes: &HashMap<u32, [u32; 3]>) -
 
 fn collect_bindings(
     module: &Module,
-    types: &HashMap<u32, TypeInfo>,
+    types: &TypeIndex,
     names: &HashMap<u32, String>,
-    decorations: &DecorationTable,
-    constants: &HashMap<u32, u32>,
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
 ) -> Result<Vec<Binding>> {
     let comparison_samplers = collect_comparison_samplers(module, types);
     let mut solver = LayoutSolver::new(types, decorations, constants);
     let mut bindings = Vec::new();
     let mut seen = HashSet::new();
-    for instruction in &module.types_global_values {
-        if instruction.class.opcode != Op::Variable {
-            continue;
-        }
-        let Some(result) = instruction.result_id else {
-            continue;
-        };
-        if !seen.insert(result) {
+    for (variable, (pointer_type, storage)) in sorted_variables(types) {
+        if !seen.insert(variable) {
             continue;
         }
         if let Some(binding) = variable_binding(
-            instruction,
+            variable,
+            pointer_type,
+            storage,
             types,
             names,
             decorations,
@@ -564,21 +263,29 @@ fn collect_bindings(
             bindings.push(binding);
         }
     }
+    let _ = module;
     bindings.sort_by_key(|binding| (binding.group, binding.binding, binding.variable));
     Ok(bindings)
 }
 
-fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) -> HashSet<u32> {
-    let conducts_sampler = module.types_global_values.iter().any(|instruction| {
-        let Some(result_type) = instruction.result_type else {
-            return false;
-        };
-        let Some(pointee) = pointee_type(result_type, types) else {
+fn sorted_variables(types: &TypeIndex) -> Vec<(u32, (u32, StorageClass))> {
+    let mut variables: Vec<(u32, (u32, StorageClass))> = types
+        .variables
+        .iter()
+        .map(|(id, entry)| (*id, *entry))
+        .collect();
+    variables.sort_by_key(|(id, _)| *id);
+    variables
+}
+
+fn collect_comparison_samplers(module: &Module, types: &TypeIndex) -> HashSet<u32> {
+    let conducts_sampler = types.variables.values().any(|(pointer_type, _)| {
+        let Some(pointee) = types.pointee(*pointer_type) else {
             return false;
         };
         matches!(
-            peel_array(types, pointee).and_then(|peeled| types.get(&peeled)),
-            Some(TypeInfo::Sampler) | Some(TypeInfo::SampledImage { .. })
+            peel_array(types, pointee).and_then(|peeled| types.node(peeled)),
+            Some(TypeNode::Sampler) | Some(TypeNode::SampledImage { .. })
         )
     });
     if !conducts_sampler {
@@ -590,7 +297,7 @@ fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) 
     for instruction in module.all_inst_iter() {
         match instruction.class.opcode {
             Op::Load => {
-                let (Some(result_id), [Operand::IdRef(pointer)]) =
+                let (Some(result_id), [rspirv::dr::Operand::IdRef(pointer), ..]) =
                     (instruction.result_id, instruction.operands.as_slice())
                 else {
                     continue;
@@ -598,8 +305,13 @@ fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) 
                 loads.insert(result_id, *pointer);
             }
             Op::SampledImage => {
-                let (Some(result_type), [Operand::IdRef(_), Operand::IdRef(sampler)]) =
-                    (instruction.result_type, instruction.operands.as_slice())
+                let (
+                    Some(result_type),
+                    [
+                        rspirv::dr::Operand::IdRef(_),
+                        rspirv::dr::Operand::IdRef(sampler),
+                    ],
+                ) = (instruction.result_type, instruction.operands.as_slice())
                 else {
                     continue;
                 };
@@ -609,10 +321,10 @@ fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) 
         }
     }
     for (result_type, sampler) in images {
-        let Some(TypeInfo::SampledImage { image }) = types.get(&result_type) else {
+        let Some(TypeNode::SampledImage { image }) = types.node(result_type) else {
             continue;
         };
-        let Some(TypeInfo::Image { depth, .. }) = types.get(image) else {
+        let Some(TypeNode::Image { depth, .. }) = types.node(*image) else {
             continue;
         };
         if *depth == 0 {
@@ -624,46 +336,40 @@ fn collect_comparison_samplers(module: &Module, types: &HashMap<u32, TypeInfo>) 
     }
     samplers
 }
+
 fn variable_binding(
-    instruction: &Instruction,
-    types: &HashMap<u32, TypeInfo>,
+    variable: u32,
+    pointer_type: u32,
+    storage: StorageClass,
+    types: &TypeIndex,
     names: &HashMap<u32, String>,
-    decorations: &DecorationTable,
+    decorations: &DecorationIndex,
     comparison_samplers: &HashSet<u32>,
     solver: &mut LayoutSolver<'_>,
 ) -> Result<Option<Binding>> {
-    let Some(result_type) = instruction.result_type else {
+    let (Some(group), Some(binding)) = (
+        decorations.lit(variable, Decoration::DescriptorSet),
+        decorations.lit(variable, Decoration::Binding),
+    ) else {
         return Ok(None);
     };
-    let Some(result) = instruction.result_id else {
-        return Ok(None);
-    };
-    let Some(Operand::StorageClass(storage_class)) = instruction.operands.first() else {
-        return Ok(None);
-    };
-    let Some(target) = decorations.targets.get(&result) else {
-        return Ok(None);
-    };
-    let (Some(group), Some(binding)) = (target.descriptor_set, target.binding) else {
-        return Ok(None);
-    };
-    let pointer = pointee_type(result_type, types);
+    let pointer = types.pointee(pointer_type);
     let layout_type = layout_type_of(types, pointer);
-    let kind = match storage_class {
+    let kind = match storage {
         StorageClass::Uniform => {
-            if is_buffer_block(decorations, layout_type) {
+            if layout_type.is_some_and(|ty| decorations.has(ty, Decoration::BufferBlock)) {
                 BindingKind::StorageBuffer {
-                    read_only: is_read_only(decorations, types, result, layout_type),
+                    read_only: is_read_only(decorations, types, variable, layout_type),
                 }
             } else {
                 BindingKind::UniformBuffer
             }
         }
         StorageClass::StorageBuffer => BindingKind::StorageBuffer {
-            read_only: is_read_only(decorations, types, result, layout_type),
+            read_only: is_read_only(decorations, types, variable, layout_type),
         },
         StorageClass::UniformConstant => {
-            match uniform_constant_kind(types, pointer, result, comparison_samplers) {
+            match uniform_constant_kind(types, pointer, variable, comparison_samplers) {
                 Some(kind) => kind,
                 None => return Ok(None),
             }
@@ -678,32 +384,32 @@ fn variable_binding(
         group,
         binding,
         kind,
-        variable: result,
-        name: names.get(&result).cloned().unwrap_or_default(),
+        variable,
+        name: names.get(&variable).cloned().unwrap_or_default(),
         buffer_size,
     }))
 }
 
-fn layout_type_of(types: &HashMap<u32, TypeInfo>, pointee: Option<u32>) -> Option<u32> {
+fn layout_type_of(types: &TypeIndex, pointee: Option<u32>) -> Option<u32> {
     peel_array(types, pointee?)
 }
 
 fn uniform_constant_kind(
-    types: &HashMap<u32, TypeInfo>,
+    types: &TypeIndex,
     pointee: Option<u32>,
     variable: u32,
     comparison_samplers: &HashSet<u32>,
 ) -> Option<BindingKind> {
     let pointee = peel_array(types, pointee?)?;
-    match types.get(&pointee)? {
-        TypeInfo::Image {
+    match types.node(pointee)? {
+        TypeNode::Image {
             sampled,
             depth,
             arrayed,
             multisampled,
         } => Some(image_kind(*sampled, *depth, *arrayed, *multisampled)),
-        TypeInfo::SampledImage { image } => match types.get(&peel_array(types, *image)?)? {
-            TypeInfo::Image {
+        TypeNode::SampledImage { image } => match types.node(peel_array(types, *image)?)? {
+            TypeNode::Image {
                 sampled,
                 depth,
                 arrayed,
@@ -711,34 +417,17 @@ fn uniform_constant_kind(
             } => Some(image_kind(*sampled, *depth, *arrayed, *multisampled)),
             _ => None,
         },
-        TypeInfo::Sampler => Some(BindingKind::Sampler {
+        TypeNode::Sampler => Some(BindingKind::Sampler {
             comparison: comparison_samplers.contains(&variable),
         }),
         _ => None,
     }
 }
 
-fn image_kind(sampled: ImageSampled, depth: u32, arrayed: bool, multisampled: bool) -> BindingKind {
-    match sampled {
-        ImageSampled::Storage => BindingKind::StorageImage,
-        ImageSampled::Unknown | ImageSampled::Sampled => {
-            sampled_image_kind(depth, arrayed, multisampled)
-        }
+fn image_kind(sampled: u32, depth: u32, arrayed: bool, multisampled: bool) -> BindingKind {
+    if sampled == 2 {
+        return BindingKind::StorageImage;
     }
-}
-
-fn peel_array(types: &HashMap<u32, TypeInfo>, type_id: u32) -> Option<u32> {
-    let mut current = type_id;
-    for _ in 0..MAX_TYPE_DEPTH {
-        match types.get(&current)? {
-            TypeInfo::Array { element, .. } => current = *element,
-            _ => return Some(current),
-        }
-    }
-    None
-}
-
-fn sampled_image_kind(depth: u32, arrayed: bool, multisampled: bool) -> BindingKind {
     BindingKind::SampledImage {
         depth: depth == 1 || depth == 2,
         arrayed,
@@ -746,75 +435,60 @@ fn sampled_image_kind(depth: u32, arrayed: bool, multisampled: bool) -> BindingK
     }
 }
 
-fn pointee_type(result_type: u32, types: &HashMap<u32, TypeInfo>) -> Option<u32> {
-    match types.get(&result_type)? {
-        TypeInfo::Pointer { pointee } => Some(*pointee),
-        _ => None,
+fn peel_array(types: &TypeIndex, type_id: u32) -> Option<u32> {
+    let mut current = type_id;
+    for _ in 0..MAX_TYPE_DEPTH {
+        match types.node(current)? {
+            TypeNode::Array { element, .. } => current = *element,
+            _ => return Some(current),
+        }
     }
-}
-
-fn is_buffer_block(decorations: &DecorationTable, pointee: Option<u32>) -> bool {
-    pointee.is_some_and(|pointee| {
-        decorations
-            .targets
-            .get(&pointee)
-            .is_some_and(|target| target.buffer_block)
-    })
+    None
 }
 
 fn is_read_only(
-    decorations: &DecorationTable,
-    types: &HashMap<u32, TypeInfo>,
+    decorations: &DecorationIndex,
+    types: &TypeIndex,
     variable: u32,
     layout_type: Option<u32>,
 ) -> bool {
-    if decorations
-        .targets
-        .get(&variable)
-        .is_some_and(|target| target.non_writable)
-    {
+    if decorations.has(variable, Decoration::NonWritable) {
         return true;
     }
     let Some(layout_type) = layout_type else {
         return false;
     };
-    if decorations
-        .targets
-        .get(&layout_type)
-        .is_some_and(|target| target.non_writable)
-    {
+    if decorations.has(layout_type, Decoration::NonWritable) {
         return true;
     }
-    let Some(TypeInfo::Struct { members }) = types.get(&layout_type) else {
+    let Some(TypeNode::Struct { members }) = types.node(layout_type) else {
         return false;
     };
     !members.is_empty()
         && members.iter().enumerate().all(|(index, _)| {
-            decorations
-                .member_non_writable
-                .contains(&(layout_type, index as u32))
+            decorations.member_has(layout_type, index as u32, Decoration::NonWritable)
         })
 }
 
 struct LayoutSolver<'a> {
-    types: &'a HashMap<u32, TypeInfo>,
-    decorations: &'a DecorationTable,
-    constants: &'a HashMap<u32, u32>,
-    visiting: std::collections::HashSet<u32>,
+    types: &'a TypeIndex,
+    decorations: &'a DecorationIndex,
+    constants: &'a ConstantIndex,
+    visiting: HashSet<u32>,
     depth: u32,
 }
 
 impl<'a> LayoutSolver<'a> {
     fn new(
-        types: &'a HashMap<u32, TypeInfo>,
-        decorations: &'a DecorationTable,
-        constants: &'a HashMap<u32, u32>,
+        types: &'a TypeIndex,
+        decorations: &'a DecorationIndex,
+        constants: &'a ConstantIndex,
     ) -> Self {
         Self {
             types,
             decorations,
             constants,
-            visiting: std::collections::HashSet::new(),
+            visiting: HashSet::new(),
             depth: 0,
         }
     }
@@ -840,60 +514,56 @@ impl<'a> LayoutSolver<'a> {
     }
 
     fn size_of(&mut self, type_id: u32) -> Option<u32> {
-        match self.types.get(&type_id)? {
-            TypeInfo::Scalar { width } => Some(width / 8),
-            TypeInfo::Vector { component, count } => {
-                self.scalar_bytes(*component)?.checked_mul(*count)
+        match self.types.node(type_id)?.clone() {
+            TypeNode::Int { width, .. } | TypeNode::Float { width } => Some(width / 8),
+            TypeNode::Vector { component, count } => {
+                self.scalar_bytes(component)?.checked_mul(count)
             }
-            TypeInfo::Matrix { column, count } => {
-                let column_size = self.size(*column)?;
-                let column_alignment = self.alignment(*column)?;
-                round_up(column_size, column_alignment)?.checked_mul(*count)
+            TypeNode::Matrix { column, count } => {
+                let column_size = self.size(column)?;
+                let column_alignment = self.alignment(column)?;
+                round_up(column_size, column_alignment)?.checked_mul(count)
             }
-            TypeInfo::Array { element, length } => {
-                let length = *self.constants.get(length)?;
+            TypeNode::Array { element, length } => {
+                let length = self.constants.u32(length)?;
                 if length == 0 {
                     return Some(0);
                 }
-                let element_size = self.size(*element)?;
-                let declared_stride = self
-                    .decorations
-                    .targets
-                    .get(&type_id)
-                    .and_then(|target| target.array_stride);
+                let element_size = self.size(element)?;
+                let declared_stride = self.decorations.lit(type_id, Decoration::ArrayStride);
                 let stride = match declared_stride {
                     Some(stride) => stride,
-                    None => round_up(element_size, self.alignment(*element)?)?,
+                    None => round_up(element_size, self.alignment(element)?)?,
                 };
                 length
                     .checked_sub(1)?
                     .checked_mul(stride)?
                     .checked_add(element_size)
             }
-            TypeInfo::Struct { members } => {
-                let members = members.clone();
+            TypeNode::Struct { members } => {
                 let mut end = 0;
                 let mut alignment = 1;
                 for (index, member) in members.iter().enumerate() {
                     let member_alignment = self.alignment(*member)?;
-                    let offset = match self
-                        .decorations
-                        .member_offsets
-                        .get(&(type_id, index as u32))
-                    {
-                        Some(offset) => *offset,
-                        None => round_up(end, member_alignment)?,
-                    };
+                    let offset =
+                        match self
+                            .decorations
+                            .member_lit(type_id, index as u32, Decoration::Offset)
+                        {
+                            Some(offset) => offset,
+                            None => round_up(end, member_alignment)?,
+                        };
                     let member_size = self.size(*member)?;
                     end = end.max(offset.checked_add(member_size)?);
                     alignment = alignment.max(member_alignment);
                 }
                 round_up(end, alignment)
             }
-            TypeInfo::Pointer { pointee } => self.size(*pointee),
-            TypeInfo::RuntimeArray { .. } => Some(0),
-            TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
-            TypeInfo::Bool => Some(4),
+            TypeNode::Pointer { pointee, .. } => self.size(pointee),
+            TypeNode::RuntimeArray { .. } => Some(0),
+            TypeNode::Image { .. } | TypeNode::Sampler | TypeNode::SampledImage { .. } => None,
+            TypeNode::Bool => Some(4),
+            TypeNode::Void | TypeNode::Other => None,
         }
     }
 
@@ -905,31 +575,34 @@ impl<'a> LayoutSolver<'a> {
     }
 
     fn alignment_of(&mut self, type_id: u32) -> Option<u32> {
-        match self.types.get(&type_id)? {
-            TypeInfo::Scalar { width } => Some(width / 8),
-            TypeInfo::Vector { component, count } => self
-                .scalar_bytes(*component)?
+        match self.types.node(type_id)?.clone() {
+            TypeNode::Int { width, .. } | TypeNode::Float { width } => Some(width / 8),
+            TypeNode::Vector { component, count } => self
+                .scalar_bytes(component)?
                 .checked_mul(count.next_power_of_two()),
-            TypeInfo::Matrix { column, .. } => self.alignment(*column),
-            TypeInfo::Array { element, .. } => self.alignment(*element),
-            TypeInfo::Struct { members } => {
-                let members = members.clone();
+            TypeNode::Matrix { column, .. } => self.alignment(column),
+            TypeNode::Array { element, .. } => self.alignment(element),
+            TypeNode::Struct { members } => {
                 let mut alignment = 1u32;
                 for member in members {
                     alignment = alignment.max(self.alignment(member)?);
                 }
                 Some(alignment)
             }
-            TypeInfo::Pointer { pointee } => self.alignment(*pointee),
-            TypeInfo::Bool => Some(4),
-            TypeInfo::RuntimeArray { element } => self.alignment(*element),
-            TypeInfo::Image { .. } | TypeInfo::Sampler | TypeInfo::SampledImage { .. } => None,
+            TypeNode::Pointer { pointee, .. } => self.alignment(pointee),
+            TypeNode::Bool => Some(4),
+            TypeNode::RuntimeArray { element } => self.alignment(element),
+            TypeNode::Image { .. }
+            | TypeNode::Sampler
+            | TypeNode::SampledImage { .. }
+            | TypeNode::Void
+            | TypeNode::Other => None,
         }
     }
 
     fn scalar_bytes(&self, type_id: u32) -> Option<u32> {
-        match self.types.get(&type_id)? {
-            TypeInfo::Scalar { width } => Some(width / 8),
+        match self.types.node(type_id)? {
+            TypeNode::Int { width, .. } | TypeNode::Float { width } => Some(width / 8),
             _ => None,
         }
     }
@@ -937,24 +610,17 @@ impl<'a> LayoutSolver<'a> {
 
 fn collect_push_constant_bytes(
     module: &Module,
-    types: &HashMap<u32, TypeInfo>,
-    decorations: &DecorationTable,
-    constants: &HashMap<u32, u32>,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
 ) -> Result<u32> {
     let mut solver = LayoutSolver::new(types, decorations, constants);
     let mut end_offset = 0;
-    for instruction in &module.types_global_values {
-        if instruction.class.opcode != Op::Variable {
+    for (_, (pointer_type, storage)) in sorted_variables(types) {
+        if storage != StorageClass::PushConstant {
             continue;
         }
-        let Some(result_type) = instruction.result_type else {
-            continue;
-        };
-        let Some(Operand::StorageClass(StorageClass::PushConstant)) = instruction.operands.first()
-        else {
-            continue;
-        };
-        let Some(pointee) = pointee_type(result_type, types) else {
+        let Some(pointee) = types.pointee(pointer_type) else {
             continue;
         };
         let size = solver
@@ -962,6 +628,7 @@ fn collect_push_constant_bytes(
             .ok_or(Error::UnsupportedLayout { type_id: pointee })?;
         end_offset = end_offset.max(size);
     }
+    let _ = module;
     Ok(end_offset)
 }
 

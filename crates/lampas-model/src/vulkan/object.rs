@@ -34,18 +34,21 @@ fn dimension(value: u32, kind: &'static str) -> Result<u32> {
 pub struct MemoryBinding {
     pub memory: Option<ObjectId>,
     pub offset: u64,
+    pub size: u64,
 }
 
 impl MemoryBinding {
     pub fn encode(&self, writer: &mut Writer) {
         put_option_u32(writer, self.memory.map(|id| id.raw()));
         writer.u64(self.offset);
+        writer.u64(self.size);
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             memory: get_option_u32(reader)?.map(ObjectId::from_raw),
             offset: reader.u64()?,
+            size: reader.u64()?,
         })
     }
 }

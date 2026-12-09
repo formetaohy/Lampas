@@ -894,6 +894,7 @@ impl Layer {
         if self.captures_frame() {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
             self.frame_recordings.clear();
+            self.host_written.extend(self.frame.drain_host());
             self.frame.clear();
             drop(tables().referenced.take());
         } else {
@@ -925,6 +926,7 @@ impl Layer {
             );
         }
         let mut targets: BTreeSet<ObjectId> = self.frame.iter().collect();
+        targets.extend(self.host_written.iter().copied());
         crate::state::acceleration_inputs(&mut targets);
         if let Some(presented) = presented.filter(|presented| !presented.is_none()) {
             targets.insert(presented);
@@ -941,6 +943,9 @@ impl Layer {
     }
 
     fn out_of_frame_resources(&self, targets: &BTreeSet<ObjectId>) -> Vec<String> {
+        if self.capture_first() != self.capture_last() {
+            return Vec::new();
+        }
         let submitted = crate::scan::frame_resource_set(&self.frame_recordings);
         let reachable: BTreeSet<u32> = tables().recordings_read().keys().copied().collect();
         let resources = tables().resources_read();

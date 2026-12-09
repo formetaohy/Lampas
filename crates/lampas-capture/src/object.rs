@@ -20,6 +20,28 @@ fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
 }
 
+fn buffer_memory_size(
+    next: &crate::ffi::DeviceNext,
+    device: vk::Device,
+    buffer: vk::Buffer,
+) -> u64 {
+    let Some(query) = next.get_buffer_memory_requirements else {
+        return 0;
+    };
+    let mut requirements = vk::MemoryRequirements::default();
+    unsafe { query(device, buffer, &mut requirements) };
+    requirements.size
+}
+
+fn image_memory_size(next: &crate::ffi::DeviceNext, device: vk::Device, image: vk::Image) -> u64 {
+    let Some(query) = next.get_image_memory_requirements else {
+        return 0;
+    };
+    let mut requirements = vk::MemoryRequirements::default();
+    unsafe { query(device, image, &mut requirements) };
+    requirements.size
+}
+
 fn with_usage<'a>(info: &vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
     let mut patched = *info;
     patched.usage |= TRANSFER_USAGE;
@@ -2359,9 +2381,10 @@ pub unsafe extern "system" fn bind_buffer_memory(
         return result;
     }
     let bound = buffer;
+    let size = buffer_memory_size(&next, device, buffer);
     let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
     let memory = state::object_id_of(ObjectKind::Memory, handle_of(memory));
-    state::bind_memory_shared(buffer, memory, offset);
+    state::bind_memory_shared(buffer, memory, offset, size);
     state::probe_buffer_address_shared(device, bound);
     result
 }
@@ -2385,9 +2408,10 @@ pub unsafe extern "system" fn bind_image_memory(
     if !state::tables().capturing() {
         return result;
     }
+    let size = image_memory_size(&next, device, image);
     let image = state::object_id_of(ObjectKind::Image, handle_of(image));
     let memory = state::object_id_of(ObjectKind::Memory, handle_of(memory));
-    state::bind_memory_shared(image, memory, offset);
+    state::bind_memory_shared(image, memory, offset, size);
     state::probe_linear_image_shared(device, image);
     result
 }
@@ -2412,9 +2436,10 @@ pub unsafe extern "system" fn bind_buffer_memory2(
     }
     let binds = unsafe { std::slice::from_raw_parts(binds, bind_count as usize) };
     for bind in binds {
+        let size = buffer_memory_size(&next, device, bind.buffer);
         let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(bind.buffer));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));
-        state::bind_memory_shared(buffer, memory, bind.memory_offset);
+        state::bind_memory_shared(buffer, memory, bind.memory_offset, size);
         state::probe_buffer_address_shared(device, bind.buffer);
     }
     result
@@ -2440,9 +2465,10 @@ pub unsafe extern "system" fn bind_image_memory2(
     }
     let binds = unsafe { std::slice::from_raw_parts(binds, bind_count as usize) };
     for bind in binds {
+        let size = image_memory_size(&next, device, bind.image);
         let image = state::object_id_of(ObjectKind::Image, handle_of(bind.image));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));
-        state::bind_memory_shared(image, memory, bind.memory_offset);
+        state::bind_memory_shared(image, memory, bind.memory_offset, size);
         state::probe_linear_image_shared(device, image);
     }
     result

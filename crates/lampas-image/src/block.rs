@@ -4,7 +4,6 @@ use crate::pixel::BlockSize;
 
 const MAX_BLOCK_PIXELS: usize = 6 * 6 * 6;
 const ETC_BLOCK_PIXELS: usize = 4 * 4;
-const EAC_SIGNED_CENTER: f32 = 127.875;
 const ASTC_BLOCK_BYTES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -173,10 +172,10 @@ fn decode_grid_block(
         GridCodec::Etc2Rgba8 => {
             etc_kernel(source, scratch, texture2ddecoder::decode_etc2_rgba8_block)
         }
-        GridCodec::EacR11
-        | GridCodec::EacR11Snorm
-        | GridCodec::EacRg11
-        | GridCodec::EacRg11Snorm => eac_kernel(codec, source, scratch),
+        GridCodec::EacR11 => crate::eac::decode_r11(source, false, scratch),
+        GridCodec::EacR11Snorm => crate::eac::decode_r11(source, true, scratch),
+        GridCodec::EacRg11 => crate::eac::decode_rg11(source, false, scratch),
+        GridCodec::EacRg11Snorm => crate::eac::decode_rg11(source, true, scratch),
         GridCodec::Deinterleave422 { blue_first, bits } => {
             deinterleave_422(source, blue_first, bits, scratch);
         }
@@ -223,35 +222,6 @@ fn etc_kernel(source: &[u8], scratch: &mut [[f32; 4]], decode: impl Fn(&[u8], &m
             f32::from(*value as u8) / 255.0,
             f32::from((value >> 24) as u8) / 255.0,
         ];
-    }
-}
-
-fn eac_kernel(codec: GridCodec, source: &[u8], scratch: &mut [[f32; 4]]) {
-    let mut packed = [0u32; ETC_BLOCK_PIXELS];
-    match codec {
-        GridCodec::EacR11 => texture2ddecoder::decode_eacr_block(source, &mut packed),
-        GridCodec::EacR11Snorm => texture2ddecoder::decode_eacr_signed_block(source, &mut packed),
-        GridCodec::EacRg11 => texture2ddecoder::decode_eacrg_block(source, &mut packed),
-        _ => texture2ddecoder::decode_eacrg_signed_block(source, &mut packed),
-    }
-    let signed = matches!(codec, GridCodec::EacR11Snorm | GridCodec::EacRg11Snorm);
-    let single = matches!(codec, GridCodec::EacR11 | GridCodec::EacR11Snorm);
-    for (pixel, value) in packed.iter().enumerate() {
-        let red = eac_channel((value >> 16) as u8, signed);
-        let green = if single {
-            red
-        } else {
-            eac_channel((value >> 8) as u8, signed)
-        };
-        let blue = if single { red } else { 0.0 };
-        scratch[pixel] = [red, green, blue, 1.0];
-    }
-}
-
-fn eac_channel(value: u8, signed: bool) -> f32 {
-    match signed {
-        true => (f32::from(value) - EAC_SIGNED_CENTER) / EAC_SIGNED_CENTER,
-        false => f32::from(value) / 255.0,
     }
 }
 

@@ -217,7 +217,7 @@ impl Tests {
         if self
             .exclusive_scissors
             .iter()
-            .any(|scissor| !rect_contains(x, y, scissor.offset, scissor.extent))
+            .any(|scissor| rect_contains(x, y, scissor.offset, scissor.extent))
         {
             blockers.push("exclusive scissor");
         }
@@ -604,6 +604,13 @@ impl Snapshot {
             written,
             complete: before.len() == after.len(),
         }
+    }
+
+    pub fn informative(&self) -> bool {
+        self.value.is_some()
+            || !self.samples.is_empty()
+            || !self.depth.is_empty()
+            || !self.stencil.is_empty()
     }
 
     pub fn differs(&self, other: &Self) -> bool {
@@ -1338,7 +1345,7 @@ impl History {
                 });
                 continue;
             }
-            let after = match writer.blockers.is_empty() {
+            let after = match writer.blockers.is_empty() && after.informative() {
                 true => after,
                 false => before.clone(),
             };
@@ -1574,29 +1581,11 @@ fn descriptor_layout<'a>(
 const STORAGE_IMAGE: u32 = 3;
 
 fn covered_by_raster(state: &DrawState, request: Request) -> bool {
-    if !state.scissors.is_empty()
-        && !state
+    state.scissors.is_empty()
+        || state
             .scissors
             .iter()
             .any(|scissor| rect_contains(request.x, request.y, scissor.offset, scissor.extent))
-    {
-        return false;
-    }
-    if !state.viewports.is_empty()
-        && !state.viewports.iter().any(|viewport| {
-            viewport_contains(
-                request.x,
-                request.y,
-                viewport.x,
-                viewport.y,
-                viewport.width,
-                viewport.height,
-            )
-        })
-    {
-        return false;
-    }
-    true
 }
 
 fn rect_contains(x: u32, y: u32, offset: [i32; 2], extent: [u32; 2]) -> bool {
@@ -1608,19 +1597,6 @@ fn rect_contains(x: u32, y: u32, offset: [i32; 2], extent: [u32; 2]) -> bool {
     let left = i64::from(offset[0]);
     let top = i64::from(offset[1]);
     x >= left && x < left + i64::from(extent[0]) && y >= top && y < top + i64::from(extent[1])
-}
-
-fn viewport_contains(x: u32, y: u32, vx: f32, vy: f32, width: f32, height: f32) -> bool {
-    if width == 0.0 || height == 0.0 {
-        return false;
-    }
-    let left = vx.min(vx + width);
-    let right = vx.max(vx + width);
-    let top = vy.min(vy + height);
-    let bottom = vy.max(vy + height);
-    let x = x as f32 + 0.5;
-    let y = y as f32 + 0.5;
-    x >= left && x < right && y >= top && y < bottom
 }
 
 fn latest(state: &DrawState, wants: fn(&DynamicState) -> bool) -> Option<&DynamicState> {

@@ -27,12 +27,12 @@ impl Block {
 unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
-fn backing_fd() -> Option<(std::ffi::c_int, bool)> {
+fn backing_fd() -> Option<std::ffi::c_int> {
     #[cfg(target_os = "linux")]
     unsafe {
         let fd = libc::memfd_create(c"lampas-watch".as_ptr(), libc::MFD_CLOEXEC);
         if fd >= 0 {
-            return Some((fd, false));
+            return Some(fd);
         }
     }
     #[cfg(target_os = "macos")]
@@ -53,7 +53,7 @@ fn backing_fd() -> Option<(std::ffi::c_int, bool)> {
         );
         if fd >= 0 {
             libc::shm_unlink(name.as_ptr());
-            return Some((fd, true));
+            return Some(fd);
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -67,7 +67,7 @@ impl Block {
         if size == 0 {
             return None;
         }
-        let (fd, _) = backing_fd()?;
+        let fd = backing_fd()?;
         unsafe {
             if libc::ftruncate(fd, size as libc::off_t) != 0 {
                 libc::close(fd);
@@ -101,11 +101,13 @@ impl Block {
                 }
                 return None;
             }
-            Some(Self {
+            let block = Self {
                 app: app.cast(),
                 ops: ops.cast(),
                 size,
-            })
+            };
+            block.seal_all();
+            Some(block)
         }
     }
 
@@ -122,18 +124,26 @@ impl Block {
         }
     }
 
-    pub fn protect_all(&self) {
+    pub fn seal_all(&self) {
         self.set(self.app, self.size as usize, libc::PROT_NONE);
     }
 
-    pub fn protect_page(&self, page: usize) {
+    pub fn seal_page(&self, page: usize) {
         let (address, length) = self.page_bounds(page);
         self.set(address, length, libc::PROT_NONE);
     }
 
-    pub fn unprotect_page(&self, page: usize) {
+    pub fn open_page(&self, page: usize) {
         let (address, length) = self.page_bounds(page);
         self.set(address, length, libc::PROT_READ | libc::PROT_WRITE);
+    }
+
+    pub fn discard_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.app) {
+            unsafe {
+                libc::madvise(address.cast(), length, libc::MADV_DONTNEED);
+            }
+        }
     }
 }
 
@@ -150,6 +160,89 @@ impl Drop for Block {
     }
 }
 
+pub struct LazyBlock {
+    ops: *mut u8,
+    size: u64,
+}
+
+impl LazyBlock {
+    pub fn create(size: u64) -> Option<Self> {
+        if size == 0 {
+            return None;
+        }
+        let ops = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ops == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Self {
+            ops: ops.cast(),
+            size,
+        })
+    }
+
+    pub fn ops(&self) -> *mut u8 {
+        self.ops
+    }
+
+    pub fn commit_page(&self, _page: usize) {}
+
+    pub fn release_pages(&self, pages: &[usize]) {
+        for (address, length) in runs(pages, self.size, self.ops) {
+            unsafe {
+                libc::madvise(address.cast(), length, libc::MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+impl Drop for LazyBlock {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ops.is_null() {
+                libc::munmap(self.ops.cast(), self.size as usize);
+            }
+        }
+    }
+}
+
+unsafe impl Send for LazyBlock {}
+unsafe impl Sync for LazyBlock {}
+
+fn runs(pages: &[usize], size: u64, base: *mut u8) -> Vec<(*mut u8, usize)> {
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < pages.len() {
+        let first = pages[index];
+        let mut last = first;
+        while index + 1 < pages.len() && pages[index + 1] == last + 1 {
+            index += 1;
+            last = pages[index];
+        }
+        let start = first as u64 * page_size();
+        let end = ((last as u64 + 1) * page_size()).min(size);
+        spans.push((
+            unsafe { base.add(start as usize) },
+            usize::try_from(end - start).unwrap_or(0),
+        ));
+        index += 1;
+    }
+    spans
+}
+
+fn previous() -> &'static std::sync::Mutex<Option<libc::sigaction>> {
+    static PREVIOUS: OnceLock<std::sync::Mutex<Option<libc::sigaction>>> = OnceLock::new();
+    PREVIOUS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 unsafe extern "C" fn handler(
     signal: std::ffi::c_int,
     info: *mut libc::siginfo_t,
@@ -163,7 +256,12 @@ unsafe extern "C" fn handler(
         return;
     }
     unsafe {
-        libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+        let saved = previous().lock().map(|guard| *guard).unwrap_or(None);
+        if let Some(action) = saved {
+            libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut());
+        } else {
+            libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+        }
     }
 }
 
@@ -174,6 +272,15 @@ pub fn install() {
         action.sa_sigaction = handler as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
         libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut());
+        let mut previous_action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGSEGV, &action, &mut previous_action);
+        if previous_action.sa_sigaction != libc::SIG_DFL
+            && previous_action.sa_sigaction != libc::SIG_IGN
+            && previous_action.sa_sigaction != handler as usize
+        {
+            *previous()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(previous_action);
+        }
     });
 }

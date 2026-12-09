@@ -16,7 +16,7 @@ use crate::spool::ChunkSpool;
 use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
-pub const FORMAT_VERSION: u8 = 25;
+pub const FORMAT_VERSION: u8 = 26;
 pub const HEADER_LEN: usize = 28;
 
 pub struct Section<'a> {

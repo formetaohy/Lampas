@@ -737,10 +737,10 @@ impl Scene {
         if !stages.is_empty() {
             info = info.stages(&stages);
         }
-        if pipeline.has_state(pipeline_state::VERTEX_INPUT) {
+        if pipeline.has_state(pipeline_state::VERTEX_INPUT) && !mesh_shaded(pipeline) {
             info = info.vertex_input_state(&vertex_input);
         }
-        if pipeline.has_state(pipeline_state::INPUT_ASSEMBLY) {
+        if pipeline.has_state(pipeline_state::INPUT_ASSEMBLY) && !mesh_shaded(pipeline) {
             info = info.input_assembly_state(&input_assembly);
         }
         if pipeline.has_state(pipeline_state::VIEWPORT) {
@@ -1057,7 +1057,11 @@ fn tessellated(pipeline: &GraphicsPipeline) -> bool {
         .stages
         .iter()
         .any(|stage| tessellation.as_raw() & stage.stage != 0)
-        || pipeline.topology == vk::PrimitiveTopology::PATCH_LIST.as_raw() as u32
+}
+
+fn mesh_shaded(pipeline: &GraphicsPipeline) -> bool {
+    let mesh = vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::MESH_EXT.as_raw();
+    pipeline.stages.iter().any(|stage| mesh & stage.stage != 0)
 }
 
 fn stencil_state(state: &StencilOpState) -> vk::StencilOpState {

@@ -269,6 +269,8 @@ pub struct HostWrite {
     pub frame_index: u32,
     pub resource: ObjectId,
     pub offset: u64,
+    pub memory: ObjectId,
+    pub memory_offset: u64,
     pub data: Vec<u8>,
 }
 
@@ -278,6 +280,8 @@ impl HostWrite {
         writer.u32(self.frame_index);
         writer.u32(self.resource.raw());
         writer.u64(self.offset);
+        writer.u32(self.memory.raw());
+        writer.u64(self.memory_offset);
         put_bytes(writer, &self.data)?;
         Ok(())
     }
@@ -288,6 +292,8 @@ impl HostWrite {
             frame_index: reader.u32()?,
             resource: ObjectId::from_raw(reader.u32()?),
             offset: reader.u64()?,
+            memory: ObjectId::from_raw(reader.u32()?),
+            memory_offset: reader.u64()?,
             data: get_bytes(reader)?,
         })
     }

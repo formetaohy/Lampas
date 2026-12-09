@@ -5,6 +5,7 @@ pub enum GraphicsApi {
     Vulkan,
     Direct3D12,
     Metal,
+    Direct3D11,
 }
 
 impl GraphicsApi {
@@ -13,6 +14,7 @@ impl GraphicsApi {
             Self::Vulkan => 0,
             Self::Direct3D12 => 1,
             Self::Metal => 2,
+            Self::Direct3D11 => 3,
         }
     }
 
@@ -21,6 +23,7 @@ impl GraphicsApi {
             0 => Some(Self::Vulkan),
             1 => Some(Self::Direct3D12),
             2 => Some(Self::Metal),
+            3 => Some(Self::Direct3D11),
             _ => None,
         }
     }
@@ -30,6 +33,7 @@ impl GraphicsApi {
             Self::Vulkan => "Vulkan",
             Self::Direct3D12 => "Direct3D 12",
             Self::Metal => "Metal",
+            Self::Direct3D11 => "Direct3D 11",
         }
     }
 }
