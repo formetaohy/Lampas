@@ -406,26 +406,9 @@ pub struct MemoryObject {
     pub memory_type_index: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemoryOwnerKind {
-    Buffer,
-    Image,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryOwner {
     pub resource: ObjectId,
-    pub kind: MemoryOwnerKind,
-    pub offset: u64,
-    pub size: Option<u64>,
-}
-
-impl MemoryOwner {
-    pub fn end(&self, allocation: u64) -> u64 {
-        self.size
-            .map(|size| self.offset.saturating_add(size))
-            .unwrap_or(allocation)
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1369,6 +1352,18 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&id);
+    {
+        let mut owners = tables().memory_owners_write();
+        if kind == ObjectKind::Memory {
+            owners.remove(&id);
+        }
+        if matches!(kind, ObjectKind::Buffer | ObjectKind::Image) {
+            for list in owners.values_mut() {
+                list.retain(|owner| owner.resource != id);
+            }
+            owners.retain(|_, list| !list.is_empty());
+        }
+    }
     tables().pending_write().remove(&id);
     tables().referenced.remove(id);
     if kind == ObjectKind::DescriptorSet {
@@ -1533,21 +1528,18 @@ pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64) {
 }
 
 fn register_memory_owner(id: ObjectId, memory: ObjectId, offset: u64) {
-    let (kind, size) = match tables().resources_read().get(&id) {
-        Some(ResourceEntry::Buffer { size, .. }) => (MemoryOwnerKind::Buffer, Some(*size)),
-        Some(ResourceEntry::Image { .. }) => (MemoryOwnerKind::Image, None),
-        _ => return,
-    };
-    tables()
-        .memory_owners_write()
-        .entry(memory)
-        .or_default()
-        .push(MemoryOwner {
-            resource: id,
-            kind,
-            offset,
-            size,
-        });
+    let _ = offset;
+    if !matches!(
+        tables().resources_read().get(&id),
+        Some(ResourceEntry::Buffer { .. } | ResourceEntry::Image { .. })
+    ) {
+        return;
+    }
+    let mut owners = tables().memory_owners_write();
+    let list = owners.entry(memory).or_default();
+    if !list.iter().any(|owner| owner.resource == id) {
+        list.push(MemoryOwner { resource: id });
+    }
 }
 
 pub fn probe_buffer_address_shared(device: vk::Device, buffer: vk::Buffer) {
@@ -1865,17 +1857,33 @@ pub fn record_memory_map(
     offset: u64,
     size: u64,
     pointer: *mut std::ffi::c_void,
-) {
+) -> *mut std::ffi::c_void {
     if pointer.is_null() {
-        return;
+        return pointer;
     }
     let clamped = allocation_size(vk::DeviceMemory::from_raw(memory.as_raw()))
         .map(|total| size.min(total.saturating_sub(offset)))
         .unwrap_or(size);
+    let shadow = (|| {
+        let id = tables()
+            .handles()
+            .id(ObjectKind::Memory, memory.as_raw() as usize)?;
+        let allocation = allocation_size(memory)?;
+        crate::watch::map(id, allocation, offset, clamped, pointer as usize)
+    })();
+    if shadow.is_none() {
+        warning_now(format!(
+            "memory object 0x{:x} could not be shadowed, so host writes to it are untracked",
+            memory.as_raw()
+        ));
+    }
+    let effective = shadow
+        .map(|address| address as *mut std::ffi::c_void)
+        .unwrap_or(pointer);
     let mut table = tables().memory_maps_write();
     if let Some(count) = table.memory_map_counts.get_mut(&(memory.as_raw() as usize)) {
         *count = count.saturating_add(1);
-        return;
+        return effective;
     }
     table.memory_maps.insert(
         memory.as_raw() as usize,
@@ -1883,13 +1891,15 @@ pub fn record_memory_map(
             memory,
             offset,
             size: clamped,
-            pointer: pointer as usize,
+            pointer: effective as usize,
+            real: pointer as usize,
         },
     );
     table
         .mapping_starts
-        .insert(pointer as usize, memory.as_raw() as usize);
+        .insert(effective as usize, memory.as_raw() as usize);
     table.memory_map_counts.insert(memory.as_raw() as usize, 1);
+    effective
 }
 
 fn forget_memory_map_in(table: &mut MemoryMapTable, key: usize) {

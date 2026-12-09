@@ -394,7 +394,9 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "lampas-multisample",
+ "libc",
  "thiserror",
+ "windows-sys 0.61.2",
  "xxhash-rust",
 ]
 

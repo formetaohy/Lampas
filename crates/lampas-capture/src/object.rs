@@ -2310,10 +2310,22 @@ pub unsafe extern "system" fn free_memory(
         let _order = crate::order::submission_order();
         state::settle_memory(handle_of(memory));
     }
+    let sweep = if let Some(id) = state::tables()
+        .handles()
+        .id(ObjectKind::Memory, handle_of(memory))
+    {
+        crate::hostwrite::finish_memory(id)
+    } else {
+        crate::watch::Sweep::empty()
+    };
     {
         let mut table = state::tables().memory_maps_write();
         unsafe { (next.free_memory)(device, memory, allocator) };
         state::forget_memory_map_locked(&mut table, memory);
+    }
+    if !sweep.is_empty() {
+        let _order = crate::order::submission_order();
+        state::layer().commit_sweep(sweep);
     }
     if state::object_known_shared(ObjectKind::Memory, handle_of(memory)) {
         let id = state::object_id_of(ObjectKind::Memory, handle_of(memory));
@@ -2449,7 +2461,10 @@ pub unsafe extern "system" fn map_memory(
     };
     let result = unsafe { (next.map_memory)(device, memory, offset, size, flags, data) };
     if result == vk::Result::SUCCESS && !data.is_null() && state::tables().capturing() {
-        state::record_memory_map(memory, offset, size, unsafe { *data });
+        let effective = state::record_memory_map(memory, offset, size, unsafe { *data });
+        unsafe {
+            *data = effective;
+        }
     }
     result
 }
@@ -2471,7 +2486,11 @@ pub unsafe extern "system" fn map_memory2(
     }
     if state::tables().capturing() {
         let info = unsafe { &*info };
-        state::record_memory_map(info.memory, info.offset, info.size, unsafe { *data });
+        let effective =
+            state::record_memory_map(info.memory, info.offset, info.size, unsafe { *data });
+        unsafe {
+            *data = effective;
+        }
     }
     result
 }
@@ -2480,14 +2499,13 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
     let Some(next) = state::device_next(device) else {
         return;
     };
-    let copies = if state::tables().capturing()
-        && let Some(id) = state::tables()
-            .handles()
-            .id(ObjectKind::Memory, handle_of(memory))
+    let sweep = if let Some(id) = state::tables()
+        .handles()
+        .id(ObjectKind::Memory, handle_of(memory))
     {
-        crate::hostwrite::scan_unmapped_memory(id)
+        crate::hostwrite::finish_memory(id)
     } else {
-        Vec::new()
+        crate::watch::Sweep::empty()
     };
     {
         let mut table = state::tables().memory_maps_write();
@@ -2496,9 +2514,9 @@ pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::Devic
             state::forget_memory_map_locked(&mut table, memory);
         }
     }
-    if !copies.is_empty() {
+    if !sweep.is_empty() {
         let _order = crate::order::submission_order();
-        state::layer().commit_host_copies(copies);
+        state::layer().commit_sweep(sweep);
     }
 }
 
@@ -2510,21 +2528,27 @@ pub unsafe extern "system" fn flush_mapped_memory_ranges(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { (next.flush_mapped_memory_ranges)(device, count, ranges) };
+    if !ranges.is_null() && count != 0 {
+        let _order = crate::order::submission_order();
+        state::layer().scan_watches();
+    }
+    unsafe { (next.flush_mapped_memory_ranges)(device, count, ranges) }
+}
+
+pub unsafe extern "system" fn invalidate_mapped_memory_ranges(
+    device: vk::Device,
+    count: u32,
+    ranges: *const vk::MappedMemoryRange<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.invalidate_mapped_memory_ranges)(device, count, ranges) };
     if result != vk::Result::SUCCESS || ranges.is_null() || count == 0 {
         return result;
     }
-    if !state::tables().capturing() {
-        return result;
-    }
-    let entries = unsafe { std::slice::from_raw_parts(ranges, count as usize) };
-    let flushed: Vec<(vk::DeviceMemory, u64, u64)> = entries
-        .iter()
-        .map(|range| (range.memory, range.offset, range.size))
-        .collect();
-    let copies = crate::hostwrite::scan_flushed_ranges(&flushed);
     let _order = crate::order::submission_order();
-    state::layer().commit_flushed_copies(copies);
+    state::layer().scan_watches();
     result
 }
 

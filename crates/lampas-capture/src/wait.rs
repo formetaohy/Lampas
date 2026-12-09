@@ -135,6 +135,39 @@ pub unsafe extern "system" fn wait_for_fences(
     result
 }
 
+pub unsafe extern "system" fn get_fence_status(device: vk::Device, fence: vk::Fence) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.get_fence_status)(device, fence) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let _order = crate::order::submission_order();
+    state::layer().scan_watches();
+    result
+}
+
+pub unsafe extern "system" fn get_semaphore_counter_value(
+    device: vk::Device,
+    semaphore: vk::Semaphore,
+    value: *mut u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = next.get_semaphore_counter_value else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { get(device, semaphore, value) };
+    if result != vk::Result::SUCCESS {
+        return result;
+    }
+    let _order = crate::order::submission_order();
+    state::layer().scan_watches();
+    result
+}
+
 pub unsafe extern "system" fn wait_semaphores(
     device: vk::Device,
     wait_info: *const vk::SemaphoreWaitInfo<'_>,

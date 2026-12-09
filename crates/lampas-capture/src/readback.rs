@@ -2245,7 +2245,7 @@ impl Snapshot {
         let (view, owned) = match mappings.get(&(host.memory.as_raw() as usize)) {
             Some(mapping) if mapping.covers(start, end.saturating_sub(start)) => (
                 HostView {
-                    pointer: mapping.pointer_at(start),
+                    pointer: mapping.real_at(start),
                     start,
                     end,
                 },

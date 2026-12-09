@@ -87,6 +87,9 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkFlushMappedMemoryRanges" => {
             entry(crate::object::flush_mapped_memory_ranges as *const ())
         }
+        b"vkInvalidateMappedMemoryRanges" => {
+            entry(crate::object::invalidate_mapped_memory_ranges as *const ())
+        }
         b"vkSetEvent" => entry(crate::event::set_event as *const ()),
         b"vkResetEvent" => entry(crate::event::reset_event as *const ()),
         b"vkCreateSemaphore" => entry(crate::object::create_semaphore as *const ()),
@@ -527,6 +530,10 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateFence" => entry(crate::wait::create_fence as *const ()),
         b"vkDestroyFence" => entry(crate::wait::destroy_fence as *const ()),
         b"vkWaitForFences" => entry(crate::wait::wait_for_fences as *const ()),
+        b"vkGetFenceStatus" => entry(crate::wait::get_fence_status as *const ()),
+        b"vkGetSemaphoreCounterValue" | b"vkGetSemaphoreCounterValueKHR" => {
+            entry(crate::wait::get_semaphore_counter_value as *const ())
+        }
         b"vkWaitSemaphores" | b"vkWaitSemaphoresKHR" => {
             entry(crate::wait::wait_semaphores as *const ())
         }

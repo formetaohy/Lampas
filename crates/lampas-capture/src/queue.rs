@@ -330,6 +330,10 @@ pub unsafe extern "system" fn submit(
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     }
     let Some(ticket) = state::begin_submission() else {
+        {
+            let _order = crate::order::submission_order();
+            state::layer().scan_watches();
+        }
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     };
     let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
@@ -366,6 +370,10 @@ pub unsafe extern "system" fn submit2(
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     }
     let Some(ticket) = state::begin_submission() else {
+        {
+            let _order = crate::order::submission_order();
+            state::layer().scan_watches();
+        }
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     };
     let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
@@ -532,6 +540,7 @@ pub unsafe extern "system" fn bind_sparse(
         None
     };
     let _order = crate::order::submission_order();
+    state::layer().scan_watches();
     let result = unsafe {
         let _call = crate::gate::driver().enter(queue);
         (next.queue_bind_sparse)(queue, bind_count, bind_info, fence)
@@ -673,6 +682,8 @@ pub unsafe extern "system" fn present(
     }
     let info = unsafe { &*present_info };
     if !tables().capturing() {
+        let _order = crate::order::submission_order();
+        state::layer().scan_watches();
         return unsafe { next_present(queue, present_info) };
     }
     let Some(scan) = scan_present(info) else {
@@ -692,7 +703,7 @@ pub unsafe extern "system" fn present(
             swapchains: scan.swapchains.clone(),
             waits: scan.waits.clone(),
         };
-        let outcome = layer.begin_present(&present, queue, Vec::new());
+        let outcome = layer.begin_present(&present, queue);
         (present, outcome)
     };
     let mut record_only = None;

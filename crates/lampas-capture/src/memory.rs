@@ -6,6 +6,7 @@ pub struct Mapping {
     pub offset: u64,
     pub size: u64,
     pub pointer: usize,
+    pub real: usize,
 }
 
 impl Mapping {
@@ -21,6 +22,12 @@ impl Mapping {
         let delta = usize::try_from(offset.saturating_sub(self.offset))
             .expect("lampas host read offset fits usize");
         (self.pointer as *const u8).wrapping_add(delta)
+    }
+
+    pub fn real_at(&self, offset: u64) -> *const u8 {
+        let delta = usize::try_from(offset.saturating_sub(self.offset))
+            .expect("lampas host read offset fits usize");
+        (self.real as *const u8).wrapping_add(delta)
     }
 }
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
-use lampas_model::vulkan::{DescriptorBindingContent, DescriptorContent, DescriptorKind};
+use lampas_model::vulkan::DescriptorBindingContent;
 
 use crate::state::{self, RecordingUpdate, tables};
 
@@ -11,10 +11,8 @@ pub struct SubmitScan {
     pub descriptor_sets: Vec<(ObjectId, u32, Vec<DescriptorBindingContent>)>,
     pub descriptor_buffers: Vec<DescriptorBufferScan>,
     pub write_generation: u64,
-    pub host: Vec<HostCopy>,
     pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
     pub indirect: Vec<crate::indirect::IndirectScan>,
-    pub journal_writes: Vec<(ObjectId, u64, u64)>,
 }
 
 pub struct DescriptorBufferScan {
@@ -22,12 +20,6 @@ pub struct DescriptorBufferScan {
     pub offset: u64,
     pub layout: ObjectId,
     pub resolved: Result<crate::state::DescriptorBufferSetResolve, String>,
-}
-
-pub struct HostCopy {
-    pub resource: ObjectId,
-    pub bytes: Option<Vec<u8>>,
-    pub journal: crate::journal::Snapshot,
 }
 
 pub fn scans_of(scan: &mut SubmitScan) -> Vec<crate::indirect::IndirectScan> {
@@ -77,122 +69,15 @@ fn scan_batch(_submits: &[crate::frame::SubmitCapture], batch: BTreeSet<u32>) ->
     let mut queries: BTreeMap<ObjectId, BTreeSet<u32>> = BTreeMap::new();
     collect_recording_queries(&batch, &mut queries);
     let indirect = crate::indirect::scan_all(&batch);
-    let host = copy_host_resources(&resources);
-    let journal_writes = collect_journal_writes(&batch, &descriptor_sets, &descriptor_buffers);
     SubmitScan {
         batch,
         resources,
         descriptor_sets,
         descriptor_buffers,
         write_generation,
-        host,
         queries,
         indirect,
-        journal_writes,
     }
-}
-
-fn storage_intervals(bindings: &[DescriptorBindingContent], into: &mut Vec<(ObjectId, u64, u64)>) {
-    for binding in bindings {
-        let writable = matches!(
-            binding.descriptor_type,
-            DescriptorKind::StorageBuffer
-                | DescriptorKind::StorageBufferDynamic
-                | DescriptorKind::StorageTexelBuffer
-        );
-        if !writable {
-            continue;
-        }
-        match &binding.content {
-            DescriptorContent::Buffer {
-                buffer,
-                offset,
-                size,
-            } => {
-                if buffer.is_none() {
-                    continue;
-                }
-                let dynamic = matches!(
-                    binding.descriptor_type,
-                    DescriptorKind::StorageBufferDynamic
-                );
-                if dynamic {
-                    into.push((*buffer, 0, u64::MAX));
-                } else {
-                    into.push((*buffer, *offset, offset.saturating_add(*size)));
-                }
-            }
-            DescriptorContent::TexelBufferRange {
-                buffer,
-                offset,
-                size,
-                ..
-            } => {
-                if !buffer.is_none() {
-                    into.push((*buffer, *offset, offset.saturating_add(*size)));
-                }
-            }
-            DescriptorContent::TexelBuffer { view } => {
-                if let Some(lampas_model::vulkan::Object::BufferView(object)) =
-                    state::object_clone_of(*view)
-                    && !object.buffer.is_none()
-                {
-                    into.push((
-                        object.buffer,
-                        object.offset,
-                        object.offset.saturating_add(object.size),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_journal_writes(
-    batch: &BTreeSet<u32>,
-    descriptor_sets: &[(ObjectId, u32, Vec<DescriptorBindingContent>)],
-    descriptor_buffers: &[DescriptorBufferScan],
-) -> Vec<(ObjectId, u64, u64)> {
-    let mut writes = Vec::new();
-    let mut shaded = false;
-    {
-        let table = tables().recordings_read();
-        for recording in batch {
-            let Some(entry) = table.get(recording) else {
-                continue;
-            };
-            let buffer = crate::state::lock_recording(entry);
-            writes.extend(buffer.transfer_writes.iter().copied());
-            shaded = shaded || buffer.shader_writes;
-        }
-    }
-    if !shaded {
-        return writes;
-    }
-    for (_, _, bindings) in descriptor_sets {
-        storage_intervals(bindings, &mut writes);
-    }
-    for scan in descriptor_buffers {
-        if let Ok(resolved) = &scan.resolved {
-            storage_intervals(&resolved.bindings, &mut writes);
-        }
-    }
-    writes
-}
-
-pub fn copy_host_resources(resources: &BTreeSet<ObjectId>) -> Vec<HostCopy> {
-    let mut copies = Vec::new();
-    let journal = crate::journal::snapshot();
-    let table = tables().memory_maps_read();
-    for resource in resources {
-        copies.push(HostCopy {
-            resource: *resource,
-            bytes: crate::hostwrite::read_resource_while_mapped(&table, *resource),
-            journal: std::sync::Arc::clone(&journal),
-        });
-    }
-    copies
 }
 
 pub fn frame_resource_set(recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {

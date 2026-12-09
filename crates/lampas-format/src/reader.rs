@@ -19,14 +19,6 @@ use crate::validate::CaptureStats;
 use crate::writer::{HEADER_LEN, MAGIC};
 
 const MAX_CHUNK_RAW_BYTES: u64 = MAX_FRAGMENT_BYTES as u64;
-const COMPRESSION_RATIO_LIMIT: u64 = 1100;
-const DECOMPRESSION_BASE_BYTES: u64 = 64 << 20;
-
-fn raw_budget(file_len: u64) -> u64 {
-    file_len
-        .saturating_mul(COMPRESSION_RATIO_LIMIT)
-        .saturating_add(DECOMPRESSION_BASE_BYTES)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verification {
@@ -159,8 +151,6 @@ pub struct CaptureReader {
     pending: Option<Fragment>,
     chunk_count: u64,
     chunks: u64,
-    declared_raw: u64,
-    raw_budget: u64,
     skipped: BTreeSet<SectionKind>,
     content_pending: Option<(u32, u32, u8)>,
     content_next_part: Option<u16>,
@@ -227,8 +217,6 @@ impl CaptureReader {
             pending: None,
             chunk_count: 0,
             chunks: 1,
-            declared_raw: 0,
-            raw_budget: raw_budget(file_len),
             skipped: BTreeSet::new(),
             content_pending: None,
             content_next_part: None,
@@ -656,15 +644,6 @@ impl CaptureReader {
                     id,
                     size: u64::from(stored_len),
                 });
-            }
-            if !self.finished {
-                self.declared_raw = self.declared_raw.saturating_add(u64::from(raw_len));
-                if self.declared_raw > self.raw_budget {
-                    return Err(Error::DecompressionBudget {
-                        declared: self.declared_raw,
-                        limit: self.raw_budget,
-                    });
-                }
             }
         }
         if self.position.saturating_add(u64::from(stored_len)) > self.file_len {

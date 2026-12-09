@@ -722,7 +722,7 @@ pub unsafe extern "system" fn destroy_device(
     };
     let flushed = {
         let _order = crate::order::submission_order();
-        let job = state::layer().prepare_flush(queue, Vec::new());
+        let job = state::layer().prepare_flush(queue);
         match job {
             Some(job) => {
                 crate::queue::ordered_stage(Some(job));

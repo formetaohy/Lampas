@@ -39,10 +39,6 @@ pub enum Error {
     ChunkTooLarge { id: ChunkId, size: u64 },
     #[error("chunk {id} declares {size} payload bytes, which exceeds the {limit} byte chunk limit")]
     ChunkRawTooLarge { id: ChunkId, size: u64, limit: u64 },
-    #[error(
-        "capture declares {declared} payload bytes, which exceeds the {limit} byte limit implied by its file size"
-    )]
-    DecompressionBudget { declared: u64, limit: u64 },
     #[error("record {id} spans {size} bytes, which exceeds the {limit} byte record limit")]
     RecordTooLarge { id: ChunkId, size: u64, limit: u64 },
     #[error("capture exceeds the {limit} byte limit while adding {id}")]
