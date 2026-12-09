@@ -1,16 +1,12 @@
-use std::collections::BTreeMap;
-
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_frame::history::{
-    History, Observation, Plan, Probe, Reading, Request, Snapshot, VariantResult, Writer,
-    WriterKind,
+    History, Observation, Plan, Reading, Request, Snapshot, VariantResult, Writer, WriterKind,
 };
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::Object;
 
 use crate::error::Error;
-use crate::probe;
 use crate::replay::{self, Boundary, Options, PixelProbe, Variant};
 
 #[derive(Clone, Copy, Debug)]
@@ -36,13 +32,8 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
         frame: Some(args.frame),
         variant: None,
     };
-    let (probes, stops) = schedule(&plan);
-    let values = match probes.stops.is_empty() {
-        true => None,
-        false => Some(replay::probe_stops(capture, &options, &probes)?),
-    };
     let mut observations = Vec::with_capacity(plan.writers.len());
-    for (index, writer) in plan.writers.iter().enumerate() {
+    for writer in &plan.writers {
         if !writer.kind.carries_value() {
             observations.push(Observation {
                 writer: writer.clone(),
@@ -61,40 +52,13 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
             });
             continue;
         }
-        let readings = stops
-            .get(index)
-            .copied()
-            .flatten()
-            .and_then(|stop| values.as_ref().and_then(|values| values.stops.get(stop)))
-            .filter(|readings| !readings.is_empty());
-        match readings {
-            Some(readings) => {
-                let snapshot = snapshot_of(capture, &plan, writer, readings)?;
-                observations.push(Observation {
-                    writer: writer.clone(),
-                    after: snapshot,
-                    probed: true,
-                    variants: Vec::new(),
-                });
-            }
-            None if plan.samples > 1 => {
-                observations.push(Observation {
-                    writer: writer.clone(),
-                    after: Snapshot::default(),
-                    probed: false,
-                    variants: Vec::new(),
-                });
-            }
-            None => {
-                let snapshot = resample(capture, &plan, writer, &options)?;
-                observations.push(Observation {
-                    writer: writer.clone(),
-                    after: snapshot,
-                    probed: true,
-                    variants: Vec::new(),
-                });
-            }
-        }
+        let after = read_writer(capture, &plan, writer, None, &options)?;
+        observations.push(Observation {
+            writer: writer.clone(),
+            after,
+            probed: true,
+            variants: Vec::new(),
+        });
     }
     let mut history = History::build(plan, initial, observations);
     let multisampled = history.plan.samples > 1;
@@ -134,8 +98,8 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
         let after = history.entries[index].after.clone();
         let mut variants = Vec::new();
         for kind in lampas_frame::history::candidate_variants(&writer) {
-            let wrote =
-                writes_with_variant(capture, &history.plan, &writer, &after, kind, &options)?;
+            let probed = read_writer(capture, &history.plan, &writer, Some(kind), &options)?;
+            let wrote = merged_differs(&probed, &after);
             variants.push(VariantResult { kind, wrote });
         }
         if !variants.is_empty() {
@@ -146,18 +110,26 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
     Ok(history)
 }
 
-fn writes_with_variant(
+fn merged_differs(probed: &Snapshot, after: &Snapshot) -> bool {
+    let mut candidate = Snapshot::of(probed.value, Vec::new());
+    candidate.depth = match probed.depth.is_empty() {
+        true => after.depth.clone(),
+        false => probed.depth.clone(),
+    };
+    candidate.stencil = match probed.stencil.is_empty() {
+        true => after.stencil.clone(),
+        false => probed.stencil.clone(),
+    };
+    candidate.differs(after)
+}
+
+fn read_writer(
     capture: &Capture,
     plan: &Plan,
     writer: &Writer,
-    after: &Snapshot,
-    kind: lampas_frame::history::VariantKind,
+    variant: Option<lampas_frame::history::VariantKind>,
     options: &Options,
-) -> Result<bool, Error> {
-    let variant = Variant {
-        event: writer.event,
-        kind,
-    };
+) -> Result<Snapshot, Error> {
     let probes: Vec<PixelProbe> = writer
         .probes
         .iter()
@@ -183,83 +155,37 @@ fn writes_with_variant(
             }),
             target: None,
             frame: options.frame,
-            variant: Some(variant),
+            variant: variant.map(|kind| Variant {
+                event: writer.event,
+                kind,
+            }),
         },
         &probes,
     )?;
-    let mut traced = Snapshot::default();
+    let mut snapshot = Snapshot::default();
+    let mut per_sample = Vec::new();
     for (probe, value) in probes.iter().zip(values.iter()) {
-        let format = match image_format(capture, probe.image) {
-            Some(format) => format,
-            None => continue,
-        };
-        let reading = Reading::of(
-            probe.image,
-            &value.bytes,
-            format,
-            probe.aspect,
-            value.window,
-        )?;
-        if probe.image == plan.image && probe.aspect == plan.aspect {
-            traced.value = Some(reading);
-        } else if probe.aspect == ImageAspect::Depth {
-            traced.depth = vec![reading];
-        } else if probe.aspect == ImageAspect::Stencil {
-            traced.stencil = vec![reading];
-        }
-    }
-    let mut changed = Snapshot::of(traced.value, Vec::new());
-    changed.depth = match traced.depth.is_empty() {
-        true => after.depth.clone(),
-        false => traced.depth,
-    };
-    changed.stencil = match traced.stencil.is_empty() {
-        true => after.stencil.clone(),
-        false => traced.stencil,
-    };
-    Ok(changed.differs(after))
-}
-
-fn schedule(plan: &Plan) -> (probe::Plan, Vec<Option<usize>>) {
-    let mut ordinal_stop: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut stops: Vec<probe::Stop> = Vec::new();
-    let mut writer_stop = Vec::with_capacity(plan.writers.len());
-    for writer in &plan.writers {
-        if !writer.kind.carries_value() {
-            writer_stop.push(None);
+        let Some(format) = image_format(capture, probe.image) else {
             continue;
-        }
-        let ordinal = writer.probe;
-        let stop = *ordinal_stop.entry(ordinal).or_insert_with(|| {
-            stops.push(probe::Stop {
-                ordinal,
-                sources: Vec::new(),
-            });
-            stops.len() - 1
-        });
-        for source in writer.probes.iter().filter_map(from_probe) {
-            if !stops[stop].sources.contains(&source) {
-                stops[stop].sources.push(source);
+        };
+        let decoded = value
+            .samples
+            .iter()
+            .map(|bytes| Reading::of(probe.image, bytes, format, probe.aspect, value.window))
+            .collect::<Result<Vec<_>, _>>()?;
+        if probe.image == plan.image && probe.aspect == plan.aspect {
+            snapshot.value = decoded.first().copied();
+            if decoded.len() > 1 {
+                per_sample = decoded;
             }
+        } else if probe.aspect == ImageAspect::Depth {
+            snapshot.depth = decoded;
+        } else if probe.aspect == ImageAspect::Stencil {
+            snapshot.stencil = decoded;
         }
-        writer_stop.push(Some(stop));
     }
-    (
-        probe::Plan {
-            origin: [plan.x, plan.y],
-            stops,
-        },
-        writer_stop,
-    )
-}
-
-fn from_probe(probe: &Probe) -> Option<probe::Source> {
-    Some(probe::Source {
-        image: probe.image,
-        aspect: probe.aspect,
-        mip_level: probe.mip_level,
-        array_layer: probe.array_layer,
-    })
+    snapshot.samples = per_sample;
+    Ok(snapshot)
 }
 
 fn image_format(capture: &Capture, image: ObjectId) -> Option<PixelFormat> {
@@ -268,95 +194,4 @@ fn image_format(capture: &Capture, image: ObjectId) -> Option<PixelFormat> {
         return None;
     };
     PixelFormat::from_vulkan_code(target.format)
-}
-
-fn snapshot_of(
-    capture: &Capture,
-    plan: &Plan,
-    writer: &Writer,
-    readings: &[probe::Reading],
-) -> Result<Snapshot, Error> {
-    let mut snapshot = Snapshot::default();
-    let mut samples = Vec::new();
-    for reading in readings {
-        if !writer.probes.iter().any(|candidate| {
-            candidate.image == reading.source.image
-                && candidate.aspect == reading.source.aspect
-                && candidate.mip_level == reading.source.mip_level
-                && candidate.array_layer == reading.source.array_layer
-        }) {
-            continue;
-        }
-        let Some(format) = image_format(capture, reading.source.image) else {
-            continue;
-        };
-        let decoded = reading
-            .samples
-            .iter()
-            .map(|bytes| {
-                Reading::of(
-                    reading.source.image,
-                    bytes,
-                    format,
-                    reading.source.aspect,
-                    reading.window,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if reading.source.image == plan.image && reading.source.aspect == plan.aspect {
-            snapshot.value = decoded.first().copied();
-            if decoded.len() > 1 {
-                samples = decoded;
-            }
-        } else if reading.source.aspect == ImageAspect::Depth {
-            snapshot.depth = decoded;
-        } else if reading.source.aspect == ImageAspect::Stencil {
-            snapshot.stencil = decoded;
-        }
-    }
-    snapshot.samples = samples;
-    Ok(snapshot)
-}
-
-fn resample(
-    capture: &Capture,
-    plan: &Plan,
-    writer: &Writer,
-    options: &Options,
-) -> Result<Snapshot, Error> {
-    let values = replay::read_pixels(
-        capture,
-        &Options {
-            compare: options.compare,
-            validate: options.validate,
-            profile: false,
-            boundary: Some(Boundary {
-                event: writer.event,
-                depth: writer.depth,
-                resource: None,
-            }),
-            target: None,
-            frame: options.frame,
-            variant: None,
-        },
-        &[PixelProbe {
-            image: plan.image,
-            x: plan.x,
-            y: plan.y,
-            mip_level: plan.mip_level,
-            array_layer: plan.array_layer,
-            aspect: plan.aspect,
-        }],
-    )?;
-    let reading = match values.first() {
-        Some(value) => Some(Reading::of(
-            plan.image,
-            &value.bytes,
-            plan.format,
-            plan.aspect,
-            value.window,
-        )?),
-        None => None,
-    };
-    Ok(Snapshot::of(reading, Vec::new()))
 }

@@ -113,6 +113,8 @@ pub enum Error {
     ReplayUncaptured { resources: usize },
     #[error("replay never compared {bytes} captured byte(s), so equality is unproven")]
     ReplayUnverified { bytes: u64 },
+    #[error("the capture holds no byte whose value Vulkan defines, so replay compared nothing")]
+    ReplayNoBytes,
     #[error("replay reproduced {count} captured query value(s) differently")]
     QueryMismatch { count: usize },
     #[error("the captures differ")]
@@ -127,6 +129,7 @@ impl Error {
             | Self::ReplayUncovered { .. }
             | Self::ReplayUncaptured { .. }
             | Self::ReplayUnverified { .. }
+            | Self::ReplayNoBytes
             | Self::ReplayUnreadable { .. }
             | Self::QueryMismatch { .. }
             | Self::CapturesDiffer => 3,
@@ -878,6 +881,9 @@ pub fn run() -> Result<(), Error> {
                     return Err(Error::ReplayUncaptured {
                         resources: comparison.uncaptured_resources,
                     });
+                }
+                if comparison.total_bytes == 0 {
+                    return Err(Error::ReplayNoBytes);
                 }
                 return Err(Error::ReplayUnverified {
                     bytes: comparison.unverified_bytes,
