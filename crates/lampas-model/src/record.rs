@@ -39,7 +39,6 @@ impl CommandRun {
 }
 
 pub struct CommandBlockEncoder {
-    recording: u32,
     writer: Writer,
     commands: usize,
     bytes: usize,
@@ -47,9 +46,11 @@ pub struct CommandBlockEncoder {
 
 impl CommandBlockEncoder {
     pub fn new(recording: u32) -> Self {
+        let mut writer = Writer::new();
+        writer.u32(recording);
+        writer.u32(0);
         Self {
-            recording,
-            writer: Writer::new(),
+            writer,
             commands: 0,
             bytes: 0,
         }
@@ -75,14 +76,13 @@ impl CommandBlockEncoder {
         Ok(())
     }
 
-    pub fn finish(self) -> Vec<u8> {
-        let mut head = Writer::with_capacity(8);
-        head.u32(self.recording);
-        head.count(self.commands)
-            .expect("lampas command count fits the capture format");
-        let mut payload = head.finish();
-        payload.extend_from_slice(&self.writer.finish());
-        payload
+    pub fn finish(mut self) -> Vec<u8> {
+        let commands =
+            u32::try_from(self.commands).expect("lampas command count fits the capture format");
+        self.writer
+            .patch_u32(4, commands)
+            .expect("lampas command count patch must succeed");
+        self.writer.finish()
     }
 }
 

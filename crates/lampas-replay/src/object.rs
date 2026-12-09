@@ -505,7 +505,6 @@ impl Scene {
                 scene.create_shader_object(context, entry.id, shader)?;
             }
         }
-        crate::pipeline::create_pipelines(&mut scene, context, capture)?;
         for (content_frame, id) in capture.contents.keys().copied() {
             if content_frame == frame
                 && let Some(content) = capture.resource_content(frame, id)

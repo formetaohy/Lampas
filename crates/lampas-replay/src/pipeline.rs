@@ -12,6 +12,30 @@ use crate::context::{Context, c_string, raw_stage_flags};
 use crate::error::{Error, check};
 use crate::object::Scene;
 
+#[derive(Clone)]
+pub struct CompileTarget {
+    pub device: ash::Device,
+    pub pipeline_cache: vk::PipelineCache,
+    pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
+}
+
+impl CompileTarget {
+    pub fn of(context: &Context) -> Self {
+        Self {
+            device: context.device.clone(),
+            pipeline_cache: context.pipeline_cache,
+            ray_tracing: context.ray_tracing.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PipelineTables {
+    pub shaders: std::collections::BTreeMap<ObjectId, vk::ShaderModule>,
+    pub pipeline_layouts: std::collections::BTreeMap<ObjectId, vk::PipelineLayout>,
+    pub render_passes: std::collections::BTreeMap<ObjectId, vk::RenderPass>,
+}
+
 fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
     let descriptor_buffer = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT.as_raw();
     vk::PipelineCreateFlags::from_raw(flags & !descriptor_buffer)
@@ -32,29 +56,165 @@ fn chain_nodes(nodes: &mut [Option<*mut c_void>]) -> *mut c_void {
     head
 }
 
-pub fn create_pipelines(
-    scene: &mut Scene,
-    context: &Context,
-    capture: &Capture,
-) -> Result<(), Error> {
-    for entry in capture.objects.iter() {
-        match &entry.object {
-            Object::GraphicsPipeline(pipeline) => {
-                scene.create_graphics_pipeline(context, entry.id, pipeline)?;
+#[derive(Clone)]
+pub struct PipelineInputs {
+    pub tables: PipelineTables,
+    pub graphics: Vec<(ObjectId, GraphicsPipeline)>,
+    pub compute: Vec<(ObjectId, lampas_model::vulkan::ComputePipeline)>,
+    pub ray_tracing: Vec<(ObjectId, lampas_model::vulkan::RayTracingPipeline)>,
+}
+
+impl PipelineInputs {
+    pub fn collect(scene: &Scene, capture: &Capture) -> Option<Self> {
+        let mut graphics = Vec::new();
+        let mut compute = Vec::new();
+        let mut ray_tracing = Vec::new();
+        for entry in capture.objects.iter() {
+            match &entry.object {
+                Object::GraphicsPipeline(pipeline) => {
+                    graphics.push((entry.id, pipeline.as_ref().clone()))
+                }
+                Object::ComputePipeline(pipeline) => compute.push((entry.id, pipeline.clone())),
+                Object::RayTracingPipeline(pipeline) => {
+                    ray_tracing.push((entry.id, pipeline.clone()))
+                }
+                _ => {}
             }
-            Object::ComputePipeline(pipeline) => {
-                scene.create_compute_pipeline(context, entry.id, pipeline)?;
-            }
-            Object::RayTracingPipeline(pipeline) => {
-                scene.create_ray_tracing_pipeline(context, capture, entry.id, pipeline)?;
-            }
-            _ => {}
         }
+        if graphics.is_empty() && compute.is_empty() && ray_tracing.is_empty() {
+            return None;
+        }
+        Some(Self {
+            tables: PipelineTables {
+                shaders: scene
+                    .shaders
+                    .iter()
+                    .map(|(id, handle)| (*id, *handle))
+                    .collect(),
+                pipeline_layouts: scene
+                    .pipeline_layouts
+                    .iter()
+                    .map(|(id, handle)| (*id, *handle))
+                    .collect(),
+                render_passes: scene
+                    .render_passes
+                    .iter()
+                    .map(|(id, handle)| (*id, *handle))
+                    .collect(),
+            },
+            graphics,
+            compute,
+            ray_tracing,
+        })
     }
-    Ok(())
+
+    pub fn is_empty(&self) -> bool {
+        self.graphics.is_empty() && self.compute.is_empty() && self.ray_tracing.is_empty()
+    }
+}
+
+#[derive(Default)]
+pub struct CompiledPipelines {
+    pub graphics: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    pub compute: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    pub ray_tracing: std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+}
+
+pub fn compile_pipelines(
+    inputs: &PipelineInputs,
+    target: &CompileTarget,
+) -> Result<CompiledPipelines, Error> {
+    let mut compiled = CompiledPipelines::default();
+    let mut graphics_linked = std::collections::BTreeMap::new();
+    let mut ray_tracing_linked = std::collections::BTreeMap::new();
+    for (id, pipeline) in &inputs.graphics {
+        let handle = compile_graphics(
+            &inputs.tables,
+            &mut graphics_linked,
+            target,
+            *id,
+            pipeline,
+            None,
+        )?;
+        graphics_linked.insert(*id, handle);
+        compiled.graphics.insert(*id, handle);
+    }
+    for (id, pipeline) in &inputs.compute {
+        let handle = compile_compute(&inputs.tables, target, pipeline)?;
+        compiled.compute.insert(*id, handle);
+    }
+    for (id, pipeline) in &inputs.ray_tracing {
+        let handle = compile_ray_tracing(
+            &inputs.tables,
+            &mut ray_tracing_linked,
+            target,
+            *id,
+            pipeline,
+        )?;
+        ray_tracing_linked.insert(*id, handle);
+        compiled.ray_tracing.insert(*id, handle);
+    }
+    Ok(compiled)
 }
 
 impl Scene {
+    pub fn adopt_pipelines(
+        &mut self,
+        context: &Context,
+        compiled: &CompiledPipelines,
+        capture: &Capture,
+    ) -> Result<(), Error> {
+        for (id, handle) in &compiled.graphics {
+            self.graphics_pipelines.insert(*id, *handle);
+        }
+        for (id, handle) in &compiled.compute {
+            self.compute_pipelines.insert(*id, *handle);
+        }
+        for (id, handle) in &compiled.ray_tracing {
+            self.ray_tracing_pipelines.insert(*id, *handle);
+        }
+        for (id, handle) in &compiled.ray_tracing {
+            let Some(entry) = capture.objects.get(*id) else {
+                continue;
+            };
+            let Object::RayTracingPipeline(pipeline) = &entry.object else {
+                continue;
+            };
+            let Some(captured) = capture.shader_group_handles(*id) else {
+                continue;
+            };
+            let group_count = pipeline.groups.len();
+            if group_count == 0 || captured.len() % group_count != 0 {
+                return Err(Error::MissingShaderGroupHandles(*id));
+            }
+            let handle_size = captured.len() / group_count;
+            let replay = unsafe {
+                context.ray_tracing.get_ray_tracing_shader_group_handles(
+                    *handle,
+                    0,
+                    group_count as u32,
+                    captured.len(),
+                )
+            }
+            .map_err(|source| Error::Vulkan {
+                call: "vkGetRayTracingShaderGroupHandlesKHR",
+                source,
+            })?;
+            if replay.len() != captured.len() {
+                return Err(Error::MissingShaderGroupHandles(*id));
+            }
+            self.ray_tracing_handles.insert(
+                *id,
+                crate::object::RayTracingHandles {
+                    captured,
+                    replay,
+                    handle_size,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub fn create_set_layout(
         &mut self,
         context: &Context,
@@ -188,13 +348,46 @@ impl Scene {
         Ok(())
     }
 
+    fn tables_view(&self) -> PipelineTables {
+        PipelineTables {
+            shaders: self
+                .shaders
+                .iter()
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
+            pipeline_layouts: self
+                .pipeline_layouts
+                .iter()
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
+            render_passes: self
+                .render_passes
+                .iter()
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
+        }
+    }
+
     pub fn create_graphics_pipeline(
         &mut self,
         context: &Context,
         id: ObjectId,
         pipeline: &GraphicsPipeline,
     ) -> Result<(), Error> {
-        let handle = self.build_graphics_pipeline(context, id, pipeline, None)?;
+        let tables = self.tables_view();
+        let mut linked = self
+            .graphics_pipelines
+            .iter()
+            .map(|(id, handle)| (*id, *handle))
+            .collect();
+        let handle = compile_graphics(
+            &tables,
+            &mut linked,
+            &CompileTarget::of(context),
+            id,
+            pipeline,
+            None,
+        )?;
         self.graphics_pipelines.insert(id, handle);
         Ok(())
     }
@@ -232,785 +425,754 @@ impl Scene {
         if !pipeline.has_state(state) {
             return Ok(None);
         }
-        let handle = self.build_graphics_pipeline(context, id, pipeline, Some(variant))?;
+        let tables = self.tables_view();
+        let mut linked = self
+            .graphics_pipelines
+            .iter()
+            .map(|(id, handle)| (*id, *handle))
+            .collect();
+        let handle = compile_graphics(
+            &tables,
+            &mut linked,
+            &CompileTarget::of(context),
+            id,
+            pipeline,
+            Some(variant),
+        )?;
         self.graphics_pipeline_variants
             .insert((id, variant), handle);
         Ok(Some(handle))
     }
+}
 
-    pub(crate) fn build_graphics_pipeline(
-        &mut self,
-        context: &Context,
-        id: ObjectId,
-        pipeline: &GraphicsPipeline,
-        variant: Option<lampas_frame::history::VariantKind>,
-    ) -> Result<vk::Pipeline, Error> {
-        if pipeline.stages.is_empty() && !pipeline.links_libraries() && !pipeline.is_library() {
-            return Err(Error::MissingShaderStages(id));
-        }
-        let entry_points: Vec<CString> = pipeline
-            .stages
-            .iter()
-            .map(|stage| c_string(&stage.entry_point))
-            .collect::<Result<_, Error>>()?;
-        let specializations: Vec<SpecializationBuild> = pipeline
-            .stages
-            .iter()
-            .map(SpecializationBuild::from)
-            .collect();
-        let specialization_infos: Vec<Option<vk::SpecializationInfo<'_>>> = specializations
-            .iter()
-            .map(SpecializationBuild::info)
-            .collect();
-        let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
-            .stages
-            .iter()
-            .zip(entry_points.iter())
-            .zip(specialization_infos.iter())
-            .map(|((stage, entry), specialization)| {
-                let module = self
-                    .shaders
-                    .get(&stage.module)
-                    .copied()
-                    .ok_or(Error::MissingObject(stage.module.raw()))?;
-                let mut info = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(raw_stage_flags(stage.stage))
-                    .module(module)
-                    .name(entry.as_c_str());
-                if let Some(specialization) = specialization.as_ref() {
-                    info = info.specialization_info(specialization);
-                }
-                Ok(info)
-            })
-            .collect::<Result<_, Error>>()?;
-        let bindings: Vec<vk::VertexInputBindingDescription> = pipeline
-            .vertex_bindings
-            .iter()
-            .map(|binding| {
-                vk::VertexInputBindingDescription::default()
-                    .binding(binding.binding)
-                    .stride(binding.stride)
-                    .input_rate(vk::VertexInputRate::from_raw(binding.input_rate as i32))
-            })
-            .collect();
-        let attributes: Vec<vk::VertexInputAttributeDescription> = pipeline
-            .vertex_attributes
-            .iter()
-            .map(|attribute| {
-                vk::VertexInputAttributeDescription::default()
-                    .location(attribute.location)
-                    .binding(attribute.binding)
-                    .format(vk::Format::from_raw(attribute.format as i32))
-                    .offset(attribute.offset)
-            })
-            .collect();
-        let divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = pipeline
-            .vertex_bindings
-            .iter()
-            .filter(|binding| binding.divisor != 1)
-            .map(|binding| vk::VertexInputBindingDivisorDescriptionKHR {
-                binding: binding.binding,
-                divisor: binding.divisor,
-            })
-            .collect();
-        let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
-            .vertex_binding_divisors(&divisors);
-        let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&bindings)
-            .vertex_attribute_descriptions(&attributes);
-        if !divisors.is_empty() {
-            vertex_input = vertex_input.push_next(&mut divisor_state);
-        }
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::from_raw(pipeline.topology as i32))
-            .primitive_restart_enable(pipeline.primitive_restart);
-        let tessellation = tessellated(pipeline).then(|| {
-            vk::PipelineTessellationStateCreateInfo::default()
-                .patch_control_points(pipeline.patch_control_points.max(1))
-        });
-        let viewports: Vec<vk::Viewport> = if pipeline.viewports.is_empty() {
-            if pipeline
-                .dynamic_states
-                .contains(&DYNAMIC_VIEWPORT_WITH_COUNT)
-            {
-                Vec::new()
-            } else {
-                vec![vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }]
-            }
-        } else {
-            pipeline
-                .viewports
-                .iter()
-                .map(|viewport| vk::Viewport {
-                    x: viewport.x,
-                    y: viewport.y,
-                    width: viewport.width,
-                    height: viewport.height,
-                    min_depth: viewport.min_depth,
-                    max_depth: viewport.max_depth,
-                })
-                .collect()
-        };
-        let scissors: Vec<vk::Rect2D> = if pipeline.scissors.is_empty() {
-            if pipeline
-                .dynamic_states
-                .contains(&DYNAMIC_SCISSOR_WITH_COUNT)
-            {
-                Vec::new()
-            } else {
-                vec![vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D {
-                        width: 1,
-                        height: 1,
-                    },
-                }]
-            }
-        } else {
-            pipeline
-                .scissors
-                .iter()
-                .map(|scissor| vk::Rect2D {
-                    offset: vk::Offset2D {
-                        x: scissor.offset[0],
-                        y: scissor.offset[1],
-                    },
-                    extent: vk::Extent2D {
-                        width: scissor.extent[0],
-                        height: scissor.extent[1],
-                    },
-                })
-                .collect()
-        };
-        let mut viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewports(&viewports)
-            .scissors(&scissors);
-        let scaling_tables: Vec<vk::ViewportWScalingNV> = pipeline
-            .viewport_w_scaling
-            .as_ref()
-            .map(|scaling| {
-                scaling
-                    .scalings
-                    .iter()
-                    .map(|entry| vk::ViewportWScalingNV {
-                        xcoeff: entry.xcoeff,
-                        ycoeff: entry.ycoeff,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut viewport_w_scaling = pipeline.viewport_w_scaling.as_ref().map(|scaling| {
-            vk::PipelineViewportWScalingStateCreateInfoNV::default()
-                .viewport_w_scaling_enable(scaling.enable)
-                .viewport_w_scalings(&scaling_tables)
-        });
-        let order_locations: Vec<Vec<vk::CoarseSampleLocationNV>> = pipeline
-            .coarse_sample_order
-            .as_ref()
-            .map(|order| {
-                order
-                    .customs
-                    .iter()
-                    .map(|custom| {
-                        custom
-                            .locations
-                            .iter()
-                            .map(|location| vk::CoarseSampleLocationNV {
-                                pixel_x: location.pixel_x,
-                                pixel_y: location.pixel_y,
-                                sample: location.sample,
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let order_customs: Vec<vk::CoarseSampleOrderCustomNV<'_>> = pipeline
-            .coarse_sample_order
-            .as_ref()
-            .map(|order| {
-                order
-                    .customs
-                    .iter()
-                    .zip(order_locations.iter())
-                    .map(|(custom, locations)| vk::CoarseSampleOrderCustomNV {
-                        shading_rate: vk::ShadingRatePaletteEntryNV::from_raw(
-                            custom.shading_rate as i32,
-                        ),
-                        sample_count: custom.sample_count,
-                        sample_location_count: locations.len() as u32,
-                        p_sample_locations: locations.as_ptr(),
-                        _marker: std::marker::PhantomData,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut coarse_sample_order = pipeline.coarse_sample_order.as_ref().map(|order| {
-            vk::PipelineViewportCoarseSampleOrderStateCreateInfoNV::default()
-                .sample_order_type(vk::CoarseSampleOrderTypeNV::from_raw(
-                    order.order_type as i32,
-                ))
-                .custom_sample_orders(&order_customs)
-        });
-        viewport.p_next = chain_nodes(&mut [
-            viewport_w_scaling
-                .as_mut()
-                .map(|node| std::ptr::from_mut(node).cast()),
-            coarse_sample_order
-                .as_mut()
-                .map(|node| std::ptr::from_mut(node).cast()),
-        ]);
-        let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
-            .provoking_vertex_mode(vk::ProvokingVertexModeEXT::from_raw(
-                pipeline.provoking_vertex_mode as i32,
-            ));
-        let mut line_state = vk::PipelineRasterizationLineStateCreateInfoKHR::default()
-            .line_rasterization_mode(vk::LineRasterizationModeKHR::from_raw(
-                pipeline.line_rasterization_mode as i32,
-            ))
-            .stippled_line_enable(pipeline.line_stipple_enable)
-            .line_stipple_factor(pipeline.line_stipple_factor.max(1))
-            .line_stipple_pattern(pipeline.line_stipple_pattern as u16);
-        let mut rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(pipeline.depth_clamp)
-            .rasterizer_discard_enable(pipeline.rasterizer_discard)
-            .polygon_mode(vk::PolygonMode::from_raw(pipeline.polygon_mode as i32))
-            .cull_mode(vk::CullModeFlags::from_raw(pipeline.cull_mode))
-            .front_face(vk::FrontFace::from_raw(pipeline.front_face as i32))
-            .depth_bias_enable(pipeline.depth_bias_enable)
-            .depth_bias_constant_factor(pipeline.depth_bias[0])
-            .depth_bias_clamp(pipeline.depth_bias[1])
-            .depth_bias_slope_factor(pipeline.depth_bias[2])
-            .line_width(pipeline.line_width);
-        let mut conservative = pipeline.conservative.map(|conservative| {
-            vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
-                .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::from_raw(
-                    conservative.mode as i32,
-                ))
-                .extra_primitive_overestimation_size(conservative.overestimation)
-        });
-        let mut depth_clip = pipeline.depth_clip_enable.map(|enabled| {
-            vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
-                .depth_clip_enable(enabled)
-        });
-        if let Some(conservative) = conservative.as_mut() {
-            rasterization = rasterization.push_next(conservative);
-        }
-        if let Some(depth_clip) = depth_clip.as_mut() {
-            rasterization = rasterization.push_next(depth_clip);
-        }
-        if pipeline.provoking_vertex_mode != 0 {
-            rasterization = rasterization.push_next(&mut provoking);
-        }
-        if pipeline.line_rasterization_mode != 0
-            || pipeline.line_stipple_enable
-            || pipeline.line_stipple_factor > 1
-            || pipeline.line_stipple_pattern != 0
-        {
-            rasterization = rasterization.push_next(&mut line_state);
-        }
-        let mut multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::from_raw(pipeline.samples))
-            .sample_shading_enable(pipeline.sample_shading)
-            .min_sample_shading(pipeline.min_sample_shading)
-            .sample_mask(&pipeline.sample_mask)
-            .alpha_to_coverage_enable(pipeline.alpha_to_coverage)
-            .alpha_to_one_enable(pipeline.alpha_to_one);
-        let coverage = pipeline.coverage.as_ref();
-        let mut coverage_modulation = coverage.map(|coverage| {
-            vk::PipelineCoverageModulationStateCreateInfoNV::default()
-                .coverage_modulation_mode(vk::CoverageModulationModeNV::from_raw(
-                    coverage.modulation_mode as i32,
-                ))
-                .coverage_modulation_table_enable(coverage.modulation_table_enable)
-                .coverage_modulation_table(&coverage.modulation_table)
-        });
-        let mut coverage_reduction = coverage.map(|coverage| {
-            vk::PipelineCoverageReductionStateCreateInfoNV::default().coverage_reduction_mode(
-                vk::CoverageReductionModeNV::from_raw(coverage.reduction_mode as i32),
-            )
-        });
-        multisample.p_next = chain_nodes(&mut [
-            coverage_modulation
-                .as_mut()
-                .map(|node| std::ptr::from_mut(node).cast()),
-            coverage_reduction
-                .as_mut()
-                .map(|node| std::ptr::from_mut(node).cast()),
-        ]);
-        let mut depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(pipeline.depth_test)
-            .depth_write_enable(pipeline.depth_write)
-            .depth_compare_op(vk::CompareOp::from_raw(pipeline.depth_compare as i32))
-            .depth_bounds_test_enable(pipeline.depth_bounds_test)
-            .min_depth_bounds(pipeline.depth_bounds[0])
-            .max_depth_bounds(pipeline.depth_bounds[1])
-            .stencil_test_enable(pipeline.stencil_test)
-            .front(stencil_state(&pipeline.stencil_front))
-            .back(stencil_state(&pipeline.stencil_back));
-        if let Some(variant) = variant {
-            use lampas_frame::history::VariantKind;
-            match variant {
-                VariantKind::DepthTestDisabled | VariantKind::StencilTestDisabled => {
-                    if !pipeline.has_state(pipeline_state::DEPTH_STENCIL) {
-                        return Err(Error::UnsupportedObject {
-                            id: id.raw(),
-                            operation: "a depth test variant of a pipeline that carries no depth stencil state",
-                        });
-                    }
-                    depth_stencil = match variant {
-                        VariantKind::DepthTestDisabled => depth_stencil
-                            .depth_test_enable(false)
-                            .depth_bounds_test_enable(false),
-                        VariantKind::StencilTestDisabled => {
-                            depth_stencil.stencil_test_enable(false)
-                        }
-                        _ => unreachable!(
-                            "lampas only derives depth variants from depth and stencil variants"
-                        ),
-                    };
-                }
-                VariantKind::CullingDisabled | VariantKind::RasterizerDiscardDisabled => {
-                    if !pipeline.has_state(pipeline_state::RASTERIZATION) {
-                        return Err(Error::UnsupportedObject {
-                            id: id.raw(),
-                            operation: "a rasterization variant of a pipeline that carries no rasterization state",
-                        });
-                    }
-                    rasterization = match variant {
-                        VariantKind::CullingDisabled => {
-                            rasterization.cull_mode(vk::CullModeFlags::NONE)
-                        }
-                        VariantKind::RasterizerDiscardDisabled => {
-                            rasterization.rasterizer_discard_enable(false)
-                        }
-                        _ => unreachable!(
-                            "lampas only derives rasterization variants from rasterization overrides"
-                        ),
-                    };
-                }
-                VariantKind::WriteMaskDisabled { .. } | VariantKind::BlendDisabled { .. } => {}
-            }
-        }
-        let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = pipeline
-            .color_attachments
-            .iter()
-            .enumerate()
-            .map(|(index, attachment)| {
-                let (blend_enable, write_mask) = match variant {
-                    Some(lampas_frame::history::VariantKind::WriteMaskDisabled { slot })
-                        if slot as usize == index =>
-                    {
-                        (attachment.blend_enable, 0xF)
-                    }
-                    Some(lampas_frame::history::VariantKind::BlendDisabled { slot })
-                        if slot as usize == index =>
-                    {
-                        (false, attachment.write_mask)
-                    }
-                    _ => (attachment.blend_enable, attachment.write_mask),
-                };
-                vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(blend_enable)
-                    .src_color_blend_factor(vk::BlendFactor::from_raw(
-                        attachment.source_color as i32,
-                    ))
-                    .dst_color_blend_factor(vk::BlendFactor::from_raw(
-                        attachment.destination_color as i32,
-                    ))
-                    .color_blend_op(vk::BlendOp::from_raw(attachment.color_op as i32))
-                    .src_alpha_blend_factor(vk::BlendFactor::from_raw(
-                        attachment.source_alpha as i32,
-                    ))
-                    .dst_alpha_blend_factor(vk::BlendFactor::from_raw(
-                        attachment.destination_alpha as i32,
-                    ))
-                    .alpha_blend_op(vk::BlendOp::from_raw(attachment.alpha_op as i32))
-                    .color_write_mask(vk::ColorComponentFlags::from_raw(write_mask))
-            })
-            .collect();
-        let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
-            .logic_op_enable(pipeline.logic_op_enable)
-            .logic_op(vk::LogicOp::from_raw(pipeline.logic_op as i32))
-            .attachments(&blend_attachments)
-            .blend_constants(pipeline.blend_constants);
-        let dynamic_states: Vec<vk::DynamicState> = pipeline
-            .dynamic_states
-            .iter()
-            .map(|state| vk::DynamicState::from_raw(*state as i32))
-            .collect();
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let layout = self
-            .pipeline_layouts
-            .get(&pipeline.layout)
-            .copied()
-            .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
-        let render_pass = match pipeline.render_pass {
-            Some(render_pass) => self
-                .render_passes
-                .get(&render_pass)
+pub(crate) fn compile_graphics(
+    tables: &PipelineTables,
+    linked: &mut std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    target: &CompileTarget,
+    id: ObjectId,
+    pipeline: &GraphicsPipeline,
+    variant: Option<lampas_frame::history::VariantKind>,
+) -> Result<vk::Pipeline, Error> {
+    if pipeline.stages.is_empty() && !pipeline.links_libraries() && !pipeline.is_library() {
+        return Err(Error::MissingShaderStages(id));
+    }
+    let entry_points: Vec<CString> = pipeline
+        .stages
+        .iter()
+        .map(|stage| c_string(&stage.entry_point))
+        .collect::<Result<_, Error>>()?;
+    let specializations: Vec<SpecializationBuild> = pipeline
+        .stages
+        .iter()
+        .map(SpecializationBuild::from)
+        .collect();
+    let specialization_infos: Vec<Option<vk::SpecializationInfo<'_>>> = specializations
+        .iter()
+        .map(SpecializationBuild::info)
+        .collect();
+    let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
+        .stages
+        .iter()
+        .zip(entry_points.iter())
+        .zip(specialization_infos.iter())
+        .map(|((stage, entry), specialization)| {
+            let module = tables
+                .shaders
+                .get(&stage.module)
                 .copied()
-                .ok_or(Error::MissingObject(render_pass.raw()))?,
-            None => vk::RenderPass::null(),
-        };
-        let color_formats: Vec<vk::Format> = pipeline
-            .rendering_color_formats
-            .iter()
-            .map(|format| vk::Format::from_raw(*format as i32))
-            .collect();
-        let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
-            .view_mask(pipeline.rendering_view_mask)
-            .color_attachment_formats(&color_formats)
-            .depth_attachment_format(vk::Format::from_raw(pipeline.rendering_depth_format as i32))
-            .stencil_attachment_format(vk::Format::from_raw(
-                pipeline.rendering_stencil_format as i32,
-            ));
-        let library_handles = pipeline
-            .libraries
-            .iter()
-            .map(|library| {
-                self.graphics_pipelines
-                    .get(library)
-                    .copied()
-                    .ok_or(Error::MissingObject(library.raw()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
-        let mut fragment_shading_rate = pipeline.fragment_shading_rate.map(|rate| {
-            vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
-                .fragment_size(vk::Extent2D {
-                    width: rate.extent[0],
-                    height: rate.extent[1],
-                })
-                .combiner_ops([
-                    vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[0] as i32),
-                    vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[1] as i32),
-                ])
-        });
-        let location_table: Vec<vk::SampleLocationEXT> = pipeline
-            .sample_locations
-            .as_ref()
-            .map(|locations| {
-                locations
-                    .locations
-                    .iter()
-                    .map(|location| vk::SampleLocationEXT {
-                        x: location.x,
-                        y: location.y,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut sample_locations = pipeline.sample_locations.as_ref().map(|locations| {
-            vk::PipelineSampleLocationsStateCreateInfoEXT::default()
-                .sample_locations_enable(locations.enable)
-                .sample_locations_info(
-                    vk::SampleLocationsInfoEXT::default()
-                        .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
-                            locations.samples,
-                        ))
-                        .sample_location_grid_size(vk::Extent2D {
-                            width: locations.grid[0],
-                            height: locations.grid[1],
-                        })
-                        .sample_locations(&location_table),
-                )
-        });
-        if let Some(locations) = sample_locations.as_mut() {
-            multisample = multisample.push_next(locations);
-        }
-        let mut library_flags = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(
-            vk::GraphicsPipelineLibraryFlagsEXT::from_raw(pipeline.library_flags),
-        );
-        let mut info = vk::GraphicsPipelineCreateInfo::default()
-            .flags(replay_pipeline_flags(pipeline.flags))
-            .layout(layout)
-            .render_pass(render_pass)
-            .subpass(pipeline.subpass);
-        if !stages.is_empty() {
-            info = info.stages(&stages);
-        }
-        if pipeline.has_state(pipeline_state::VERTEX_INPUT) && !mesh_shaded(pipeline) {
-            info = info.vertex_input_state(&vertex_input);
-        }
-        if pipeline.has_state(pipeline_state::INPUT_ASSEMBLY) && !mesh_shaded(pipeline) {
-            info = info.input_assembly_state(&input_assembly);
-        }
-        if pipeline.has_state(pipeline_state::VIEWPORT) {
-            info = info.viewport_state(&viewport);
-        }
-        if pipeline.has_state(pipeline_state::RASTERIZATION) {
-            info = info.rasterization_state(&rasterization);
-        }
-        if pipeline.has_state(pipeline_state::MULTISAMPLE) {
-            info = info.multisample_state(&multisample);
-        }
-        if pipeline.has_state(pipeline_state::DEPTH_STENCIL) {
-            info = info.depth_stencil_state(&depth_stencil);
-        }
-        if pipeline.has_state(pipeline_state::COLOR_BLEND) {
-            info = info.color_blend_state(&color_blend);
-        }
-        if pipeline.has_state(pipeline_state::DYNAMIC) {
-            info = info.dynamic_state(&dynamic);
-        }
-        if let Some(tessellation) = tessellation.as_ref() {
-            info = info.tessellation_state(tessellation);
-        }
-        if pipeline.has_state(pipeline_state::RENDERING) {
-            info = info.push_next(&mut rendering_info);
-        }
-        if !library_handles.is_empty() {
-            library_chain = library_chain.libraries(&library_handles);
-            info = info.push_next(&mut library_chain);
-        }
-        if pipeline.library_flags != 0 {
-            info = info.push_next(&mut library_flags);
-        }
-        if let Some(rate) = fragment_shading_rate.as_mut() {
-            info = info.push_next(rate);
-        }
-        let discard_tables: Vec<vk::Rect2D> = pipeline
-            .discard_rectangles
-            .as_ref()
-            .map(|discard| {
-                discard
-                    .rectangles
-                    .iter()
-                    .map(|rectangle| vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: rectangle.offset[0],
-                            y: rectangle.offset[1],
-                        },
-                        extent: vk::Extent2D {
-                            width: rectangle.extent[0],
-                            height: rectangle.extent[1],
-                        },
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut discard_rectangles = pipeline.discard_rectangles.as_ref().map(|discard| {
-            vk::PipelineDiscardRectangleStateCreateInfoEXT::default()
-                .discard_rectangle_mode(vk::DiscardRectangleModeEXT::from_raw(discard.mode as i32))
-                .discard_rectangles(&discard_tables)
-        });
-        if let Some(discard) = discard_rectangles.as_mut() {
-            info = info.push_next(discard);
-        }
-        let pipelines = unsafe {
-            context.device.create_graphics_pipelines(
-                context.pipeline_cache,
-                std::slice::from_ref(&info),
-                None,
-            )
-        }
-        .map_err(|(_, source)| Error::Vulkan {
-            call: "vkCreateGraphicsPipelines",
-            source,
-        })?;
-        Ok(pipelines[0])
+                .ok_or(Error::MissingObject(stage.module.raw()))?;
+            let mut info = vk::PipelineShaderStageCreateInfo::default()
+                .stage(raw_stage_flags(stage.stage))
+                .module(module)
+                .name(entry.as_c_str());
+            if let Some(specialization) = specialization.as_ref() {
+                info = info.specialization_info(specialization);
+            }
+            Ok(info)
+        })
+        .collect::<Result<_, Error>>()?;
+    let bindings: Vec<vk::VertexInputBindingDescription> = pipeline
+        .vertex_bindings
+        .iter()
+        .map(|binding| {
+            vk::VertexInputBindingDescription::default()
+                .binding(binding.binding)
+                .stride(binding.stride)
+                .input_rate(vk::VertexInputRate::from_raw(binding.input_rate as i32))
+        })
+        .collect();
+    let attributes: Vec<vk::VertexInputAttributeDescription> = pipeline
+        .vertex_attributes
+        .iter()
+        .map(|attribute| {
+            vk::VertexInputAttributeDescription::default()
+                .location(attribute.location)
+                .binding(attribute.binding)
+                .format(vk::Format::from_raw(attribute.format as i32))
+                .offset(attribute.offset)
+        })
+        .collect();
+    let divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = pipeline
+        .vertex_bindings
+        .iter()
+        .filter(|binding| binding.divisor != 1)
+        .map(|binding| vk::VertexInputBindingDivisorDescriptionKHR {
+            binding: binding.binding,
+            divisor: binding.divisor,
+        })
+        .collect();
+    let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+        .vertex_binding_divisors(&divisors);
+    let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attributes);
+    if !divisors.is_empty() {
+        vertex_input = vertex_input.push_next(&mut divisor_state);
     }
-
-    pub fn create_ray_tracing_pipeline(
-        &mut self,
-        context: &Context,
-        capture: &Capture,
-        id: ObjectId,
-        pipeline: &lampas_model::vulkan::RayTracingPipeline,
-    ) -> Result<(), Error> {
-        if pipeline.stages.is_empty() && pipeline.libraries.is_empty() {
-            return Err(Error::MissingShaderStages(id));
-        }
-        let entry_points: Vec<CString> = pipeline
-            .stages
-            .iter()
-            .map(|stage| c_string(&stage.entry_point))
-            .collect::<Result<_, Error>>()?;
-        let specializations: Vec<SpecializationBuild> = pipeline
-            .stages
-            .iter()
-            .map(SpecializationBuild::from)
-            .collect();
-        let specialization_infos: Vec<Option<vk::SpecializationInfo<'_>>> = specializations
-            .iter()
-            .map(SpecializationBuild::info)
-            .collect();
-        let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
-            .stages
-            .iter()
-            .zip(entry_points.iter())
-            .zip(specialization_infos.iter())
-            .map(|((stage, entry), specialization)| {
-                let module = self
-                    .shaders
-                    .get(&stage.module)
-                    .copied()
-                    .ok_or(Error::MissingObject(stage.module.raw()))?;
-                let mut info = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(raw_stage_flags(stage.stage))
-                    .module(module)
-                    .name(entry.as_c_str());
-                if let Some(specialization) = specialization.as_ref() {
-                    info = info.specialization_info(specialization);
-                }
-                Ok(info)
-            })
-            .collect::<Result<_, Error>>()?;
-        let groups: Vec<vk::RayTracingShaderGroupCreateInfoKHR> = pipeline
-            .groups
-            .iter()
-            .map(|group| {
-                vk::RayTracingShaderGroupCreateInfoKHR::default()
-                    .ty(vk::RayTracingShaderGroupTypeKHR::from_raw(
-                        group.kind as i32,
-                    ))
-                    .general_shader(group.general)
-                    .closest_hit_shader(group.closest_hit)
-                    .any_hit_shader(group.any_hit)
-                    .intersection_shader(group.intersection)
-            })
-            .collect();
-        let dynamic_states: Vec<vk::DynamicState> = pipeline
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::from_raw(pipeline.topology as i32))
+        .primitive_restart_enable(pipeline.primitive_restart);
+    let tessellation = tessellated(pipeline).then(|| {
+        vk::PipelineTessellationStateCreateInfo::default()
+            .patch_control_points(pipeline.patch_control_points.max(1))
+    });
+    let viewports: Vec<vk::Viewport> = if pipeline.viewports.is_empty() {
+        if pipeline
             .dynamic_states
+            .contains(&DYNAMIC_VIEWPORT_WITH_COUNT)
+        {
+            Vec::new()
+        } else {
+            vec![vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }]
+        }
+    } else {
+        pipeline
+            .viewports
             .iter()
-            .map(|state| vk::DynamicState::from_raw(*state as i32))
-            .collect();
-        let mut dynamic =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let library_handles = pipeline
-            .libraries
-            .iter()
-            .map(|library| {
-                self.ray_tracing_pipelines
-                    .get(library)
-                    .copied()
-                    .ok_or(Error::MissingObject(library.raw()))
+            .map(|viewport| vk::Viewport {
+                x: viewport.x,
+                y: viewport.y,
+                width: viewport.width,
+                height: viewport.height,
+                min_depth: viewport.min_depth,
+                max_depth: viewport.max_depth,
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
-        let layout = self
-            .pipeline_layouts
-            .get(&pipeline.layout)
-            .copied()
-            .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
-        let mut info = vk::RayTracingPipelineCreateInfoKHR::default()
-            .flags(replay_pipeline_flags(pipeline.flags))
-            .stages(&stages)
-            .groups(&groups)
-            .max_pipeline_ray_recursion_depth(pipeline.max_recursion_depth)
-            .layout(layout);
-        let mut chain: *const std::ffi::c_void = std::ptr::null();
-        if !dynamic_states.is_empty() {
-            dynamic.p_next = chain;
-            chain = (&dynamic as *const vk::PipelineDynamicStateCreateInfo<'_>).cast();
+            .collect()
+    };
+    let scissors: Vec<vk::Rect2D> = if pipeline.scissors.is_empty() {
+        if pipeline
+            .dynamic_states
+            .contains(&DYNAMIC_SCISSOR_WITH_COUNT)
+        {
+            Vec::new()
+        } else {
+            vec![vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: 1,
+                    height: 1,
+                },
+            }]
         }
-        if !library_handles.is_empty() {
-            library_chain = library_chain.libraries(&library_handles);
-            library_chain.p_next = chain;
-            chain = (&library_chain as *const vk::PipelineLibraryCreateInfoKHR<'_>).cast();
-        }
-        info.p_next = chain;
-        let pipelines = unsafe {
-            context.ray_tracing.create_ray_tracing_pipelines(
-                vk::DeferredOperationKHR::null(),
-                context.pipeline_cache,
-                std::slice::from_ref(&info),
-                None,
-            )
-        }
-        .map_err(|(_, source)| Error::Vulkan {
-            call: "vkCreateRayTracingPipelinesKHR",
-            source,
-        })?;
-        let handle = pipelines[0];
-        self.ray_tracing_pipelines.insert(id, handle);
-        let Some(captured) = capture.shader_group_handles(id) else {
-            return Ok(());
-        };
-        let group_count = pipeline.groups.len();
-        if group_count == 0 || captured.len() % group_count != 0 {
-            return Err(Error::MissingShaderGroupHandles(id));
-        }
-        let handle_size = captured.len() / group_count;
-        let replay = unsafe {
-            context.ray_tracing.get_ray_tracing_shader_group_handles(
-                handle,
-                0,
-                group_count as u32,
-                captured.len(),
-            )
-        }
-        .map_err(|source| Error::Vulkan {
-            call: "vkGetRayTracingShaderGroupHandlesKHR",
-            source,
-        })?;
-        if replay.len() != captured.len() {
-            return Err(Error::MissingShaderGroupHandles(id));
-        }
-        self.ray_tracing_handles.insert(
-            id,
-            crate::object::RayTracingHandles {
-                captured,
-                replay,
-                handle_size,
-            },
-        );
-        Ok(())
+    } else {
+        pipeline
+            .scissors
+            .iter()
+            .map(|scissor| vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: scissor.offset[0],
+                    y: scissor.offset[1],
+                },
+                extent: vk::Extent2D {
+                    width: scissor.extent[0],
+                    height: scissor.extent[1],
+                },
+            })
+            .collect()
+    };
+    let mut viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewports(&viewports)
+        .scissors(&scissors);
+    let scaling_tables: Vec<vk::ViewportWScalingNV> = pipeline
+        .viewport_w_scaling
+        .as_ref()
+        .map(|scaling| {
+            scaling
+                .scalings
+                .iter()
+                .map(|entry| vk::ViewportWScalingNV {
+                    xcoeff: entry.xcoeff,
+                    ycoeff: entry.ycoeff,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut viewport_w_scaling = pipeline.viewport_w_scaling.as_ref().map(|scaling| {
+        vk::PipelineViewportWScalingStateCreateInfoNV::default()
+            .viewport_w_scaling_enable(scaling.enable)
+            .viewport_w_scalings(&scaling_tables)
+    });
+    let order_locations: Vec<Vec<vk::CoarseSampleLocationNV>> = pipeline
+        .coarse_sample_order
+        .as_ref()
+        .map(|order| {
+            order
+                .customs
+                .iter()
+                .map(|custom| {
+                    custom
+                        .locations
+                        .iter()
+                        .map(|location| vk::CoarseSampleLocationNV {
+                            pixel_x: location.pixel_x,
+                            pixel_y: location.pixel_y,
+                            sample: location.sample,
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let order_customs: Vec<vk::CoarseSampleOrderCustomNV<'_>> = pipeline
+        .coarse_sample_order
+        .as_ref()
+        .map(|order| {
+            order
+                .customs
+                .iter()
+                .zip(order_locations.iter())
+                .map(|(custom, locations)| vk::CoarseSampleOrderCustomNV {
+                    shading_rate: vk::ShadingRatePaletteEntryNV::from_raw(
+                        custom.shading_rate as i32,
+                    ),
+                    sample_count: custom.sample_count,
+                    sample_location_count: locations.len() as u32,
+                    p_sample_locations: locations.as_ptr(),
+                    _marker: std::marker::PhantomData,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut coarse_sample_order = pipeline.coarse_sample_order.as_ref().map(|order| {
+        vk::PipelineViewportCoarseSampleOrderStateCreateInfoNV::default()
+            .sample_order_type(vk::CoarseSampleOrderTypeNV::from_raw(
+                order.order_type as i32,
+            ))
+            .custom_sample_orders(&order_customs)
+    });
+    viewport.p_next = chain_nodes(&mut [
+        viewport_w_scaling
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+        coarse_sample_order
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+    ]);
+    let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
+        .provoking_vertex_mode(vk::ProvokingVertexModeEXT::from_raw(
+            pipeline.provoking_vertex_mode as i32,
+        ));
+    let mut line_state = vk::PipelineRasterizationLineStateCreateInfoKHR::default()
+        .line_rasterization_mode(vk::LineRasterizationModeKHR::from_raw(
+            pipeline.line_rasterization_mode as i32,
+        ))
+        .stippled_line_enable(pipeline.line_stipple_enable)
+        .line_stipple_factor(pipeline.line_stipple_factor.max(1))
+        .line_stipple_pattern(pipeline.line_stipple_pattern as u16);
+    let mut rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(pipeline.depth_clamp)
+        .rasterizer_discard_enable(pipeline.rasterizer_discard)
+        .polygon_mode(vk::PolygonMode::from_raw(pipeline.polygon_mode as i32))
+        .cull_mode(vk::CullModeFlags::from_raw(pipeline.cull_mode))
+        .front_face(vk::FrontFace::from_raw(pipeline.front_face as i32))
+        .depth_bias_enable(pipeline.depth_bias_enable)
+        .depth_bias_constant_factor(pipeline.depth_bias[0])
+        .depth_bias_clamp(pipeline.depth_bias[1])
+        .depth_bias_slope_factor(pipeline.depth_bias[2])
+        .line_width(pipeline.line_width);
+    let mut conservative = pipeline.conservative.map(|conservative| {
+        vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+            .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::from_raw(
+                conservative.mode as i32,
+            ))
+            .extra_primitive_overestimation_size(conservative.overestimation)
+    });
+    let mut depth_clip = pipeline.depth_clip_enable.map(|enabled| {
+        vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(enabled)
+    });
+    if let Some(conservative) = conservative.as_mut() {
+        rasterization = rasterization.push_next(conservative);
     }
+    if let Some(depth_clip) = depth_clip.as_mut() {
+        rasterization = rasterization.push_next(depth_clip);
+    }
+    if pipeline.provoking_vertex_mode != 0 {
+        rasterization = rasterization.push_next(&mut provoking);
+    }
+    if pipeline.line_rasterization_mode != 0
+        || pipeline.line_stipple_enable
+        || pipeline.line_stipple_factor > 1
+        || pipeline.line_stipple_pattern != 0
+    {
+        rasterization = rasterization.push_next(&mut line_state);
+    }
+    let mut multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::from_raw(pipeline.samples))
+        .sample_shading_enable(pipeline.sample_shading)
+        .min_sample_shading(pipeline.min_sample_shading)
+        .sample_mask(&pipeline.sample_mask)
+        .alpha_to_coverage_enable(pipeline.alpha_to_coverage)
+        .alpha_to_one_enable(pipeline.alpha_to_one);
+    let coverage = pipeline.coverage.as_ref();
+    let mut coverage_modulation = coverage.map(|coverage| {
+        vk::PipelineCoverageModulationStateCreateInfoNV::default()
+            .coverage_modulation_mode(vk::CoverageModulationModeNV::from_raw(
+                coverage.modulation_mode as i32,
+            ))
+            .coverage_modulation_table_enable(coverage.modulation_table_enable)
+            .coverage_modulation_table(&coverage.modulation_table)
+    });
+    let mut coverage_reduction = coverage.map(|coverage| {
+        vk::PipelineCoverageReductionStateCreateInfoNV::default().coverage_reduction_mode(
+            vk::CoverageReductionModeNV::from_raw(coverage.reduction_mode as i32),
+        )
+    });
+    multisample.p_next = chain_nodes(&mut [
+        coverage_modulation
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+        coverage_reduction
+            .as_mut()
+            .map(|node| std::ptr::from_mut(node).cast()),
+    ]);
+    let mut depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(pipeline.depth_test)
+        .depth_write_enable(pipeline.depth_write)
+        .depth_compare_op(vk::CompareOp::from_raw(pipeline.depth_compare as i32))
+        .depth_bounds_test_enable(pipeline.depth_bounds_test)
+        .min_depth_bounds(pipeline.depth_bounds[0])
+        .max_depth_bounds(pipeline.depth_bounds[1])
+        .stencil_test_enable(pipeline.stencil_test)
+        .front(stencil_state(&pipeline.stencil_front))
+        .back(stencil_state(&pipeline.stencil_back));
+    if let Some(variant) = variant {
+        use lampas_frame::history::VariantKind;
+        match variant {
+            VariantKind::DepthTestDisabled | VariantKind::StencilTestDisabled => {
+                if !pipeline.has_state(pipeline_state::DEPTH_STENCIL) {
+                    return Err(Error::UnsupportedObject {
+                        id: id.raw(),
+                        operation: "a depth test variant of a pipeline that carries no depth stencil state",
+                    });
+                }
+                depth_stencil = match variant {
+                    VariantKind::DepthTestDisabled => depth_stencil
+                        .depth_test_enable(false)
+                        .depth_bounds_test_enable(false),
+                    VariantKind::StencilTestDisabled => depth_stencil.stencil_test_enable(false),
+                    _ => unreachable!(
+                        "lampas only derives depth variants from depth and stencil variants"
+                    ),
+                };
+            }
+            VariantKind::CullingDisabled | VariantKind::RasterizerDiscardDisabled => {
+                if !pipeline.has_state(pipeline_state::RASTERIZATION) {
+                    return Err(Error::UnsupportedObject {
+                        id: id.raw(),
+                        operation: "a rasterization variant of a pipeline that carries no rasterization state",
+                    });
+                }
+                rasterization = match variant {
+                    VariantKind::CullingDisabled => {
+                        rasterization.cull_mode(vk::CullModeFlags::NONE)
+                    }
+                    VariantKind::RasterizerDiscardDisabled => {
+                        rasterization.rasterizer_discard_enable(false)
+                    }
+                    _ => unreachable!(
+                        "lampas only derives rasterization variants from rasterization overrides"
+                    ),
+                };
+            }
+            VariantKind::WriteMaskDisabled { .. } | VariantKind::BlendDisabled { .. } => {}
+        }
+    }
+    let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = pipeline
+        .color_attachments
+        .iter()
+        .enumerate()
+        .map(|(index, attachment)| {
+            let (blend_enable, write_mask) = match variant {
+                Some(lampas_frame::history::VariantKind::WriteMaskDisabled { slot })
+                    if slot as usize == index =>
+                {
+                    (attachment.blend_enable, 0xF)
+                }
+                Some(lampas_frame::history::VariantKind::BlendDisabled { slot })
+                    if slot as usize == index =>
+                {
+                    (false, attachment.write_mask)
+                }
+                _ => (attachment.blend_enable, attachment.write_mask),
+            };
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(blend_enable)
+                .src_color_blend_factor(vk::BlendFactor::from_raw(attachment.source_color as i32))
+                .dst_color_blend_factor(vk::BlendFactor::from_raw(
+                    attachment.destination_color as i32,
+                ))
+                .color_blend_op(vk::BlendOp::from_raw(attachment.color_op as i32))
+                .src_alpha_blend_factor(vk::BlendFactor::from_raw(attachment.source_alpha as i32))
+                .dst_alpha_blend_factor(vk::BlendFactor::from_raw(
+                    attachment.destination_alpha as i32,
+                ))
+                .alpha_blend_op(vk::BlendOp::from_raw(attachment.alpha_op as i32))
+                .color_write_mask(vk::ColorComponentFlags::from_raw(write_mask))
+        })
+        .collect();
+    let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+        .logic_op_enable(pipeline.logic_op_enable)
+        .logic_op(vk::LogicOp::from_raw(pipeline.logic_op as i32))
+        .attachments(&blend_attachments)
+        .blend_constants(pipeline.blend_constants);
+    let dynamic_states: Vec<vk::DynamicState> = pipeline
+        .dynamic_states
+        .iter()
+        .map(|state| vk::DynamicState::from_raw(*state as i32))
+        .collect();
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let layout = tables
+        .pipeline_layouts
+        .get(&pipeline.layout)
+        .copied()
+        .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
+    let render_pass = match pipeline.render_pass {
+        Some(render_pass) => tables
+            .render_passes
+            .get(&render_pass)
+            .copied()
+            .ok_or(Error::MissingObject(render_pass.raw()))?,
+        None => vk::RenderPass::null(),
+    };
+    let color_formats: Vec<vk::Format> = pipeline
+        .rendering_color_formats
+        .iter()
+        .map(|format| vk::Format::from_raw(*format as i32))
+        .collect();
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .view_mask(pipeline.rendering_view_mask)
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(vk::Format::from_raw(pipeline.rendering_depth_format as i32))
+        .stencil_attachment_format(vk::Format::from_raw(
+            pipeline.rendering_stencil_format as i32,
+        ));
+    let library_handles = pipeline
+        .libraries
+        .iter()
+        .map(|library| {
+            linked
+                .get(library)
+                .copied()
+                .ok_or(Error::MissingObject(library.raw()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
+    let mut fragment_shading_rate = pipeline.fragment_shading_rate.map(|rate| {
+        vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
+            .fragment_size(vk::Extent2D {
+                width: rate.extent[0],
+                height: rate.extent[1],
+            })
+            .combiner_ops([
+                vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[0] as i32),
+                vk::FragmentShadingRateCombinerOpKHR::from_raw(rate.combiner_ops[1] as i32),
+            ])
+    });
+    let location_table: Vec<vk::SampleLocationEXT> = pipeline
+        .sample_locations
+        .as_ref()
+        .map(|locations| {
+            locations
+                .locations
+                .iter()
+                .map(|location| vk::SampleLocationEXT {
+                    x: location.x,
+                    y: location.y,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut sample_locations = pipeline.sample_locations.as_ref().map(|locations| {
+        vk::PipelineSampleLocationsStateCreateInfoEXT::default()
+            .sample_locations_enable(locations.enable)
+            .sample_locations_info(
+                vk::SampleLocationsInfoEXT::default()
+                    .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(locations.samples))
+                    .sample_location_grid_size(vk::Extent2D {
+                        width: locations.grid[0],
+                        height: locations.grid[1],
+                    })
+                    .sample_locations(&location_table),
+            )
+    });
+    if let Some(locations) = sample_locations.as_mut() {
+        multisample = multisample.push_next(locations);
+    }
+    let mut library_flags = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(
+        vk::GraphicsPipelineLibraryFlagsEXT::from_raw(pipeline.library_flags),
+    );
+    let mut info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(replay_pipeline_flags(pipeline.flags))
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(pipeline.subpass);
+    if !stages.is_empty() {
+        info = info.stages(&stages);
+    }
+    if pipeline.has_state(pipeline_state::VERTEX_INPUT) && !mesh_shaded(pipeline) {
+        info = info.vertex_input_state(&vertex_input);
+    }
+    if pipeline.has_state(pipeline_state::INPUT_ASSEMBLY) && !mesh_shaded(pipeline) {
+        info = info.input_assembly_state(&input_assembly);
+    }
+    if pipeline.has_state(pipeline_state::VIEWPORT) {
+        info = info.viewport_state(&viewport);
+    }
+    if pipeline.has_state(pipeline_state::RASTERIZATION) {
+        info = info.rasterization_state(&rasterization);
+    }
+    if pipeline.has_state(pipeline_state::MULTISAMPLE) {
+        info = info.multisample_state(&multisample);
+    }
+    if pipeline.has_state(pipeline_state::DEPTH_STENCIL) {
+        info = info.depth_stencil_state(&depth_stencil);
+    }
+    if pipeline.has_state(pipeline_state::COLOR_BLEND) {
+        info = info.color_blend_state(&color_blend);
+    }
+    if pipeline.has_state(pipeline_state::DYNAMIC) {
+        info = info.dynamic_state(&dynamic);
+    }
+    if let Some(tessellation) = tessellation.as_ref() {
+        info = info.tessellation_state(tessellation);
+    }
+    if pipeline.has_state(pipeline_state::RENDERING) {
+        info = info.push_next(&mut rendering_info);
+    }
+    if !library_handles.is_empty() {
+        library_chain = library_chain.libraries(&library_handles);
+        info = info.push_next(&mut library_chain);
+    }
+    if pipeline.library_flags != 0 {
+        info = info.push_next(&mut library_flags);
+    }
+    if let Some(rate) = fragment_shading_rate.as_mut() {
+        info = info.push_next(rate);
+    }
+    let discard_tables: Vec<vk::Rect2D> = pipeline
+        .discard_rectangles
+        .as_ref()
+        .map(|discard| {
+            discard
+                .rectangles
+                .iter()
+                .map(|rectangle| vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: rectangle.offset[0],
+                        y: rectangle.offset[1],
+                    },
+                    extent: vk::Extent2D {
+                        width: rectangle.extent[0],
+                        height: rectangle.extent[1],
+                    },
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut discard_rectangles = pipeline.discard_rectangles.as_ref().map(|discard| {
+        vk::PipelineDiscardRectangleStateCreateInfoEXT::default()
+            .discard_rectangle_mode(vk::DiscardRectangleModeEXT::from_raw(discard.mode as i32))
+            .discard_rectangles(&discard_tables)
+    });
+    if let Some(discard) = discard_rectangles.as_mut() {
+        info = info.push_next(discard);
+    }
+    let pipelines = unsafe {
+        target.device.create_graphics_pipelines(
+            target.pipeline_cache,
+            std::slice::from_ref(&info),
+            None,
+        )
+    }
+    .map_err(|(_, source)| Error::Vulkan {
+        call: "vkCreateGraphicsPipelines",
+        source,
+    })?;
+    Ok(pipelines[0])
+}
 
-    pub fn create_compute_pipeline(
-        &mut self,
-        context: &Context,
-        id: ObjectId,
-        pipeline: &lampas_model::vulkan::ComputePipeline,
-    ) -> Result<(), Error> {
-        let module = self
-            .shaders
-            .get(&pipeline.stage.module)
-            .copied()
-            .ok_or(Error::MissingObject(pipeline.stage.module.raw()))?;
-        let layout = self
-            .pipeline_layouts
-            .get(&pipeline.layout)
-            .copied()
-            .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
-        let entry = c_string(&pipeline.stage.entry_point)?;
-        let specialization = SpecializationBuild::from(&pipeline.stage);
-        let specialization_info = specialization.info();
-        let mut info = vk::ComputePipelineCreateInfo::default()
-            .flags(replay_pipeline_flags(pipeline.flags))
-            .stage(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(raw_stage_flags(pipeline.stage.stage))
-                    .module(module)
-                    .name(entry.as_c_str()),
-            )
-            .layout(layout);
-        if let Some(specialization) = specialization_info.as_ref() {
-            info = info.stage(info.stage.specialization_info(specialization));
-        }
-        let pipelines = unsafe {
-            context.device.create_compute_pipelines(
-                context.pipeline_cache,
-                std::slice::from_ref(&info),
-                None,
-            )
-        }
-        .map_err(|(_, source)| Error::Vulkan {
-            call: "vkCreateComputePipelines",
-            source,
-        })?;
-        self.compute_pipelines.insert(id, pipelines[0]);
-        Ok(())
+fn compile_ray_tracing(
+    tables: &PipelineTables,
+    linked: &mut std::collections::BTreeMap<ObjectId, vk::Pipeline>,
+    target: &CompileTarget,
+    id: ObjectId,
+    pipeline: &lampas_model::vulkan::RayTracingPipeline,
+) -> Result<vk::Pipeline, Error> {
+    if pipeline.stages.is_empty() && pipeline.libraries.is_empty() {
+        return Err(Error::MissingShaderStages(id));
     }
+    let entry_points: Vec<CString> = pipeline
+        .stages
+        .iter()
+        .map(|stage| c_string(&stage.entry_point))
+        .collect::<Result<_, Error>>()?;
+    let specializations: Vec<SpecializationBuild> = pipeline
+        .stages
+        .iter()
+        .map(SpecializationBuild::from)
+        .collect();
+    let specialization_infos: Vec<Option<vk::SpecializationInfo<'_>>> = specializations
+        .iter()
+        .map(SpecializationBuild::info)
+        .collect();
+    let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
+        .stages
+        .iter()
+        .zip(entry_points.iter())
+        .zip(specialization_infos.iter())
+        .map(|((stage, entry), specialization)| {
+            let module = tables
+                .shaders
+                .get(&stage.module)
+                .copied()
+                .ok_or(Error::MissingObject(stage.module.raw()))?;
+            let mut info = vk::PipelineShaderStageCreateInfo::default()
+                .stage(raw_stage_flags(stage.stage))
+                .module(module)
+                .name(entry.as_c_str());
+            if let Some(specialization) = specialization.as_ref() {
+                info = info.specialization_info(specialization);
+            }
+            Ok(info)
+        })
+        .collect::<Result<_, Error>>()?;
+    let groups: Vec<vk::RayTracingShaderGroupCreateInfoKHR> = pipeline
+        .groups
+        .iter()
+        .map(|group| {
+            vk::RayTracingShaderGroupCreateInfoKHR::default()
+                .ty(vk::RayTracingShaderGroupTypeKHR::from_raw(
+                    group.kind as i32,
+                ))
+                .general_shader(group.general)
+                .closest_hit_shader(group.closest_hit)
+                .any_hit_shader(group.any_hit)
+                .intersection_shader(group.intersection)
+        })
+        .collect();
+    let dynamic_states: Vec<vk::DynamicState> = pipeline
+        .dynamic_states
+        .iter()
+        .map(|state| vk::DynamicState::from_raw(*state as i32))
+        .collect();
+    let mut dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let library_handles = pipeline
+        .libraries
+        .iter()
+        .map(|library| {
+            linked
+                .get(library)
+                .copied()
+                .ok_or(Error::MissingObject(library.raw()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
+    let layout = tables
+        .pipeline_layouts
+        .get(&pipeline.layout)
+        .copied()
+        .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
+    let mut info = vk::RayTracingPipelineCreateInfoKHR::default()
+        .flags(replay_pipeline_flags(pipeline.flags))
+        .stages(&stages)
+        .groups(&groups)
+        .max_pipeline_ray_recursion_depth(pipeline.max_recursion_depth)
+        .layout(layout);
+    let mut chain: *const std::ffi::c_void = std::ptr::null();
+    if !dynamic_states.is_empty() {
+        dynamic.p_next = chain;
+        chain = (&dynamic as *const vk::PipelineDynamicStateCreateInfo<'_>).cast();
+    }
+    if !library_handles.is_empty() {
+        library_chain = library_chain.libraries(&library_handles);
+        library_chain.p_next = chain;
+        chain = (&library_chain as *const vk::PipelineLibraryCreateInfoKHR<'_>).cast();
+    }
+    info.p_next = chain;
+    let pipelines = unsafe {
+        target.ray_tracing.create_ray_tracing_pipelines(
+            vk::DeferredOperationKHR::null(),
+            target.pipeline_cache,
+            std::slice::from_ref(&info),
+            None,
+        )
+    }
+    .map_err(|(_, source)| Error::Vulkan {
+        call: "vkCreateRayTracingPipelinesKHR",
+        source,
+    })?;
+    Ok(pipelines[0])
+}
+
+fn compile_compute(
+    tables: &PipelineTables,
+    target: &CompileTarget,
+    pipeline: &lampas_model::vulkan::ComputePipeline,
+) -> Result<vk::Pipeline, Error> {
+    let module = tables
+        .shaders
+        .get(&pipeline.stage.module)
+        .copied()
+        .ok_or(Error::MissingObject(pipeline.stage.module.raw()))?;
+    let layout = tables
+        .pipeline_layouts
+        .get(&pipeline.layout)
+        .copied()
+        .ok_or(Error::MissingObject(pipeline.layout.raw()))?;
+    let entry = c_string(&pipeline.stage.entry_point)?;
+    let specialization = SpecializationBuild::from(&pipeline.stage);
+    let specialization_info = specialization.info();
+    let mut info = vk::ComputePipelineCreateInfo::default()
+        .flags(replay_pipeline_flags(pipeline.flags))
+        .stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(raw_stage_flags(pipeline.stage.stage))
+                .module(module)
+                .name(entry.as_c_str()),
+        )
+        .layout(layout);
+    if let Some(specialization) = specialization_info.as_ref() {
+        info = info.stage(info.stage.specialization_info(specialization));
+    }
+    let pipelines = unsafe {
+        target.device.create_compute_pipelines(
+            target.pipeline_cache,
+            std::slice::from_ref(&info),
+            None,
+        )
+    }
+    .map_err(|(_, source)| Error::Vulkan {
+        call: "vkCreateComputePipelines",
+        source,
+    })?;
+    Ok(pipelines[0])
 }
 
 struct SpecializationBuild {

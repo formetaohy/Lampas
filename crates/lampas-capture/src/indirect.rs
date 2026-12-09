@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+﻿use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use ash::vk::{self, Handle};
@@ -23,36 +23,6 @@ pub struct IndirectScan {
 pub struct IndirectDeclaration {
     pub command: u32,
     pub dispatch: Indirect2Dispatch,
-}
-
-pub fn scan_all(recordings: &BTreeSet<u32>) -> Vec<IndirectScan> {
-    let table = tables().recordings_read();
-    let mut scans = Vec::new();
-    for recording in recordings {
-        let Some(entry) = table.get(recording) else {
-            continue;
-        };
-        let buffer = crate::state::lock_recording(entry);
-        let dispatches: Vec<(u32, BufferSlice)> = buffer.indirect2.to_vec();
-        let mut range_arrays: Vec<(lampas_core::ObjectId, u64, u64)> = buffer
-            .range_arrays
-            .iter()
-            .copied()
-            .filter(|(buffer, _, _)| !buffer.is_none())
-            .collect();
-        range_arrays.sort();
-        range_arrays.dedup();
-        if dispatches.is_empty() && range_arrays.is_empty() {
-            continue;
-        }
-        scans.push(IndirectScan {
-            recording: *recording,
-            dispatches,
-            range_arrays,
-            reads: BTreeMap::new(),
-        });
-    }
-    scans
 }
 
 pub fn read_structs(mut scans: Vec<IndirectScan>, trigger: vk::Queue) -> Vec<IndirectScan> {
@@ -232,15 +202,10 @@ pub fn resolve_scan(scan: &IndirectScan, blockers: &mut Vec<String>) -> Vec<Indi
 pub fn check_structure_writes(
     scan: &IndirectScan,
     regions: &[(ObjectId, u64, u64)],
-    batch: &BTreeSet<u32>,
-    submitted: &BTreeSet<u32>,
+    batch: &BTreeMap<u32, std::sync::Arc<crate::state::RecordingScan>>,
+    window: &BTreeMap<u32, std::sync::Arc<crate::state::RecordingScan>>,
 ) -> Vec<String> {
     let mut blockers = Vec::new();
-    let mut window = crate::state::reachable_recordings(scan.recording);
-    window.extend(batch.iter().copied());
-    window.extend(submitted.iter().copied());
-    let mut current = batch.clone();
-    current.extend(crate::state::reachable_recordings(scan.recording));
     let structures: Vec<(ObjectId, u64, u64)> = scan
         .dispatches
         .iter()
@@ -257,19 +222,19 @@ pub fn check_structure_writes(
                 .map(|(buffer, offset, size)| (*buffer, *offset, offset.saturating_add(*size))),
         )
         .collect();
-    if !structures.is_empty() && shader_written(&window, &structures) {
+    if !structures.is_empty() && shader_written(window, &structures) {
         blockers.push(format!(
             "recording {} traces rays or builds acceleration structures from an indirect structure shaders write inside the captured frame, and replay cannot track relocated values shaders move into the structure",
             scan.recording
         ));
     }
-    if !structures.is_empty() && transfer_written(&current, &structures) {
+    if !structures.is_empty() && transfer_written(batch, &structures) {
         blockers.push(format!(
             "recording {} traces rays or builds acceleration structures from an indirect structure transfer commands write inside its own submission batch, so the structure the capture read back does not match the execution content",
             scan.recording
         ));
     }
-    if !regions.is_empty() && shader_written(&window, regions) {
+    if !regions.is_empty() && shader_written(window, regions) {
         blockers.push(format!(
             "recording {} traces rays through a shader binding table shaders write inside the captured frame, and replay cannot track relocated shader group handles shaders move into the table",
             scan.recording
@@ -300,14 +265,12 @@ pub fn parse_structure(bytes: &[u8], warnings: &mut Vec<String>) -> Indirect2Dis
     }
 }
 
-pub fn transfer_written(recordings: &BTreeSet<u32>, targets: &[(ObjectId, u64, u64)]) -> bool {
-    let table = tables().recordings_read();
-    for recording in recordings {
-        let Some(entry) = table.get(recording) else {
-            continue;
-        };
-        let buffer = crate::state::lock_recording(entry);
-        let hit = buffer.transfer_writes.iter().any(|(target, start, end)| {
+pub fn transfer_written(
+    scans: &BTreeMap<u32, std::sync::Arc<crate::state::RecordingScan>>,
+    targets: &[(ObjectId, u64, u64)],
+) -> bool {
+    for scan in scans.values() {
+        let hit = scan.transfer_writes.iter().any(|(target, start, end)| {
             targets
                 .iter()
                 .any(|(buffer, first, last)| *target == *buffer && start < last && first < end)
@@ -319,27 +282,25 @@ pub fn transfer_written(recordings: &BTreeSet<u32>, targets: &[(ObjectId, u64, u
     false
 }
 
-pub fn shader_written(recordings: &BTreeSet<u32>, targets: &[(ObjectId, u64, u64)]) -> bool {
-    let table = tables().recordings_read();
+pub fn shader_written(
+    scans: &BTreeMap<u32, std::sync::Arc<crate::state::RecordingScan>>,
+    targets: &[(ObjectId, u64, u64)],
+) -> bool {
     let mut shader_buffers: BTreeSet<ObjectId> = BTreeSet::new();
     let mut writes = false;
-    for recording in recordings {
-        let Some(entry) = table.get(recording) else {
-            continue;
-        };
-        let buffer = crate::state::lock_recording(entry);
-        if !buffer.shader_writes {
+    for scan in scans.values() {
+        if !scan.shader_writes {
             continue;
         }
         writes = true;
-        for set in &buffer.descriptor_sets {
+        for set in scan.descriptor_sets.iter() {
             if let Some(bindings) = crate::state::descriptor_bindings(*set) {
                 storage_buffers(&bindings, &mut shader_buffers);
             }
         }
-        for (backing, offset, layout) in &buffer.descriptor_buffers {
+        for (backing, offset, layout) in scan.descriptor_buffers.iter() {
             if let Ok(resolved) =
-                crate::state::resolve_descriptor_buffer_set_shared(*backing, *offset, *layout)
+                crate::state::resolve_descriptor_buffer_cached(*backing, *offset, *layout)
             {
                 storage_buffers(&resolved.bindings, &mut shader_buffers);
             }

@@ -331,6 +331,15 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
     Ok((replayer, model))
 }
 
+fn capture_has_ray_tracing(capture: &Capture) -> bool {
+    capture.objects.iter().any(|entry| {
+        matches!(
+            entry.object,
+            lampas_model::vulkan::Object::RayTracingPipeline(_)
+        )
+    })
+}
+
 fn execute_core(
     capture: &Capture,
     options: &Options,
@@ -368,6 +377,20 @@ fn execute_core(
     let mut warnings = capture.warnings.clone();
     warnings.extend(context.warnings.iter().cloned());
     let mut scene = Scene::create(&context, capture, frame, &mut warnings)?;
+    let pipeline_inputs = crate::pipeline::PipelineInputs::collect(&scene, capture);
+    let compile_target = crate::pipeline::CompileTarget::of(&context);
+    let mut compiling = pipeline_inputs.map(|inputs| {
+        std::thread::spawn(move || crate::pipeline::compile_pipelines(&inputs, &compile_target))
+    });
+    let needs_early_compilation =
+        instrumentation.is_some() || compiling.is_some() && capture_has_ray_tracing(capture);
+    if needs_early_compilation && let Some(worker) = compiling.take() {
+        trace("join pipeline compilation");
+        let compiled = worker
+            .join()
+            .expect("lampas pipeline compilation thread must not panic")?;
+        scene.adopt_pipelines(&context, &compiled, capture)?;
+    }
     let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
     context.one_shot(upload_queue, upload_family, |command_buffer| {
         scene.transition_dummy(&context.device, command_buffer);
@@ -405,6 +428,13 @@ fn execute_core(
         .variant
         .map(|variant| variant_window(&model, variant))
         .transpose()?;
+    if let Some(worker) = compiling.take() {
+        trace("join pipeline compilation");
+        let compiled = worker
+            .join()
+            .expect("lampas pipeline compilation thread must not panic")?;
+        scene.adopt_pipelines(&context, &compiled, capture)?;
+    }
     trace("reserve acceleration scratch");
     let prestate = prestate_order(capture, &scan.built(), &scan)?;
     if let Some(scratch) = scratch_requirement(&scene, &context, capture, &prestate, &scan)? {
@@ -6471,9 +6501,13 @@ fn latest_query_results(
 }
 
 pub(crate) fn trace(message: &str) {
-    if std::env::var_os("LAMPAS_REPLAY_TRACE").is_some() {
-        eprintln!("trace {message}");
+    static TRACE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TRACE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if !*TRACE_ENABLED.get_or_init(|| std::env::var_os("LAMPAS_REPLAY_TRACE").is_some()) {
+        return;
     }
+    let start = TRACE_START.get_or_init(std::time::Instant::now);
+    eprintln!("trace +{:>6}ms {message}", start.elapsed().as_millis());
 }
 
 fn range_info(range: &BuildRange) -> vk::AccelerationStructureBuildRangeInfoKHR {

@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+﻿use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use lampas_core::ObjectId;
 use lampas_model::vulkan::DescriptorBindingContent;
 
-use crate::state::{self, RecordingUpdate, tables};
+use crate::state::{RecordingScan, tables};
 
 pub struct SubmitScan {
     pub batch: BTreeSet<u32>,
+    pub scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>,
     pub resources: BTreeSet<ObjectId>,
-    pub descriptor_sets: Vec<(ObjectId, u32, Vec<DescriptorBindingContent>)>,
+    pub descriptor_sets: Vec<(ObjectId, u32, Arc<Vec<DescriptorBindingContent>>)>,
     pub descriptor_buffers: Vec<DescriptorBufferScan>,
     pub write_generation: u64,
     pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
@@ -26,51 +28,114 @@ pub fn scans_of(scan: &mut SubmitScan) -> Vec<crate::indirect::IndirectScan> {
     std::mem::take(&mut scan.indirect)
 }
 
-pub fn scan_submit(submits: &[crate::frame::SubmitCapture]) -> SubmitScan {
-    let mut batch = BTreeSet::new();
-    for submit in submits {
-        for recording in &submit.recordings {
-            batch.extend(crate::state::reachable_recordings(recording.recording));
-        }
-    }
-    scan_batch(submits, batch)
-}
-
-fn scan_batch(_submits: &[crate::frame::SubmitCapture], batch: BTreeSet<u32>) -> SubmitScan {
-    let resources = frame_resource_set(&batch);
-    let mut descriptor_sets = Vec::new();
-    for set in crate::state::referenced_sets(&batch) {
-        if set.is_none() {
+pub fn scan_recordings(
+    roots: impl IntoIterator<Item = u32>,
+) -> Arc<BTreeMap<u32, Arc<RecordingScan>>> {
+    let table = tables().recordings_read();
+    let mut scans = BTreeMap::new();
+    let mut pending: Vec<u32> = roots.into_iter().collect();
+    while let Some(recording) = pending.pop() {
+        if scans.contains_key(&recording) {
             continue;
         }
-        let snapshot = {
-            let sets = tables()
-                .descriptor_sets
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            sets.get(&set)
-                .map(|state| (state.generation, state.bindings.clone()))
+        let Some(entry) = table.get(&recording) else {
+            continue;
         };
-        if let Some((generation, bindings)) = snapshot {
-            descriptor_sets.push((set, generation, bindings));
+        let scan = crate::state::lock_recording(entry).scan();
+        for child in scan.children.iter() {
+            if !scans.contains_key(child) {
+                pending.push(*child);
+            }
+        }
+        scans.insert(recording, scan);
+    }
+    Arc::new(scans)
+}
+
+fn scan_batch(scans: Arc<BTreeMap<u32, Arc<RecordingScan>>>) -> SubmitScan {
+    let batch: BTreeSet<u32> = scans.keys().copied().collect();
+    let mut collected = Vec::new();
+    let mut sets = BTreeSet::new();
+    let mut triplets = BTreeSet::new();
+    let mut queries: BTreeMap<ObjectId, BTreeSet<u32>> = BTreeMap::new();
+    let mut indirect = Vec::new();
+    for (recording, scan) in scans.iter() {
+        collected.extend(scan.resources.iter().copied());
+        sets.extend(scan.descriptor_sets.iter().copied());
+        triplets.extend(scan.descriptor_buffers.iter().copied());
+        for (pool, indices) in scan.queries.iter() {
+            queries
+                .entry(*pool)
+                .or_default()
+                .extend(indices.iter().copied());
+        }
+        if scan.indirect2.is_empty() && scan.range_arrays.is_empty() {
+            continue;
+        }
+        let mut range_arrays: Vec<(ObjectId, u64, u64)> = scan
+            .range_arrays
+            .iter()
+            .copied()
+            .filter(|(buffer, _, _)| !buffer.is_none())
+            .collect();
+        range_arrays.sort();
+        range_arrays.dedup();
+        let dispatches: Vec<(u32, lampas_model::vulkan::BufferSlice)> =
+            scan.indirect2.iter().copied().collect();
+        if !dispatches.is_empty() || !range_arrays.is_empty() {
+            indirect.push(crate::indirect::IndirectScan {
+                recording: *recording,
+                dispatches,
+                range_arrays,
+                reads: BTreeMap::new(),
+            });
         }
     }
+    collected.sort_unstable();
+    collected.dedup();
+    let mut resources: BTreeSet<ObjectId> = collected.into_iter().collect();
     let write_generation = crate::state::descriptor_write_generation();
+    let mut descriptor_sets = Vec::new();
     let mut descriptor_buffers = Vec::new();
-    for (buffer, offset, layout) in crate::state::referenced_descriptor_buffers(&batch) {
-        let resolved = crate::state::resolve_descriptor_buffer_set_shared(buffer, offset, layout);
-        descriptor_buffers.push(DescriptorBufferScan {
-            buffer,
-            offset,
-            layout,
-            resolved,
-        });
+    {
+        for set in sets {
+            if set.is_none() {
+                continue;
+            }
+            let snapshot = {
+                let table = tables()
+                    .descriptor_sets
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                table
+                    .get(&set)
+                    .map(|state| (state.generation, state.bindings.clone()))
+            };
+            if let Some((generation, bindings)) = snapshot {
+                let mut used = Vec::new();
+                crate::frame::collect_binding_resources(&bindings, &mut used);
+                resources.extend(used);
+                descriptor_sets.push((set, generation, bindings));
+            }
+        }
+        for (buffer, offset, layout) in triplets {
+            let resolved = crate::state::resolve_descriptor_buffer_cached(buffer, offset, layout);
+            if let Ok(resolution) = &resolved {
+                let mut used = Vec::new();
+                crate::frame::collect_binding_resources(&resolution.bindings, &mut used);
+                resources.extend(used);
+            }
+            descriptor_buffers.push(DescriptorBufferScan {
+                buffer,
+                offset,
+                layout,
+                resolved,
+            });
+        }
     }
-    let mut queries: BTreeMap<ObjectId, BTreeSet<u32>> = BTreeMap::new();
-    collect_recording_queries(&batch, &mut queries);
-    let indirect = crate::indirect::scan_all(&batch);
     SubmitScan {
         batch,
+        scans,
         resources,
         descriptor_sets,
         descriptor_buffers,
@@ -80,13 +145,34 @@ fn scan_batch(_submits: &[crate::frame::SubmitCapture], batch: BTreeSet<u32>) ->
     }
 }
 
+pub fn scan_submit(submits: &[crate::frame::SubmitCapture]) -> SubmitScan {
+    let roots: Vec<u32> = submits
+        .iter()
+        .flat_map(|submit| {
+            submit
+                .recordings
+                .iter()
+                .map(|recording| recording.recording)
+        })
+        .collect();
+    scan_batch(scan_recordings(roots))
+}
+
 pub fn frame_resource_set(recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {
+    let scans = scan_recordings(recordings.iter().copied());
+    resource_set_of(&scans)
+}
+
+pub fn resource_set_of(scans: &BTreeMap<u32, Arc<RecordingScan>>) -> BTreeSet<ObjectId> {
     let mut used = Vec::new();
-    let mut visited = BTreeSet::new();
-    for recording in recordings {
-        collect_recording_resources(*recording, &mut used, &mut visited);
+    for scan in scans.values() {
+        used.extend(scan.resources.iter().copied());
     }
-    for set in state::referenced_sets(recordings) {
+    for set in scans
+        .values()
+        .flat_map(|scan| scan.descriptor_sets.iter().copied())
+        .collect::<BTreeSet<_>>()
+    {
         if set.is_none() {
             continue;
         }
@@ -94,9 +180,12 @@ pub fn frame_resource_set(recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {
             crate::frame::collect_binding_resources(&bindings, &mut used);
         }
     }
-    for (buffer, offset, layout) in crate::state::referenced_descriptor_buffers(recordings) {
-        if let Ok(resolved) =
-            crate::state::resolve_descriptor_buffer_set_shared(buffer, offset, layout)
+    for (buffer, offset, layout) in scans
+        .values()
+        .flat_map(|scan| scan.descriptor_buffers.iter().copied())
+        .collect::<BTreeSet<_>>()
+    {
+        if let Ok(resolved) = crate::state::resolve_descriptor_buffer_cached(buffer, offset, layout)
         {
             crate::frame::collect_binding_resources(&resolved.bindings, &mut used);
         }
@@ -106,55 +195,22 @@ pub fn frame_resource_set(recordings: &BTreeSet<u32>) -> BTreeSet<ObjectId> {
     used.into_iter().collect()
 }
 
-fn collect_recording_resources(
-    recording: u32,
-    used: &mut Vec<ObjectId>,
-    visited: &mut BTreeSet<u32>,
-) {
-    if !visited.insert(recording) {
-        return;
-    }
-    let entry = tables().recordings_read().get(&recording).cloned();
-    let Some(entry) = entry else {
-        return;
-    };
-    let (resources, children): (Vec<ObjectId>, Vec<u32>) = {
-        let buffer = crate::state::lock_recording(&entry);
-        (
-            buffer.resources.clone(),
-            buffer
-                .updates
-                .iter()
-                .filter_map(|update| match update {
-                    RecordingUpdate::Execute { recording: child } => Some(*child),
-                    _ => None,
-                })
-                .collect(),
-        )
-    };
-    used.extend(resources);
-    for child in children {
-        collect_recording_resources(child, used, visited);
-    }
-}
-
-pub fn collect_recording_queries(
-    recordings: &BTreeSet<u32>,
-    into: &mut BTreeMap<ObjectId, BTreeSet<u32>>,
-) {
-    let table = tables().recordings_read();
-    for recording in recordings {
-        let Some(entry) = table.get(recording) else {
-            continue;
-        };
-        let writes = crate::state::lock_recording(entry).queries.clone();
-        for (pool, indices) in writes {
-            into.entry(pool).or_default().extend(indices);
+pub fn merged_queries(recordings: &BTreeSet<u32>) -> BTreeMap<ObjectId, BTreeSet<u32>> {
+    let scans = scan_recordings(recordings.iter().copied());
+    let mut queries: BTreeMap<ObjectId, BTreeSet<u32>> = BTreeMap::new();
+    for scan in scans.values() {
+        for (pool, indices) in scan.queries.iter() {
+            queries
+                .entry(*pool)
+                .or_default()
+                .extend(indices.iter().copied());
         }
     }
+    queries
 }
 
 pub fn collect_recording_updates(
+    scans: &BTreeMap<u32, Arc<RecordingScan>>,
     recording: u32,
     visited: &mut BTreeSet<u32>,
     updates: &mut Vec<(ObjectId, lampas_model::vulkan::SubresourceRange, u32)>,
@@ -163,29 +219,27 @@ pub fn collect_recording_updates(
     if !visited.insert(recording) {
         return;
     }
-    let entry = tables().recordings_read().get(&recording).cloned();
-    let Some(entry) = entry else {
+    let Some(scan) = scans.get(&recording) else {
         return;
     };
-    let updates_of_recording = crate::state::lock_recording(&entry).updates.clone();
-    for update in &updates_of_recording {
+    for update in scan.updates.iter() {
         match update {
-            RecordingUpdate::Layout {
+            crate::state::RecordingUpdate::Layout {
                 image,
                 range,
                 layout,
             } => {
                 updates.push((*image, *range, *layout));
             }
-            RecordingUpdate::Transfer {
+            crate::state::RecordingUpdate::Transfer {
                 resource,
                 source,
                 destination,
             } => {
                 transfers.push((*resource, *source, *destination));
             }
-            RecordingUpdate::Execute { recording: child } => {
-                collect_recording_updates(*child, visited, updates, transfers);
+            crate::state::RecordingUpdate::Execute { recording: child } => {
+                collect_recording_updates(scans, *child, visited, updates, transfers);
             }
         }
     }

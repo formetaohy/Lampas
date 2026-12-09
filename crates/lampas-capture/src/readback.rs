@@ -38,6 +38,7 @@ pub struct BufferRequest {
     pub id: ObjectId,
     pub buffer: vk::Buffer,
     pub size: u64,
+    pub host_read: Option<(vk::DeviceMemory, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -568,7 +569,7 @@ struct Item {
 impl Item {
     fn structurally_complete(&self) -> bool {
         match &self.captured.content {
-            Content::Buffer { .. } => self.buffer.is_some(),
+            Content::Buffer { data, .. } => self.buffer.is_some() || !data.is_empty(),
             Content::Image { layers, .. } => {
                 self.layers
                     .iter()
@@ -601,7 +602,10 @@ impl Item {
 
     fn byte_len(&self) -> u64 {
         match &self.captured.content {
-            Content::Buffer { .. } => self.buffer.map(|feed| feed.size).unwrap_or(0),
+            Content::Buffer { data, .. } => self
+                .buffer
+                .map(|feed| feed.size)
+                .unwrap_or(data.len() as u64),
             Content::Image { layers, .. } => layers
                 .iter()
                 .zip(&self.layers)
@@ -717,7 +721,13 @@ struct ItemData<'a> {
 impl ItemData<'_> {
     fn feed(&self, layer: usize) -> Option<LayerFeed> {
         match &self.item.captured.content {
-            Content::Buffer { .. } => self.item.buffer.map(LayerFeed::Device),
+            Content::Buffer { .. } => match self.item.buffer {
+                Some(feed) => Some(LayerFeed::Device(feed)),
+                None if !self.host_layer(0).is_none_or(<[u8]>::is_empty) => {
+                    Some(LayerFeed::Host { size: 0 })
+                }
+                None => None,
+            },
             Content::Image { .. } | Content::Memory { .. } => {
                 self.item.layers.get(layer).copied().flatten()
             }
@@ -1181,6 +1191,9 @@ impl Snapshot {
         let mut reads = Vec::new();
         if let Some(recorded) = &recorded {
             for (position, placement) in buffers.iter().enumerate() {
+                if placement.route == Route::Host {
+                    continue;
+                }
                 if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
                     item.buffer = Some(Feed {
                         block: placement.block,
@@ -1190,6 +1203,22 @@ impl Snapshot {
                 }
             }
             for placement in &memories {
+                if placement.route == Route::Host {
+                    let Some((_, first)) = memory_items
+                        .iter()
+                        .find(|(id, _)| *id == placement.request.id)
+                    else {
+                        continue;
+                    };
+                    if let Some(Some(item)) = items.get_mut(*first)
+                        && let Some(feed) = item.layers.get_mut(placement.request.index)
+                    {
+                        *feed = Some(LayerFeed::Host {
+                            size: placement.size,
+                        });
+                    }
+                    continue;
+                }
                 if !recorded
                     .memories
                     .contains(&(placement.request.id, placement.request.index))
@@ -1299,6 +1328,16 @@ impl Snapshot {
             }
             pool.release(index);
         }
+        self.host_written_content(
+            device,
+            mappings,
+            &buffers,
+            &memories,
+            &memory_items,
+            &buffer_items,
+            &mut items,
+            warnings,
+        );
         self.host_content(device, mappings, &group_items, &mut items, warnings);
         let mut resources: BTreeSet<ObjectId> =
             buffers.iter().map(|buffer| buffer.request.id).collect();
@@ -1473,9 +1512,14 @@ impl Snapshot {
         let mut buffers = Vec::with_capacity(self.buffers.len());
         for request in &self.buffers {
             let size = request.size;
+            let route = if request.host_read.is_some() {
+                Route::Host
+            } else {
+                Route::Device
+            };
             buffers.push(Placement {
                 request: *request,
-                route: Route::Device,
+                route,
                 mip_level: 0,
                 array_layer: 0,
                 sample: 0,
@@ -1489,6 +1533,12 @@ impl Snapshot {
         let mut memories = Vec::new();
         for request in &self.memories {
             for (index, &(range_offset, size)) in request.ranges.iter().enumerate() {
+                let end = range_offset.saturating_add(size);
+                let host_written = crate::state::tables()
+                    .host_write_ranges_read()
+                    .of(request.id)
+                    .iter()
+                    .any(|&(lo, hi)| lo < end && range_offset < hi);
                 memories.push(Placement {
                     request: MemoryChunk {
                         id: request.id,
@@ -1496,7 +1546,11 @@ impl Snapshot {
                         range_offset,
                         index,
                     },
-                    route: Route::Device,
+                    route: if host_written {
+                        Route::Host
+                    } else {
+                        Route::Device
+                    },
                     mip_level: 0,
                     array_layer: 0,
                     sample: 0,
@@ -1638,6 +1692,10 @@ impl Snapshot {
         let mut extraction_gaps: Vec<(ObjectId, lampas_model::vulkan::ContentGap)> = Vec::new();
         let mut memory_positions: BTreeSet<(ObjectId, usize)> = BTreeSet::new();
         for placement in memories {
+            if placement.route == Route::Host {
+                memory_positions.insert((placement.request.id, placement.request.index));
+                continue;
+            }
             let Some((alias, head)) = self.alias_buffer(
                 device,
                 placement.request.memory,
@@ -2143,6 +2201,91 @@ impl Snapshot {
                 unsafe { *(object as *mut usize) = dispatch };
                 true
             }
+        }
+    }
+
+    fn host_written_content(
+        &self,
+        device: &ash::Device,
+        mappings: &HashMap<usize, crate::memory::Mapping>,
+        buffers: &[Placement<BufferRequest>],
+        memories: &[Placement<MemoryChunk>],
+        memory_items: &[(ObjectId, usize)],
+        buffer_items: &[usize],
+        items: &mut [Option<Item>],
+        warnings: &mut Vec<String>,
+    ) {
+        let mut mapped: Vec<(vk::DeviceMemory, u64)> = Vec::new();
+        let mut memory_view =
+            |memory: vk::DeviceMemory, start: u64, size: u64| -> Option<(usize, usize)> {
+                if let Some(mapping) = mappings.get(&(memory.as_raw() as usize))
+                    && mapping.covers(start, size)
+                {
+                    return Some((mapping.real_at(start) as usize, 0));
+                }
+                let pointer = unsafe {
+                    device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                }
+                .ok()?;
+                mapped.push((memory, start));
+                Some((pointer as usize + start as usize, 1))
+            };
+        for (position, placement) in buffers.iter().enumerate() {
+            if placement.route != Route::Host {
+                continue;
+            }
+            let Some((memory, bind)) = placement.request.host_read else {
+                continue;
+            };
+            let Some((base, _)) = memory_view(memory, bind, placement.size) else {
+                warnings.push(format!(
+                    "buffer #{} lives in host written memory that could not be mapped at the snapshot boundary, so its content was not captured",
+                    placement.request.id
+                ));
+                continue;
+            };
+            let data = unsafe {
+                std::slice::from_raw_parts(base as *const u8, placement.size as usize).to_vec()
+            };
+            if let Some(Some(item)) = items.get_mut(buffer_items[position])
+                && let Content::Buffer { data: target, .. } = &mut item.captured.content
+            {
+                *target = data;
+            }
+        }
+        for placement in memories {
+            if placement.route != Route::Host {
+                continue;
+            }
+            let Some((base, _)) = memory_view(
+                placement.request.memory,
+                placement.request.range_offset,
+                placement.size,
+            ) else {
+                warnings.push(format!(
+                    "memory #{} host written range could not be mapped at the snapshot boundary, so its content was not captured",
+                    placement.request.id
+                ));
+                continue;
+            };
+            let data = unsafe {
+                std::slice::from_raw_parts(base as *const u8, placement.size as usize).to_vec()
+            };
+            let Some((_, first)) = memory_items
+                .iter()
+                .find(|(id, _)| *id == placement.request.id)
+            else {
+                continue;
+            };
+            if let Some(Some(item)) = items.get_mut(*first)
+                && let Content::Memory { ranges, .. } = &mut item.captured.content
+                && let Some(range) = ranges.get_mut(placement.request.index)
+            {
+                range.data = data;
+            }
+        }
+        for (memory, _) in mapped {
+            unsafe { device.unmap_memory(memory) };
         }
     }
 

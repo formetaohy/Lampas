@@ -54,24 +54,46 @@ pub fn nanos_between(start: u64, end: u64) -> u64 {
 thread_local! {
     static RECORD_COMMANDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static RECORD_TICKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SAMPLE_PHASE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-pub struct RecordClock {
-    start: u64,
+const SAMPLE_STRIDE: u8 = 16;
+
+pub enum RecordClock {
+    Active { start: u64 },
+    Idle,
 }
 
 impl RecordClock {
     #[inline]
     pub fn begin() -> Self {
-        Self { start: tick() }
+        let phase = SAMPLE_PHASE.with(|phase| {
+            let next = phase.get().wrapping_add(1) % SAMPLE_STRIDE;
+            phase.replace(next)
+        });
+        if phase == 0 {
+            Self::Active { start: tick() }
+        } else {
+            Self::Idle
+        }
     }
 
     #[inline]
     pub fn charge(self) {
+        let Self::Active { start } = self else {
+            return;
+        };
         let end = tick();
-        let elapsed = end.wrapping_sub(self.start);
-        RECORD_COMMANDS.with(|commands| commands.set(commands.get().saturating_add(1)));
-        RECORD_TICKS.with(|ticks| ticks.set(ticks.get().wrapping_add(elapsed)));
+        let elapsed = end.wrapping_sub(start);
+        RECORD_COMMANDS
+            .with(|commands| commands.set(commands.get().saturating_add(u64::from(SAMPLE_STRIDE))));
+        RECORD_TICKS.with(|ticks| {
+            ticks.set(
+                ticks
+                    .get()
+                    .wrapping_add(elapsed.saturating_mul(u64::from(SAMPLE_STRIDE))),
+            )
+        });
     }
 }
 

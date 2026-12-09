@@ -173,9 +173,10 @@ pub(crate) fn apply_instrumentation(
             stage.module = module.module;
             merge_spec_constant(stage, module.spec_id, address);
         }
-        let handle = scene.build_graphics_pipeline(context, module.pipeline, &patched, None)?;
-        if let Some(previous) = scene.graphics_pipelines.insert(module.pipeline, handle)
-            && previous != handle
+        let previous = scene.graphics_pipelines.get(&module.pipeline).copied();
+        scene.create_graphics_pipeline(context, module.pipeline, &patched)?;
+        if let Some(previous) = previous
+            && Some(previous) != scene.graphics_pipelines.get(&module.pipeline).copied()
         {
             unsafe { context.device.destroy_pipeline(previous, None) };
         }

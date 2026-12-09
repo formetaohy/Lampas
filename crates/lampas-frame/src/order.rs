@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{Object, Submission, SubresourceRange};
@@ -159,7 +159,6 @@ struct Track {
     barriers: BTreeMap<u32, Vec<Barrier>>,
     transfers: Vec<Transfer>,
     pairs: Vec<TransferPair>,
-    write_combined: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,7 +179,7 @@ enum ConflictKind {
 }
 
 impl Track {
-    fn new(space: Space, write_combined: bool) -> Self {
+    fn new(space: Space) -> Self {
         let mut cells = BTreeMap::new();
         cells.insert(
             0,
@@ -197,7 +196,6 @@ impl Track {
             barriers: BTreeMap::new(),
             transfers: Vec::new(),
             pairs: Vec::new(),
-            write_combined,
         }
     }
 
@@ -397,7 +395,7 @@ impl Track {
                 return false;
             }
             if previous.queue == HOST_QUEUE && current.queue != HOST_QUEUE {
-                return self.write_combined;
+                return false;
             }
             return !order.ordered_after_wait(previous.submission, current.submission);
         }
@@ -440,38 +438,6 @@ impl Track {
     }
 }
 
-const HOST_VISIBLE: u32 = 1 << 1;
-const HOST_CACHED: u32 = 1 << 3;
-
-fn write_combined_resources(capture: &Capture) -> BTreeSet<ObjectId> {
-    let mut resources = BTreeSet::new();
-    for entry in capture.objects.iter() {
-        let Some(binding) = entry.object.memory() else {
-            continue;
-        };
-        let Some(memory) = binding.memory.filter(|id| !id.is_none()) else {
-            continue;
-        };
-        let Some(lampas_model::vulkan::Object::Memory(object)) =
-            capture.objects.get(memory).map(|entry| &entry.object)
-        else {
-            continue;
-        };
-        let write_combined = capture.physical_devices.iter().any(|device| {
-            device
-                .memory_types
-                .get(object.memory_type_index as usize)
-                .is_some_and(|memory_type| {
-                    memory_type.flags & HOST_VISIBLE != 0 && memory_type.flags & HOST_CACHED == 0
-                })
-        });
-        if write_combined {
-            resources.insert(entry.id);
-        }
-    }
-    resources
-}
-
 pub fn analyze(
     capture: &Capture,
     frame: u32,
@@ -484,7 +450,6 @@ pub fn analyze(
         .values()
         .map(|info| (info.id, info.family))
         .collect();
-    let write_combined = write_combined_resources(capture);
     let mut tracks: BTreeMap<ObjectId, Track> = BTreeMap::new();
     for (index, event) in events.iter().enumerate() {
         for point in &event.syncs {
@@ -493,12 +458,7 @@ pub fn analyze(
             }
             tracks
                 .entry(point.resource)
-                .or_insert_with(|| {
-                    Track::new(
-                        space_of(capture, point.resource),
-                        write_combined.contains(&point.resource),
-                    )
-                })
+                .or_insert_with(|| Track::new(space_of(capture, point.resource)))
                 .sync(index, event, point);
         }
     }
@@ -514,12 +474,7 @@ pub fn analyze(
             }
             tracks
                 .entry(edge.resource)
-                .or_insert_with(|| {
-                    Track::new(
-                        space_of(capture, edge.resource),
-                        write_combined.contains(&edge.resource),
-                    )
-                })
+                .or_insert_with(|| Track::new(space_of(capture, edge.resource)))
                 .access(
                     index,
                     event,
