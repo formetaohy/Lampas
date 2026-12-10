@@ -38,6 +38,17 @@ fn host_region_extent(region: &vk::ImageToMemoryCopyEXT<'_>) -> [u32; 3] {
         region.image_extent.depth,
     ]
 }
+fn copy_destination_range(
+    layers: &vk::ImageSubresourceLayers,
+) -> lampas_model::vulkan::SubresourceRange {
+    lampas_model::vulkan::SubresourceRange {
+        aspect: layers.aspect_mask.as_raw(),
+        base_mip_level: layers.mip_level,
+        level_count: 1,
+        base_array_layer: layers.base_array_layer,
+        layer_count: layers.layer_count,
+    }
+}
 fn aspect_of(mask: u32) -> Option<lampas_image::ImageAspect> {
     let flag =
         |aspect: lampas_image::ImageAspect| lampas_model::vulkan::layout::aspect_flag(aspect);
@@ -170,6 +181,7 @@ pub unsafe extern "system" fn copy_memory_to_image(
         if region.p_host_pointer.is_null() {
             continue;
         }
+        crate::dirty::note_image_write(image, &copy_destination_range(&region.image_subresource));
         let extent = [
             region.image_extent.width,
             region.image_extent.height,
@@ -331,6 +343,12 @@ pub unsafe extern "system" fn copy_image_to_image(
         .collect();
     if modelled.is_empty() {
         return result;
+    }
+    for region in regions {
+        crate::dirty::note_image_write(
+            destination,
+            &copy_destination_range(&region.dst_subresource),
+        );
     }
     state::record_host_image(HostImageEvent {
         sequence: 0,

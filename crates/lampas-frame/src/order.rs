@@ -5,11 +5,12 @@ use lampas_model::vulkan::{Object, Submission, SubresourceRange};
 
 use crate::access;
 use crate::capture::{Capture, FrameOp};
-use crate::frame::{Event, HOST_QUEUE, ResourceEdge, SyncMasks};
+use crate::frame::{DeviceEvent, Event, HOST_QUEUE, ResourceEdge, SyncMasks};
 use crate::span::ResourceSpan;
 
 const ASPECT_SLOT: [u32; 6] = [1, 2, 4, 16, 32, 64];
 const WARNING_LIMIT: usize = 3;
+const EXTERNAL: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnorderedSpan {
@@ -167,7 +168,7 @@ struct Access {
     stage: u64,
     reads: u64,
     writes: u64,
-    pass: Option<usize>,
+    pass: Option<(usize, u32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,13 +220,22 @@ enum ConflictKind {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct EventSignal {
+    set_index: usize,
+    set_submission: u64,
+    set_scope: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Link {
     index: usize,
+    submission: u64,
     masks: SyncMasks,
     resource: ObjectId,
     spans_start: u64,
     spans_end: u64,
-    pass: Option<usize>,
+    pass: Option<(usize, u32)>,
+    event: Option<EventSignal>,
 }
 
 impl Link {
@@ -238,6 +248,111 @@ impl Link {
         }
         self.spans_start <= start && end <= self.spans_end
     }
+
+    fn scoped(&self, previous: Access, current: Access) -> bool {
+        let Some(pass) = self.pass else {
+            return true;
+        };
+        previous.pass == Some(pass) && current.pass == Some(pass)
+    }
+}
+
+fn pass_attribution(events: &[Event], index: usize) -> Option<(usize, u32)> {
+    let event = events.get(index)?;
+    if let Some(pass) = event.pass {
+        return Some(pass);
+    }
+    match event.kind == crate::frame::EventKind::Pass && event.render_pass.is_none() {
+        true => Some((index, 0)),
+        false => None,
+    }
+}
+
+fn device_host_touched(events: &[Event], object: ObjectId) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.device_event,
+            Some(DeviceEvent::Host { event: host }) if *host == object
+        )
+    })
+}
+
+fn device_reset_between(events: &[Event], object: ObjectId, from: usize, to: usize) -> bool {
+    events.iter().enumerate().any(|(index, event)| {
+        index > from
+            && index < to
+            && matches!(
+                &event.device_event,
+                Some(DeviceEvent::Reset { event: reset, .. }) if *reset == object
+            )
+    })
+}
+
+fn event_pairings(events: &[Event]) -> BTreeMap<usize, Vec<EventSignal>> {
+    let mut signals: BTreeMap<ObjectId, Vec<(usize, u64, u32, u64)>> = BTreeMap::new();
+    let mut waits: Vec<(usize, u32, u64, Vec<ObjectId>)> = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        match &event.device_event {
+            Some(DeviceEvent::Set {
+                event: object,
+                stage,
+            }) => {
+                signals.entry(*object).or_default().push((
+                    index,
+                    event.submission,
+                    event.queue,
+                    *stage,
+                ));
+            }
+            Some(DeviceEvent::Wait { events: objects }) => {
+                waits.push((index, event.queue, event.submission, objects.clone()));
+            }
+            _ => {}
+        }
+    }
+    let mut pairings: BTreeMap<usize, Vec<EventSignal>> = BTreeMap::new();
+    for (wait_index, wait_queue, wait_submission, objects) in waits {
+        let mut matched = Vec::new();
+        for object in objects {
+            if device_host_touched(events, object) {
+                continue;
+            }
+            let Some(candidates) = signals.get(&object) else {
+                continue;
+            };
+            let mut best: Option<(usize, u64, u32, u64)> = None;
+            for candidate in candidates {
+                let (set_index, set_submission, set_queue, _) = *candidate;
+                if set_queue != wait_queue {
+                    continue;
+                }
+                let before = set_submission < wait_submission
+                    || (set_submission == wait_submission && set_index < wait_index);
+                if !before {
+                    continue;
+                }
+                if device_reset_between(events, object, set_index, wait_index) {
+                    continue;
+                }
+                let newer = best.is_none_or(|chosen| {
+                    set_submission > chosen.1
+                        || (set_submission == chosen.1 && set_index > chosen.0)
+                });
+                if newer {
+                    best = Some(*candidate);
+                }
+            }
+            if let Some((set_index, set_submission, _, stage)) = best {
+                matched.push(EventSignal {
+                    set_index,
+                    set_submission,
+                    set_scope: stage,
+                });
+            }
+        }
+        pairings.insert(wait_index, matched);
+    }
+    pairings
 }
 
 struct Barriers {
@@ -245,35 +360,54 @@ struct Barriers {
 }
 
 impl Barriers {
-    fn build(capture: &Capture, events: &[Event], pass_of: &[Option<usize>]) -> Self {
+    fn build(
+        capture: &Capture,
+        events: &[Event],
+        pairings: &BTreeMap<usize, Vec<EventSignal>>,
+    ) -> Self {
         let mut links: BTreeMap<u32, Vec<Link>> = BTreeMap::new();
         for (index, event) in events.iter().enumerate() {
             if event.syncs.is_empty() {
                 continue;
             }
-            let pass = pass_of.get(index).copied().flatten();
+            let pass = pass_attribution(events, index);
+            let mut signals: Vec<Option<EventSignal>> = pairings
+                .get(&index)
+                .map(|matches| matches.iter().copied().map(Some).collect())
+                .unwrap_or_default();
+            if signals.is_empty() {
+                signals.push(None);
+            }
             for point in &event.syncs {
                 if point.resource.is_none() {
-                    links.entry(event.queue).or_default().push(Link {
-                        index,
-                        masks: point.masks,
-                        resource: ObjectId::NONE,
-                        spans_start: 0,
-                        spans_end: u64::MAX,
-                        pass,
-                    });
+                    for signal in &signals {
+                        links.entry(event.queue).or_default().push(Link {
+                            index,
+                            submission: event.submission,
+                            masks: point.masks,
+                            resource: ObjectId::NONE,
+                            spans_start: 0,
+                            spans_end: u64::MAX,
+                            pass,
+                            event: *signal,
+                        });
+                    }
                     continue;
                 }
                 let space = space_of(capture, point.resource);
                 for (start, end) in space.intervals(point.span) {
-                    links.entry(event.queue).or_default().push(Link {
-                        index,
-                        masks: point.masks,
-                        resource: point.resource,
-                        spans_start: start,
-                        spans_end: end,
-                        pass,
-                    });
+                    for signal in &signals {
+                        links.entry(event.queue).or_default().push(Link {
+                            index,
+                            submission: event.submission,
+                            masks: point.masks,
+                            resource: point.resource,
+                            spans_start: start,
+                            spans_end: end,
+                            pass,
+                            event: *signal,
+                        });
+                    }
                 }
             }
         }
@@ -294,47 +428,423 @@ impl Barriers {
         let Some(links) = self.links.get(&previous.queue) else {
             return false;
         };
-        let execution_only = previous.writes == 0 && current.writes != 0;
-        let mut chain_stages = 0u64;
-        let mut live = false;
-        let mut final_dst_stage = 0u64;
-        let mut final_dst_access = 0u64;
-        for link in links
+        let needs_visibility = previous.writes != 0 && current.writes == 0;
+        let relevant: Vec<Link> = links
             .iter()
             .filter(|link| link.index > previous.index && link.index < current.index)
-        {
-            if !link.covers(resource, start, end) {
-                continue;
-            }
-            if link.pass.is_some() && !(previous.pass == link.pass && current.pass == link.pass) {
-                continue;
-            }
-            let src_stage = link.masks.first_scope_stages();
-            let src_access = link.masks.first_scope_writes();
-            let fresh = src_stage & previous.stage == previous.stage
-                && (execution_only || src_access & previous.writes == previous.writes);
-            let joins = live
-                && src_stage & chain_stages != 0
-                && (execution_only || src_access & previous.writes == previous.writes);
-            if !fresh && !joins {
-                continue;
-            }
-            live = true;
-            chain_stages = link.masks.second_scope_stages();
-            final_dst_stage = chain_stages;
-            final_dst_access = link.masks.second_scope_accesses();
-        }
-        if !live {
-            return false;
-        }
-        if final_dst_stage & current.stage != current.stage {
-            return false;
-        }
-        if execution_only {
+            .filter(|link| link.covers(resource, start, end))
+            .filter(|link| link.scoped(previous, current))
+            .copied()
+            .collect();
+        if chain_proves(&relevant, previous, current, needs_visibility) {
             return true;
         }
-        final_dst_access & (current.reads | current.writes) == (current.reads | current.writes)
+        for link in links
+            .iter()
+            .filter(|link| link.covers(resource, start, end))
+        {
+            if let Some(signal) = link.event
+                && event_proves(*link, signal, previous, current, needs_visibility)
+            {
+                return true;
+            }
+        }
+        false
     }
+}
+
+fn chain_proves(links: &[Link], previous: Access, current: Access, needs_visibility: bool) -> bool {
+    let mut live = false;
+    let mut chain_stages = 0u64;
+    let mut final_dst_stage = 0u64;
+    let mut final_dst_access = 0u64;
+    for link in links {
+        if link.submission != previous.submission || link.submission != current.submission {
+            continue;
+        }
+        let src_stage = link.masks.first_scope_stages();
+        let src_access = link.masks.first_scope_writes();
+        let fresh = src_stage & previous.stage == previous.stage
+            && (!needs_visibility || src_access & previous.writes == previous.writes);
+        let joins = live && src_stage & chain_stages != 0;
+        if !fresh && !joins {
+            continue;
+        }
+        live = true;
+        chain_stages = link.masks.second_scope_stages();
+        final_dst_stage = chain_stages;
+        final_dst_access = link.masks.second_scope_accesses();
+    }
+    if !live {
+        return false;
+    }
+    if final_dst_stage & current.stage != current.stage {
+        return false;
+    }
+    if !needs_visibility {
+        return true;
+    }
+    final_dst_access & (current.reads | current.writes) == (current.reads | current.writes)
+}
+
+fn event_proves(
+    link: Link,
+    signal: EventSignal,
+    previous: Access,
+    current: Access,
+    needs_visibility: bool,
+) -> bool {
+    if signal.set_scope == access::stage::NONE {
+        return false;
+    }
+    let first_stage = link.masks.first_scope_stages();
+    if first_stage == access::stage::NONE {
+        return false;
+    }
+    let set_scope = access::first_scope_stages(signal.set_scope);
+    if set_scope & !first_stage != 0 {
+        return false;
+    }
+    if previous.stage & set_scope != previous.stage {
+        return false;
+    }
+    if previous.submission != signal.set_submission || previous.index > signal.set_index {
+        return false;
+    }
+    if current.submission != link.submission || current.index <= link.index {
+        return false;
+    }
+    let second_stage = link.masks.second_scope_stages();
+    if second_stage & current.stage != current.stage {
+        return false;
+    }
+    if !needs_visibility {
+        return true;
+    }
+    let src_access = link.masks.first_scope_writes();
+    if src_access & previous.writes != previous.writes {
+        return false;
+    }
+    let dst_access = link.masks.second_scope_accesses();
+    dst_access & current.reads == current.reads
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PassDependency {
+    source: u32,
+    destination: u32,
+    masks: SyncMasks,
+}
+
+struct PassInstance {
+    dependencies: Vec<PassDependency>,
+    end: usize,
+}
+
+fn pass_dependency_masks(masks: SyncMasks) -> SyncMasks {
+    let normalize = |mask: u64| match mask & access::stage::ALL_COMMANDS != 0 {
+        true => (mask & !access::stage::ALL_COMMANDS) | access::stage::ALL_GRAPHICS,
+        false => mask,
+    };
+    SyncMasks::of(
+        normalize(masks.source_stage),
+        masks.source_access,
+        normalize(masks.destination_stage),
+        masks.destination_access,
+    )
+}
+
+fn dependency_scopes(masks: SyncMasks) -> (u64, u64, u64, u64) {
+    let first = match masks.source_stage == access::stage::NONE {
+        true => access::stage::DEVICE,
+        false => masks.first_scope_stages(),
+    };
+    let second = match masks.destination_stage == access::stage::NONE {
+        true => access::stage::DEVICE,
+        false => masks.second_scope_stages(),
+    };
+    (
+        first,
+        masks.first_scope_writes(),
+        second,
+        masks.second_scope_accesses(),
+    )
+}
+
+fn subpass_layout(
+    pass: &lampas_model::vulkan::RenderPass,
+    attachment: u32,
+    subpass: u32,
+) -> Option<u32> {
+    let entry = pass.subpasses.get(subpass as usize)?;
+    entry
+        .input
+        .iter()
+        .chain(entry.colors.iter())
+        .chain(entry.depth_stencil.iter())
+        .chain(entry.resolves.iter())
+        .chain(
+            entry
+                .depth_stencil_resolve
+                .iter()
+                .map(|resolve| &resolve.reference),
+        )
+        .find(|reference| reference.attachment == attachment)
+        .map(|reference| reference.layout)
+}
+
+fn pass_instances(capture: &Capture, events: &[Event]) -> BTreeMap<usize, PassInstance> {
+    let mut instances = BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.kind != crate::frame::EventKind::Pass {
+            continue;
+        }
+        let Some(render_pass) = event.render_pass else {
+            continue;
+        };
+        let mut end = events.len();
+        for position in (index + 1)..events.len() {
+            match pass_attribution(events, position) {
+                Some((owner, _)) if owner == index => {}
+                _ => {
+                    end = position;
+                    break;
+                }
+            }
+        }
+        let mut dependencies: Vec<PassDependency> = Vec::new();
+        if let Some(pass) = capture.render_pass(render_pass) {
+            for dependency in &pass.dependencies {
+                dependencies.push(PassDependency {
+                    source: dependency.source_subpass,
+                    destination: dependency.destination_subpass,
+                    masks: pass_dependency_masks(SyncMasks::of(
+                        dependency.source_stage,
+                        dependency.source_access,
+                        dependency.destination_stage,
+                        dependency.destination_access,
+                    )),
+                });
+            }
+            for attachment_index in 0..pass.attachments.len() {
+                let attachment_index = attachment_index as u32;
+                let attachment = &pass.attachments[attachment_index as usize];
+                let (first, last, _) = crate::frame::pass_attachment_usage(pass, attachment_index);
+                if first == u32::MAX {
+                    continue;
+                }
+                let first_layout = subpass_layout(pass, attachment_index, first).unwrap_or(0);
+                let entry_transition = attachment.initial_layout != first_layout
+                    || attachment
+                        .stencil_initial_layout
+                        .is_some_and(|layout| layout != first_layout);
+                if entry_transition {
+                    dependencies.push(PassDependency {
+                        source: EXTERNAL,
+                        destination: first,
+                        masks: pass_dependency_masks(SyncMasks::of(
+                            access::stage::DEVICE,
+                            access::bits::NONE,
+                            access::stage::DEVICE,
+                            access::bits::ATTACHMENT_ACCESSES,
+                        )),
+                    });
+                }
+                let last_layout = subpass_layout(pass, attachment_index, last).unwrap_or(0);
+                let exit_transition = attachment.final_layout != last_layout
+                    || attachment
+                        .stencil_final_layout
+                        .is_some_and(|layout| layout != last_layout);
+                if exit_transition {
+                    dependencies.push(PassDependency {
+                        source: last,
+                        destination: EXTERNAL,
+                        masks: pass_dependency_masks(SyncMasks::of(
+                            access::stage::DEVICE,
+                            access::bits::ATTACHMENT_ACCESSES,
+                            access::stage::DEVICE,
+                            access::bits::NONE,
+                        )),
+                    });
+                }
+            }
+        }
+        instances.insert(index, PassInstance { dependencies, end });
+    }
+    instances
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PassSide {
+    Inside(u32),
+    Before,
+    After,
+    Foreign,
+}
+
+fn pass_side(access: Access, pass: usize, end: usize) -> PassSide {
+    if let Some((owner, subpass)) = access.pass {
+        return match owner == pass {
+            true => PassSide::Inside(subpass),
+            false => PassSide::Foreign,
+        };
+    }
+    if access.index < pass {
+        return PassSide::Before;
+    }
+    if access.index >= end {
+        return PassSide::After;
+    }
+    PassSide::Foreign
+}
+
+fn subpass_dependency_proves(
+    instances: &BTreeMap<usize, PassInstance>,
+    previous: Access,
+    current: Access,
+) -> bool {
+    if previous.queue != current.queue || previous.submission != current.submission {
+        return false;
+    }
+    let needs_visibility = previous.writes != 0 && current.writes == 0;
+    let mut candidates: Vec<usize> = [previous.pass, current.pass]
+        .into_iter()
+        .flatten()
+        .map(|(pass, _)| pass)
+        .collect();
+    if candidates.is_empty() {
+        for (&pass, instance) in instances {
+            let inside = (pass..instance.end).contains(&previous.index)
+                || (pass..instance.end).contains(&current.index);
+            if inside {
+                candidates.push(pass);
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    for pass in candidates {
+        let Some(instance) = instances.get(&pass) else {
+            continue;
+        };
+        if chain_in_pass(instance, pass, previous, current, needs_visibility) {
+            return true;
+        }
+    }
+    false
+}
+
+fn chain_in_pass(
+    instance: &PassInstance,
+    pass: usize,
+    previous: Access,
+    current: Access,
+    needs_visibility: bool,
+) -> bool {
+    let producer = pass_side(previous, pass, instance.end);
+    let consumer = pass_side(current, pass, instance.end);
+    let start = match producer {
+        PassSide::Inside(subpass) => subpass,
+        PassSide::Before => EXTERNAL,
+        _ => return false,
+    };
+    let goal = match consumer {
+        PassSide::Inside(subpass) => subpass,
+        PassSide::After => EXTERNAL,
+        _ => return false,
+    };
+    if start == goal {
+        return false;
+    }
+    let mut outgoing: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (position, dependency) in instance.dependencies.iter().enumerate() {
+        outgoing
+            .entry(dependency.source)
+            .or_default()
+            .push(position);
+    }
+    let mut pending: Vec<(u32, Vec<usize>)> = vec![(start, Vec::new())];
+    while let Some((node, path)) = pending.pop() {
+        if node == goal && !path.is_empty() {
+            if dependency_chain_proves(
+                instance,
+                &path,
+                producer,
+                consumer,
+                previous,
+                current,
+                needs_visibility,
+            ) {
+                return true;
+            }
+            continue;
+        }
+        if path.len() >= instance.dependencies.len() {
+            continue;
+        }
+        let Some(next) = outgoing.get(&node) else {
+            continue;
+        };
+        for &edge in next {
+            if path.contains(&edge) {
+                continue;
+            }
+            let mut extended = path.clone();
+            extended.push(edge);
+            pending.push((instance.dependencies[edge].destination, extended));
+        }
+    }
+    false
+}
+
+fn dependency_chain_proves(
+    instance: &PassInstance,
+    path: &[usize],
+    producer: PassSide,
+    consumer: PassSide,
+    previous: Access,
+    current: Access,
+    needs_visibility: bool,
+) -> bool {
+    let first = instance.dependencies[path[0]];
+    let last = instance.dependencies[path[path.len() - 1]];
+    for window in path.windows(2) {
+        let (_, _, earlier_second, _) = dependency_scopes(instance.dependencies[window[0]].masks);
+        let (later_first, _, _, _) = dependency_scopes(instance.dependencies[window[1]].masks);
+        if earlier_second & later_first == 0 {
+            return false;
+        }
+    }
+    let (first_scope, first_access, _, _) = dependency_scopes(first.masks);
+    let (_, _, second_scope, second_access) = dependency_scopes(last.masks);
+    if producer != PassSide::Before && first_scope & previous.stage != previous.stage {
+        return false;
+    }
+    if consumer != PassSide::After && second_scope & current.stage != current.stage {
+        return false;
+    }
+    if !needs_visibility {
+        return true;
+    }
+    let attachment_reads_only =
+        current.reads != 0 && current.reads & access::bits::INPUT_ATTACHMENT_READ == current.reads;
+    if attachment_reads_only {
+        return true;
+    }
+    let touches_external = path.iter().any(|&edge| {
+        instance.dependencies[edge].source == EXTERNAL
+            || instance.dependencies[edge].destination == EXTERNAL
+    });
+    let domain = access::bits::ATTACHMENT_ACCESSES;
+    let attachment_mediated =
+        touches_external && (previous.writes & domain != 0 || current.reads & domain != 0);
+    if attachment_mediated {
+        return true;
+    }
+    if first_access & previous.writes != previous.writes {
+        return false;
+    }
+    second_access & current.reads == current.reads
 }
 
 impl Track {
@@ -416,10 +926,11 @@ impl Track {
         order: &SubmissionOrder,
         barriers: &Barriers,
         families: &BTreeMap<u32, u32>,
+        instances: &BTreeMap<usize, PassInstance>,
         conflicts: &mut Vec<Conflict>,
         seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
         resource: ObjectId,
-        pass_of: &[Option<usize>],
+        events: &[Event],
     ) {
         let access = Access {
             event: event.id.raw(),
@@ -429,7 +940,7 @@ impl Track {
             stage: access::expand_stage_mask(edge.detail.stage),
             reads: access::expand_access_mask(edge.detail.reads),
             writes: access::expand_access_mask(edge.detail.writes),
-            pass: pass_of.get(index).copied().flatten(),
+            pass: pass_attribution(events, index),
         };
         let writes = edge.access.writes();
         for (start, end) in self.space.intervals(edge.span) {
@@ -443,39 +954,69 @@ impl Track {
                 let previous_writers = cell.writers.clone();
                 let previous_readers = cell.readers.clone();
                 let mut cell_unresolved = false;
-                let mut candidates = previous_writers.clone();
-                if writes {
-                    candidates.extend(previous_readers.iter().copied());
-                }
-                for previous in candidates {
-                    if !self.unordered(
-                        previous, access, key, stop, order, barriers, families, resource,
-                    ) {
-                        continue;
-                    }
-                    cell_unresolved = true;
-                    if !seen.insert((resource.raw(), previous.event, access.event)) {
-                        continue;
-                    }
-                    conflicts.push(Conflict {
+                let mut racing_writers: Vec<Access> = Vec::new();
+                let mut racing_readers: Vec<Access> = Vec::new();
+                for previous in &previous_writers {
+                    if self.unordered(
+                        *previous, access, key, stop, order, barriers, families, instances,
                         resource,
-                        earlier: previous,
-                        later: access,
-                        start: key,
-                        end: stop,
-                        kind: match previous.queue == HOST_QUEUE || access.queue == HOST_QUEUE {
-                            true => ConflictKind::Host,
-                            false => match previous.queue == access.queue {
-                                true => ConflictKind::SameQueue,
-                                false => ConflictKind::CrossQueue,
+                    ) {
+                        cell_unresolved = true;
+                        racing_writers.push(*previous);
+                        if !seen.insert((resource.raw(), previous.event, access.event)) {
+                            continue;
+                        }
+                        conflicts.push(Conflict {
+                            resource,
+                            earlier: *previous,
+                            later: access,
+                            start: key,
+                            end: stop,
+                            kind: match previous.queue == HOST_QUEUE || access.queue == HOST_QUEUE {
+                                true => ConflictKind::Host,
+                                false => match previous.queue == access.queue {
+                                    true => ConflictKind::SameQueue,
+                                    false => ConflictKind::CrossQueue,
+                                },
                             },
-                        },
-                    });
+                        });
+                    }
+                }
+                if writes {
+                    for previous in &previous_readers {
+                        if self.unordered(
+                            *previous, access, key, stop, order, barriers, families, instances,
+                            resource,
+                        ) {
+                            cell_unresolved = true;
+                            racing_readers.push(*previous);
+                            if !seen.insert((resource.raw(), previous.event, access.event)) {
+                                continue;
+                            }
+                            conflicts.push(Conflict {
+                                resource,
+                                earlier: *previous,
+                                later: access,
+                                start: key,
+                                end: stop,
+                                kind: match previous.queue == HOST_QUEUE
+                                    || access.queue == HOST_QUEUE
+                                {
+                                    true => ConflictKind::Host,
+                                    false => match previous.queue == access.queue {
+                                        true => ConflictKind::SameQueue,
+                                        false => ConflictKind::CrossQueue,
+                                    },
+                                },
+                            });
+                        }
+                    }
                 }
                 if let Some(cell) = self.cells.get_mut(&key) {
                     if writes {
-                        cell.writers = vec![access];
-                        cell.readers = Vec::new();
+                        cell.writers = racing_writers;
+                        cell.writers.push(access);
+                        cell.readers = racing_readers;
                         cell.ambiguous = cell_unresolved;
                     } else {
                         cell.readers.push(access);
@@ -547,13 +1088,9 @@ impl Track {
     }
 
     fn attachment_ordered(previous: Access, current: Access) -> bool {
-        const ATTACHMENT_READS: u64 =
-            access::bits::COLOR_ATTACHMENT_READ | access::bits::DEPTH_STENCIL_ATTACHMENT_READ;
-        const ATTACHMENT_WRITES: u64 =
-            access::bits::COLOR_ATTACHMENT_WRITE | access::bits::DEPTH_STENCIL_ATTACHMENT_WRITE;
-        let attachment_accesses = |access: Access| {
-            access.writes & ATTACHMENT_WRITES != 0 || access.reads & ATTACHMENT_READS != 0
-        };
+        let domain = access::bits::ATTACHMENT_ACCESSES;
+        let attachment_accesses =
+            |access: Access| access.writes & domain != 0 || access.reads & domain != 0;
         previous.pass.is_some()
             && previous.pass == current.pass
             && attachment_accesses(previous)
@@ -569,8 +1106,12 @@ impl Track {
         order: &SubmissionOrder,
         barriers: &Barriers,
         families: &BTreeMap<u32, u32>,
+        instances: &BTreeMap<usize, PassInstance>,
         resource: ObjectId,
     ) -> bool {
+        if previous.index == current.index {
+            return false;
+        }
         if Self::attachment_ordered(previous, current) {
             return false;
         }
@@ -594,7 +1135,10 @@ impl Track {
         if self.transfer_ordered(previous, current, start, end, families) {
             return false;
         }
-        !barriers.proves(resource, start, end, previous, current)
+        if barriers.proves(resource, start, end, previous, current) {
+            return false;
+        }
+        !subpass_dependency_proves(instances, previous, current)
     }
 
     fn unproven(&self) -> Vec<(u64, u64)> {
@@ -612,24 +1156,6 @@ impl Track {
     }
 }
 
-fn pass_ancestors(events: &[Event]) -> Vec<Option<usize>> {
-    let mut result = vec![None; events.len()];
-    for (index, event) in events.iter().enumerate() {
-        let mut cursor = match event.kind == crate::frame::EventKind::Pass {
-            true => Some(index),
-            false => event.parent,
-        };
-        while let Some(node) = cursor {
-            if events[node].kind == crate::frame::EventKind::Pass {
-                result[index] = Some(node);
-                break;
-            }
-            cursor = events[node].parent;
-        }
-    }
-    result
-}
-
 pub fn analyze(
     capture: &Capture,
     frame: u32,
@@ -637,8 +1163,9 @@ pub fn analyze(
     warnings: &mut Vec<String>,
 ) -> Vec<UnorderedSpan> {
     let order = SubmissionOrder::build(capture, frame);
-    let pass_of = pass_ancestors(events);
-    let barriers = Barriers::build(capture, events, &pass_of);
+    let pairings = event_pairings(events);
+    let barriers = Barriers::build(capture, events, &pairings);
+    let instances = pass_instances(capture, events);
     let families: BTreeMap<u32, u32> = capture
         .queues
         .values()
@@ -682,10 +1209,11 @@ pub fn analyze(
                     &order,
                     &barriers,
                     &families,
+                    &instances,
                     &mut conflicts,
                     &mut seen,
                     edge.resource,
-                    &pass_of,
+                    events,
                 );
         }
     }

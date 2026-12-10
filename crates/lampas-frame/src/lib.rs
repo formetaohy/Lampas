@@ -22,6 +22,9 @@ pub use frame::{
 pub use lampas_model::vulkan::{QueryClock, QueryKind, QueryOrigin, QueryResult};
 pub use order::UnorderedSpan;
 pub use span::ResourceSpan;
-pub use sparse::{SparseResidency, residency};
+pub use sparse::{
+    OpaquePlacement, SparsePlacements, SparseResidency, TexelPlacement, placements, residency,
+    unordered_memory_spans,
+};
 pub use stream::{CommandRunEntry, CommandStream};
 pub use timing::{Counter, Marker, Point, QueryAnnotation, QueryPhase, Span, Timing};

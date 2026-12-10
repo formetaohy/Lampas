@@ -112,6 +112,13 @@ impl Layer {
     }
 
     pub fn commit_sweep(&mut self, sweep: crate::watch::Sweep) {
+        for (memory, start, bytes) in sweep.writes() {
+            state::invalidate_descriptor_writes_shared(
+                *memory,
+                *start,
+                start.saturating_add(bytes.len() as u64),
+            );
+        }
         let mut attributed = Vec::new();
         for (memory, start, bytes) in sweep.writes() {
             attribute_segment(*memory, *start, bytes, &mut attributed);
@@ -122,6 +129,13 @@ impl Layer {
                 let end = write.memory_offset.saturating_add(write.data.len() as u64);
                 ranges.insert(write.memory, write.memory_offset, end);
                 crate::dirty::note_memory_write(write.memory, write.memory_offset, end);
+                if write.resource != write.memory {
+                    crate::dirty::note_write(
+                        write.resource,
+                        write.offset,
+                        write.offset.saturating_add(write.data.len() as u64),
+                    );
+                }
             }
         }
         for write in attributed {

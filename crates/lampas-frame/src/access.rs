@@ -17,6 +17,13 @@ pub mod stage {
     pub const HOST: u64 = 1 << 14;
     pub const ALL_GRAPHICS: u64 = 1 << 15;
     pub const ALL_COMMANDS: u64 = 1 << 16;
+    pub const TASK_SHADER: u64 = 1 << 19;
+    pub const MESH_SHADER: u64 = 1 << 20;
+    pub const RAY_TRACING_SHADER: u64 = 1 << 21;
+    pub const FRAGMENT_SHADING_RATE_ATTACHMENT: u64 = 1 << 22;
+    pub const TRANSFORM_FEEDBACK: u64 = 1 << 24;
+    pub const ACCELERATION_STRUCTURE_BUILD: u64 = 1 << 25;
+    pub const ACCELERATION_STRUCTURE_COPY: u64 = 1 << 28;
     pub const COPY: u64 = 1 << 32;
     pub const RESOLVE: u64 = 1 << 33;
     pub const BLIT: u64 = 1 << 34;
@@ -24,22 +31,52 @@ pub mod stage {
     pub const INDEX_INPUT: u64 = 1 << 36;
     pub const VERTEX_ATTRIBUTE_INPUT: u64 = 1 << 37;
     pub const PRE_RASTERIZATION_SHADERS: u64 = 1 << 38;
-    pub const ACCELERATION_STRUCTURE_BUILD: u64 = 1 << 49;
-    pub const RAY_TRACING_SHADER: u64 = 1 << 50;
-    pub const ACCELERATION_STRUCTURE_COPY: u64 = 1 << 53;
 
-    pub const GRAPHICS_CORE: u64 = DRAW_INDIRECT
-        | VERTEX_INPUT
-        | VERTEX_SHADER
+    pub const PRIMITIVE_CHAIN: [u64; 13] = [
+        DRAW_INDIRECT,
+        INDEX_INPUT,
+        VERTEX_ATTRIBUTE_INPUT,
+        VERTEX_SHADER,
+        TESSELLATION_CONTROL_SHADER,
+        TESSELLATION_EVALUATION_SHADER,
+        GEOMETRY_SHADER,
+        TRANSFORM_FEEDBACK,
+        FRAGMENT_SHADING_RATE_ATTACHMENT,
+        EARLY_FRAGMENT_TESTS,
+        FRAGMENT_SHADER,
+        LATE_FRAGMENT_TESTS,
+        COLOR_ATTACHMENT_OUTPUT,
+    ];
+    pub const MESH_CHAIN: [u64; 8] = [
+        DRAW_INDIRECT,
+        TASK_SHADER,
+        MESH_SHADER,
+        FRAGMENT_SHADING_RATE_ATTACHMENT,
+        EARLY_FRAGMENT_TESTS,
+        FRAGMENT_SHADER,
+        LATE_FRAGMENT_TESTS,
+        COLOR_ATTACHMENT_OUTPUT,
+    ];
+    pub const COMPUTE_CHAIN: [u64; 2] = [DRAW_INDIRECT, COMPUTE_SHADER];
+    pub const RAY_TRACING_CHAIN: [u64; 2] = [DRAW_INDIRECT, RAY_TRACING_SHADER];
+
+    const PRE_RASTER_STAGES: u64 = VERTEX_SHADER
         | TESSELLATION_CONTROL_SHADER
         | TESSELLATION_EVALUATION_SHADER
         | GEOMETRY_SHADER
-        | FRAGMENT_SHADER
-        | EARLY_FRAGMENT_TESTS
-        | LATE_FRAGMENT_TESTS
-        | COLOR_ATTACHMENT_OUTPUT
+        | TASK_SHADER
+        | MESH_SHADER;
+
+    pub const GRAPHICS_CORE: u64 = DRAW_INDIRECT
         | INDEX_INPUT
         | VERTEX_ATTRIBUTE_INPUT
+        | PRE_RASTER_STAGES
+        | TRANSFORM_FEEDBACK
+        | FRAGMENT_SHADING_RATE_ATTACHMENT
+        | EARLY_FRAGMENT_TESTS
+        | FRAGMENT_SHADER
+        | LATE_FRAGMENT_TESTS
+        | COLOR_ATTACHMENT_OUTPUT
         | PRE_RASTERIZATION_SHADERS;
     pub const TRANSFER_OPS: u64 = COPY | RESOLVE | BLIT | CLEAR | ACCELERATION_STRUCTURE_COPY;
     pub const DEVICE: u64 = GRAPHICS_CORE
@@ -69,6 +106,7 @@ pub mod bits {
     pub const HOST_WRITE: u64 = 1 << 14;
     pub const MEMORY_READ: u64 = 1 << 15;
     pub const MEMORY_WRITE: u64 = 1 << 16;
+    pub const FRAGMENT_SHADING_RATE_ATTACHMENT_READ: u64 = 1 << 23;
     pub const SHADER_SAMPLED_READ: u64 = 1 << 32;
     pub const SHADER_STORAGE_READ: u64 = 1 << 33;
     pub const SHADER_STORAGE_WRITE: u64 = 1 << 34;
@@ -88,18 +126,74 @@ pub mod bits {
         | COLOR_ATTACHMENT_READ
         | DEPTH_STENCIL_ATTACHMENT_READ
         | TRANSFER_READS
-        | ACCELERATION_STRUCTURE_READ;
+        | ACCELERATION_STRUCTURE_READ
+        | FRAGMENT_SHADING_RATE_ATTACHMENT_READ;
     pub const DEVICE_WRITES: u64 = SHADER_WRITES
         | COLOR_ATTACHMENT_WRITE
         | DEPTH_STENCIL_ATTACHMENT_WRITE
         | TRANSFER_WRITES
         | ACCELERATION_STRUCTURE_WRITE;
+    pub const ATTACHMENT_ACCESSES: u64 = INPUT_ATTACHMENT_READ
+        | COLOR_ATTACHMENT_READ
+        | COLOR_ATTACHMENT_WRITE
+        | DEPTH_STENCIL_ATTACHMENT_READ
+        | DEPTH_STENCIL_ATTACHMENT_WRITE;
+}
+
+pub fn normalize_stage_mask(mask: u64) -> u64 {
+    match mask & stage::VERTEX_INPUT != 0 {
+        true => (mask | stage::INDEX_INPUT | stage::VERTEX_ATTRIBUTE_INPUT) & !stage::VERTEX_INPUT,
+        false => mask,
+    }
+}
+
+fn chain_closure(mask: u64, chain: &[u64], earlier: bool) -> u64 {
+    let hits: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, position)| mask & **position != 0)
+        .map(|(index, _)| index)
+        .collect();
+    if hits.is_empty() {
+        return stage::NONE;
+    }
+    let mut closure = stage::NONE;
+    for (index, position) in chain.iter().enumerate() {
+        let inside = hits.iter().any(|&hit| match earlier {
+            true => index <= hit,
+            false => index >= hit,
+        });
+        if inside {
+            closure |= position;
+        }
+    }
+    closure
+}
+
+pub fn earlier_stages(mask: u64) -> u64 {
+    let mask = normalize_stage_mask(mask);
+    let mut closure = mask;
+    closure |= chain_closure(mask, &stage::PRIMITIVE_CHAIN, true);
+    closure |= chain_closure(mask, &stage::MESH_CHAIN, true);
+    closure |= chain_closure(mask, &stage::COMPUTE_CHAIN, true);
+    closure |= chain_closure(mask, &stage::RAY_TRACING_CHAIN, true);
+    closure
+}
+
+pub fn later_stages(mask: u64) -> u64 {
+    let mask = normalize_stage_mask(mask);
+    let mut closure = mask;
+    closure |= chain_closure(mask, &stage::PRIMITIVE_CHAIN, false);
+    closure |= chain_closure(mask, &stage::MESH_CHAIN, false);
+    closure |= chain_closure(mask, &stage::COMPUTE_CHAIN, false);
+    closure |= chain_closure(mask, &stage::RAY_TRACING_CHAIN, false);
+    closure
 }
 
 pub fn expand_stage_mask(mask: u64) -> u64 {
-    let mut expanded = mask;
+    let mut expanded = normalize_stage_mask(mask);
     if mask & stage::ALL_COMMANDS != 0 {
-        expanded |= stage::DEVICE | stage::HOST;
+        expanded |= stage::DEVICE;
     }
     if mask & stage::ALL_GRAPHICS != 0 {
         expanded |= stage::GRAPHICS_CORE;
@@ -107,10 +201,44 @@ pub fn expand_stage_mask(mask: u64) -> u64 {
     if mask & stage::TRANSFER != 0 {
         expanded |= stage::TRANSFER_OPS;
     }
-    if mask & stage::TOP_OF_PIPE != 0 || mask & stage::BOTTOM_OF_PIPE != 0 {
-        expanded &= !(stage::TOP_OF_PIPE | stage::BOTTOM_OF_PIPE);
+    if expanded & stage::PRE_RASTERIZATION_SHADERS != 0 {
+        expanded |= stage::VERTEX_SHADER
+            | stage::TESSELLATION_CONTROL_SHADER
+            | stage::TESSELLATION_EVALUATION_SHADER
+            | stage::GEOMETRY_SHADER
+            | stage::TASK_SHADER
+            | stage::MESH_SHADER;
+    }
+    if expanded
+        & (stage::VERTEX_SHADER
+            | stage::TESSELLATION_CONTROL_SHADER
+            | stage::TESSELLATION_EVALUATION_SHADER
+            | stage::GEOMETRY_SHADER
+            | stage::TASK_SHADER
+            | stage::MESH_SHADER)
+        != 0
+    {
+        expanded |= stage::PRE_RASTERIZATION_SHADERS;
     }
     expanded
+}
+
+pub fn first_scope_stages(mask: u64) -> u64 {
+    let expanded = expand_stage_mask(mask);
+    let direction = match mask & stage::BOTTOM_OF_PIPE != 0 {
+        true => expanded | stage::DEVICE,
+        false => expanded,
+    };
+    earlier_stages(direction)
+}
+
+pub fn second_scope_stages(mask: u64) -> u64 {
+    let expanded = expand_stage_mask(mask);
+    let direction = match mask & stage::TOP_OF_PIPE != 0 {
+        true => expanded | stage::DEVICE,
+        false => expanded,
+    };
+    later_stages(direction)
 }
 
 pub fn expand_access_mask(mask: u64) -> u64 {
@@ -204,8 +332,8 @@ pub const INPUT_ATTACHMENT_READ_DETAIL: AccessDetail = AccessDetail::of(
     bits::NONE,
 );
 pub const SHADING_RATE_READ_DETAIL: AccessDetail = AccessDetail::of(
-    stage::FRAGMENT_SHADER,
-    bits::SHADER_SAMPLED_READ,
+    stage::FRAGMENT_SHADING_RATE_ATTACHMENT,
+    bits::FRAGMENT_SHADING_RATE_ATTACHMENT_READ,
     bits::NONE,
 );
 pub const TRANSFER_READ_DETAIL: AccessDetail =
@@ -253,7 +381,8 @@ pub fn shader_stage_bits(shader_stage: u32) -> u64 {
         0x8 => stage::GEOMETRY_SHADER,
         0x10 => stage::FRAGMENT_SHADER,
         0x20 => stage::COMPUTE_SHADER,
-        0x40 | 0x80 => stage::PRE_RASTERIZATION_SHADERS,
+        0x40 => stage::TASK_SHADER,
+        0x80 => stage::MESH_SHADER,
         0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 => stage::RAY_TRACING_SHADER,
         _ => stage::NONE,
     }

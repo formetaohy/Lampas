@@ -226,6 +226,44 @@ pub fn typed_color_clear(
     }
 }
 
+pub fn collect_storage_targets(
+    bindings: &[lampas_model::vulkan::DescriptorBindingContent],
+    targets: &mut std::collections::BTreeSet<ObjectId>,
+) {
+    use lampas_model::vulkan::{DescriptorContent, DescriptorKind};
+    for binding in bindings {
+        let writable = matches!(
+            binding.descriptor_type,
+            DescriptorKind::StorageImage
+                | DescriptorKind::StorageTexelBuffer
+                | DescriptorKind::StorageBuffer
+                | DescriptorKind::StorageBufferDynamic
+        );
+        if !writable {
+            continue;
+        }
+        match &binding.content {
+            DescriptorContent::Buffer { buffer, .. } => {
+                targets.insert(*buffer);
+            }
+            DescriptorContent::Image { view, .. } => {
+                if let Some(image) = image_of_view_shared(*view) {
+                    targets.insert(image);
+                }
+            }
+            DescriptorContent::TexelBuffer { view } => {
+                if let Some(buffer) = buffer_of_view_shared(*view) {
+                    targets.insert(buffer);
+                }
+            }
+            DescriptorContent::TexelBufferRange { buffer, .. } => {
+                targets.insert(*buffer);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn collect_binding_resources(
     bindings: &[lampas_model::vulkan::DescriptorBindingContent],
     used: &mut Vec<ObjectId>,

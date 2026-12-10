@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use lampas_core::ObjectId;
 
 use crate::capture::{Capture, FrameOp};
+use crate::span::ResourceSpan;
 
 #[derive(Clone, Debug, Default)]
 pub struct SparseResidency {
@@ -10,13 +11,29 @@ pub struct SparseResidency {
     pub resident_bytes: u64,
 }
 
-impl SparseResidency {
-    pub fn backed_ranges(&self, memory: ObjectId) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.memory_ranges
-            .iter()
-            .filter(move |(owner, _, _)| *owner == memory)
-            .map(|(_, offset, size)| (*offset, *size))
-    }
+#[derive(Clone, Copy, Debug)]
+pub struct TexelPlacement {
+    pub aspect: u32,
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub memory: ObjectId,
+    pub memory_offset: u64,
+    pub memory_size: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OpaquePlacement {
+    pub memory: ObjectId,
+    pub memory_offset: u64,
+    pub memory_size: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SparsePlacements {
+    pub texel: Vec<TexelPlacement>,
+    pub opaque: Vec<OpaquePlacement>,
+    pub memory_ranges: Vec<(ObjectId, u64, u64)>,
+    pub resident_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -48,8 +65,16 @@ impl TexelBox {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OpaqueBind {
+    start: u64,
+    end: u64,
+    memory: Option<ObjectId>,
+    memory_offset: u64,
+}
+
 fn overlay_interval(
-    intervals: &mut Vec<(u64, u64, Option<ObjectId>, u64)>,
+    intervals: &mut Vec<OpaqueBind>,
     start: u64,
     end: u64,
     memory: Option<ObjectId>,
@@ -59,26 +84,33 @@ fn overlay_interval(
         return;
     }
     let mut result = Vec::with_capacity(intervals.len() + 2);
-    for &(existing_start, existing_end, existing_memory, existing_offset) in intervals.iter() {
-        if existing_end <= start || existing_start >= end {
-            result.push((
-                existing_start,
-                existing_end,
-                existing_memory,
-                existing_offset,
-            ));
+    for &existing in intervals.iter() {
+        if existing.end <= start || existing.start >= end {
+            result.push(existing);
             continue;
         }
-        if existing_start < start {
-            result.push((existing_start, start, existing_memory, existing_offset));
+        if existing.start < start {
+            result.push(OpaqueBind {
+                end: start,
+                ..existing
+            });
         }
-        if existing_end > end {
-            let shift = end - existing_start;
-            result.push((end, existing_end, existing_memory, existing_offset + shift));
+        if existing.end > end {
+            let shift = end - existing.start;
+            result.push(OpaqueBind {
+                start: end,
+                memory_offset: existing.memory_offset.saturating_add(shift),
+                ..existing
+            });
         }
     }
-    result.push((start, end, memory, memory_offset));
-    result.sort_by_key(|entry| entry.0);
+    result.push(OpaqueBind {
+        start,
+        end,
+        memory,
+        memory_offset,
+    });
+    result.sort_by_key(|entry| entry.start);
     *intervals = result;
 }
 
@@ -111,18 +143,30 @@ fn merge_memory_ranges(ranges: &mut Vec<(ObjectId, u64, u64)>) {
     *ranges = merged;
 }
 
+#[derive(Clone, Copy)]
 struct PlacedBox {
     region: TexelBox,
-    key: u32,
     memory: Option<ObjectId>,
     memory_offset: u64,
     aspect: u32,
+    mip_level: u32,
+    array_layer: u32,
 }
 
-fn fold_resource(resource: ObjectId, capture: &Capture, frame: u32) -> SparseResidency {
-    let geometry = capture.sparse_images.get(&resource).cloned();
-    let mut intervals: Vec<(u64, u64, Option<ObjectId>, u64)> = Vec::new();
-    let mut boxes: Vec<PlacedBox> = Vec::new();
+impl PlacedBox {
+    fn key(&self) -> u32 {
+        self.aspect | (self.mip_level << 8) | (self.array_layer << 20)
+    }
+}
+
+struct FoldedResource {
+    opaque: Vec<OpaqueBind>,
+    texel: Vec<PlacedBox>,
+}
+
+fn fold_resource(resource: ObjectId, capture: &Capture, frame: u32) -> FoldedResource {
+    let mut opaque: Vec<OpaqueBind> = Vec::new();
+    let mut texel: Vec<PlacedBox> = Vec::new();
     let mut ops: Vec<&lampas_model::vulkan::SparseBind> = capture
         .frame_ops
         .iter()
@@ -141,7 +185,7 @@ fn fold_resource(resource: ObjectId, capture: &Capture, frame: u32) -> SparseRes
         {
             for entry in &batch.binds {
                 overlay_interval(
-                    &mut intervals,
+                    &mut opaque,
                     entry.resource_offset,
                     entry.resource_offset.saturating_add(entry.size),
                     entry.memory,
@@ -172,48 +216,95 @@ fn fold_resource(resource: ObjectId, capture: &Capture, frame: u32) -> SparseRes
                 if region.empty() {
                     continue;
                 }
-                let key = entry.aspect | (entry.mip_level << 8) | (entry.array_layer << 20);
                 let incoming = PlacedBox {
                     region,
-                    key,
                     memory: entry.memory,
                     memory_offset: entry.memory_offset,
                     aspect: entry.aspect,
+                    mip_level: entry.mip_level,
+                    array_layer: entry.array_layer,
                 };
-                let mut kept: Vec<PlacedBox> = Vec::with_capacity(boxes.len() + 1);
-                for existing in boxes.drain(..) {
-                    if existing.key != key || !region.contains(existing.region) {
+                let mut kept: Vec<PlacedBox> = Vec::with_capacity(texel.len() + 1);
+                for existing in texel.drain(..) {
+                    if existing.key() != incoming.key() || !region.contains(existing.region) {
                         kept.push(existing);
                     }
                 }
                 kept.push(incoming);
-                boxes = kept;
+                texel = kept;
             }
         }
     }
+    FoldedResource { opaque, texel }
+}
+
+fn texel_placements(
+    geometry: &lampas_model::vulkan::SparseImageMemory,
+    boxes: &[PlacedBox],
+) -> Vec<TexelPlacement> {
+    boxes
+        .iter()
+        .filter_map(|placed| {
+            let memory = placed.memory?;
+            let memory_size = geometry.span(placed.aspect, placed.region.extent())?;
+            Some(TexelPlacement {
+                aspect: placed.aspect,
+                mip_level: placed.mip_level,
+                array_layer: placed.array_layer,
+                memory,
+                memory_offset: placed.memory_offset,
+                memory_size,
+            })
+        })
+        .collect()
+}
+
+fn opaque_placements(folded: &[OpaqueBind]) -> Vec<OpaquePlacement> {
+    folded
+        .iter()
+        .filter_map(|bind| {
+            let memory = bind.memory?;
+            Some(OpaquePlacement {
+                memory,
+                memory_offset: bind.memory_offset,
+                memory_size: bind.end - bind.start,
+            })
+        })
+        .collect()
+}
+
+pub fn placements(capture: &Capture, resource: ObjectId, frame: u32) -> SparsePlacements {
+    let folded = fold_resource(resource, capture, frame);
+    let texel = capture
+        .sparse_images
+        .get(&resource)
+        .map(|geometry| texel_placements(geometry, &folded.texel))
+        .unwrap_or_default();
+    let opaque = opaque_placements(&folded.opaque);
     let mut memory_ranges: Vec<(ObjectId, u64, u64)> = Vec::new();
-    for &(start, end, memory, memory_offset) in intervals.iter() {
-        if let Some(memory) = memory {
-            push_memory_range(&mut memory_ranges, memory, memory_offset, end - start);
-        }
+    for placement in &texel {
+        push_memory_range(
+            &mut memory_ranges,
+            placement.memory,
+            placement.memory_offset,
+            placement.memory_size,
+        );
     }
-    for placed in &boxes {
-        let Some(memory) = placed.memory else {
-            continue;
-        };
-        let Some(geometry) = geometry.as_ref() else {
-            continue;
-        };
-        let Some(span) = geometry.span(placed.aspect, placed.region.extent()) else {
-            continue;
-        };
-        push_memory_range(&mut memory_ranges, memory, placed.memory_offset, span);
+    for placement in &opaque {
+        push_memory_range(
+            &mut memory_ranges,
+            placement.memory,
+            placement.memory_offset,
+            placement.memory_size,
+        );
     }
     merge_memory_ranges(&mut memory_ranges);
     let resident_bytes = memory_ranges
         .iter()
         .fold(0u64, |total, range| total.saturating_add(range.2));
-    SparseResidency {
+    SparsePlacements {
+        texel,
+        opaque,
         memory_ranges,
         resident_bytes,
     }
@@ -228,8 +319,123 @@ pub fn residency(capture: &Capture, frame: u32) -> BTreeMap<ObjectId, SparseResi
             _ => false,
         };
         if sparse {
-            table.insert(entry.id, fold_resource(entry.id, capture, frame));
+            let placed = placements(capture, entry.id, frame);
+            table.insert(
+                entry.id,
+                SparseResidency {
+                    memory_ranges: placed.memory_ranges,
+                    resident_bytes: placed.resident_bytes,
+                },
+            );
         }
     }
     table
+}
+
+fn project_opaque(
+    segments: &mut Vec<(ObjectId, u64, u64)>,
+    folded: &[OpaqueBind],
+    start: u64,
+    end: u64,
+) {
+    for bind in folded {
+        let Some(memory) = bind.memory else {
+            continue;
+        };
+        let lower = start.max(bind.start);
+        let upper = end.min(bind.end);
+        if lower >= upper {
+            continue;
+        }
+        push_memory_range(
+            segments,
+            memory,
+            bind.memory_offset.saturating_add(lower - bind.start),
+            upper - lower,
+        );
+    }
+}
+
+fn covers_placement(
+    range: &lampas_model::vulkan::SubresourceRange,
+    placement: &TexelPlacement,
+) -> bool {
+    range.aspect & placement.aspect != 0
+        && placement.mip_level >= range.base_mip_level
+        && placement.mip_level
+            < range
+                .base_mip_level
+                .saturating_add(range.level_count.max(1))
+        && placement.array_layer >= range.base_array_layer
+        && placement.array_layer
+            < range
+                .base_array_layer
+                .saturating_add(range.layer_count.max(1))
+}
+
+fn push_texel(segments: &mut Vec<(ObjectId, u64, u64)>, placements: &[TexelPlacement]) {
+    for placement in placements {
+        push_memory_range(
+            segments,
+            placement.memory,
+            placement.memory_offset,
+            placement.memory_size,
+        );
+    }
+}
+
+pub fn unordered_memory_spans(
+    capture: &Capture,
+    frame: u32,
+    resource: ObjectId,
+    spans: &[ResourceSpan],
+) -> Vec<(ObjectId, u64, u64)> {
+    let image = capture.sparse_images.contains_key(&resource);
+    if !image && !capture.sparse_buffers.contains_key(&resource) {
+        return Vec::new();
+    }
+    let folded = fold_resource(resource, capture, frame);
+    let texel = capture
+        .sparse_images
+        .get(&resource)
+        .map(|geometry| texel_placements(geometry, &folded.texel))
+        .unwrap_or_default();
+    let mut segments: Vec<(ObjectId, u64, u64)> = Vec::new();
+    for span in spans {
+        match span {
+            ResourceSpan::Whole => {
+                project_opaque(&mut segments, &folded.opaque, 0, u64::MAX);
+                push_texel(&mut segments, &texel);
+            }
+            ResourceSpan::Bytes { offset, size } => {
+                if image {
+                    continue;
+                }
+                project_opaque(
+                    &mut segments,
+                    &folded.opaque,
+                    *offset,
+                    offset.saturating_add(*size),
+                );
+            }
+            ResourceSpan::Subresource(range) => {
+                if !image {
+                    continue;
+                }
+                for placement in &texel {
+                    if covers_placement(range, placement) {
+                        push_memory_range(
+                            &mut segments,
+                            placement.memory,
+                            placement.memory_offset,
+                            placement.memory_size,
+                        );
+                    }
+                }
+                project_opaque(&mut segments, &folded.opaque, 0, u64::MAX);
+            }
+        }
+    }
+    merge_memory_ranges(&mut segments);
+    segments
 }

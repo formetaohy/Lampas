@@ -450,6 +450,9 @@ impl Layer {
                 self.submitted_recordings.insert(*recording);
             }
         }
+        if captures_frame {
+            crate::state::reference_recordings(scan.batch.iter().copied());
+        }
         let snapshot_targets = captures_frame.then(|| {
             let mut targets = BTreeSet::new();
             for id in &scan.resources {
@@ -599,12 +602,6 @@ impl Layer {
         self.seed_sparse_binds(queue);
         let sequence = self.next_sequence();
         let queue_id = self.queue_id_or_none(queue);
-        for batch in buffers.iter().chain(opaque_images.iter()) {
-            crate::dirty::note_write(batch.resource, 0, u64::MAX);
-        }
-        for batch in &images {
-            crate::dirty::note_write(batch.resource, 0, u64::MAX);
-        }
         {
             let mut table = tables()
                 .sparse_binds
@@ -1310,6 +1307,7 @@ impl Layer {
             warnings,
             stage,
             frame_index,
+            terminal: flush || (stage == ContentStage::End && frame_index >= self.capture_last()),
         }
     }
 
@@ -1662,6 +1660,7 @@ impl Layer {
             self.record(Record::ImageLayout(layout));
         }
         let (content_snapshots, readback_bytes, content_nanos) = counters;
+        let (copied_bytes, copy_full_bytes) = crate::state::copy_metering();
         let overhead = lampas_model::vulkan::CaptureOverhead {
             session_nanos: self.session_nanos(),
             record_commands: tables()
@@ -1672,6 +1671,9 @@ impl Layer {
                 .load(std::sync::atomic::Ordering::Relaxed),
             content_snapshots: content_snapshots as u32,
             readback_bytes,
+            copied_bytes,
+            copy_full_bytes,
+            stitch_bytes: crate::state::stitch_metering(),
             content_nanos,
             drain_nanos: tables()
                 .overhead_drain_nanos
@@ -1908,18 +1910,23 @@ pub fn begin_recording_shared(
         commands: 0,
         state: crate::state::RecordingState::new(colors),
         submitted: false,
+        superseded: false,
+        referenced: false,
         scan_cache: None,
     }));
     tables().recordings_write().insert(recording, entry.clone());
-    {
+    let victim = {
         let mut write = tables().command_buffers_write();
+        let victim = write.get(&handle).map(|data| data.recording).unwrap_or(0);
         if let Some(data) = write.get_mut(&handle) {
             data.recording = recording;
             data.descriptor_buffers.clear();
             data.entry = Some(entry);
             data.epoch.invalidate();
         }
-    }
+        victim
+    };
+    crate::state::supersede_recording(victim);
 }
 
 pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
@@ -1935,6 +1942,7 @@ pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
         }
         recording
     };
+    crate::state::supersede_recording(recording);
     let mut layer = crate::state::layer();
     if layer.references_recording(recording) {
         layer.retain_recordings();
@@ -1943,11 +1951,16 @@ pub fn reset_recording_shared(command_buffer: vk::CommandBuffer) {
 
 pub fn free_command_buffer_shared(command_buffer: vk::CommandBuffer) {
     let handle = command_buffer.as_raw() as usize;
-    let mut write = tables().command_buffers_write();
-    if let Some(data) = write.get(&handle) {
-        data.epoch.invalidate();
-    }
-    write.remove(&handle);
+    let victim = {
+        let mut write = tables().command_buffers_write();
+        let victim = write.get(&handle).map(|data| data.recording).unwrap_or(0);
+        if let Some(data) = write.get(&handle) {
+            data.epoch.invalidate();
+        }
+        write.remove(&handle);
+        victim
+    };
+    crate::state::supersede_recording(victim);
 }
 
 pub fn recording_of_shared(command_buffer: vk::CommandBuffer) -> Option<Recording> {

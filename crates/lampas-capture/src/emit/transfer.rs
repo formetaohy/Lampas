@@ -43,7 +43,7 @@ pub fn copy_buffer(
             };
             put_buffer_copy(writer, &translated);
             if !destination.is_none() {
-                state.transfer_writes.push((
+                state.transfer_writes.push(crate::state::WriteNote::bytes(
                     destination,
                     translated.destination_offset,
                     translated
@@ -83,7 +83,7 @@ pub fn copy_buffer2(entry: &crate::state::RecordingEntry, info: &vk::CopyBufferI
             };
             put_buffer_copy(writer, &translated);
             if !destination.is_none() {
-                state.transfer_writes.push((
+                state.transfer_writes.push(crate::state::WriteNote::bytes(
                     destination,
                     translated.destination_offset,
                     translated
@@ -129,12 +129,34 @@ fn image_copy_two(region: &vk::ImageCopy2<'_>) -> ImageCopy {
     })
 }
 
-fn note_image_copy(state: &mut RecordingState, source: ObjectId, destination: ObjectId) {
+fn note_image_copy(
+    state: &mut RecordingState,
+    source: ObjectId,
+    destination: ObjectId,
+    destination_ranges: impl IntoIterator<Item = lampas_model::vulkan::SubresourceRange>,
+) {
     if !destination.is_none() {
-        state.transfer_writes.push((destination, 0, u64::MAX));
+        for range in destination_ranges {
+            state
+                .transfer_writes
+                .push(crate::state::WriteNote::image(destination, range));
+        }
     }
     state.use_resource(source);
     state.use_resource(destination);
+}
+
+fn copy_destination_range(
+    layers: &vk::ImageSubresourceLayers,
+) -> lampas_model::vulkan::SubresourceRange {
+    let layers = subresource_layers(layers);
+    lampas_model::vulkan::SubresourceRange {
+        aspect: layers.aspect,
+        base_mip_level: layers.mip_level,
+        level_count: 1,
+        base_array_layer: layers.base_array_layer,
+        layer_count: layers.layer_count,
+    }
 }
 
 fn copy_image_vk(
@@ -157,7 +179,14 @@ fn copy_image_vk(
         for region in regions {
             put_image_copy(writer, &image_copy(region));
         }
-        note_image_copy(state, source, destination);
+        note_image_copy(
+            state,
+            source,
+            destination,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.dst_subresource)),
+        );
     });
 }
 
@@ -181,7 +210,14 @@ fn copy_image_two_vk(
         for region in regions {
             put_image_copy(writer, &image_copy_two(region));
         }
-        note_image_copy(state, source, destination);
+        note_image_copy(
+            state,
+            source,
+            destination,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.dst_subresource)),
+        );
     });
 }
 
@@ -278,7 +314,14 @@ fn blit_image_vk(
         for region in regions {
             put_image_blit(writer, &image_blit(region));
         }
-        note_image_copy(state, source, destination);
+        note_image_copy(
+            state,
+            source,
+            destination,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.dst_subresource)),
+        );
     });
 }
 
@@ -304,7 +347,14 @@ fn blit_image_two_vk(
         for region in regions {
             put_image_blit(writer, &image_blit_two(region));
         }
-        note_image_copy(state, source, destination);
+        note_image_copy(
+            state,
+            source,
+            destination,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.dst_subresource)),
+        );
     });
 }
 
@@ -413,7 +463,14 @@ fn resolve_image_vk(
         for region in regions {
             put_image_resolve(writer, &image_resolve(region));
         }
-        note_image_copy(state, source, destination);
+        note_image_copy(
+            state,
+            source,
+            destination,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.dst_subresource)),
+        );
     });
 }
 
@@ -437,7 +494,14 @@ fn resolve_image_two_vk(
         for region in regions {
             put_image_resolve(writer, &image_resolve_two(region));
         }
-        note_image_copy(state, source, destination);
+        note_image_copy(
+            state,
+            source,
+            destination,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.dst_subresource)),
+        );
     });
 }
 
@@ -541,7 +605,15 @@ fn copy_buffer_image_vk(
         for region in regions {
             put_buffer_image_copy(writer, &buffer_image_copy(region));
         }
-        note_buffer_image_copy(state, buffer, image, to_image);
+        note_buffer_image_copy(
+            state,
+            buffer,
+            image,
+            to_image,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.image_subresource)),
+        );
     });
 }
 
@@ -565,7 +637,15 @@ fn copy_buffer_image_two_vk(
         for region in regions {
             put_buffer_image_copy(writer, &buffer_image_copy_two(region));
         }
-        note_buffer_image_copy(state, buffer, image, to_image);
+        note_buffer_image_copy(
+            state,
+            buffer,
+            image,
+            to_image,
+            regions
+                .iter()
+                .map(|region| copy_destination_range(&region.image_subresource)),
+        );
     });
 }
 
@@ -574,13 +654,20 @@ fn note_buffer_image_copy(
     buffer: ObjectId,
     image: ObjectId,
     to_image: bool,
+    image_ranges: impl IntoIterator<Item = lampas_model::vulkan::SubresourceRange>,
 ) {
     if to_image {
         if !image.is_none() {
-            state.transfer_writes.push((image, 0, u64::MAX));
+            for range in image_ranges {
+                state
+                    .transfer_writes
+                    .push(crate::state::WriteNote::image(image, range));
+            }
         }
     } else if !buffer.is_none() {
-        state.transfer_writes.push((buffer, 0, u64::MAX));
+        state
+            .transfer_writes
+            .push(crate::state::WriteNote::bytes(buffer, 0, u64::MAX));
     }
     state.use_resource(buffer);
     state.use_resource(image);
@@ -714,7 +801,12 @@ pub fn clear_color_image(
             put_range(writer, &subresource_range(range));
         }
         if !image.is_none() {
-            state.transfer_writes.push((image, 0, u64::MAX));
+            for range in ranges {
+                state.transfer_writes.push(crate::state::WriteNote::image(
+                    image,
+                    subresource_range(range),
+                ));
+            }
         }
         state.use_resource(image);
     });
@@ -756,7 +848,12 @@ pub fn clear_depth_stencil_image(
             put_range(writer, &subresource_range(range));
         }
         if !image.is_none() {
-            state.transfer_writes.push((image, 0, u64::MAX));
+            for range in ranges {
+                state.transfer_writes.push(crate::state::WriteNote::image(
+                    image,
+                    subresource_range(range),
+                ));
+            }
         }
         state.use_resource(image);
     });
@@ -780,9 +877,11 @@ pub fn fill_buffer(
         writer.u64(size);
         writer.u32(data);
         if !buffer.is_none() {
-            state
-                .transfer_writes
-                .push((buffer, offset, offset.saturating_add(size)));
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                buffer,
+                offset,
+                offset.saturating_add(size),
+            ));
         }
         state.use_resource(buffer);
     });
@@ -813,7 +912,7 @@ pub fn update_buffer(
             .expect("lampas data size fits the capture format");
         writer.bytes(contents);
         if !buffer.is_none() {
-            state.transfer_writes.push((
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
                 buffer,
                 offset,
                 offset.saturating_add(contents.len() as u64),
@@ -841,9 +940,11 @@ pub fn write_buffer_marker(
         writer.u64(offset);
         writer.u32(marker);
         if !buffer.is_none() {
-            state
-                .transfer_writes
-                .push((buffer, offset, offset.saturating_add(4)));
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                buffer,
+                offset,
+                offset.saturating_add(4),
+            ));
         }
         state.use_resource(buffer);
     });

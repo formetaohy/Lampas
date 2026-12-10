@@ -126,6 +126,7 @@ pub struct CaptureJob {
     pub warnings: Vec<String>,
     pub stage: ContentStage,
     pub frame_index: u32,
+    pub terminal: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -331,6 +332,7 @@ impl Domain {
                     &memory_maps.memory_maps,
                     stage,
                     job.frame_index,
+                    job.terminal,
                     &mut messages,
                     busy,
                 ) {
@@ -351,6 +353,7 @@ impl Domain {
                                 &memory_maps.memory_maps,
                                 stage,
                                 job.frame_index,
+                                job.terminal,
                                 &mut messages,
                                 0,
                             ) else {
@@ -611,264 +614,306 @@ impl Pool {
     }
 }
 
-pub struct Item {
-    captured: Captured,
-    layers: Vec<Option<LayerFeed>>,
-    buffer: Option<Feed>,
-    gaps: Vec<lampas_model::vulkan::ContentGap>,
-    pub stitch: Stitch,
-}
-
-#[derive(Clone, Copy)]
-pub struct SegmentPlacement {
-    pub start: u64,
-    pub length: u64,
-    pub block: usize,
-    pub block_offset: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum StitchLayer {
-    Copy,
-    Inherit,
-    Partial,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LayerKey {
-    Memory(u64, u64),
-    Image(u32, u32, u32, u32),
+#[derive(Clone)]
+pub enum PieceSource {
+    Device { block: usize, offset: u64 },
+    Bytes { bytes: Arc<Vec<u8>>, offset: u64 },
 }
 
 #[derive(Clone)]
-pub struct LayerStitch {
-    pub key: LayerKey,
-    pub decision: StitchLayer,
-    pub segments: Vec<SegmentPlacement>,
+pub struct Piece {
+    pub start: u64,
+    pub len: u64,
+    pub source: PieceSource,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BufferStitch {
-    Copy,
-    Inherit,
-    Partial,
+#[derive(Clone)]
+pub struct PieceSet {
+    pub size: u64,
+    pub pieces: Vec<Piece>,
 }
 
-#[derive(Clone, Default)]
-pub struct Stitch {
-    pub buffer: Option<(BufferStitch, Vec<SegmentPlacement>)>,
-    pub layers: Vec<LayerStitch>,
-}
-
-impl Stitch {
-    pub fn needs_prepare(&self) -> bool {
-        self.buffer.is_some() || !self.layers.is_empty()
+impl PieceSet {
+    fn single(size: u64, source: PieceSource) -> Self {
+        let pieces = if size == 0 {
+            Vec::new()
+        } else {
+            vec![Piece {
+                start: 0,
+                len: size,
+                source,
+            }]
+        };
+        Self { size, pieces }
     }
+
+    fn device(size: u64, block: usize, offset: u64) -> Self {
+        Self::single(size, PieceSource::Device { block, offset })
+    }
+
+    fn bytes(size: u64, bytes: Arc<Vec<u8>>) -> Self {
+        Self::single(size, PieceSource::Bytes { bytes, offset: 0 })
+    }
+
+    fn complete(&self) -> bool {
+        let mut cursor = 0u64;
+        for piece in &self.pieces {
+            if piece.start != cursor {
+                return false;
+            }
+            cursor = cursor.saturating_add(piece.len);
+        }
+        cursor == self.size
+    }
+
+    fn has_device(&self) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece.source, PieceSource::Device { .. }))
+    }
+}
+
+#[derive(Clone)]
+pub enum SpanSource {
+    Device { block: usize, offset: u64 },
+    Bytes { bytes: Arc<Vec<u8>>, offset: u64 },
+}
+
+pub enum Writeback {
+    Memory {
+        start: u64,
+        len: u64,
+        source: SpanSource,
+    },
+    ImageLayer {
+        key: (u32, u32, u32, u32),
+        len: u64,
+        source: SpanSource,
+    },
+    Buffer,
+}
+
+pub struct Item {
+    captured: Captured,
+    layers: Vec<Option<PieceSet>>,
+    buffer_pieces: Option<PieceSet>,
+    gaps: Vec<lampas_model::vulkan::ContentGap>,
+    writebacks: Vec<Writeback>,
+    terminal: bool,
+    image_keys: Vec<(u32, u32, u32, u32)>,
 }
 
 fn aspect_key(aspect: ImageAspect) -> u32 {
     aspect as u32
 }
 
+pub struct BaselineSlice {
+    pub len: u64,
+    pub bytes: Arc<Vec<u8>>,
+    pub offset: u64,
+}
+
+fn compose_pieces(
+    total: u64,
+    segments: &[(u64, u64)],
+    copied: impl Fn(u64, u64) -> PieceSource,
+    baseline: impl Fn(u64, u64) -> Vec<BaselineSlice>,
+) -> PieceSet {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut cursor = 0u64;
+    for &(start, len) in segments {
+        if len == 0 {
+            continue;
+        }
+        if start > cursor {
+            let mut covered = cursor;
+            for slice in baseline(cursor, start - cursor) {
+                pieces.push(Piece {
+                    start: covered,
+                    len: slice.len,
+                    source: PieceSource::Bytes {
+                        bytes: slice.bytes,
+                        offset: slice.offset,
+                    },
+                });
+                covered += slice.len;
+            }
+            assert!(
+                covered == start,
+                "lampas baseline coverage must fully span the clean region a copy plan skipped"
+            );
+        }
+        pieces.push(Piece {
+            start,
+            len,
+            source: copied(start, len),
+        });
+        cursor = start + len;
+    }
+    if total > cursor {
+        let mut covered = cursor;
+        for slice in baseline(cursor, total - cursor) {
+            pieces.push(Piece {
+                start: covered,
+                len: slice.len,
+                source: PieceSource::Bytes {
+                    bytes: slice.bytes,
+                    offset: slice.offset,
+                },
+            });
+            covered += slice.len;
+        }
+        assert!(
+            covered == total,
+            "lampas baseline coverage must fully span the clean region a copy plan skipped"
+        );
+    }
+    let set = PieceSet {
+        size: total,
+        pieces,
+    };
+    assert!(
+        set.complete(),
+        "lampas stitched content must cover its full extent from copied segments and baseline bytes"
+    );
+    set
+}
+
 impl Item {
     pub fn apply_stitch(&mut self, prepared: Option<&Arc<PreparedRead>>) {
-        if !self.stitch.needs_prepare() {
+        if self.terminal {
             return;
         }
-        let stitch = std::mem::take(&mut self.stitch);
         let id = self.captured.content.resource();
-        let mut refresh = crate::dirty::baseline_of(id).unwrap_or_default();
-        if let Some((decision, segments)) = stitch.buffer {
-            self.stitch_buffer(prepared, &mut refresh, decision, &segments);
+        let writebacks = std::mem::take(&mut self.writebacks);
+        for writeback in writebacks {
+            match writeback {
+                Writeback::Memory { start, len, source } => {
+                    if len == 0 {
+                        continue;
+                    }
+                    let Some((bytes, arc_offset)) = self.materialize(prepared, len, &source) else {
+                        continue;
+                    };
+                    crate::dirty::insert_memory_span(id, start, len, bytes, arc_offset);
+                }
+                Writeback::ImageLayer { key, len, source } => {
+                    if len == 0 {
+                        continue;
+                    }
+                    let Some((bytes, arc_offset)) = self.materialize(prepared, len, &source) else {
+                        continue;
+                    };
+                    if arc_offset == 0 {
+                        crate::dirty::insert_image_layer_baseline(id, key, bytes);
+                    } else {
+                        let bytes = Arc::new(bytes[arc_offset as usize..][..len as usize].to_vec());
+                        crate::state::account_stitch(len);
+                        crate::dirty::insert_image_layer_baseline(id, key, bytes);
+                    }
+                }
+                Writeback::Buffer => {
+                    let Some(set) = &self.buffer_pieces else {
+                        continue;
+                    };
+                    let bytes = self.compose(prepared, set);
+                    crate::state::account_stitch(set.size);
+                    let shared = Arc::new(bytes);
+                    self.buffer_pieces = Some(PieceSet::bytes(set.size, Arc::clone(&shared)));
+                    crate::dirty::set_buffer_baseline(id, shared);
+                }
+            }
         }
-        for layer in stitch.layers {
-            self.stitch_layer(prepared, &mut refresh, layer);
+        if !self.image_keys.is_empty() {
+            let keys: BTreeSet<(u32, u32, u32, u32)> = self.image_keys.iter().copied().collect();
+            crate::dirty::retain_image_layers(id, &keys);
         }
-        crate::dirty::update_baseline(id, |target| *target = refresh);
     }
 
-    fn stitch_buffer(
+    fn materialize(
         &mut self,
         prepared: Option<&Arc<PreparedRead>>,
-        refresh: &mut crate::dirty::ResourceBaseline,
-        decision: BufferStitch,
-        segments: &[SegmentPlacement],
-    ) {
-        let baseline = refresh.clone();
-        let Content::Buffer { data, .. } = &mut self.captured.content else {
-            return;
-        };
-        let feed = self.buffer;
-        match decision {
-            BufferStitch::Copy => {
-                if let Some(feed) = feed {
+        len: u64,
+        source: &SpanSource,
+    ) -> Option<(Arc<Vec<u8>>, u64)> {
+        match source {
+            SpanSource::Bytes { bytes, offset } => Some((Arc::clone(bytes), *offset)),
+            SpanSource::Device { block, offset } => {
+                let prepared =
+                    prepared.expect("lampas baseline writeback requires a prepared staging read");
+                let copied = prepared.bytes(*block, *offset, len).to_vec();
+                crate::state::account_stitch(len);
+                let shared = Arc::new(copied);
+                self.rewrite_device_piece(*block, *offset, len, Arc::clone(&shared));
+                Some((shared, 0))
+            }
+        }
+    }
+
+    fn rewrite_device_piece(&mut self, block: usize, offset: u64, len: u64, bytes: Arc<Vec<u8>>) {
+        let mut sets: Vec<&mut PieceSet> = Vec::new();
+        if let Some(set) = &mut self.buffer_pieces {
+            sets.push(set);
+        }
+        sets.extend(self.layers.iter_mut().flatten());
+        for set in sets {
+            for piece in &mut set.pieces {
+                let matches_device = matches!(
+                    piece.source,
+                    PieceSource::Device {
+                        block: piece_block,
+                        offset: piece_offset
+                    } if piece_block == block && piece_offset == offset && piece.len == len
+                );
+                if matches_device {
+                    piece.source = PieceSource::Bytes {
+                        bytes: Arc::clone(&bytes),
+                        offset: 0,
+                    };
+                }
+            }
+        }
+    }
+
+    fn compose(&self, prepared: Option<&Arc<PreparedRead>>, set: &PieceSet) -> Vec<u8> {
+        let mut bytes = vec![0u8; set.size as usize];
+        for piece in &set.pieces {
+            let start = piece.start as usize;
+            let end = start + piece.len as usize;
+            match &piece.source {
+                PieceSource::Bytes {
+                    bytes: source,
+                    offset,
+                } => {
+                    let offset = *offset as usize;
+                    bytes[start..end].copy_from_slice(&source[offset..offset + piece.len as usize]);
+                }
+                PieceSource::Device { block, offset } => {
                     let prepared = prepared
-                        .expect("lampas buffer copy stitch requires a prepared staging read");
-                    let bytes = prepared.bytes(feed.block, feed.offset, feed.size).to_vec();
-                    if !bytes.is_empty() {
-                        refresh.buffer = Some(Arc::new(bytes));
-                    }
-                } else if !data.is_empty() {
-                    refresh.buffer = Some(Arc::new(data.clone()));
-                }
-                return;
-            }
-            BufferStitch::Inherit => {
-                if let Some(anchor) = &baseline.buffer {
-                    *data = anchor.as_ref().clone();
-                }
-            }
-            BufferStitch::Partial => {
-                let mut bytes = baseline
-                    .buffer
-                    .as_ref()
-                    .map(|bytes| bytes.as_ref().clone())
-                    .unwrap_or_default();
-                for segment in segments {
-                    let prepared = prepared
-                        .expect("lampas buffer partial stitch requires a prepared staging read");
-                    let copied =
-                        prepared.bytes(segment.block, segment.block_offset, segment.length);
-                    let start = usize::try_from(segment.start).unwrap_or(usize::MAX);
-                    let end = start.saturating_add(copied.len());
-                    if end > bytes.len() {
-                        bytes.resize(end, 0);
-                    }
-                    bytes[start..end].copy_from_slice(copied);
-                }
-                *data = bytes;
-            }
-        }
-        self.buffer = None;
-        if !data.is_empty() {
-            refresh.buffer = Some(Arc::new(data.clone()));
-        }
-    }
-
-    fn stitch_layer(
-        &mut self,
-        prepared: Option<&Arc<PreparedRead>>,
-        refresh: &mut crate::dirty::ResourceBaseline,
-        plan: LayerStitch,
-    ) {
-        let baseline = refresh.clone();
-        let index = self.layer_position(plan.key);
-        let feed = index.and_then(|index| self.layers.get(index).copied().flatten());
-        let host = index.and_then(|index| self.host_layer(index));
-        let anchor = match plan.key {
-            LayerKey::Memory(offset, size) => baseline.memory_ranges.get(&(offset, size)),
-            LayerKey::Image(aspect, mip, layer, sample) => {
-                baseline.image_layers.get(&(aspect, mip, layer, sample))
-            }
-        };
-        let bytes: Vec<u8> = match plan.decision {
-            StitchLayer::Inherit => anchor
-                .map(|bytes| bytes.as_ref().clone())
-                .unwrap_or_default(),
-            StitchLayer::Copy => match feed {
-                Some(LayerFeed::Device(feed)) => prepared
-                    .expect("lampas layer copy stitch requires a prepared staging read")
-                    .bytes(feed.block, feed.offset, feed.size)
-                    .to_vec(),
-                Some(LayerFeed::Host { .. }) | None => host.map(<[u8]>::to_vec).unwrap_or_default(),
-            },
-            StitchLayer::Partial => {
-                let mut bytes = anchor
-                    .map(|bytes| bytes.as_ref().clone())
-                    .unwrap_or_default();
-                for segment in &plan.segments {
-                    let copied_segment = prepared
-                        .expect("lampas layer partial stitch requires a prepared staging read")
-                        .bytes(segment.block, segment.block_offset, segment.length);
-                    let start = usize::try_from(segment.start).unwrap_or(usize::MAX);
-                    let end = start.saturating_add(copied_segment.len());
-                    if end > bytes.len() {
-                        bytes.resize(end, 0);
-                    }
-                    bytes[start..end].copy_from_slice(copied_segment);
-                }
-                bytes
-            }
-        };
-        if !bytes.is_empty() || plan.decision != StitchLayer::Copy {
-            match plan.key {
-                LayerKey::Memory(offset, size) => {
-                    refresh
-                        .memory_ranges
-                        .insert((offset, size), Arc::new(bytes.clone()));
-                }
-                LayerKey::Image(aspect, mip, layer, sample) => {
-                    refresh
-                        .image_layers
-                        .insert((aspect, mip, layer, sample), Arc::new(bytes.clone()));
+                        .expect("lampas piece composition requires a prepared staging read");
+                    bytes[start..end].copy_from_slice(prepared.bytes(*block, *offset, piece.len));
                 }
             }
         }
-        if plan.decision == StitchLayer::Copy {
-            return;
-        }
-        if let Some(index) = index {
-            let size = bytes.len() as u64;
-            match &mut self.captured.content {
-                Content::Image { layers, .. } => {
-                    if let Some(entry) = layers.get_mut(index) {
-                        entry.data = bytes;
-                    }
-                }
-                Content::Memory { ranges, .. } => {
-                    if let Some(entry) = ranges.get_mut(index) {
-                        entry.data = bytes;
-                    }
-                }
-                Content::Buffer { .. } => {}
-            }
-            if let Some(feed) = self.layers.get_mut(index) {
-                *feed = Some(LayerFeed::Host { size });
-            }
-        }
-    }
-
-    fn host_layer(&self, layer: usize) -> Option<&[u8]> {
-        match &self.captured.content {
-            Content::Image { layers, .. } => layers.get(layer).map(|layer| layer.data.as_slice()),
-            Content::Memory { ranges, .. } => ranges.get(layer).map(|range| range.data.as_slice()),
-            Content::Buffer { data, .. } => Some(data.as_slice()),
-        }
-    }
-
-    fn layer_position(&self, key: LayerKey) -> Option<usize> {
-        match (&self.captured.content, key) {
-            (Content::Image { layers, .. }, LayerKey::Image(aspect, mip, layer, sample)) => {
-                layers.iter().position(|entry| {
-                    aspect_key(entry.aspect) == aspect
-                        && entry.mip_level == mip
-                        && entry.array_layer == layer
-                        && entry.sample == sample
-                })
-            }
-            (Content::Memory { ranges, .. }, LayerKey::Memory(offset, _)) => {
-                ranges.iter().position(|entry| entry.offset == offset)
-            }
-            _ => None,
-        }
+        bytes
     }
 }
 
 impl Item {
     fn structurally_complete(&self) -> bool {
         match &self.captured.content {
-            Content::Buffer { data, .. } => self.buffer.is_some() || !data.is_empty(),
+            Content::Buffer { .. } => self.buffer_pieces.as_ref().is_some_and(PieceSet::complete),
             Content::Image { layers, .. } => {
-                self.layers
-                    .iter()
-                    .zip(layers)
-                    .all(|(feed, layer)| match feed {
-                        Some(LayerFeed::Device(_)) => true,
-                        Some(LayerFeed::Host { size }) => layer.data.len() as u64 == *size,
-                        None => false,
-                    })
+                self.layers.len() == layers.len()
+                    && self
+                        .layers
+                        .iter()
+                        .all(|layer| layer.as_ref().is_some_and(PieceSet::complete))
             }
-            Content::Memory { .. } => self.layers.iter().all(Option::is_some),
+            Content::Memory { .. } => self
+                .layers
+                .iter()
+                .all(|layer| layer.as_ref().is_some_and(PieceSet::complete)),
         }
     }
 
@@ -890,52 +935,29 @@ impl Item {
 
     fn byte_len(&self) -> u64 {
         match &self.captured.content {
-            Content::Buffer { data, .. } => self
-                .buffer
-                .map(|feed| feed.size)
-                .unwrap_or(data.len() as u64),
-            Content::Image { layers, .. } => layers
-                .iter()
-                .zip(&self.layers)
-                .map(|(layer, feed)| match feed {
-                    Some(LayerFeed::Device(feed)) => feed.size,
-                    Some(LayerFeed::Host { .. }) | None => layer.data.len() as u64,
-                })
-                .sum(),
-            Content::Memory { ranges, .. } => self
+            Content::Buffer { .. } => self.buffer_pieces.as_ref().map_or(0, |set| set.size),
+            Content::Image { .. } | Content::Memory { .. } => self
                 .layers
                 .iter()
-                .zip(ranges)
-                .map(|(feed, range)| match feed {
-                    Some(LayerFeed::Device(feed)) => feed.size,
-                    Some(LayerFeed::Host { .. }) | None => range.data.len() as u64,
-                })
+                .map(|layer| layer.as_ref().map_or(0, |set| set.size))
                 .sum(),
         }
     }
 
-    fn has_device_feed(&self) -> bool {
-        if self.buffer.is_some() {
+    fn has_device_content(&self) -> bool {
+        if self
+            .buffer_pieces
+            .as_ref()
+            .is_some_and(PieceSet::has_device)
+        {
             return true;
         }
-        self.layers
-            .iter()
-            .flatten()
-            .any(|feed| matches!(feed, LayerFeed::Device(_)))
+        self.layers.iter().flatten().any(PieceSet::has_device)
     }
-}
 
-#[derive(Clone, Copy, Debug)]
-struct Feed {
-    block: usize,
-    offset: u64,
-    size: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum LayerFeed {
-    Device(Feed),
-    Host { size: u64 },
+    pub(crate) fn needs_commit(&self) -> bool {
+        !self.terminal && (!self.writebacks.is_empty() || !self.image_keys.is_empty())
+    }
 }
 
 pub struct BlockView {
@@ -1031,54 +1053,38 @@ struct ItemData<'a> {
 }
 
 impl ItemData<'_> {
-    fn feed(&self, layer: usize) -> Option<LayerFeed> {
+    fn pieces(&self, layer: usize) -> Option<&PieceSet> {
         match &self.item.captured.content {
-            Content::Buffer { .. } => match self.item.buffer {
-                Some(feed) => Some(LayerFeed::Device(feed)),
-                None if !self.host_layer(0).is_none_or(<[u8]>::is_empty) => {
-                    Some(LayerFeed::Host { size: 0 })
-                }
-                None => None,
-            },
+            Content::Buffer { .. } => self.item.buffer_pieces.as_ref(),
             Content::Image { .. } | Content::Memory { .. } => {
-                self.item.layers.get(layer).copied().flatten()
+                self.item.layers.get(layer).and_then(Option::as_ref)
             }
-        }
-    }
-
-    fn host_layer(&self, layer: usize) -> Option<&[u8]> {
-        match &self.item.captured.content {
-            Content::Image { layers, .. } => layers.get(layer).map(|layer| layer.data.as_slice()),
-            Content::Memory { ranges, .. } => ranges.get(layer).map(|range| range.data.as_slice()),
-            Content::Buffer { data, .. } => Some(data.as_slice()),
         }
     }
 }
 
 impl LayerData for ItemData<'_> {
     fn layer_len(&self, layer: usize) -> usize {
-        match self.feed(layer) {
-            Some(LayerFeed::Device(feed)) => feed.size as usize,
-            Some(LayerFeed::Host { .. }) | None => {
-                self.host_layer(layer).map(<[u8]>::len).unwrap_or(0)
-            }
-        }
+        self.pieces(layer).map_or(0, |set| set.size as usize)
     }
 
     fn layer_bytes(&self, layer: usize, sink: &mut dyn PayloadSink) {
-        match self.feed(layer) {
-            Some(LayerFeed::Device(feed)) => {
-                let prepared = self
-                    .prepared
-                    .expect("lampas content feed reads a prepared staging block");
-                sink.bytes(prepared.bytes(feed.block, feed.offset, feed.size));
-            }
-            Some(LayerFeed::Host { .. }) => {
-                if let Some(bytes) = self.host_layer(layer) {
-                    sink.bytes(bytes);
+        let Some(set) = self.pieces(layer) else {
+            return;
+        };
+        for piece in &set.pieces {
+            match &piece.source {
+                PieceSource::Bytes { bytes, offset } => {
+                    let offset = *offset as usize;
+                    sink.bytes(&bytes[offset..offset + piece.len as usize]);
+                }
+                PieceSource::Device { block, offset } => {
+                    let prepared = self
+                        .prepared
+                        .expect("lampas content feed reads a prepared staging block");
+                    sink.bytes(prepared.bytes(*block, *offset, piece.len));
                 }
             }
-            None => {}
         }
     }
 }
@@ -1231,6 +1237,7 @@ impl Snapshot {
         mappings: &HashMap<usize, crate::memory::Mapping>,
         stage: ContentStage,
         frame_index: u32,
+        terminal: bool,
         warnings: &mut Vec<String>,
         busy: u64,
     ) -> Staged {
@@ -1244,41 +1251,61 @@ impl Snapshot {
         } = plan;
         if stage == ContentStage::End {
             for placement in &buffers {
-                if placement.route == Route::Device && placement.segments.is_empty() {
+                if placement.segments.is_empty() {
                     continue;
                 }
-                crate::dirty::consume_resource(placement.request.id);
+                if placement.segments.len() == 1 && placement.segments[0] == (0, placement.size) {
+                    crate::dirty::consume_resource(placement.request.id);
+                } else {
+                    let ranges: Vec<(u64, u64)> = placement
+                        .segments
+                        .iter()
+                        .map(|&(start, length)| (start, start.saturating_add(length)))
+                        .collect();
+                    crate::dirty::consume_memory_ranges(placement.request.id, &ranges);
+                }
             }
             {
-                let mut consumed_images = BTreeSet::new();
+                let mut copied_cells: BTreeMap<ObjectId, BTreeSet<(u32, u32, u32)>> =
+                    BTreeMap::new();
+                let mut covered_images: BTreeSet<ObjectId> = BTreeSet::new();
                 for placement in &images {
-                    if placement.route == Route::Device && placement.segments.is_empty() {
+                    if placement.route != Route::Device {
                         continue;
                     }
-                    if consumed_images.insert(placement.request.id) {
-                        crate::dirty::consume_resource(placement.request.id);
+                    covered_images.insert(placement.request.id);
+                    if placement.segments.is_empty() {
+                        continue;
                     }
+                    copied_cells
+                        .entry(placement.request.id)
+                        .or_default()
+                        .insert((
+                            aspect_key(placement.request.aspect),
+                            placement.mip_level,
+                            placement.array_layer,
+                        ));
+                }
+                for (id, cells) in copied_cells {
+                    crate::dirty::consume_image_copy(id, &cells, covered_images.contains(&id));
                 }
             }
             for placement in &memories {
-                if placement.route == Route::Device && placement.segments.is_empty() {
+                if placement.segments.is_empty() {
                     continue;
                 }
-                let whole = placement.segments.is_empty()
-                    || (placement.segments.len() == 1
-                        && placement.segments[0] == (0, placement.size))
-                    || placement.route == Route::Host;
+                let whole =
+                    placement.segments.len() == 1 && placement.segments[0] == (0, placement.size);
                 if whole {
-                    crate::dirty::consume_memory_ranges(
-                        placement.request.id,
-                        &[(
-                            placement.request.range_offset,
-                            placement
-                                .request
-                                .range_offset
-                                .saturating_add(placement.size),
-                        )],
-                    );
+                    let ranges = [(
+                        placement.request.range_offset,
+                        placement
+                            .request
+                            .range_offset
+                            .saturating_add(placement.size),
+                    )];
+                    crate::dirty::consume_memory_ranges(placement.request.id, &ranges);
+                    crate::dirty::trim_memory_baseline(placement.request.id, &ranges);
                 } else {
                     let ranges: Vec<(u64, u64)> = placement
                         .segments
@@ -1295,6 +1322,7 @@ impl Snapshot {
                         })
                         .collect();
                     crate::dirty::consume_memory_ranges(placement.request.id, &ranges);
+                    crate::dirty::trim_memory_baseline(placement.request.id, &ranges);
                 }
             }
         }
@@ -1316,9 +1344,11 @@ impl Snapshot {
                     layouts: Vec::new(),
                 },
                 layers: Vec::new(),
-                buffer: None,
+                buffer_pieces: None,
                 gaps: Vec::new(),
-                stitch: Stitch::default(),
+                writebacks: Vec::new(),
+                terminal,
+                image_keys: Vec::new(),
             }));
         }
         let mut memory_items: Vec<(ObjectId, usize)> = Vec::new();
@@ -1343,9 +1373,11 @@ impl Snapshot {
                     layouts: Vec::new(),
                 },
                 layers: vec![None; request.ranges.len()],
-                buffer: None,
+                buffer_pieces: None,
                 gaps: Vec::new(),
-                stitch: Stitch::default(),
+                writebacks: Vec::new(),
+                terminal,
+                image_keys: Vec::new(),
             }));
             memory_items.push((request.id, first));
         }
@@ -1480,9 +1512,22 @@ impl Snapshot {
                     layouts: group.contents(),
                 },
                 layers: vec![None; group.placements.len()],
-                buffer: None,
+                buffer_pieces: None,
                 gaps,
-                stitch: Stitch::default(),
+                writebacks: Vec::new(),
+                terminal,
+                image_keys: group
+                    .placements
+                    .iter()
+                    .map(|placement| {
+                        (
+                            aspect_key(placement.request.aspect),
+                            placement.mip_level,
+                            placement.array_layer,
+                            placement.sample,
+                        )
+                    })
+                    .collect(),
             }));
             group_items.insert(*id, (first, group));
         }
@@ -1541,93 +1586,67 @@ impl Snapshot {
         });
         let recorded = recorded.flatten();
         for placement in &memories {
-            if placement.route != Route::Host {
+            if placement.route != Route::Device {
                 continue;
             }
+            let recorded_chunk = recorded.as_ref().is_some_and(|recorded| {
+                recorded
+                    .memories
+                    .contains(&(placement.request.id, placement.request.index))
+            });
             let Some((_, first)) = memory_items
                 .iter()
                 .find(|(id, _)| *id == placement.request.id)
             else {
                 continue;
             };
-            if let Some(Some(item)) = items.get_mut(*first)
-                && let Some(feed) = item.layers.get_mut(placement.request.index)
-            {
-                *feed = Some(LayerFeed::Host {
-                    size: placement.size,
+            let Some(Some(item)) = items.get_mut(*first) else {
+                continue;
+            };
+            if !recorded_chunk && !placement.segments.is_empty() {
+                item.push_gap(lampas_model::vulkan::ContentGap::AliasFailed);
+                continue;
+            }
+            let range_offset = placement.request.range_offset;
+            let memory_id = placement.request.id;
+            let block = placement.block;
+            let block_offset = placement.block_offset;
+            let set = compose_pieces(
+                placement.size,
+                &placement.segments,
+                move |start, _len| PieceSource::Device {
+                    block,
+                    offset: block_offset + start,
+                },
+                |start, len| {
+                    crate::dirty::baseline_memory_view(
+                        memory_id,
+                        range_offset + start,
+                        range_offset + start + len,
+                    )
+                    .into_iter()
+                    .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
+                    .collect()
+                },
+            );
+            for &(start, len) in &placement.segments {
+                if len == 0 {
+                    continue;
+                }
+                item.writebacks.push(Writeback::Memory {
+                    start: range_offset.saturating_add(start),
+                    len,
+                    source: SpanSource::Device {
+                        block: placement.block,
+                        offset: placement.block_offset + start,
+                    },
                 });
             }
-        }
-        for (first, group) in group_items.values() {
-            for (position, placement) in group.placements.iter().enumerate() {
-                if placement.route != Route::Host {
-                    continue;
-                }
-                if let Some(Some(item)) = items.get_mut(*first)
-                    && let Some(feed) = item.layers.get_mut(position)
-                {
-                    *feed = Some(LayerFeed::Host {
-                        size: placement.size,
-                    });
-                }
+            if let Some(layer) = item.layers.get_mut(placement.request.index) {
+                *layer = Some(set);
             }
         }
-        let mut reads = Vec::new();
         if let Some(recorded) = &recorded {
-            for (position, placement) in buffers.iter().enumerate() {
-                if placement.route == Route::Host {
-                    continue;
-                }
-                if placement.segments.is_empty() {
-                    continue;
-                }
-                if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
-                    item.buffer = Some(Feed {
-                        block: placement.block,
-                        offset: placement.block_offset,
-                        size: placement.size,
-                    });
-                }
-            }
-            for placement in &memories {
-                if placement.route == Route::Host {
-                    continue;
-                }
-                if placement.segments.is_empty() {
-                    continue;
-                }
-                if !recorded
-                    .memories
-                    .contains(&(placement.request.id, placement.request.index))
-                {
-                    let Some((_, first)) = memory_items
-                        .iter()
-                        .find(|(id, _)| *id == placement.request.id)
-                    else {
-                        continue;
-                    };
-                    if let Some(Some(item)) = items.get_mut(*first) {
-                        item.push_gap(lampas_model::vulkan::ContentGap::AliasFailed);
-                    }
-                    continue;
-                }
-                let Some((_, first)) = memory_items
-                    .iter()
-                    .find(|(id, _)| *id == placement.request.id)
-                else {
-                    continue;
-                };
-                let Some(Some(item)) = items.get_mut(*first) else {
-                    continue;
-                };
-                if let Some(feed) = item.layers.get_mut(placement.request.index) {
-                    *feed = Some(LayerFeed::Device(Feed {
-                        block: placement.block,
-                        offset: placement.block_offset,
-                        size: placement.size,
-                    }));
-                }
-            }
             for (gap_id, gap) in &recorded.extraction_gaps {
                 let Some((first, _)) = group_items.get(gap_id) else {
                     continue;
@@ -1636,27 +1655,99 @@ impl Snapshot {
                     item.push_gap(*gap);
                 }
             }
-            for (id, (first, group)) in &group_items {
-                let positions = recorded.positions.get(id);
-                for (position, placement) in group.placements.iter().enumerate() {
-                    if placement.route == Route::Host {
-                        continue;
+        }
+        for (id, (first, group)) in &group_items {
+            let positions = recorded
+                .as_ref()
+                .and_then(|recorded| recorded.positions.get(id));
+            for (position, placement) in group.placements.iter().enumerate() {
+                if placement.route != Route::Device {
+                    continue;
+                }
+                let Some(Some(item)) = items.get_mut(*first) else {
+                    continue;
+                };
+                let key = (
+                    aspect_key(placement.request.aspect),
+                    placement.mip_level,
+                    placement.array_layer,
+                    placement.sample,
+                );
+                if placement.segments.is_empty() {
+                    let anchor = crate::dirty::baseline_image_layer(placement.request.id, key)
+                        .expect("lampas inherit copy plan implies a baseline image layer exists");
+                    if let Some(layer) = item.layers.get_mut(position) {
+                        *layer = Some(PieceSet::bytes(placement.size, anchor));
                     }
-                    let Some(Some(item)) = items.get_mut(*first) else {
-                        continue;
-                    };
-                    let Some(feed) = item.layers.get_mut(position) else {
-                        continue;
-                    };
-                    if !positions.is_some_and(|recorded| recorded.contains(&position)) {
-                        continue;
-                    }
-                    *feed = Some(LayerFeed::Device(Feed {
+                    continue;
+                }
+                if !positions.is_some_and(|recorded| recorded.contains(&position)) {
+                    continue;
+                }
+                if let Some(layer) = item.layers.get_mut(position) {
+                    *layer = Some(PieceSet::device(
+                        placement.size,
+                        placement.block,
+                        placement.block_offset,
+                    ));
+                }
+                item.writebacks.push(Writeback::ImageLayer {
+                    key,
+                    len: placement.size,
+                    source: SpanSource::Device {
                         block: placement.block,
                         offset: placement.block_offset,
-                        size: placement.size,
-                    }));
+                    },
+                });
+            }
+        }
+        let mut reads = Vec::new();
+        {
+            for (position, placement) in buffers.iter().enumerate() {
+                if placement.route == Route::Host {
+                    continue;
                 }
+                let Some(Some(item)) = items.get_mut(buffer_items[position]) else {
+                    continue;
+                };
+                let size = placement.size;
+                if placement.segments.is_empty() {
+                    if size == 0 {
+                        item.buffer_pieces = Some(PieceSet {
+                            size: 0,
+                            pieces: Vec::new(),
+                        });
+                        continue;
+                    }
+                    let anchor = crate::dirty::baseline_buffer_bytes(placement.request.id)
+                        .expect("lampas inherit copy plan implies a baseline buffer exists");
+                    item.buffer_pieces = Some(PieceSet::bytes(size, anchor));
+                    continue;
+                }
+                if recorded.is_none() {
+                    continue;
+                }
+                let baseline = crate::dirty::baseline_buffer_bytes(placement.request.id);
+                let block = placement.block;
+                let block_offset = placement.block_offset;
+                let set = compose_pieces(
+                    size,
+                    &placement.segments,
+                    move |start, _len| PieceSource::Device {
+                        block,
+                        offset: block_offset + start,
+                    },
+                    move |start, len| match &baseline {
+                        Some(bytes) => vec![BaselineSlice {
+                            len,
+                            bytes: Arc::clone(bytes),
+                            offset: start,
+                        }],
+                        None => Vec::new(),
+                    },
+                );
+                item.buffer_pieces = Some(set);
+                item.writebacks.push(Writeback::Buffer);
             }
         }
         if let (Some(index), true) = (index, recorded.is_some()) {
@@ -1717,103 +1808,11 @@ impl Snapshot {
             .chain(memory_items.iter().map(|(_, first)| *first))
             .chain(group_items.values().map(|(first, _)| *first))
             .collect();
-        for (position, placement) in buffers.iter().enumerate() {
-            let Some(Some(item)) = items.get_mut(buffer_items[position]) else {
-                continue;
-            };
-            if placement.route == Route::Host {
-                if placement.size > 0 {
-                    item.stitch.buffer = Some((BufferStitch::Copy, Vec::new()));
-                }
-                continue;
-            }
-            let decision = if placement.segments.is_empty() {
-                BufferStitch::Inherit
-            } else if placement.segments.len() == 1 && placement.segments[0] == (0, placement.size)
-            {
-                BufferStitch::Copy
-            } else {
-                BufferStitch::Partial
-            };
-            let segments = placement
-                .segments
-                .iter()
-                .map(|&(start, length)| SegmentPlacement {
-                    start,
-                    length,
-                    block: placement.block,
-                    block_offset: placement.block_offset + start,
-                })
-                .collect();
-            item.stitch.buffer = Some((decision, segments));
-        }
-        for placement in &memories {
-            let Some((_, first)) = memory_items
-                .iter()
-                .find(|(id, _)| *id == placement.request.id)
-            else {
-                continue;
-            };
-            let Some(Some(item)) = items.get_mut(*first) else {
-                continue;
-            };
-            let key = LayerKey::Memory(placement.request.range_offset, placement.size);
-            let decision = if placement.route == Route::Host {
-                StitchLayer::Copy
-            } else if placement.segments.is_empty() {
-                StitchLayer::Inherit
-            } else if placement.segments.len() == 1 && placement.segments[0] == (0, placement.size)
-            {
-                StitchLayer::Copy
-            } else {
-                StitchLayer::Partial
-            };
-            let segments = placement
-                .segments
-                .iter()
-                .map(|&(start, length)| SegmentPlacement {
-                    start,
-                    length,
-                    block: placement.block,
-                    block_offset: placement.block_offset + start,
-                })
-                .collect();
-            item.stitch.layers.push(LayerStitch {
-                key,
-                decision,
-                segments,
-            });
-        }
-        for (first, group) in group_items.values() {
-            let Some(Some(item)) = items.get_mut(*first) else {
-                continue;
-            };
-            for placement in group.placements.iter() {
-                let key = LayerKey::Image(
-                    aspect_key(placement.request.aspect),
-                    placement.mip_level,
-                    placement.array_layer,
-                    placement.sample,
-                );
-                let decision = if placement.route == Route::Host {
-                    StitchLayer::Copy
-                } else if placement.segments.is_empty() {
-                    StitchLayer::Inherit
-                } else {
-                    StitchLayer::Copy
-                };
-                item.stitch.layers.push(LayerStitch {
-                    key,
-                    decision,
-                    segments: Vec::new(),
-                });
-            }
-        }
         for index in all_items {
             let needs_prepare = items
                 .get(index)
                 .and_then(|item| item.as_ref())
-                .is_some_and(|item| item.has_device_feed() || item.stitch.needs_prepare());
+                .is_some_and(|item| item.has_device_content() || item.needs_commit());
             if needs_prepare {
                 if let Some(read) = reads.last_mut() {
                     read.items.push(index);
@@ -2017,14 +2016,10 @@ impl Snapshot {
             } else {
                 Route::Device
             };
-            let segments = if route == Route::Host {
-                Vec::new()
-            } else {
-                match crate::dirty::clip_ranges(request.id, 0, size) {
-                    crate::dirty::Clip::Skip => Vec::new(),
-                    crate::dirty::Clip::Full => Placement::<BufferRequest>::full_segments(size),
-                    crate::dirty::Clip::Partial(segments) => segments,
-                }
+            let segments = match crate::dirty::clip_ranges(request.id, 0, size) {
+                crate::dirty::Clip::Skip => Vec::new(),
+                crate::dirty::Clip::Full => Placement::<BufferRequest>::full_segments(size),
+                crate::dirty::Clip::Partial(segments) => segments,
             };
             buffers.push(Placement {
                 request: *request,
@@ -2054,23 +2049,13 @@ impl Snapshot {
                 } else {
                     Route::Device
                 };
-                let segments = if route == Route::Host {
-                    Vec::new()
-                } else if !crate::dirty::baseline_covers_memory_range(
-                    request.id,
-                    range_offset,
-                    size,
-                ) {
-                    Placement::<MemoryChunk>::full_segments(size)
-                } else {
-                    match crate::dirty::clip_ranges(request.id, range_offset, size) {
-                        crate::dirty::Clip::Skip => Vec::new(),
-                        crate::dirty::Clip::Full => Placement::<MemoryChunk>::full_segments(size),
-                        crate::dirty::Clip::Partial(segments) => segments
-                            .iter()
-                            .map(|&(start, length)| (start - range_offset, length))
-                            .collect(),
-                    }
+                let segments = match crate::dirty::clip_memory(request.id, range_offset, size) {
+                    crate::dirty::Clip::Skip => Vec::new(),
+                    crate::dirty::Clip::Full => Placement::<MemoryChunk>::full_segments(size),
+                    crate::dirty::Clip::Partial(segments) => segments
+                        .iter()
+                        .map(|&(start, length)| (start - range_offset, length))
+                        .collect(),
                 };
                 memories.push(Placement {
                     request: MemoryChunk {
@@ -2151,36 +2136,26 @@ impl Snapshot {
                 }
             }
         }
-        let mut skips: BTreeMap<ObjectId, bool> = BTreeMap::new();
-        for placement in &images {
-            if placement.route != Route::Device {
-                continue;
-            }
-            let entry = skips.entry(placement.request.id).or_insert(true);
-            let key = (
-                placement.request.aspect as u32,
-                placement.mip_level,
-                placement.array_layer,
-                placement.sample,
-            );
-            if !crate::dirty::baseline_covers_image_layer(placement.request.id, key) {
-                *entry = false;
-            }
-        }
-        let dirty_images: BTreeSet<ObjectId> = images
-            .iter()
-            .filter(|placement| placement.route == Route::Device)
-            .filter(|placement| crate::dirty::copy_needed(placement.request.id))
-            .map(|placement| placement.request.id)
-            .collect();
         for placement in &mut images {
             if placement.route != Route::Device {
                 continue;
             }
-            let covered = skips.get(&placement.request.id).copied().unwrap_or(false);
-            if covered && !dirty_images.contains(&placement.request.id) {
-                placement.segments.clear();
+            let id = placement.request.id;
+            let key = (
+                aspect_key(placement.request.aspect),
+                placement.mip_level,
+                placement.array_layer,
+                placement.sample,
+            );
+            let covered = crate::dirty::baseline_covers_image_layer(id, key);
+            if !covered {
+                continue;
             }
+            if crate::dirty::image_cell_dirty(id, key.0, placement.mip_level, placement.array_layer)
+            {
+                continue;
+            }
+            placement.segments.clear();
         }
         Plan {
             buffers,
@@ -2880,6 +2855,23 @@ impl Snapshot {
             if placement.route != Route::Host {
                 continue;
             }
+            if placement.segments.is_empty() {
+                if placement.size == 0 {
+                    if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
+                        item.buffer_pieces = Some(PieceSet {
+                            size: 0,
+                            pieces: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                let anchor = crate::dirty::baseline_buffer_bytes(placement.request.id)
+                    .expect("lampas inherit host copy plan implies a baseline buffer exists");
+                if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
+                    item.buffer_pieces = Some(PieceSet::bytes(placement.size, anchor));
+                }
+                continue;
+            }
             let Some((memory, bind)) = placement.request.host_read else {
                 continue;
             };
@@ -2896,17 +2888,95 @@ impl Snapshot {
                 bind.saturating_add(placement.size),
                 Some(window),
             );
-            let data = unsafe {
-                std::slice::from_raw_parts(base as *const u8, placement.size as usize).to_vec()
-            };
-            if let Some(Some(item)) = items.get_mut(buffer_items[position])
-                && let Content::Buffer { data: target, .. } = &mut item.captured.content
-            {
-                *target = data;
+            let copied_len: u64 = placement.segments.iter().map(|&(_, len)| len).sum();
+            let mut data = Vec::with_capacity(copied_len as usize);
+            let mut copied_offsets: Vec<u64> = Vec::with_capacity(placement.segments.len());
+            let mut run = 0u64;
+            for &(start, len) in &placement.segments {
+                copied_offsets.push(run);
+                data.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts((base + start as usize) as *const u8, len as usize)
+                });
+                run += len;
+            }
+            crate::state::account_stitch(copied_len);
+            crate::state::account_copy(copied_len, placement.size);
+            if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
+                let bytes = Arc::new(data);
+                let baseline = crate::dirty::baseline_buffer_bytes(placement.request.id);
+                let set = compose_pieces(
+                    placement.size,
+                    &placement.segments,
+                    {
+                        let bytes = Arc::clone(&bytes);
+                        let offsets = copied_offsets.clone();
+                        let starts: Vec<u64> =
+                            placement.segments.iter().map(|&(start, _)| start).collect();
+                        move |start, _len| {
+                            let position = starts
+                                .iter()
+                                .position(|&candidate| candidate == start)
+                                .expect("lampas host copy composition visits each copied segment");
+                            PieceSource::Bytes {
+                                bytes: Arc::clone(&bytes),
+                                offset: offsets[position],
+                            }
+                        }
+                    },
+                    move |start, len| match &baseline {
+                        Some(bytes) => vec![BaselineSlice {
+                            len,
+                            bytes: Arc::clone(bytes),
+                            offset: start,
+                        }],
+                        None => Vec::new(),
+                    },
+                );
+                item.buffer_pieces = Some(set);
+                item.writebacks.push(Writeback::Buffer);
             }
         }
         for placement in memories {
             if placement.route != Route::Host {
+                continue;
+            }
+            let Some((_, first)) = memory_items
+                .iter()
+                .find(|(id, _)| *id == placement.request.id)
+            else {
+                continue;
+            };
+            if placement.segments.is_empty() {
+                let anchor = crate::dirty::baseline_memory_view(
+                    placement.request.id,
+                    placement.request.range_offset,
+                    placement
+                        .request
+                        .range_offset
+                        .saturating_add(placement.size),
+                );
+                assert!(
+                    anchor.iter().map(|(len, _, _)| *len).sum::<u64>() == placement.size,
+                    "lampas inherit host copy plan implies full baseline memory coverage"
+                );
+                if let Some(Some(item)) = items.get_mut(*first) {
+                    let mut pieces = Vec::new();
+                    let mut cursor = 0u64;
+                    for (len, bytes, offset) in anchor {
+                        pieces.push(Piece {
+                            start: cursor,
+                            len,
+                            source: PieceSource::Bytes { bytes, offset },
+                        });
+                        cursor += len;
+                    }
+                    if let Some(layer) = item.layers.get_mut(placement.request.index) {
+                        *layer = Some(PieceSet {
+                            size: placement.size,
+                            pieces,
+                        });
+                    }
+                }
                 continue;
             }
             let Some((base, window)) = memory_view(
@@ -2929,20 +2999,69 @@ impl Snapshot {
                     .saturating_add(placement.size),
                 Some(window),
             );
-            let data = unsafe {
-                std::slice::from_raw_parts(base as *const u8, placement.size as usize).to_vec()
-            };
-            let Some((_, first)) = memory_items
-                .iter()
-                .find(|(id, _)| *id == placement.request.id)
-            else {
-                continue;
-            };
-            if let Some(Some(item)) = items.get_mut(*first)
-                && let Content::Memory { ranges, .. } = &mut item.captured.content
-                && let Some(range) = ranges.get_mut(placement.request.index)
-            {
-                range.data = data;
+            let copied_len: u64 = placement.segments.iter().map(|&(_, len)| len).sum();
+            let mut data = Vec::with_capacity(copied_len as usize);
+            let mut run = 0u64;
+            let mut copied_offsets: Vec<u64> = Vec::with_capacity(placement.segments.len());
+            for &(start, len) in &placement.segments {
+                copied_offsets.push(run);
+                data.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts((base + start as usize) as *const u8, len as usize)
+                });
+                run += len;
+            }
+            crate::state::account_stitch(copied_len);
+            crate::state::account_copy(copied_len, placement.size);
+            if let Some(Some(item)) = items.get_mut(*first) {
+                let bytes = Arc::new(data);
+                let shared = Arc::clone(&bytes);
+                let memory_id = placement.request.id;
+                let range_offset = placement.request.range_offset;
+                let set = compose_pieces(
+                    placement.size,
+                    &placement.segments,
+                    {
+                        let bytes = Arc::clone(&bytes);
+                        let offsets = copied_offsets.clone();
+                        let starts: Vec<u64> =
+                            placement.segments.iter().map(|&(start, _)| start).collect();
+                        move |start, _len| {
+                            let position = starts
+                                .iter()
+                                .position(|&candidate| candidate == start)
+                                .expect("lampas host copy composition visits each copied segment");
+                            PieceSource::Bytes {
+                                bytes: Arc::clone(&bytes),
+                                offset: offsets[position],
+                            }
+                        }
+                    },
+                    move |start, len| {
+                        crate::dirty::baseline_memory_view(
+                            memory_id,
+                            range_offset + start,
+                            range_offset + start + len,
+                        )
+                        .into_iter()
+                        .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
+                        .collect()
+                    },
+                );
+                if let Some(layer) = item.layers.get_mut(placement.request.index) {
+                    *layer = Some(set);
+                }
+                for (&(start, len), &piece_offset) in
+                    placement.segments.iter().zip(copied_offsets.iter())
+                {
+                    item.writebacks.push(Writeback::Memory {
+                        start: placement.request.range_offset.saturating_add(start),
+                        len,
+                        source: SpanSource::Bytes {
+                            bytes: Arc::clone(&shared),
+                            offset: piece_offset,
+                        },
+                    });
+                }
             }
         }
         for (memory, _) in mapped {
@@ -2994,11 +3113,22 @@ impl Snapshot {
                                 item.push_gap(lampas_model::vulkan::ContentGap::HostUnreachable);
                             }
                         }
-                        if let Some(Some(item)) = items.get_mut(*first)
-                            && let Content::Image { layers, .. } = &mut item.captured.content
-                            && let Some(layer) = layers.get_mut(index)
-                        {
-                            layer.data = data;
+                        if let Some(Some(item)) = items.get_mut(*first) {
+                            crate::state::account_stitch(placement.size);
+                            let bytes = Arc::new(data);
+                            if let Some(layer) = item.layers.get_mut(index) {
+                                *layer = Some(PieceSet::bytes(placement.size, Arc::clone(&bytes)));
+                            }
+                            item.writebacks.push(Writeback::ImageLayer {
+                                key: (
+                                    aspect_key(placement.request.aspect),
+                                    placement.mip_level,
+                                    placement.array_layer,
+                                    placement.sample,
+                                ),
+                                len: placement.size,
+                                source: SpanSource::Bytes { bytes, offset: 0 },
+                            });
                         }
                     }
                     None => {

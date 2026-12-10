@@ -187,26 +187,29 @@ impl JobState {
     }
 }
 
+enum Progress {
+    Tracking(InFlight),
+    Finished(Resolved),
+}
+
 pub struct Shared {
-    completed: Mutex<BTreeMap<u64, Resolved>>,
-    in_flight: Mutex<BTreeMap<u64, InFlight>>,
+    progress: Mutex<BTreeMap<u64, Progress>>,
     ready: Condvar,
 }
 
 impl Shared {
-    fn completed_lock(&self) -> MutexGuard<'_, BTreeMap<u64, Resolved>> {
-        lock(&self.completed)
-    }
-
     fn deposit(&self, resolved: Resolved) {
-        lock(&self.in_flight).remove(&resolved.sequence);
-        self.completed_lock().insert(resolved.sequence, resolved);
+        lock(&self.progress).insert(resolved.sequence, Progress::Finished(resolved));
         self.ready.notify_all();
     }
 
     pub fn blocking_reads(&self, queue: usize) -> Vec<Arc<ReadControl>> {
-        lock(&self.in_flight)
+        lock(&self.progress)
             .values()
+            .filter_map(|progress| match progress {
+                Progress::Tracking(in_flight) => Some(in_flight),
+                Progress::Finished(_) => None,
+            })
             .flat_map(|in_flight| in_flight.reads.iter().cloned())
             .filter(|control| control.queue != queue)
             .filter(|control| !control.is_signaled())
@@ -214,8 +217,12 @@ impl Shared {
     }
 
     pub fn referencing(&self, hazard: impl Fn(&Flight) -> bool) -> Vec<Arc<ReadControl>> {
-        lock(&self.in_flight)
+        lock(&self.progress)
             .values()
+            .filter_map(|progress| match progress {
+                Progress::Tracking(in_flight) => Some(in_flight),
+                Progress::Finished(_) => None,
+            })
             .filter(|in_flight| hazard(&in_flight.flight))
             .flat_map(|in_flight| in_flight.reads.iter().cloned())
             .filter(|control| !control.is_signaled())
@@ -409,8 +416,7 @@ impl Executor {
     pub fn new() -> Self {
         let lanes = Arc::new(Lanes {
             shared: Arc::new(Shared {
-                completed: Mutex::new(BTreeMap::new()),
-                in_flight: Mutex::new(BTreeMap::new()),
+                progress: Mutex::new(BTreeMap::new()),
                 ready: Condvar::new(),
             }),
             prepare: Arc::new(TaskQueue::default()),
@@ -455,15 +461,15 @@ impl Executor {
         for read in &reads {
             controls.push(Arc::clone(&read.control));
         }
-        lock(&self.lanes.shared.in_flight).insert(
+        lock(&self.lanes.shared.progress).insert(
             sequence,
-            InFlight {
+            Progress::Tracking(InFlight {
                 flight: Flight {
                     device_resources: std::mem::take(&mut pending.device_resources),
                     memories: std::mem::take(&mut pending.memories),
                 },
                 reads: controls,
-            },
+            }),
         );
         let job = Arc::new(JobState {
             stage: pending.stage,
@@ -491,7 +497,7 @@ impl Executor {
                 let stitch = items
                     .get(index)
                     .and_then(|item| item.as_ref())
-                    .is_some_and(|item| item.stitch.needs_prepare());
+                    .is_some_and(|item| item.needs_commit());
                 if stitch {
                     stitch_hosts.push(index);
                 } else {
@@ -523,26 +529,38 @@ impl Executor {
     }
 
     pub fn take(&self, sequence: u64) -> Option<Resolved> {
-        self.lanes.shared.completed_lock().remove(&sequence)
+        let mut progress = lock(&self.lanes.shared.progress);
+        if !matches!(progress.get(&sequence), Some(Progress::Finished(_))) {
+            return None;
+        }
+        match progress.remove(&sequence) {
+            Some(Progress::Finished(resolved)) => Some(resolved),
+            _ => None,
+        }
     }
 
     pub fn wait(&self, sequence: u64) -> Option<Resolved> {
-        let mut completed = self.lanes.shared.completed_lock();
+        let mut progress = lock(&self.lanes.shared.progress);
         loop {
-            if let Some(resolved) = completed.remove(&sequence) {
-                return Some(resolved);
+            match progress.get(&sequence) {
+                Some(Progress::Finished(_)) => {
+                    if let Some(Progress::Finished(resolved)) = progress.remove(&sequence) {
+                        return Some(resolved);
+                    }
+                }
+                Some(Progress::Tracking(_)) => {
+                    let (guard, _) = self
+                        .lanes
+                        .shared
+                        .ready
+                        .wait_timeout(progress, Duration::from_millis(50))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    progress = guard;
+                }
+                None => {
+                    return None;
+                }
             }
-            let tracked = lock(&self.lanes.shared.in_flight).contains_key(&sequence);
-            if !tracked {
-                return None;
-            }
-            let (guard, _) = self
-                .lanes
-                .shared
-                .ready
-                .wait_timeout(completed, Duration::from_millis(50))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            completed = guard;
         }
     }
 

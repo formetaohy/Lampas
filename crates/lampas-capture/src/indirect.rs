@@ -1,4 +1,4 @@
-﻿use std::collections::BTreeMap;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use ash::vk::{self, Handle};
@@ -270,10 +270,15 @@ pub fn transfer_written(
     targets: &[(ObjectId, u64, u64)],
 ) -> bool {
     for scan in scans.values() {
-        let hit = scan.transfer_writes.iter().any(|(target, start, end)| {
-            targets
+        let hit = scan.transfer_writes.iter().any(|note| match note {
+            crate::state::WriteNote::Bytes {
+                resource,
+                start,
+                end,
+            } => targets
                 .iter()
-                .any(|(buffer, first, last)| *target == *buffer && start < last && first < end)
+                .any(|(buffer, first, last)| resource == buffer && start < last && first < end),
+            crate::state::WriteNote::ImageCells { .. } => false,
         });
         if hit {
             return true;

@@ -379,7 +379,15 @@ impl Scene {
             timelines: HashSet::new(),
             requirements: HashMap::new(),
             memory_resources: HashMap::new(),
-            capture_device: capture.physical_devices.first().cloned(),
+            capture_device: capture
+                .devices
+                .first()
+                .and_then(|device| {
+                    capture
+                        .physical_devices
+                        .get(device.physical_device as usize)
+                })
+                .cloned(),
             dedicated_resources: HashMap::new(),
             owned: HashMap::new(),
             reallocated_captured_memory: false,

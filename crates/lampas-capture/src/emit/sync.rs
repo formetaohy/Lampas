@@ -425,9 +425,11 @@ pub fn copy_query_pool_results(
         writer.u64(stride);
         writer.u32(flags);
         if !buffer.is_none() {
-            state
-                .transfer_writes
-                .push((buffer, offset, offset.saturating_add(bytes)));
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                buffer,
+                offset,
+                offset.saturating_add(bytes),
+            ));
         }
         state.use_resource(buffer);
     });

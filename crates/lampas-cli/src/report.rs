@@ -596,6 +596,15 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 duration(overhead.finalize_nanos)
             ),
         );
+        fact(
+            "overheadCopies",
+            format!(
+                "copied={} of={} stitched={}",
+                bytes(overhead.copied_bytes),
+                bytes(overhead.copy_full_bytes),
+                bytes(overhead.stitch_bytes)
+            ),
+        );
     }
     let submissions = capture
         .frame_ops_for(frame.frame)

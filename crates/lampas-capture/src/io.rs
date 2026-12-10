@@ -47,13 +47,14 @@ impl CapturePayload {
             let (drain, gate, join, finalize) = crate::state::overhead_segments();
             let (copied, copied_full) = crate::state::copy_metering();
             eprintln!(
-                "w capture overhead segments drain {} ms, gate {} ms, join {} ms, finalize {} ms, copies {} MiB of {} MiB full",
+                "w capture overhead segments drain {} ms, gate {} ms, join {} ms, finalize {} ms, copies {} MiB of {} MiB full, stitched {} MiB",
                 drain as f64 / 1e6,
                 gate as f64 / 1e6,
                 join as f64 / 1e6,
                 finalize as f64 / 1e6,
                 copied as f64 / 1048576.0,
-                copied_full as f64 / 1048576.0
+                copied_full as f64 / 1048576.0,
+                crate::state::stitch_metering() as f64 / 1048576.0
             );
         }
         written

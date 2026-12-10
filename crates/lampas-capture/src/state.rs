@@ -568,11 +568,58 @@ pub struct RecordingScan {
     pub children: Arc<BTreeSet<u32>>,
     pub descriptor_sets: Arc<BTreeSet<ObjectId>>,
     pub descriptor_buffers: Arc<BTreeSet<(ObjectId, u64, ObjectId)>>,
+    pub storage_targets: Arc<BTreeSet<ObjectId>>,
     pub queries: Arc<BTreeMap<ObjectId, BTreeSet<u32>>>,
     pub indirect2: Arc<Vec<(u32, lampas_model::vulkan::BufferSlice)>>,
     pub range_arrays: Arc<Vec<(lampas_core::ObjectId, u64, u64)>>,
-    pub transfer_writes: Arc<Vec<(ObjectId, u64, u64)>>,
+    pub transfer_writes: Arc<Vec<WriteNote>>,
     pub shader_writes: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WriteNote {
+    Bytes {
+        resource: ObjectId,
+        start: u64,
+        end: u64,
+    },
+    ImageCells {
+        resource: ObjectId,
+        range: lampas_model::vulkan::SubresourceRange,
+    },
+}
+
+impl WriteNote {
+    pub fn bytes(resource: ObjectId, start: u64, end: u64) -> Self {
+        Self::Bytes {
+            resource,
+            start,
+            end,
+        }
+    }
+
+    pub fn image(resource: ObjectId, range: lampas_model::vulkan::SubresourceRange) -> Self {
+        Self::ImageCells { resource, range }
+    }
+
+    pub fn whole_image(resource: ObjectId) -> Self {
+        Self::ImageCells {
+            resource,
+            range: lampas_model::vulkan::SubresourceRange {
+                aspect: u32::MAX,
+                base_mip_level: 0,
+                level_count: lampas_model::vulkan::layout::REMAINING_MIP_LEVELS,
+                base_array_layer: 0,
+                layer_count: lampas_model::vulkan::layout::REMAINING_ARRAY_LAYERS,
+            },
+        }
+    }
+
+    pub fn resource(&self) -> ObjectId {
+        match *self {
+            Self::Bytes { resource, .. } | Self::ImageCells { resource, .. } => resource,
+        }
+    }
 }
 
 pub struct RecordingState {
@@ -583,10 +630,11 @@ pub struct RecordingState {
     pub children: BTreeSet<u32>,
     pub descriptor_sets: BTreeSet<ObjectId>,
     pub descriptor_buffers: BTreeSet<(ObjectId, u64, ObjectId)>,
+    pub storage_targets: BTreeSet<ObjectId>,
     pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
     pub indirect2: Vec<(u32, lampas_model::vulkan::BufferSlice)>,
     pub range_arrays: Vec<(lampas_core::ObjectId, u64, u64)>,
-    pub transfer_writes: Vec<(ObjectId, u64, u64)>,
+    pub transfer_writes: Vec<WriteNote>,
     pub shader_writes: bool,
     pub commands: u32,
 }
@@ -601,6 +649,7 @@ impl RecordingState {
             children: BTreeSet::new(),
             descriptor_sets: BTreeSet::new(),
             descriptor_buffers: BTreeSet::new(),
+            storage_targets: BTreeSet::new(),
             queries: BTreeMap::new(),
             indirect2: Vec::new(),
             range_arrays: Vec::new(),
@@ -626,6 +675,8 @@ pub struct RecordingBuffer {
     pub commands: u32,
     pub state: RecordingState,
     pub submitted: bool,
+    pub superseded: bool,
+    pub referenced: bool,
     pub scan_cache: Option<Arc<RecordingScan>>,
 }
 
@@ -643,6 +694,7 @@ impl RecordingBuffer {
             children: Arc::new(self.state.children.clone()),
             descriptor_sets: Arc::new(self.state.descriptor_sets.clone()),
             descriptor_buffers: Arc::new(self.state.descriptor_buffers.clone()),
+            storage_targets: Arc::new(self.state.storage_targets.clone()),
             queries: Arc::new(self.state.queries.clone()),
             indirect2: Arc::new(self.state.indirect2.clone()),
             range_arrays: Arc::new(self.state.range_arrays.clone()),
@@ -1069,6 +1121,7 @@ pub struct Tables {
     pub overhead_record_nanos: std::sync::atomic::AtomicU64,
     pub copy_bytes: std::sync::atomic::AtomicU64,
     pub copy_bytes_full: std::sync::atomic::AtomicU64,
+    pub stitch_bytes: std::sync::atomic::AtomicU64,
     pub overhead_drain_nanos: std::sync::atomic::AtomicU64,
     pub overhead_gate_nanos: std::sync::atomic::AtomicU64,
     pub overhead_join_nanos: std::sync::atomic::AtomicU64,
@@ -1143,6 +1196,7 @@ impl Tables {
             overhead_record_nanos: std::sync::atomic::AtomicU64::new(0),
             copy_bytes: std::sync::atomic::AtomicU64::new(0),
             copy_bytes_full: std::sync::atomic::AtomicU64::new(0),
+            stitch_bytes: std::sync::atomic::AtomicU64::new(0),
             overhead_drain_nanos: std::sync::atomic::AtomicU64::new(0),
             overhead_gate_nanos: std::sync::atomic::AtomicU64::new(0),
             overhead_join_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -1463,6 +1517,28 @@ pub fn lock_recording(entry: &Arc<Mutex<RecordingBuffer>>) -> MutexGuard<'_, Rec
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+pub fn supersede_recording(recording: u32) {
+    if recording == 0 {
+        return;
+    }
+    let Some(entry) = tables().recordings_read().get(&recording).cloned() else {
+        return;
+    };
+    lock_recording(&entry).superseded = true;
+}
+
+pub fn reference_recordings(recordings: impl IntoIterator<Item = u32>) {
+    for recording in recordings {
+        if recording == 0 {
+            continue;
+        }
+        let Some(entry) = tables().recordings_read().get(&recording).cloned() else {
+            continue;
+        };
+        lock_recording(&entry).referenced = true;
+    }
+}
+
 static TABLES: OnceLock<Tables> = OnceLock::new();
 
 pub fn tables() -> &'static Tables {
@@ -1670,14 +1746,20 @@ pub fn destroy_command_pool_shared(pool: usize) {
         .filter(|(_, data)| data.pool == pool)
         .map(|(handle, _)| *handle)
         .collect();
-    {
+    let victims: Vec<u32> = {
         let mut write = tables().command_buffers_write();
+        let mut victims = Vec::new();
         for handle in &command_buffers {
             if let Some(data) = write.get(handle) {
+                victims.push(data.recording);
                 data.epoch.invalidate();
             }
             write.remove(handle);
         }
+        victims
+    };
+    for victim in victims {
+        supersede_recording(victim);
     }
     for handle in command_buffers {
         destroy_object_shared(ObjectKind::CommandBuffer, handle);
@@ -1893,6 +1975,23 @@ pub fn forget_memory_writes_shared(memory: ObjectId) {
         .collect();
     for key in stale {
         table.writes.remove(&key);
+    }
+}
+
+pub fn invalidate_descriptor_writes_shared(memory: ObjectId, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let mut table = tables()
+        .descriptor_writes
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hit = table
+        .writes
+        .range((memory, 0)..(memory, end))
+        .any(|((_, offset), write)| offset.saturating_add(write.size) > start);
+    if hit {
+        table.generation = table.generation.saturating_add(1);
     }
 }
 
@@ -2697,15 +2796,21 @@ impl Layer {
     }
 
     pub fn reset_command_pool(&mut self, pool: usize) {
-        {
+        let victims: Vec<u32> = {
             let mut write = tables().command_buffers_write();
+            let mut victims = Vec::new();
             for data in write.values_mut() {
                 if data.pool == pool {
+                    victims.push(data.recording);
                     data.recording = 0;
                     data.entry = None;
                     data.epoch.invalidate();
                 }
             }
+            victims
+        };
+        for victim in victims {
+            supersede_recording(victim);
         }
         self.retain_recordings();
     }
@@ -2719,43 +2824,10 @@ impl Layer {
     }
 
     pub fn retain_recordings(&mut self) {
-        let mut keep: BTreeSet<u32> = BTreeSet::new();
-        for data in tables().command_buffers_read().values() {
-            if data.recording != 0 {
-                keep.insert(data.recording);
-            }
-        }
-        keep.extend(self.frame_recordings.iter().copied());
-        keep.extend(self.last_frame_recordings.iter().copied());
-        keep.extend(self.submitted_recordings.iter().copied());
-        keep.extend(self.last_submitted_recordings.iter().copied());
-        let mut pending: Vec<u32> = keep.iter().copied().collect();
-        {
-            let recordings = tables().recordings_read();
-            while let Some(recording) = pending.pop() {
-                let children: Vec<u32> = recordings
-                    .get(&recording)
-                    .map(|entry| {
-                        crate::state::lock_recording(entry)
-                            .state
-                            .children
-                            .iter()
-                            .copied()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for child in children {
-                    if keep.insert(child) {
-                        pending.push(child);
-                    }
-                }
-            }
-        }
-        tables()
-            .recordings_write()
-            .retain(|recording, _| keep.contains(recording));
-        self.submitted_recordings
-            .retain(|recording| keep.contains(recording));
+        tables().recordings_write().retain(|_, entry| {
+            let buffer = crate::state::lock_recording(entry);
+            !(buffer.superseded && !buffer.referenced)
+        });
     }
 
     pub fn destroy_command_pool(&mut self, pool: usize) {
@@ -2765,14 +2837,20 @@ impl Layer {
             .filter(|(_, data)| data.pool == pool)
             .map(|(handle, _)| *handle)
             .collect();
-        {
+        let victims: Vec<u32> = {
             let mut write = tables().command_buffers_write();
+            let mut victims = Vec::new();
             for handle in &command_buffers {
                 if let Some(data) = write.get(handle) {
+                    victims.push(data.recording);
                     data.epoch.invalidate();
                 }
                 write.remove(handle);
             }
+            victims
+        };
+        for victim in victims {
+            supersede_recording(victim);
         }
         for handle in command_buffers {
             self.destroy_object(ObjectKind::CommandBuffer, handle);
@@ -4376,6 +4454,8 @@ pub fn detach_capture(
                     commands: buffer.commands,
                     state: RecordingState::new(ColorState::Absent),
                     submitted: buffer.submitted,
+                    superseded: buffer.superseded,
+                    referenced: buffer.referenced,
                     scan_cache: None,
                 }
             })
@@ -4403,6 +4483,12 @@ pub fn account_copy(bytes: u64, full: u64) {
         .fetch_add(full, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn account_stitch(bytes: u64) {
+    tables()
+        .stitch_bytes
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn copy_metering() -> (u64, u64) {
     let table = tables();
     (
@@ -4411,6 +4497,12 @@ pub fn copy_metering() -> (u64, u64) {
             .copy_bytes_full
             .load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+pub fn stitch_metering() -> u64 {
+    tables()
+        .stitch_bytes
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn account_drain(elapsed: std::time::Duration) {

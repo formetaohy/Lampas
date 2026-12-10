@@ -343,6 +343,20 @@ fn skip_spans(
     merged
 }
 
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => {
+                last.1 = last.1.max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    *ranges = merged;
+}
+
 fn buffer_exclusions(spans: &[ResourceSpan]) -> Vec<(u64, u64)> {
     let mut intervals = Vec::new();
     for span in spans {
@@ -876,6 +890,42 @@ pub fn run(
     for span in unproven {
         spans.entry(span.resource).or_default().push(span.span);
     }
+    let mut memory_unordered: std::collections::BTreeMap<ObjectId, Vec<(u64, u64)>> =
+        std::collections::BTreeMap::new();
+    for (resource, resource_spans) in &spans {
+        if capture.sparse_images.contains_key(resource)
+            && resource_spans
+                .iter()
+                .any(|span| matches!(span, ResourceSpan::Bytes { .. }))
+        {
+            crate::replay::trace(&format!(
+                "resource #{resource} is a sparse image touched without any ordering the frame proves through host byte coordinates, so replay cannot map those bytes onto backing memory and leaves them out of the unordered accounting"
+            ));
+        }
+        let segments = lampas_frame::unordered_memory_spans(
+            capture,
+            frame,
+            *resource,
+            resource_spans.as_slice(),
+        );
+        let mut by_memory: std::collections::BTreeMap<ObjectId, u64> =
+            std::collections::BTreeMap::new();
+        for &(memory, offset, size) in &segments {
+            memory_unordered
+                .entry(memory)
+                .or_default()
+                .push((offset, offset.saturating_add(size)));
+            *by_memory.entry(memory).or_insert(0) += size;
+        }
+        for (memory, bytes) in by_memory {
+            crate::replay::trace(&format!(
+                "resource #{resource} is a sparse resource touched without any ordering the frame proves, so the unordered spans are mapped onto memory object #{memory} and {bytes} byte(s) are left out of the comparison"
+            ));
+        }
+    }
+    for segments in memory_unordered.values_mut() {
+        merge_ranges(segments);
+    }
     let mut opaque: std::collections::BTreeMap<ObjectId, Vec<Span>> = nondeterministic.clone();
     for (structure, builds) in &capture.acceleration_builds {
         if let Some(entry) = capture.objects.get(*structure)
@@ -1027,10 +1077,14 @@ pub fn run(
             None
         };
         let mut resource = Totals::default();
+        let mut exclusions = buffer_exclusions(resource_spans);
+        if let Some(segments) = memory_unordered.get(&id) {
+            exclusions.extend(segments.iter().copied());
+        }
         let skips = skip_spans(
             relocated.get(&id).map_or(&empty, Vec::as_slice),
             nondeterministic.get(&id).map_or(&empty, Vec::as_slice),
-            &buffer_exclusions(resource_spans),
+            &exclusions,
         );
         compare(
             &mut reader,

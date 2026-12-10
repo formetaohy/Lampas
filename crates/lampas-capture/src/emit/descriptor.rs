@@ -296,6 +296,7 @@ fn emit_push_descriptor_set(
                 .expect("lampas descriptor binding fits the capture format");
         }
         note_binding_resources(state, bindings);
+        crate::emit::collect_storage_targets(bindings, &mut state.storage_targets);
     });
 }
 

@@ -83,13 +83,17 @@ fn note_rendering_attachment(state: &mut RecordingState, attachment: &Attachment
         || attachment.store_op == vk::AttachmentStoreOp::NONE.as_raw() as u32
         || attachment.load_op == vk::AttachmentLoadOp::CLEAR.as_raw() as u32;
     if written {
-        if let Some((image, _)) = view_range_shared(attachment.view) {
-            state.transfer_writes.push((image, 0, u64::MAX));
+        if let Some((image, range)) = view_range_shared(attachment.view) {
+            state
+                .transfer_writes
+                .push(crate::state::WriteNote::image(image, range));
         }
         if let Some(resolve) = attachment.resolve_view
-            && let Some((image, _)) = view_range_shared(resolve)
+            && let Some((image, range)) = view_range_shared(resolve)
         {
-            state.transfer_writes.push((image, 0, u64::MAX));
+            state
+                .transfer_writes
+                .push(crate::state::WriteNote::image(image, range));
         }
     }
     if let Some((image, range)) = view_range_shared(attachment.view) {
@@ -419,24 +423,17 @@ pub fn begin_render_pass(
                 }
             }
         }
-        if attachments.is_empty() {
-            let images = tables()
-                .framebuffer_images
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&framebuffer)
-                .cloned()
-                .unwrap_or_default();
-            for image in images {
+        for view in &views {
+            if let Some((image, range)) = view_range_shared(*view) {
                 state.use_resource(image);
-                state.transfer_writes.push((image, 0, u64::MAX));
-            }
-        } else {
-            for view in &attachments {
-                if let Some(image) = crate::emit::image_of_view_shared(*view) {
-                    state.use_resource(image);
-                    state.transfer_writes.push((image, 0, u64::MAX));
-                }
+                state
+                    .transfer_writes
+                    .push(crate::state::WriteNote::image(image, range));
+            } else if let Some(image) = crate::emit::image_of_view_shared(*view) {
+                state.use_resource(image);
+                state
+                    .transfer_writes
+                    .push(crate::state::WriteNote::whole_image(image));
             }
         }
         state
@@ -478,8 +475,10 @@ pub fn clear_attachments(
     emit_command(entry, |state, writer| {
         if let ColorState::Views(views) = &state.colors {
             for view in views {
-                if let Some(image) = crate::emit::image_of_view_shared(*view) {
-                    state.transfer_writes.push((image, 0, u64::MAX));
+                if let Some((image, range)) = view_range_shared(*view) {
+                    state
+                        .transfer_writes
+                        .push(crate::state::WriteNote::image(image, range));
                 }
             }
         }
