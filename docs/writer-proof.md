@@ -591,3 +591,44 @@ assert verify(replay(A)) == verify(replay(B))
 | 内存映射换 shadow 指针 | state.rs:2199-2234（record_memory_map） |
 | 写回是 GPU 可见性的唯一通道 | readback.rs:2840 的 real_at 选路 + watch.rs:462-468 |
 | 帧旋转累积 host_written 进快照目标 | frame.rs:883, 915 |
+
+---
+
+## 13. 落地记录（P0+P1+P2 已完成，2026-12-10）
+
+实现与原设计的关键偏差与新增发现，按诚实记账原则逐条记录。
+
+### 13.1 实现中发现的三个原设计未覆盖的正确性陷阱
+
+1. **unproven 未播种页的信息论不可能**（超出 §6.2 的第四陷阱）：页在 refresh 时刻被判决 PROVEN 而跳过播种后，若因后续提交变为 UNPROVEN，慢路径需要 baseline 而它不存在。扫描期补播种在数学上不可能正确：任何种子内容都在「baseline 早于/晚于 CPU 写」两种语义间不可判定（要么丢 CPU 写，要么写回撕裂覆盖它）。**解法不是运行时补救而是时序根除**：GPU 写注记先于驱动提交执行（plan_submit 注记 + 提交驱动调用的既有顺序），因此注记时刻该页必无任何未决 GPU 写落地，此时若页已打开且未播种，从 real 播种一个无撕裂的合法 baseline（watch.rs `seed_open_pages`）。全程日志注记与扫描在 submission_order 临界区内互斥，种子时刻与扫描时刻严格串行。
+2. **扫描与提交合并的序列化漏洞**：原设计假设提交合并（merge_scan_writes）与扫描天然互斥，但 unmap/free 触发的 finish 扫描与 prepare_flush 触发的边界扫描曾经游离于 submission_order 之外。落地实现把 `finish_memory` 与全部 scan 触发点收敛进 submission_order 临界区（hostwrite.rs、wait.rs、object.rs、queue.rs 各路径）。
+3. **捕获门控吞掉捕获前提交的日志**：原设计的 journal 合并跟随 dirty 追踪的 capturing() 门控，但 dirty 是消费型、日志是永久型——捕获第一帧之前的提交在捕获激活期间同样可能落地 GPU 写。落地实现把日志喂入（note_scan_writes）移出捕获门控，与 dirty 合并解耦（dirty.rs 的 MemoryWriteSink 分裂为 dirty_only/journal_only 双通道）。
+
+### 13.2 与原设计有意的实现偏差
+
+| 设计项 | 落地实现 | 理由 |
+|---|---|---|
+| uncovered sticky 集合（§5.3） | **快路径要求页被活映射全覆盖**，部分覆盖页永久走慢路径 | 全覆盖是主流情形（ring/upload 全映射）；空洞页极少且已在慢路径正确处理，sticky 集合的复杂度被证明不必要 |
+| baseline LazyBlock 按需化 | 保留 LazyBlock，改为**逐页播种语义**：PROVEN 且全覆盖页不播种（无 commit 无拷贝），UNPROVEN/部分覆盖页在 refresh 或注记时刻播种自 real | 播种内容从「shadow 复刻」改为「real 直采」——数学等价（refresh 时 shadow≡real），但支持注记时刻播种这一新正确性原语 |
+| G3 附件注记（P2） | render pass 附件按子通道静态使用分析注记：颜色输出/深度模板/resolve 引用或 loadOp-CLEAR 的附件才记写，输入附件/未使用附件不再误记 | 超出设计预期精度（emit/render.rs `written_attachment_indices`） |
+| host image copy（G4） | 整段 copy 操作（含驱动调用）收敛进 submission_order 临界区 + 预注记 | 预注记与驱动调用的原子性由 _order 提供，免除了「注记-落地」竞态窗口的论证负担 |
+| 外部内存导出毒化 | 导出拦截器预毒化（先于 vkGetMemory*Handle 驱动调用）且同样在 _order 内 | 外部写者拿到句柄的时刻不确定，只有预毒化闭合 |
+
+### 13.3 实证验证结果（RTX 5070，2026-12-10）
+
+探针设计：双 host-cached 内存对象，对象 A 纯 CPU 写（ring staging），对象 B 混合写（GPU copy 目标 + 同页 CPU 写，COPY_BYTES 与 CPU 注记刻意同页异段以最大化写回覆盖压力），3 槽在飞环、逐帧栅栏。
+
+| 验证项 | 方法 | 结果 |
+|---|---|---|
+| 实存无损坏（写回不覆盖 GPU 数据） | 探针在帧栅栏后逐字节校验混合内存的 GPU 拷贝区与同页 CPU 注记区 | 无层对照 3/3 槽通过；带层捕获下同样通过 |
+| HostWrite 流等价（§2 推论 1） | 快路径开/关两份捕获 `lampas diff --content` | **identical：事件/资源/内容零分歧** |
+| 回放字节一致 | `lampas replay` 端到端校验（replay 侧逐字节 compare 捕获末态 vs 重放末态） | 快路径 4/4 一致；慢路径 4/4 一致 |
+| 真实应用回归 | vkcube（uniform ring + 线性图像上传 + 深度附件）捕获回放 | compare identical，警告 0 |
+| 快路径激活证据 | LAMPAS_WRITER_STATS 报告 | 探针：14 次扫描 7 快页(50%) 28672 fast bytes；混合内存慢页并列共存 |
+| WC 内存画像 | vkcube uniform 内存为 type-2（uncached） | 0% 快路径命中——确认 §5.4 门控按设计生效；真实引擎在 dGPU 上的上传堆多为 uncached 内存，快路径的主要适用画像是 cached upload/readback 内存与持久映射 staging |
+
+判决性结论：快路径在 PROVEN 内存上行为逐字节等价于慢路径，混合内存慢路径零回归，实时执行无损坏。
+
+### 13.4 探针期间发现的非本设计问题（诚实记账）
+
+帧末内容定格与应用在飞拷贝存在固有时序竞态：若应用在捕获末帧边界后仍有后续帧的 GPU 写在飞，内存末态快照的读取时刻相对这些在飞写不确定（测试性的「松散时序」探针在两种模式下各有约 20% 概率抓到帧 7 而非帧 9 世代内容）。这是捕获末帧边界语义的既有性质，与写者证明无关，但其存在意味着：**捕获的内存末态只有在应用同步语义完备时才是确定快照**——与 Vulkan 内存一致性规则同构，不修。验证用探针必须以「捕获末帧=应用末帧」的严格时序构造。

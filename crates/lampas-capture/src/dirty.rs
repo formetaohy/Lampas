@@ -291,36 +291,25 @@ pub fn reset() {
     crate::sparse::reset_attribution();
 }
 
-pub fn merge_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>) {
-    let mut tracker = tracker_write();
-    let mut shader_writes = false;
+fn collect_shader_targets(
+    scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>,
+) -> BTreeSet<ObjectId> {
     let mut sets = BTreeSet::new();
     let mut triplets = BTreeSet::new();
-    let mut pushed = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    let mut any = false;
     for scan in scans.values() {
-        for note in scan.transfer_writes.iter() {
-            match note {
-                crate::state::WriteNote::Bytes {
-                    resource,
-                    start,
-                    end,
-                } => tracker.note(*resource, *start, *end),
-                crate::state::WriteNote::ImageCells { resource, range } => {
-                    note_image_cells(&mut tracker, *resource, range);
-                }
-            }
+        if !scan.shader_writes {
+            continue;
         }
-        if scan.shader_writes {
-            shader_writes = true;
-            sets.extend(scan.descriptor_sets.iter().copied());
-            triplets.extend(scan.descriptor_buffers.iter().copied());
-            pushed.extend(scan.storage_targets.iter().copied());
-        }
+        any = true;
+        sets.extend(scan.descriptor_sets.iter().copied());
+        triplets.extend(scan.descriptor_buffers.iter().copied());
+        targets.extend(scan.storage_targets.iter().copied());
     }
-    if !shader_writes {
-        return;
+    if !any {
+        return targets;
     }
-    let mut targets = pushed;
     for set in sets {
         if set.is_none() {
             continue;
@@ -335,7 +324,56 @@ pub fn merge_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>
             crate::emit::collect_storage_targets(&resolved.bindings, &mut targets);
         }
     }
+    targets
+}
+
+pub fn note_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>) {
+    let mut sink = MemoryWriteSink::journal_only();
+    for scan in scans.values() {
+        for note in scan.transfer_writes.iter() {
+            match note {
+                crate::state::WriteNote::Bytes {
+                    resource,
+                    start,
+                    end,
+                } => translate_write(&mut sink, *resource, *start, *end),
+                crate::state::WriteNote::ImageCells { resource, range } => {
+                    translate_image_write(&mut sink, *resource, range);
+                }
+            }
+        }
+    }
+    let targets = collect_shader_targets(scans);
+    if !targets.is_empty() {
+        crate::writerproof::note_shader_writes();
+    }
     for resource in targets {
+        translate_write(&mut sink, resource, 0, u64::MAX);
+    }
+}
+
+pub fn merge_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>) {
+    let mut tracker = tracker_write();
+    let mut shader_writes = false;
+    for scan in scans.values() {
+        for note in scan.transfer_writes.iter() {
+            match note {
+                crate::state::WriteNote::Bytes {
+                    resource,
+                    start,
+                    end,
+                } => tracker.note(*resource, *start, *end),
+                crate::state::WriteNote::ImageCells { resource, range } => {
+                    note_image_cells(&mut tracker, *resource, range);
+                }
+            }
+        }
+        shader_writes |= scan.shader_writes;
+    }
+    if !shader_writes {
+        return;
+    }
+    for resource in collect_shader_targets(scans) {
         note_whole_resource(&mut tracker, resource);
     }
 }
@@ -350,19 +388,18 @@ fn note_whole_resource(tracker: &mut DirtyTracker, resource: ObjectId) {
             if !sparse {
                 tracker.note_image_whole(resource);
             }
-            translate_write(tracker, resource, 0, u64::MAX);
         }
         Some(crate::state::ResourceEntry::Buffer { sparse, .. }) => {
             if !sparse {
                 tracker.note_whole(resource);
             }
-            translate_write(tracker, resource, 0, u64::MAX);
         }
         _ => {
             tracker.note_whole(resource);
-            translate_write(tracker, resource, 0, u64::MAX);
         }
     }
+    let mut sink = MemoryWriteSink::dirty_only(tracker);
+    translate_write(&mut sink, resource, 0, u64::MAX);
 }
 
 fn image_geometry(resource: ObjectId) -> Option<(u32, u32, [u32; 3], bool)> {
@@ -457,8 +494,48 @@ fn note_image_cells(
     }
 }
 
-fn translate_image_write(
-    tracker: &mut DirtyTracker,
+pub struct MemoryWriteSink<'a> {
+    pub tracker: Option<&'a mut DirtyTracker>,
+    pub journal: bool,
+}
+
+impl<'a> MemoryWriteSink<'a> {
+    pub fn both(tracker: &'a mut DirtyTracker) -> Self {
+        Self {
+            tracker: Some(tracker),
+            journal: true,
+        }
+    }
+
+    pub fn dirty_only(tracker: &'a mut DirtyTracker) -> Self {
+        Self {
+            tracker: Some(tracker),
+            journal: false,
+        }
+    }
+
+    pub fn journal_only() -> Self {
+        Self {
+            tracker: None,
+            journal: true,
+        }
+    }
+
+    fn note(&mut self, memory: ObjectId, start: u64, end: u64) {
+        if end <= start || memory.is_none() {
+            return;
+        }
+        if let Some(tracker) = self.tracker.as_deref_mut() {
+            tracker.note(memory, start, end);
+        }
+        if self.journal {
+            crate::writerproof::note_write(memory, start, end);
+        }
+    }
+}
+
+pub fn translate_image_write(
+    sink: &mut MemoryWriteSink<'_>,
     resource: ObjectId,
     range: &lampas_model::vulkan::SubresourceRange,
 ) {
@@ -466,14 +543,14 @@ fn translate_image_write(
         return;
     };
     if !sparse {
-        translate_write(tracker, resource, 0, u64::MAX);
+        translate_write(sink, resource, 0, u64::MAX);
         return;
     }
     let whole = range.level_count == lampas_model::vulkan::layout::REMAINING_MIP_LEVELS
         && range.layer_count == lampas_model::vulkan::layout::REMAINING_ARRAY_LAYERS
         && range.aspect == u32::MAX;
     if whole {
-        translate_write(tracker, resource, 0, u64::MAX);
+        translate_write(sink, resource, 0, u64::MAX);
         return;
     }
     let Some(attribution) = crate::sparse::attribution_of(resource) else {
@@ -481,7 +558,7 @@ fn translate_image_write(
     };
     if attribution.geometry_missing {
         for memory in attribution.memories() {
-            tracker.note(memory, 0, u64::MAX);
+            sink.note(memory, 0, u64::MAX);
         }
         return;
     }
@@ -492,18 +569,18 @@ fn translate_image_write(
         })
         .collect();
     for (memory, first, last) in attribution.cell_ranges(&keys, mip_levels) {
-        tracker.note(memory, first, last);
+        sink.note(memory, first, last);
     }
 }
 
-fn translate_write(tracker: &mut DirtyTracker, resource: ObjectId, start: u64, end: u64) {
+pub fn translate_write(sink: &mut MemoryWriteSink<'_>, resource: ObjectId, start: u64, end: u64) {
     let Some((memory, offset, size)) = crate::state::binding_of(resource) else {
         let Some(attribution) = crate::sparse::attribution_of(resource) else {
             return;
         };
         if attribution.geometry_missing {
             for memory in attribution.memories() {
-                tracker.note(memory, 0, u64::MAX);
+                sink.note(memory, 0, u64::MAX);
             }
             return;
         }
@@ -513,18 +590,18 @@ fn translate_write(tracker: &mut DirtyTracker, resource: ObjectId, start: u64, e
             attribution.write_ranges(start, end)
         };
         for (memory, first, last) in ranges {
-            tracker.note(memory, first, last);
+            sink.note(memory, first, last);
         }
         return;
     };
     if end == u64::MAX {
-        tracker.note(memory, offset, offset.saturating_add(size));
+        sink.note(memory, offset, offset.saturating_add(size));
         return;
     }
     let last = end.min(size);
     let first = start.min(last);
     if last > first {
-        tracker.note(
+        sink.note(
             memory,
             offset.saturating_add(first),
             offset.saturating_add(last),
@@ -538,11 +615,13 @@ pub fn note_image_write(resource: ObjectId, range: &lampas_model::vulkan::Subres
     }
     let mut tracker = tracker_write();
     note_image_cells(&mut tracker, resource, range);
-    translate_image_write(&mut tracker, resource, range);
+    let mut sink = MemoryWriteSink::both(&mut tracker);
+    translate_image_write(&mut sink, resource, range);
 }
 
 pub fn translate_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>) {
     let mut tracker = tracker_write();
+    let mut sink = MemoryWriteSink::dirty_only(&mut tracker);
     for scan in scans.values() {
         for note in scan.transfer_writes.iter() {
             match note {
@@ -550,9 +629,9 @@ pub fn translate_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingSc
                     resource,
                     start,
                     end,
-                } => translate_write(&mut tracker, *resource, *start, *end),
+                } => translate_write(&mut sink, *resource, *start, *end),
                 crate::state::WriteNote::ImageCells { resource, range } => {
-                    translate_image_write(&mut tracker, *resource, range);
+                    translate_image_write(&mut sink, *resource, range);
                 }
             }
         }

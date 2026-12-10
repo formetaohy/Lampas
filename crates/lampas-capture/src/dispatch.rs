@@ -72,6 +72,11 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetDeviceQueue" => entry(crate::object::get_device_queue as *const ()),
         b"vkGetDeviceQueue2" => entry(crate::object::get_device_queue2 as *const ()),
         b"vkAllocateMemory" => entry(crate::object::allocate_memory as *const ()),
+        b"vkGetMemoryWin32HandleKHR" => entry(crate::object::get_memory_win32_handle as *const ()),
+        b"vkGetMemoryFdKHR" => entry(crate::object::get_memory_fd as *const ()),
+        b"vkGetMemoryRemoteAddressNV" => {
+            entry(crate::object::get_memory_remote_address as *const ())
+        }
         b"vkFreeMemory" => entry(crate::object::free_memory as *const ()),
         b"vkBindBufferMemory" => entry(crate::object::bind_buffer_memory as *const ()),
         b"vkBindImageMemory" => entry(crate::object::bind_image_memory as *const ()),

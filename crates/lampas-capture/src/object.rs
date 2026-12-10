@@ -2303,12 +2303,13 @@ pub unsafe extern "system" fn allocate_memory(
         object,
         ResourceEntry::Other,
     );
+    let id = state::object_id_of(ObjectKind::Memory, handle_of(created));
     tables()
         .memory_objects
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(
-            state::object_id_of(ObjectKind::Memory, handle_of(created)),
+            id,
             crate::state::MemoryObject {
                 handle: created.as_raw() as usize,
                 device: device.as_raw() as usize,
@@ -2316,7 +2317,99 @@ pub unsafe extern "system" fn allocate_memory(
                 memory_type_index: info.memory_type_index,
             },
         );
+    if memory_imported(info.p_next) {
+        crate::writerproof::poison(id);
+    }
     result
+}
+
+fn memory_imported(p_next: *const std::ffi::c_void) -> bool {
+    [
+        vk::StructureType::IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR.as_raw(),
+        vk::StructureType::IMPORT_MEMORY_FD_INFO_KHR.as_raw(),
+        vk::StructureType::IMPORT_MEMORY_WIN32_HANDLE_INFO_NV.as_raw(),
+        vk::StructureType::IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID.as_raw(),
+        vk::StructureType::IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA.as_raw(),
+        vk::StructureType::IMPORT_MEMORY_HOST_POINTER_INFO_EXT.as_raw(),
+    ]
+    .into_iter()
+    .any(|structure_type| {
+        unsafe { crate::ffi::chain_find::<std::ffi::c_void>(p_next, structure_type) }.is_some()
+    })
+}
+
+fn poison_exported_memory(memory: vk::DeviceMemory) {
+    if memory.as_raw() == 0 {
+        return;
+    }
+    let id = state::object_id_or_none(ObjectKind::Memory, handle_of(memory));
+    crate::writerproof::poison(id);
+}
+
+fn export_memory(memory: vk::DeviceMemory, export: impl FnOnce() -> vk::Result) -> vk::Result {
+    if memory.is_null() {
+        return export();
+    }
+    let _order = crate::order::submission_order();
+    poison_exported_memory(memory);
+    export()
+}
+
+pub unsafe extern "system" fn get_memory_win32_handle(
+    device: vk::Device,
+    info: *const vk::MemoryGetWin32HandleInfoKHR<'_>,
+    handle: *mut isize,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = next.get_memory_win32_handle else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    if info.is_null() {
+        return unsafe { get(device, info, handle) };
+    }
+    export_memory(unsafe { (*info).memory }, || unsafe {
+        get(device, info, handle)
+    })
+}
+
+pub unsafe extern "system" fn get_memory_fd(
+    device: vk::Device,
+    info: *const vk::MemoryGetFdInfoKHR<'_>,
+    fd: *mut std::ffi::c_int,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = next.get_memory_fd else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    if info.is_null() {
+        return unsafe { get(device, info, fd) };
+    }
+    export_memory(unsafe { (*info).memory }, || unsafe {
+        get(device, info, fd)
+    })
+}
+
+pub unsafe extern "system" fn get_memory_remote_address(
+    device: vk::Device,
+    info: *const vk::MemoryGetRemoteAddressInfoNV<'_>,
+    address: *mut std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(get) = next.get_memory_remote_address else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    if info.is_null() {
+        return unsafe { get(device, info, address) };
+    }
+    export_memory(unsafe { (*info).memory }, || unsafe {
+        get(device, info, address)
+    })
 }
 
 fn dedicated_target(p_next: *const std::ffi::c_void) -> Option<DedicatedMemory> {
@@ -2374,6 +2467,7 @@ pub unsafe extern "system" fn free_memory(
     if state::object_known_shared(ObjectKind::Memory, handle_of(memory)) {
         let id = state::object_id_of(ObjectKind::Memory, handle_of(memory));
         state::forget_memory_writes_shared(id);
+        crate::writerproof::forget(id);
         tables()
             .memory_objects
             .write()
@@ -2407,8 +2501,19 @@ pub unsafe extern "system" fn bind_buffer_memory(
     let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
     let memory = state::object_id_of(ObjectKind::Memory, handle_of(memory));
     state::bind_memory_shared(buffer, memory, offset, size);
+    note_bda_binding(buffer, memory);
     state::probe_buffer_address_shared(device, bound);
     result
+}
+
+fn note_bda_binding(buffer: lampas_core::ObjectId, memory: lampas_core::ObjectId) {
+    let usage = match state::object_clone_of(buffer) {
+        Some(Object::Buffer(object)) => object.usage,
+        _ => 0,
+    };
+    if usage & vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw() != 0 {
+        crate::writerproof::note_bda_binding(memory);
+    }
 }
 
 pub unsafe extern "system" fn bind_image_memory(
@@ -2462,6 +2567,7 @@ pub unsafe extern "system" fn bind_buffer_memory2(
         let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(bind.buffer));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));
         state::bind_memory_shared(buffer, memory, bind.memory_offset, size);
+        note_bda_binding(buffer, memory);
         state::probe_buffer_address_shared(device, bind.buffer);
     }
     result

@@ -4338,6 +4338,33 @@ pub fn binding_of(id: ObjectId) -> Option<(ObjectId, u64, u64)> {
     }
 }
 
+pub fn memory_flags(memory: ObjectId) -> Option<u32> {
+    let object = {
+        tables()
+            .memory_objects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&memory)
+            .copied()?
+    };
+    let registry = tables().registry_read();
+    let device = registry.devices.get(&object.device)?;
+    let physical = registry
+        .physical_devices
+        .get(&(device.physical_device.as_raw() as usize))?;
+    physical
+        .memory_types
+        .get(object.memory_type_index as usize)
+        .map(|memory_type| memory_type.flags)
+}
+
+pub fn memory_cached(memory: ObjectId) -> Option<bool> {
+    memory_flags(memory).map(|flags| {
+        let properties = vk::MemoryPropertyFlags::from_raw(flags);
+        properties.contains(vk::MemoryPropertyFlags::HOST_CACHED)
+    })
+}
+
 pub fn reads_referencing_memory(memory: ObjectId) -> Vec<Arc<crate::executor::ReadControl>> {
     let domain = crate::readback::readback();
     domain.read_controls(|flight| {
@@ -4415,7 +4442,14 @@ pub fn complete_capture() {
         (domain.counters(), domain.take_contents())
     };
     layer().complete(counters, contents);
+    if std::env::var_os("LAMPAS_WRITER_STATS").is_some() {
+        for memory in crate::writerproof::memories() {
+            eprintln!("{}", crate::writerproof::memory_summary(memory));
+        }
+        eprintln!("{}", crate::writerproof::report());
+    }
     crate::dirty::reset();
+    crate::writerproof::reset();
     for data in tables().registry_read().devices.values() {
         data.sync.reset();
     }

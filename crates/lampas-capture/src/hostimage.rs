@@ -147,6 +147,34 @@ pub unsafe extern "system" fn transition_image_layout(
     });
     result
 }
+fn note_memory_upload(info: &vk::CopyMemoryToImageInfoEXT<'_>) {
+    let image = state::object_id_of(ObjectKind::Image, handle_of(info.dst_image));
+    if image.is_none() || info.p_regions.is_null() || info.region_count == 0 {
+        return;
+    }
+    let regions = unsafe { std::slice::from_raw_parts(info.p_regions, info.region_count as usize) };
+    for region in regions {
+        if region.p_host_pointer.is_null() {
+            continue;
+        }
+        crate::dirty::note_image_write(image, &copy_destination_range(&region.image_subresource));
+    }
+}
+
+fn note_image_copy(info: &vk::CopyImageToImageInfoEXT<'_>) {
+    let destination = state::object_id_of(ObjectKind::Image, handle_of(info.dst_image));
+    if destination.is_none() || info.p_regions.is_null() || info.region_count == 0 {
+        return;
+    }
+    let regions = unsafe { std::slice::from_raw_parts(info.p_regions, info.region_count as usize) };
+    for region in regions {
+        crate::dirty::note_image_write(
+            destination,
+            &copy_destination_range(&region.dst_subresource),
+        );
+    }
+}
+
 pub unsafe extern "system" fn copy_memory_to_image(
     device: vk::Device,
     info: *const vk::CopyMemoryToImageInfoEXT<'_>,
@@ -157,7 +185,14 @@ pub unsafe extern "system" fn copy_memory_to_image(
     let Some(call) = next.copy_memory_to_image else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let result = unsafe { call(device, info) };
+    let capturing = !info.is_null() && tables().capturing();
+    let result = if capturing {
+        let _order = crate::order::submission_order();
+        note_memory_upload(unsafe { &*info });
+        unsafe { call(device, info) }
+    } else {
+        unsafe { call(device, info) }
+    };
     if result != vk::Result::SUCCESS || info.is_null() {
         return result;
     }
@@ -181,7 +216,6 @@ pub unsafe extern "system" fn copy_memory_to_image(
         if region.p_host_pointer.is_null() {
             continue;
         }
-        crate::dirty::note_image_write(image, &copy_destination_range(&region.image_subresource));
         let extent = [
             region.image_extent.width,
             region.image_extent.height,
@@ -298,7 +332,14 @@ pub unsafe extern "system" fn copy_image_to_image(
     let Some(call) = next.copy_image_to_image else {
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
-    let result = unsafe { call(device, info) };
+    let capturing = !info.is_null() && tables().capturing();
+    let result = if capturing {
+        let _order = crate::order::submission_order();
+        note_image_copy(unsafe { &*info });
+        unsafe { call(device, info) }
+    } else {
+        unsafe { call(device, info) }
+    };
     if result != vk::Result::SUCCESS || info.is_null() {
         return result;
     }
@@ -343,12 +384,6 @@ pub unsafe extern "system" fn copy_image_to_image(
         .collect();
     if modelled.is_empty() {
         return result;
-    }
-    for region in regions {
-        crate::dirty::note_image_write(
-            destination,
-            &copy_destination_range(&region.dst_subresource),
-        );
     }
     state::record_host_image(HostImageEvent {
         sequence: 0,

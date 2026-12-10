@@ -302,6 +302,44 @@ fn sample_location_chain(
     .collect()
 }
 
+fn written_attachment_indices(render_pass: ObjectId) -> Option<std::collections::BTreeSet<u32>> {
+    let pass = state::render_pass_of(render_pass)?;
+    if pass.subpasses.is_empty() {
+        return None;
+    }
+    let unused = vk::ATTACHMENT_UNUSED;
+    let load_op_clear = vk::AttachmentLoadOp::CLEAR.as_raw() as u32;
+    let mut written = std::collections::BTreeSet::new();
+    for (index, attachment) in pass.attachments.iter().enumerate() {
+        if attachment.load_op == load_op_clear || attachment.stencil_load_op == load_op_clear {
+            written.insert(index as u32);
+        }
+    }
+    for subpass in &pass.subpasses {
+        for reference in &subpass.colors {
+            if reference.attachment != unused {
+                written.insert(reference.attachment);
+            }
+        }
+        for reference in &subpass.resolves {
+            if reference.attachment != unused {
+                written.insert(reference.attachment);
+            }
+        }
+        if let Some(reference) = subpass.depth_stencil
+            && reference.attachment != unused
+        {
+            written.insert(reference.attachment);
+        }
+        if let Some(resolve) = subpass.depth_stencil_resolve
+            && resolve.reference.attachment != unused
+        {
+            written.insert(resolve.reference.attachment);
+        }
+    }
+    Some(written)
+}
+
 fn attachment_chain(next: *const std::ffi::c_void) -> Vec<ObjectId> {
     let Some(pointer) = (unsafe {
         crate::ffi::chain_find::<vk::RenderPassAttachmentBeginInfo<'_>>(
@@ -390,6 +428,7 @@ pub fn begin_render_pass(
                 render_pass, framebuffer
             ));
         }
+        let written_attachments = written_attachment_indices(render_pass);
         let pass_layouts = {
             let pending = tables().pending_read();
             match pending.get(&render_pass).map(|entry| &entry.object) {
@@ -423,17 +462,25 @@ pub fn begin_render_pass(
                 }
             }
         }
-        for view in &views {
+        for (index, view) in views.iter().enumerate() {
+            let written = written_attachments
+                .as_ref()
+                .map(|set| set.contains(&(index as u32)))
+                .unwrap_or(true);
             if let Some((image, range)) = view_range_shared(*view) {
                 state.use_resource(image);
-                state
-                    .transfer_writes
-                    .push(crate::state::WriteNote::image(image, range));
+                if written {
+                    state
+                        .transfer_writes
+                        .push(crate::state::WriteNote::image(image, range));
+                }
             } else if let Some(image) = crate::emit::image_of_view_shared(*view) {
                 state.use_resource(image);
-                state
-                    .transfer_writes
-                    .push(crate::state::WriteNote::whole_image(image));
+                if written {
+                    state
+                        .transfer_writes
+                        .push(crate::state::WriteNote::whole_image(image));
+                }
             }
         }
         state

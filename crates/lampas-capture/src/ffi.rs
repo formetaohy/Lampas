@@ -650,6 +650,21 @@ pub type FnMapMemory2 = for<'a> unsafe extern "system" fn(
 ) -> vk::Result;
 pub type FnUnmapMemory2 =
     for<'a> unsafe extern "system" fn(vk::Device, *const vk::MemoryUnmapInfoKHR<'a>) -> vk::Result;
+pub type FnGetMemoryWin32Handle = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::MemoryGetWin32HandleInfoKHR<'a>,
+    *mut isize,
+) -> vk::Result;
+pub type FnGetMemoryFd = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::MemoryGetFdInfoKHR<'a>,
+    *mut std::ffi::c_int,
+) -> vk::Result;
+pub type FnGetMemoryRemoteAddress = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::MemoryGetRemoteAddressInfoNV<'a>,
+    *mut c_void,
+) -> vk::Result;
 pub type FnCreateSemaphore = for<'a> unsafe extern "system" fn(
     vk::Device,
     *const vk::SemaphoreCreateInfo<'a>,
@@ -1637,6 +1652,9 @@ pub struct DeviceNext {
     pub copy_acceleration_structure: Option<FnCopyAccelerationStructure>,
     pub copy_acceleration_structure_to_memory: Option<FnCopyAccelerationStructureToMemory>,
     pub copy_memory_to_acceleration_structure: Option<FnCopyMemoryToAccelerationStructure>,
+    pub get_memory_win32_handle: Option<FnGetMemoryWin32Handle>,
+    pub get_memory_fd: Option<FnGetMemoryFd>,
+    pub get_memory_remote_address: Option<FnGetMemoryRemoteAddress>,
     pub create_command_pool: FnCreateCommandPool,
     pub destroy_command_pool: FnDestroyCommandPool,
     pub create_query_pool: FnCreateQueryPool,
@@ -2088,6 +2106,9 @@ impl DeviceNext {
                 copy_memory_to_acceleration_structure: load_optional!(
                     c"vkCopyMemoryToAccelerationStructureKHR"
                 ),
+                get_memory_win32_handle: load_optional!(c"vkGetMemoryWin32HandleKHR"),
+                get_memory_fd: load_optional!(c"vkGetMemoryFdKHR"),
+                get_memory_remote_address: load_optional!(c"vkGetMemoryRemoteAddressNV"),
                 create_command_pool: load!(c"vkCreateCommandPool"),
                 destroy_command_pool: load!(c"vkDestroyCommandPool"),
                 create_query_pool: load!(c"vkCreateQueryPool"),

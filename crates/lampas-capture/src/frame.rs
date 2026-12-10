@@ -437,6 +437,7 @@ impl Layer {
         scan: crate::scan::SubmitScan,
         resolved_indirect: Vec<crate::scan::ResolvedIndirect>,
     ) -> SubmitPlan {
+        crate::dirty::note_scan_writes(&scan.scans);
         if !self.capturing() || self.boundary_taken || submits.is_empty() {
             self.scan_watches();
             return SubmitPlan::Absent;

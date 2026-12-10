@@ -32,6 +32,7 @@ mod timelines;
 mod translate;
 mod wait;
 mod watch;
+mod writerproof;
 
 pub use host::{
     CAPTURE_ACTIVE_ENV, CAPTURE_FRAME_ENV, CAPTURE_PATH_ENV, CaptureRequest, Error,
