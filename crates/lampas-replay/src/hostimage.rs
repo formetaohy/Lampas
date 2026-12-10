@@ -21,35 +21,76 @@ fn model_range(layers: &SubresourceLayers) -> lampas_model::vulkan::SubresourceR
 
 pub fn apply_one(
     scene: &mut Scene,
-    context: &Context,
-    queue: vk::Queue,
-    family: u32,
+    federation: &crate::federation::Federation,
+    capture: &lampas_frame::Capture,
+    frame: u32,
     event: &HostImageEvent,
 ) -> Result<(), Error> {
     match &event.op {
         HostImageOp::Transition(transitions) => {
-            let device = &context.device;
-            let recorded = context.one_shot(queue, family, |command_buffer| {
-                for transition in transitions {
-                    scene.ensure_layout(
-                        device,
-                        command_buffer,
-                        transition.image,
-                        &transition.range,
-                        crate::context::image_layout(transition.new_layout),
-                    )?;
-                }
-                Ok::<(), Error>(())
-            });
-            recorded??;
+            let mut grouped: std::collections::BTreeMap<
+                usize,
+                Vec<&lampas_model::vulkan::HostLayoutTransition>,
+            > = std::collections::BTreeMap::new();
+            for transition in transitions {
+                grouped
+                    .entry(scene.owner(transition.image))
+                    .or_default()
+                    .push(transition);
+            }
+            for (realm, group) in grouped {
+                let context = federation.realm(realm);
+                let (queue, family) = context.upload_queue(capture, frame)?;
+                let device = &context.device;
+                let recorded = context.one_shot(queue, family, |command_buffer| {
+                    for transition in group {
+                        scene.ensure_layout(
+                            device,
+                            command_buffer,
+                            transition.image,
+                            &transition.range,
+                            crate::context::image_layout(transition.new_layout),
+                        )?;
+                    }
+                    Ok::<(), Error>(())
+                });
+                recorded??;
+            }
             Ok(())
         }
         HostImageOp::Upload(uploads) => {
-            let writes: Vec<&ImageWrite> = uploads.iter().collect();
-            upload(scene, context, queue, family, &writes)
+            let mut grouped: std::collections::BTreeMap<usize, Vec<&ImageWrite>> =
+                std::collections::BTreeMap::new();
+            for write in uploads {
+                grouped
+                    .entry(scene.owner(write.image))
+                    .or_default()
+                    .push(write);
+            }
+            for (realm, group) in grouped {
+                let context = federation.realm(realm);
+                let (queue, family) = context.upload_queue(capture, frame)?;
+                upload(scene, context, queue, family, &group)?;
+            }
+            Ok(())
         }
         HostImageOp::Download(_) => Ok(()),
-        HostImageOp::Copy(regions) => copy(scene, context, queue, family, regions),
+        HostImageOp::Copy(regions) => {
+            let mut grouped: std::collections::BTreeMap<usize, Vec<&ImageCopyRegion>> =
+                std::collections::BTreeMap::new();
+            for region in regions {
+                grouped
+                    .entry(scene.owner(region.destination))
+                    .or_default()
+                    .push(region);
+            }
+            for (realm, group) in grouped {
+                let context = federation.realm(realm);
+                let (queue, family) = context.upload_queue(capture, frame)?;
+                copy(scene, context, queue, family, &group)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -161,10 +202,10 @@ fn copy(
     context: &Context,
     queue: vk::Queue,
     family: u32,
-    regions: &[ImageCopyRegion],
+    regions: &[&ImageCopyRegion],
 ) -> Result<(), Error> {
     let recorded = context.one_shot(queue, family, |command_buffer| {
-        for region in regions {
+        for &region in regions {
             let handle = scene.image(region.destination)?;
             scene.ensure_layout(
                 &context.device,

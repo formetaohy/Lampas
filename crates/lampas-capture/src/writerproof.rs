@@ -115,34 +115,29 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn seed_whole(memory: ObjectId) {
-    crate::watch::seed_open_pages(memory, 0, u64::MAX);
-}
-
 pub fn note_write(memory: ObjectId, start: u64, end: u64) {
-    if memory.is_none() {
+    if memory.is_none() || end <= start {
         return;
     }
-    {
-        journal_write().entry(memory).writes.insert(start, end);
-    }
-    crate::watch::seed_open_pages(memory, start, end);
+    let _critical = crate::watch::fault_critical();
+    journal_write().entry(memory).writes.insert(start, end);
+    crate::watch::seed_pages_locked(memory, start, end);
 }
 
 pub fn poison(memory: ObjectId) {
     if memory.is_none() {
         return;
     }
-    {
-        journal_write().entry(memory).poisoned = true;
-    }
-    seed_whole(memory);
+    let _critical = crate::watch::fault_critical();
+    journal_write().entry(memory).poisoned = true;
+    crate::watch::seed_pages_locked(memory, 0, u64::MAX);
 }
 
 pub fn note_bda_binding(memory: ObjectId) {
     if memory.is_none() {
         return;
     }
+    let _critical = crate::watch::fault_critical();
     let poisoned = {
         let mut journal = journal_write();
         if journal.shader_writes_seen {
@@ -154,11 +149,12 @@ pub fn note_bda_binding(memory: ObjectId) {
         }
     };
     if poisoned {
-        seed_whole(memory);
+        crate::watch::seed_pages_locked(memory, 0, u64::MAX);
     }
 }
 
 pub fn note_shader_writes() {
+    let _critical = crate::watch::fault_critical();
     let suspects = {
         let mut journal = journal_write();
         if journal.shader_writes_seen {
@@ -172,13 +168,20 @@ pub fn note_shader_writes() {
         suspects
     };
     for memory in suspects {
-        seed_whole(memory);
+        crate::watch::seed_pages_locked(memory, 0, u64::MAX);
     }
 }
 
 fn disabled() -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
     *DISABLED.get_or_init(|| std::env::var_os("LAMPAS_WRITER_DISABLE").is_some())
+}
+
+pub fn poisoned(memory: ObjectId) -> bool {
+    journal_write()
+        .memories
+        .get(&memory)
+        .is_some_and(|entry| entry.poisoned)
 }
 
 pub fn verdict(memory: ObjectId, start: u64, end: u64) -> Verdict {

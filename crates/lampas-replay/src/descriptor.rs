@@ -77,7 +77,7 @@ struct Snapshot {
 
 pub fn create_descriptors(
     scene: &mut Scene,
-    context: &Context,
+    federation: &crate::federation::Federation,
     capture: &Capture,
 ) -> Result<(), Error> {
     let mut snapshots = Vec::new();
@@ -107,54 +107,74 @@ pub fn create_descriptors(
     if snapshots.is_empty() {
         return Ok(());
     }
-    let mut pools = [None; 2];
-    for update_after_bind in [false, true] {
-        let selected: Vec<&Snapshot> = snapshots
-            .iter()
-            .filter(|snapshot| snapshot.update_after_bind == update_after_bind)
-            .collect();
-        if selected.is_empty() {
-            continue;
-        }
-        let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut inline_bindings = 0u32;
-        for snapshot in &selected {
-            let layout = descriptor_layout(capture, snapshot.layout)?;
-            count_sizes(&mut sizes, layout, &snapshot.counts)?;
-            inline_bindings += layout
-                .bindings
+    let snapshot_realms: Vec<usize> = snapshots
+        .iter()
+        .map(|snapshot| match snapshot.source {
+            SnapshotSource::Set(set, _) => scene.owner(set),
+            SnapshotSource::Buffer(buffer, _, _, _) => scene.owner(buffer),
+        })
+        .collect();
+    let realm_count = federation.realms.len();
+    let mut realm_pools: Vec<[Option<vk::DescriptorPool>; 2]> = Vec::new();
+    for realm in 0..realm_count {
+        let context = federation.realm(realm);
+        let mut pools = [None; 2];
+        for update_after_bind in [false, true] {
+            let selected: Vec<&Snapshot> = snapshots
                 .iter()
-                .filter(|binding| binding.descriptor_type == INLINE_UNIFORM_BLOCK_TYPE)
-                .count() as u32;
+                .zip(snapshot_realms.iter())
+                .filter(|(snapshot, snapshot_realm)| {
+                    snapshot.update_after_bind == update_after_bind && **snapshot_realm == realm
+                })
+                .map(|(snapshot, _)| snapshot)
+                .collect();
+            if selected.is_empty() {
+                continue;
+            }
+            let mut sizes: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut inline_bindings = 0u32;
+            for snapshot in &selected {
+                let layout = descriptor_layout(capture, snapshot.layout)?;
+                count_sizes(&mut sizes, layout, &snapshot.counts)?;
+                inline_bindings += layout
+                    .bindings
+                    .iter()
+                    .filter(|binding| binding.descriptor_type == INLINE_UNIFORM_BLOCK_TYPE)
+                    .count() as u32;
+            }
+            let pool_sizes: Vec<vk::DescriptorPoolSize> = sizes
+                .into_iter()
+                .map(|(raw, count)| {
+                    vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::from_raw(raw as i32))
+                        .descriptor_count(count)
+                })
+                .collect();
+            let mut inline_pool = vk::DescriptorPoolInlineUniformBlockCreateInfo::default()
+                .max_inline_uniform_block_bindings(inline_bindings);
+            let mut pool_info = vk::DescriptorPoolCreateInfo::default()
+                .max_sets(selected.len() as u32)
+                .pool_sizes(&pool_sizes);
+            if inline_bindings != 0 {
+                pool_info = pool_info.push_next(&mut inline_pool);
+            }
+            if update_after_bind {
+                pool_info = pool_info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+            }
+            let pool = check("vkCreateDescriptorPool", unsafe {
+                context.device.create_descriptor_pool(&pool_info, None)
+            })?;
+            pools[usize::from(update_after_bind)] = Some(pool);
         }
-        let pool_sizes: Vec<vk::DescriptorPoolSize> = sizes
-            .into_iter()
-            .map(|(raw, count)| {
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::from_raw(raw as i32))
-                    .descriptor_count(count)
-            })
-            .collect();
-        let mut inline_pool = vk::DescriptorPoolInlineUniformBlockCreateInfo::default()
-            .max_inline_uniform_block_bindings(inline_bindings);
-        let mut pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(selected.len() as u32)
-            .pool_sizes(&pool_sizes);
-        if inline_bindings != 0 {
-            pool_info = pool_info.push_next(&mut inline_pool);
-        }
-        if update_after_bind {
-            pool_info = pool_info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
-        }
-        let pool = check("vkCreateDescriptorPool", unsafe {
-            context.device.create_descriptor_pool(&pool_info, None)
-        })?;
-        pools[usize::from(update_after_bind)] = Some(pool);
+        realm_pools.push(pools);
     }
-    scene.descriptor_pools = pools.iter().flatten().copied().collect();
-    create_descriptor_views(scene, context, capture, &snapshots)?;
-    for snapshot in snapshots {
-        let pool = pools[usize::from(snapshot.update_after_bind)]
+    for (realm, pools) in realm_pools.iter().enumerate() {
+        scene.descriptor_pools[realm] = pools.iter().flatten().copied().collect();
+    }
+    create_descriptor_views(scene, federation, capture, &snapshots)?;
+    for (snapshot, &realm) in snapshots.iter().zip(snapshot_realms.iter()) {
+        let context = federation.realm(realm);
+        let pool = realm_pools[realm][usize::from(snapshot.update_after_bind)]
             .ok_or(Error::MissingObject(snapshot.layout.raw()))?;
         let handle = allocate_set(
             scene,
@@ -187,6 +207,7 @@ pub fn create_descriptors(
             snapshot.layout,
             &snapshot.counts,
             &snapshot.bindings,
+            realm,
         )?;
     }
     for sequences in scene.descriptor_sequences.values_mut() {
@@ -197,7 +218,7 @@ pub fn create_descriptors(
 
 fn create_descriptor_views(
     scene: &mut Scene,
-    context: &Context,
+    federation: &crate::federation::Federation,
     capture: &Capture,
     snapshots: &[Snapshot],
 ) -> Result<(), Error> {
@@ -243,6 +264,7 @@ fn create_descriptor_views(
             .format(vk::Format::from_raw(format as i32))
             .offset(offset)
             .range(range);
+        let context = federation.object_realm(capture, buffer);
         let view = check("vkCreateBufferView", unsafe {
             context.device.create_buffer_view(&info, None)
         })?;
@@ -381,6 +403,7 @@ fn write_set(
     layout_id: ObjectId,
     counts: &DescriptorCounts,
     bindings: &[DescriptorBindingContent],
+    realm: usize,
 ) -> Result<(), Error> {
     let layout = descriptor_layout(capture, layout_id)?;
     let written = Writes::build(scene, layout, bindings)?;
@@ -392,7 +415,15 @@ fn write_set(
         unsafe { context.device.update_descriptor_sets(&writes, &[]) };
     }
     write_extension_descriptors(context, set, &written.extension)?;
-    fill_unwritten(context, scene, layout, set, counts, &written.produced)?;
+    fill_unwritten(
+        context,
+        scene,
+        layout,
+        set,
+        counts,
+        &written.produced,
+        realm,
+    )?;
     Ok(())
 }
 
@@ -687,6 +718,7 @@ fn fill_unwritten(
     set: vk::DescriptorSet,
     counts: &DescriptorCounts,
     produced: &[(u32, u32)],
+    realm: usize,
 ) -> Result<(), Error> {
     for descriptor in &layout.bindings {
         let Some(layout_type) = descriptor_type(descriptor.descriptor_type) else {
@@ -751,20 +783,20 @@ fn fill_unwritten(
             continue;
         }
         let info = vk::DescriptorBufferInfo::default()
-            .buffer(scene.dummy.buffer)
+            .buffer(scene.dummies[realm].buffer)
             .offset(0)
             .range(vk::WHOLE_SIZE);
         let sampler = vk::DescriptorImageInfo::default()
             .image_view(vk::ImageView::null())
-            .sampler(scene.dummy.sampler)
+            .sampler(scene.dummies[realm].sampler)
             .image_layout(vk::ImageLayout::GENERAL);
         let image = vk::DescriptorImageInfo::default()
-            .image_view(scene.dummy.image_view)
+            .image_view(scene.dummies[realm].image_view)
             .sampler(vk::Sampler::null())
             .image_layout(vk::ImageLayout::GENERAL);
         let combined = vk::DescriptorImageInfo::default()
-            .image_view(scene.dummy.image_view)
-            .sampler(scene.dummy.sampler)
+            .image_view(scene.dummies[realm].image_view)
+            .sampler(scene.dummies[realm].sampler)
             .image_layout(vk::ImageLayout::GENERAL);
         for element in missing {
             let mut write = vk::WriteDescriptorSet::default()
@@ -788,12 +820,10 @@ fn fill_unwritten(
                 | vk::DescriptorType::INPUT_ATTACHMENT => {
                     write.image_info(std::slice::from_ref(&image))
                 }
-                vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
-                    write.texel_buffer_view(std::slice::from_ref(&scene.dummy.uniform_view))
-                }
-                vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
-                    write.texel_buffer_view(std::slice::from_ref(&scene.dummy.storage_view))
-                }
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER => write
+                    .texel_buffer_view(std::slice::from_ref(&scene.dummies[realm].uniform_view)),
+                vk::DescriptorType::STORAGE_TEXEL_BUFFER => write
+                    .texel_buffer_view(std::slice::from_ref(&scene.dummies[realm].storage_view)),
                 vk::DescriptorType::UNIFORM_BUFFER
                 | vk::DescriptorType::STORAGE_BUFFER
                 | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC

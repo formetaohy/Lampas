@@ -16,6 +16,8 @@ pub struct DirtyRanges {
     whole: bool,
 }
 
+const SPAN_LIMIT: usize = 512;
+
 impl DirtyRanges {
     pub fn note(&mut self, start: u64, end: u64) {
         if end == u64::MAX {
@@ -26,7 +28,22 @@ impl DirtyRanges {
         if self.whole || end <= start {
             return;
         }
-        self.ranges.push((start, end));
+        let first = self.ranges.partition_point(|&(_, hi)| hi < start);
+        let mut start = start;
+        let mut end = end;
+        let mut tail = first;
+        while tail < self.ranges.len() && self.ranges[tail].0 <= end {
+            start = start.min(self.ranges[tail].0);
+            end = end.max(self.ranges[tail].1);
+            tail += 1;
+        }
+        self.ranges.splice(first..tail, [(start, end)]);
+        if self.ranges.len() > SPAN_LIMIT {
+            let lower = self.ranges.first().map(|&(lo, _)| lo).unwrap_or(0);
+            let upper = self.ranges.last().map(|&(_, hi)| hi).unwrap_or(0);
+            self.ranges.clear();
+            self.ranges.push((lower, upper));
+        }
     }
 
     pub fn coverage(&self) -> Coverage {
@@ -41,9 +58,7 @@ impl DirtyRanges {
     }
 
     pub fn merged(&self) -> Vec<(u64, u64)> {
-        let mut ranges = self.ranges.clone();
-        crate::sparse::merge_ranges(&mut ranges);
-        ranges
+        self.ranges.clone()
     }
 
     pub fn subtract(&mut self, start: u64, end: u64) {
@@ -299,16 +314,13 @@ fn collect_shader_targets(
     let mut targets = BTreeSet::new();
     let mut any = false;
     for scan in scans.values() {
-        if !scan.shader_writes {
-            continue;
-        }
-        any = true;
+        any |= scan.shader_writes;
         sets.extend(scan.descriptor_sets.iter().copied());
         triplets.extend(scan.descriptor_buffers.iter().copied());
         targets.extend(scan.storage_targets.iter().copied());
     }
     if !any {
-        return targets;
+        return BTreeSet::new();
     }
     for set in sets {
         if set.is_none() {
@@ -329,7 +341,9 @@ fn collect_shader_targets(
 
 pub fn note_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>) {
     let mut sink = MemoryWriteSink::journal_only();
+    let mut shader_writes = false;
     for scan in scans.values() {
+        shader_writes |= scan.shader_writes;
         for note in scan.transfer_writes.iter() {
             match note {
                 crate::state::WriteNote::Bytes {
@@ -343,11 +357,10 @@ pub fn note_scan_writes(scans: &BTreeMap<u32, Arc<crate::state::RecordingScan>>)
             }
         }
     }
-    let targets = collect_shader_targets(scans);
-    if !targets.is_empty() {
+    if shader_writes {
         crate::writerproof::note_shader_writes();
     }
-    for resource in targets {
+    for resource in collect_shader_targets(scans) {
         translate_write(&mut sink, resource, 0, u64::MAX);
     }
 }
@@ -649,6 +662,11 @@ pub fn clip_ranges(resource: ObjectId, offset: u64, size: u64) -> Clip {
     if tracker.is_unproven(resource) {
         return Clip::Full;
     }
+    if crate::state::binding_of(resource)
+        .is_some_and(|(memory, _, _)| crate::writerproof::poisoned(memory))
+    {
+        return Clip::Full;
+    }
     if baseline_buffer_bytes(resource).is_none() {
         return Clip::Full;
     }
@@ -734,7 +752,8 @@ impl MemoryCoverage {
         let overlapping: Vec<(u64, u64, u64, Arc<Vec<u8>>)> = self
             .spans
             .range(..end)
-            .filter(|(_, span)| span.end > start)
+            .rev()
+            .take_while(|(_, span)| span.end > start)
             .map(|(key, span)| (*key, span.end, span.offset, Arc::clone(&span.bytes)))
             .collect();
         for (key, _, _, _) in &overlapping {
@@ -906,6 +925,19 @@ fn aligned_segments(mut ranges: Vec<(u64, u64)>, offset: u64, size: u64) -> Vec<
 }
 
 fn clip_of(merged: Vec<(u64, u64)>, offset: u64, size: u64) -> Clip {
+    let kind = if merged.is_empty() {
+        "skip"
+    } else if merged.len() == 1 && merged[0] == (offset, size) {
+        "full"
+    } else {
+        "partial"
+    };
+    if std::env::var_os("LAMPAS_CLIP_TRACE").is_some() {
+        eprintln!(
+            "cliptrace {kind} offset={offset} size={size} spans={}",
+            merged.len()
+        );
+    }
     if merged.is_empty() {
         return Clip::Skip;
     }
@@ -917,15 +949,24 @@ fn clip_of(merged: Vec<(u64, u64)>, offset: u64, size: u64) -> Clip {
 }
 
 pub fn clip_memory(resource: ObjectId, range_offset: u64, size: u64) -> Clip {
+    let trace = std::env::var_os("LAMPAS_CLIP_TRACE").is_some();
     let tracker = tracker_read();
-    if tracker.is_unproven(resource) {
+    if tracker.is_unproven(resource) || crate::writerproof::poisoned(resource) {
+        if trace {
+            eprintln!("cliptrace memory#{resource} full-reason=proof");
+        }
         return Clip::Full;
     }
     let end = range_offset.saturating_add(size);
     let mut need: Vec<(u64, u64)> = Vec::new();
     if let Some(dirty) = tracker.dirty(resource) {
         match dirty.coverage() {
-            Coverage::Whole => return Clip::Full,
+            Coverage::Whole => {
+                if trace {
+                    eprintln!("cliptrace memory#{resource} full-reason=whole");
+                }
+                return Clip::Full;
+            }
             Coverage::Ranges => need.extend(dirty.clip(range_offset, size)),
             Coverage::Clean => {}
         }
@@ -940,6 +981,13 @@ pub fn clip_memory(resource: ObjectId, range_offset: u64, size: u64) -> Clip {
             None => vec![(range_offset, size)],
         }
     };
+    if trace {
+        let hole_bytes: u64 = holes.iter().map(|&(_, len)| len).sum();
+        eprintln!(
+            "cliptrace memory#{resource} holes={hole_bytes} needspans={}",
+            need.len()
+        );
+    }
     need.extend(holes);
     clip_of(
         aligned_segments(need, range_offset, size),

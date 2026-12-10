@@ -28,9 +28,9 @@ impl ImageRestore {
 
 pub fn restore_multisampled(
     scene: &mut Scene,
-    context: &Context,
-    queue: vk::Queue,
-    family: u32,
+    federation: &crate::federation::Federation,
+    capture: &lampas_frame::Capture,
+    frame: u32,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Error> {
@@ -80,32 +80,40 @@ pub fn restore_multisampled(
     if images.is_empty() {
         return Ok(());
     }
-    let mut restorer = lampas_multisample::Restorer::create(&context.device)
-        .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
-    let pool_sizes = [vk::DescriptorPoolSize {
-        ty: vk::DescriptorType::STORAGE_BUFFER,
-        descriptor_count: 1024,
-    }];
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(1024)
-        .pool_sizes(&pool_sizes);
-    let pool = check("vkCreateDescriptorPool", unsafe {
-        context.device.create_descriptor_pool(&pool_info, None)
-    })?;
-    for image in images.values() {
-        restore_image(
-            scene,
-            context,
-            queue,
-            family,
-            image,
-            &mut restorer,
-            pool,
-            warnings,
-        )?;
+    let mut grouped: BTreeMap<usize, Vec<ImageRestore>> = BTreeMap::new();
+    for (id, image) in images {
+        grouped.entry(scene.owner(id)).or_default().push(image);
     }
-    unsafe { context.device.destroy_descriptor_pool(pool, None) };
-    restorer.destroy(&context.device);
+    for (realm, group) in grouped {
+        let context = federation.realm(realm);
+        let (queue, family) = context.upload_queue(capture, frame)?;
+        let mut restorer = lampas_multisample::Restorer::create(&context.device)
+            .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            descriptor_count: 1024,
+        }];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1024)
+            .pool_sizes(&pool_sizes);
+        let pool = check("vkCreateDescriptorPool", unsafe {
+            context.device.create_descriptor_pool(&pool_info, None)
+        })?;
+        for image in &group {
+            restore_image(
+                scene,
+                context,
+                queue,
+                family,
+                image,
+                &mut restorer,
+                pool,
+                warnings,
+            )?;
+        }
+        unsafe { context.device.destroy_descriptor_pool(pool, None) };
+        restorer.destroy(&context.device);
+    }
     Ok(())
 }
 

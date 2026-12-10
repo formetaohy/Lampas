@@ -899,9 +899,6 @@ pub unsafe extern "system" fn get_descriptor(
     if info.is_null() || descriptor.is_null() {
         return;
     }
-    if !state::tables().capturing() {
-        return;
-    }
     let info = unsafe { &*info };
     let Some((kind, content)) = descriptor_get_info(info) else {
         return;
@@ -2493,15 +2490,15 @@ pub unsafe extern "system" fn bind_buffer_memory(
     if result != vk::Result::SUCCESS {
         return result;
     }
+    let bound = buffer;
+    let buffer_id = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    let memory_id = state::object_id_of(ObjectKind::Memory, handle_of(memory));
+    note_bda_binding(buffer_id, memory_id);
     if !state::tables().capturing() {
         return result;
     }
-    let bound = buffer;
     let size = buffer_memory_size(&next, device, buffer);
-    let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
-    let memory = state::object_id_of(ObjectKind::Memory, handle_of(memory));
-    state::bind_memory_shared(buffer, memory, offset, size);
-    note_bda_binding(buffer, memory);
+    state::bind_memory_shared(buffer_id, memory_id, offset, size);
     state::probe_buffer_address_shared(device, bound);
     result
 }
@@ -2558,16 +2555,16 @@ pub unsafe extern "system" fn bind_buffer_memory2(
     if result != vk::Result::SUCCESS || binds.is_null() {
         return result;
     }
-    if !state::tables().capturing() {
-        return result;
-    }
     let binds = unsafe { std::slice::from_raw_parts(binds, bind_count as usize) };
     for bind in binds {
-        let size = buffer_memory_size(&next, device, bind.buffer);
         let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(bind.buffer));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));
-        state::bind_memory_shared(buffer, memory, bind.memory_offset, size);
         note_bda_binding(buffer, memory);
+        if !state::tables().capturing() {
+            continue;
+        }
+        let size = buffer_memory_size(&next, device, bind.buffer);
+        state::bind_memory_shared(buffer, memory, bind.memory_offset, size);
         state::probe_buffer_address_shared(device, bind.buffer);
     }
     result

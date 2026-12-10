@@ -204,14 +204,14 @@ pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
         .map(|data| profile_report(&model, data));
     trace("report");
     let validation = replayer
-        .context
+        .federation
         .validation
         .as_ref()
         .map(|validation| ValidationReport {
             messages: validation.messages(),
         });
     let report = Report {
-        device: replayer.context.name.clone(),
+        device: replayer.federation.name(),
         image: readback.image,
         width: readback.width,
         height: readback.height,
@@ -240,7 +240,7 @@ pub fn read_buffers(
 ) -> Result<Vec<BufferRead>, Error> {
     let (mut replayer, model) = execute(capture, options)?;
     let errors = replayer
-        .context
+        .federation
         .validation
         .as_ref()
         .map(|validation| {
@@ -281,7 +281,7 @@ pub fn read_pixels(
 ) -> Result<Vec<PixelValue>, Error> {
     let (mut replayer, model) = execute(capture, options)?;
     let errors = replayer
-        .context
+        .federation
         .validation
         .as_ref()
         .map(|validation| {
@@ -307,7 +307,7 @@ pub fn profile_frame(
         Error::ProfileUnsupported("profiling was not requested for this replay".to_owned())
     })?;
     let messages = replayer
-        .context
+        .federation
         .validation
         .as_ref()
         .map(|validation| validation.messages())
@@ -372,45 +372,65 @@ fn execute_core(
     let scan = crate::scan::FrameScan::load(capture, frame)?;
     let model = lampas_frame::Frame::build(capture, frame)?;
     verify_acceleration_structures(capture, &scan)?;
-    trace("create context");
-    let context = Context::create_with(capture, options.validate, instrumentation.is_some())?;
+    trace("create federation");
+    let federation = crate::federation::Federation::create_with(
+        capture,
+        options.validate,
+        instrumentation.is_some(),
+    )?;
     trace("create scene");
     let mut warnings = capture.warnings.clone();
-    warnings.extend(context.warnings.iter().cloned());
-    let mut scene = Scene::create(&context, capture, frame, &mut warnings)?;
+    warnings.extend(federation.warnings.iter().cloned());
+    let mut scene = Scene::create(&federation, capture, frame, &mut warnings)?;
     let pipeline_inputs = crate::pipeline::PipelineInputs::collect(&scene, capture);
-    let compile_target = crate::pipeline::CompileTarget::of(&context);
-    let mut compiling = pipeline_inputs.map(|inputs| {
-        std::thread::spawn(move || crate::pipeline::compile_pipelines(&inputs, &compile_target))
-    });
-    let needs_early_compilation =
-        instrumentation.is_some() || compiling.is_some() && capture_has_ray_tracing(capture);
-    if needs_early_compilation && let Some(worker) = compiling.take() {
-        trace("join pipeline compilation");
-        let compiled = worker
-            .join()
-            .expect("lampas pipeline compilation thread must not panic")?;
-        scene.adopt_pipelines(&context, &compiled, capture)?;
+    let mut compiling: Vec<(
+        usize,
+        std::thread::JoinHandle<Result<crate::pipeline::CompiledPipelines, Error>>,
+    )> = Vec::new();
+    if let Some(inputs) = pipeline_inputs {
+        let grouped = crate::pipeline::split_by_realm(inputs, &scene, federation.realms.len());
+        for (realm, inputs) in grouped {
+            let compile_target = crate::pipeline::CompileTarget::of(federation.realm(realm));
+            compiling.push((
+                realm,
+                std::thread::spawn(move || {
+                    crate::pipeline::compile_pipelines(&inputs, &compile_target)
+                }),
+            ));
+        }
     }
-    let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
-    context.one_shot(upload_queue, upload_family, |command_buffer| {
-        scene.transition_dummy(&context.device, command_buffer);
-        Ok::<(), Error>(())
-    })??;
+    let needs_early_compilation =
+        instrumentation.is_some() || !compiling.is_empty() && capture_has_ray_tracing(capture);
+    if needs_early_compilation {
+        for (_, worker) in std::mem::take(&mut compiling) {
+            trace("join pipeline compilation");
+            let compiled = worker
+                .join()
+                .expect("lampas pipeline compilation thread must not panic")?;
+            scene.adopt_pipelines(&compiled, capture)?;
+        }
+    }
+    for (realm_index, realm) in federation.realms.iter().enumerate() {
+        let (upload_queue, upload_family) = realm.upload_queue(capture, frame)?;
+        realm.one_shot(upload_queue, upload_family, |command_buffer| {
+            scene.transition_dummy(&realm.device, command_buffer, realm_index);
+            Ok::<(), Error>(())
+        })??;
+    }
     let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, scan.recordings())?;
     trace("create descriptors");
-    descriptor::create_descriptors(&mut scene, &context, capture)?;
+    descriptor::create_descriptors(&mut scene, &federation, capture)?;
     trace("upload contents");
     crate::content::upload(
         &mut scene,
-        &context,
-        upload_queue,
-        upload_family,
+        &federation,
+        capture,
+        frame,
         &mut warnings,
         &mut patcher,
     )?;
     if let Some((_, Some(patch))) = instrumentation {
-        write_mesh_patch(&mut scene, &context, upload_queue, upload_family, patch)?;
+        write_mesh_patch(&mut scene, &federation, capture, frame, patch)?;
     }
     trace("upload host image copies");
     let pending_host_images: Vec<lampas_model::vulkan::HostImageEvent> = capture
@@ -420,7 +440,6 @@ fn execute_core(
             _ => None,
         })
         .collect();
-    let (upload_queue, upload_family) = context.upload_queue(capture, frame)?;
     let remaining = options
         .boundary
         .map(|boundary| locate(&model, boundary))
@@ -429,22 +448,26 @@ fn execute_core(
         .variant
         .map(|variant| variant_window(&model, variant))
         .transpose()?;
-    if let Some(worker) = compiling.take() {
+    for (_, worker) in std::mem::take(&mut compiling) {
         trace("join pipeline compilation");
         let compiled = worker
             .join()
             .expect("lampas pipeline compilation thread must not panic")?;
-        scene.adopt_pipelines(&context, &compiled, capture)?;
+        scene.adopt_pipelines(&compiled, capture)?;
     }
     trace("reserve acceleration scratch");
     let prestate = prestate_order(capture, &scan.built(), &scan)?;
-    if let Some(scratch) = scratch_requirement(&scene, &context, capture, &prestate, &scan)? {
-        scene.reserve_scratch(&context, scratch)?;
+    let scratch_realms = scratch_requirement(&scene, &federation, capture, &prestate, &scan)?;
+    for (realm, size) in scratch_realms {
+        scene.reserve_scratch(federation.realm(realm), realm, size)?;
     }
+    let profiler_count = federation.realms.len();
     let mut replayer = Replayer {
         scene,
-        context,
+        federation,
+        recording_realm: 0,
         warnings,
+
         bound_layouts: HashMap::new(),
         bound_pipelines: HashMap::new(),
         secondaries: Vec::new(),
@@ -462,21 +485,29 @@ fn execute_core(
         builds: collect_builds(capture, &scan)?,
         scratch_mark: 0,
         pending_host_images,
-        host_image_queue: (upload_queue, upload_family),
         host_write_staging: Vec::new(),
         host_write_aliases: Vec::new(),
         ordinal: 0,
-        profile: None,
+        profilers: (0..profiler_count).map(|_| None).collect(),
         profile_events: BTreeMap::new(),
         profile_data: None,
         discarded: model.discarded_subresources(),
         nondeterministic: BTreeMap::new(),
         frame_resources: frame_resources(&model),
     };
+    let instrumentation_realm = instrumentation
+        .map(|(instrumentation, _)| {
+            instrumentation
+                .modules
+                .first()
+                .map(|module| replayer.federation.realm_of(capture, module.pipeline))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
     let extraction = match instrumentation {
         Some((instrumentation, _)) => Some(crate::mesh::apply_instrumentation(
             &mut replayer.scene,
-            &replayer.context,
+            replayer.federation.realm(instrumentation_realm),
             capture,
             instrumentation,
         )?),
@@ -491,11 +522,16 @@ fn execute_core(
     let bytes = match (instrumentation, extraction) {
         (Some((instrumentation, _)), Some(state)) => {
             check("vkDeviceWaitIdle", unsafe {
-                replayer.context.device.device_wait_idle()
+                replayer
+                    .federation
+                    .realm(instrumentation_realm)
+                    .device
+                    .device_wait_idle()
             })?;
             let size = instrumentation.size;
-            let bytes = crate::mesh::read_output(&replayer.context, &state, size)?;
-            crate::mesh::destroy_output(&replayer.context, state);
+            let realm = replayer.federation.realm(instrumentation_realm);
+            let bytes = crate::mesh::read_output(realm, &state, size)?;
+            crate::mesh::destroy_output(realm, state);
             Some(bytes)
         }
         _ => None,
@@ -505,13 +541,15 @@ fn execute_core(
 
 fn write_mesh_patch(
     scene: &mut Scene,
-    context: &Context,
-    queue: vk::Queue,
-    family: u32,
+    federation: &crate::federation::Federation,
+    capture: &Capture,
+    frame: u32,
     patch: &crate::mesh::MeshPatch,
 ) -> Result<(), Error> {
     for write in &patch.writes {
         let target = scene.buffer(write.buffer)?;
+        let context = federation.object_realm(capture, write.buffer);
+        let (queue, family) = context.upload_queue(capture, frame)?;
         let staging = crate::content::create_staging(context, write.bytes.len() as u64)?;
         let pointer = check("vkMapMemory", unsafe {
             context.device.map_memory(
@@ -738,11 +776,12 @@ fn sparse_binds(capture: &Capture, frame: u32) -> Vec<lampas_model::vulkan::Spar
 
 struct Replayer {
     scene: Scene,
-    context: Context,
+    federation: crate::federation::Federation,
+    recording_realm: usize,
     warnings: Vec<String>,
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
     bound_pipelines: HashMap<(vk::CommandBuffer, u32), ObjectId>,
-    secondaries: Vec<(u32, vk::CommandBuffer)>,
+    secondaries: Vec<(u32, usize, vk::CommandBuffer)>,
     command_buffer_count: usize,
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
@@ -757,11 +796,10 @@ struct Replayer {
     builds: HashMap<ObjectId, AccelerationStructureBuild>,
     scratch_mark: u64,
     pending_host_images: Vec<lampas_model::vulkan::HostImageEvent>,
-    host_image_queue: (vk::Queue, u32),
     host_write_staging: Vec<HostWriteStaging>,
-    host_write_aliases: Vec<vk::Buffer>,
+    host_write_aliases: Vec<(usize, vk::Buffer)>,
     ordinal: u32,
-    profile: Option<crate::profile::Profiler>,
+    profilers: Vec<Option<crate::profile::Profiler>>,
     profile_events: BTreeMap<u32, ProfileEvent>,
     profile_data: Option<crate::profile::ProfileData>,
     discarded: BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
@@ -769,11 +807,18 @@ struct Replayer {
     frame_resources: BTreeSet<ObjectId>,
 }
 
+impl Replayer {
+    fn realm(&self) -> &crate::realm::Realm {
+        self.federation.realm(self.recording_realm)
+    }
+}
+
 struct SuspendedInstance {
     begin: Box<Command>,
 }
 
 struct HostWriteStaging {
+    realm: usize,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     placements: Vec<HostWritePlacement>,
@@ -797,7 +842,8 @@ fn record_host_write_copies(
     scene: &Scene,
     command_buffer: vk::CommandBuffer,
     staging: &HostWriteStaging,
-    aliases: &mut Vec<vk::Buffer>,
+    aliases: &mut Vec<(usize, vk::Buffer)>,
+    realm: usize,
 ) -> Result<(), Error> {
     if staging.placements.is_empty() {
         return Ok(());
@@ -839,7 +885,7 @@ fn record_host_write_copies(
             allocation,
             vk::BufferUsageFlags::TRANSFER_DST,
         )?;
-        aliases.push(alias);
+        aliases.push((realm, alias));
         let base = cover_start - pad;
         let regions: Vec<vk::BufferCopy> = placements
             .iter()
@@ -1071,9 +1117,9 @@ impl Replayer {
         if self.suspended.is_none() {
             self.active_attachments.clear();
         }
-        self.scratch_mark = self.scene.scratch_mark();
+        self.scratch_mark = self.scene.scratch_mark(self.recording_realm);
         check("vkBeginCommandBuffer", unsafe {
-            self.context
+            self.realm()
                 .device
                 .begin_command_buffer(buffer, &begin_info)
         })?;
@@ -1088,7 +1134,7 @@ impl Replayer {
             family,
         )?;
         check("vkEndCommandBuffer", unsafe {
-            self.context.device.end_command_buffer(buffer)
+            self.realm().device.end_command_buffer(buffer)
         })
     }
 
@@ -1180,7 +1226,7 @@ impl Replayer {
             let Some((_, pool, query)) = self.open_queries.pop() else {
                 break;
             };
-            unsafe { self.context.device.cmd_end_query(*buffer, pool, query) };
+            unsafe { self.realm().device.cmd_end_query(*buffer, pool, query) };
         }
         if passes.len() > pass_mark && self.suspended.is_some() {
             return Err(Error::SuspendedBoundary);
@@ -1196,14 +1242,14 @@ impl Replayer {
                     views,
                     ..
                 } => {
-                    unsafe { self.context.device.cmd_end_render_pass(*buffer) };
+                    unsafe { self.realm().device.cmd_end_render_pass(*buffer) };
                     self.finish_render_pass_layouts(capture, render_pass_id, &views);
                 }
                 PassState::DynamicRendering { flags, .. } => {
                     if flags.contains(vk::RenderingFlags::SUSPENDING) {
                         return Err(Error::SuspendedBoundary);
                     }
-                    unsafe { self.context.device.cmd_end_rendering(*buffer) };
+                    unsafe { self.realm().device.cmd_end_rendering(*buffer) };
                 }
             }
             self.end_profile(*buffer, mark);
@@ -1212,10 +1258,10 @@ impl Replayer {
     }
 
     fn end_profile(&self, buffer: vk::CommandBuffer, mark: Option<crate::profile::Mark>) {
-        let Some((profiler, mark)) = self.profile.as_ref().zip(mark) else {
+        let Some((profiler, mark)) = self.profilers[self.recording_realm].as_ref().zip(mark) else {
             return;
         };
-        profiler.end(&self.context.device, buffer, mark);
+        profiler.end(&self.realm().device, buffer, mark);
     }
 
     fn open_profile(
@@ -1224,14 +1270,14 @@ impl Replayer {
         ordinal: u32,
         family: u32,
     ) -> Result<Option<(crate::profile::Mark, bool)>, Error> {
-        if self.profile.is_none() {
+        if self.profilers[self.recording_realm].is_none() {
             return Ok(None);
         }
         let Some(event) = self.profile_events.get(&ordinal).copied() else {
             return Ok(None);
         };
         let bits = self
-            .context
+            .realm()
             .timestamp_valid_bits
             .get(&family)
             .copied()
@@ -1243,12 +1289,12 @@ impl Replayer {
         }
         let pass = event.kind == lampas_frame::EventKind::Pass;
         let count = if pass { 1 } else { event.views };
-        let profiler = self
-            .profile
+        let profiler = self.profilers[self.recording_realm]
             .as_mut()
             .expect("lampas profile is present when its events are indexed");
-        let mark = profiler.take(&self.context.device, event.event, count)?;
-        profiler.begin(&self.context.device, buffer, mark);
+        let device = self.federation.realm(self.recording_realm).device.clone();
+        let mark = profiler.take(&device, event.event, count)?;
+        profiler.begin(&device, buffer, mark);
         Ok(Some((mark, pass)))
     }
 
@@ -1261,16 +1307,17 @@ impl Replayer {
         family: u32,
     ) -> Result<vk::CommandBuffer, Error> {
         let outer_mark = self.scratch_mark;
-        let pool = self.context.pool(family)?;
+        let pool = self.realm().pool(family)?;
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::SECONDARY)
             .command_buffer_count(1);
         let buffers = check("vkAllocateCommandBuffers", unsafe {
-            self.context.device.allocate_command_buffers(&allocate)
+            self.realm().device.allocate_command_buffers(&allocate)
         })?;
         let buffer = buffers[0];
-        self.secondaries.push((family, buffer));
+        self.secondaries
+            .push((family, self.recording_realm, buffer));
         self.command_buffer_count += 1;
         let mut colors = Vec::new();
         let mut rendering = vk::CommandBufferInheritanceRenderingInfo::default();
@@ -1378,9 +1425,9 @@ impl Replayer {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(flags)
             .inheritance_info(&inheritance);
-        self.scratch_mark = self.scene.scratch_mark();
+        self.scratch_mark = self.scene.scratch_mark(self.recording_realm);
         check("vkBeginCommandBuffer", unsafe {
-            self.context.device.begin_command_buffer(buffer, &begin)
+            self.realm().device.begin_command_buffer(buffer, &begin)
         })?;
         let mut child_passes = passes.to_vec();
         self.record_recording(
@@ -1392,7 +1439,7 @@ impl Replayer {
             family,
         )?;
         check("vkEndCommandBuffer", unsafe {
-            self.context.device.end_command_buffer(buffer)
+            self.realm().device.end_command_buffer(buffer)
         })?;
         self.scratch_mark = outer_mark;
         Ok(buffer)
@@ -1414,13 +1461,13 @@ impl Replayer {
                 .copied()
         {
             if let Some(handle) = self.scene.create_graphics_pipeline_variant(
-                &self.context,
+                self.federation.realm(self.recording_realm),
                 capture,
                 pipeline,
                 variant.kind,
             )? {
                 unsafe {
-                    self.context.device.cmd_bind_pipeline(
+                    self.realm().device.cmd_bind_pipeline(
                         buffer,
                         vk::PipelineBindPoint::GRAPHICS,
                         handle,
@@ -1443,7 +1490,7 @@ impl Replayer {
                 .copied()
                 .ok_or(Error::MissingObject(pipeline.raw()))?;
             unsafe {
-                self.context.device.cmd_bind_pipeline(
+                self.realm().device.cmd_bind_pipeline(
                     buffer,
                     vk::PipelineBindPoint::GRAPHICS,
                     handle,
@@ -1470,7 +1517,7 @@ impl Replayer {
             return Ok(None);
         }
         let Some(handle) = self.scene.create_graphics_pipeline_variant(
-            &self.context,
+            self.federation.realm(self.recording_realm),
             capture,
             pipeline,
             variant.kind,
@@ -1512,7 +1559,7 @@ impl Replayer {
             }
             Command::NextSubpass { subpass_contents } => {
                 unsafe {
-                    self.context.device.cmd_next_subpass(
+                    self.realm().device.cmd_next_subpass(
                         buffer,
                         vk::SubpassContents::from_raw(*subpass_contents as i32),
                     )
@@ -1532,7 +1579,7 @@ impl Replayer {
                 }
             }
             Command::EndRenderPass => {
-                unsafe { self.context.device.cmd_end_render_pass(buffer) };
+                unsafe { self.realm().device.cmd_end_render_pass(buffer) };
                 self.active_attachments.clear();
                 if let Some(state) = passes.pop() {
                     let mark = state.profile();
@@ -1557,7 +1604,9 @@ impl Replayer {
                 } else if flags.contains(vk::RenderingFlags::RESUMING) {
                     return Err(Error::ResumeWithoutSuspension);
                 } else {
-                    if flags.contains(vk::RenderingFlags::SUSPENDING) && self.profile.is_some() {
+                    if flags.contains(vk::RenderingFlags::SUSPENDING)
+                        && self.profilers[self.recording_realm].is_some()
+                    {
                         return Err(Error::ProfileUnsupported(
                             "the frame suspends a render pass instance, and profiling cannot place a timestamp between a suspended and a resumed instance"
                                 .to_owned(),
@@ -1567,7 +1616,7 @@ impl Replayer {
                 }
             }
             Command::EndRendering => {
-                unsafe { self.context.device.cmd_end_rendering(buffer) };
+                unsafe { self.realm().device.cmd_end_rendering(buffer) };
                 let state = passes.pop();
                 if let Some(state) = state {
                     self.end_profile(buffer, state.profile());
@@ -1614,7 +1663,7 @@ impl Replayer {
                 self.bound_pipelines
                     .insert((buffer, *bind_point), *pipeline);
                 unsafe {
-                    self.context.device.cmd_bind_pipeline(
+                    self.realm().device.cmd_bind_pipeline(
                         buffer,
                         vk::PipelineBindPoint::from_raw(*bind_point as i32),
                         handle,
@@ -1639,7 +1688,7 @@ impl Replayer {
                     .collect::<Result<_, _>>()?;
                 self.ensure_descriptor_layouts(capture, buffer, sets)?;
                 unsafe {
-                    self.context.device.cmd_bind_descriptor_sets(
+                    self.realm().device.cmd_bind_descriptor_sets(
                         buffer,
                         vk::PipelineBindPoint::from_raw(*bind_point as i32),
                         layout,
@@ -1677,7 +1726,7 @@ impl Replayer {
                         self.ensure_binding_layouts(buffer, &set_content.bindings)?;
                     }
                     unsafe {
-                        self.context.device.cmd_bind_descriptor_sets(
+                        self.realm().device.cmd_bind_descriptor_sets(
                             buffer,
                             point,
                             layout,
@@ -1691,7 +1740,7 @@ impl Replayer {
             Command::BindDescriptorBuffers { .. } => {}
             Command::BindShaders { stages, shaders } => {
                 let bind = self
-                    .context
+                    .realm()
                     .optional
                     .bind_shaders
                     .ok_or(Error::UnsupportedCommand("shader object binding"))?;
@@ -1732,7 +1781,7 @@ impl Replayer {
                 let point = vk::PipelineBindPoint::from_raw(*bind_point as i32);
                 crate::descriptor::push_descriptors(
                     &self.scene,
-                    &self.context,
+                    self.realm(),
                     capture,
                     buffer,
                     point,
@@ -1756,12 +1805,12 @@ impl Replayer {
                 let sizes = optional_column(vertex_bindings.iter().map(|binding| binding.size))?;
                 let strides =
                     optional_column(vertex_bindings.iter().map(|binding| binding.stride))?;
-                if self.context.device_api() >= vk::API_VERSION_1_3
+                if self.federation.device_api() >= vk::API_VERSION_1_3
                     || (sizes.is_none() && strides.is_none())
                 {
-                    if self.context.device_api() >= vk::API_VERSION_1_3 {
+                    if self.federation.device_api() >= vk::API_VERSION_1_3 {
                         unsafe {
-                            self.context.device.cmd_bind_vertex_buffers2(
+                            self.realm().device.cmd_bind_vertex_buffers2(
                                 buffer,
                                 *first_binding,
                                 &handles,
@@ -1772,7 +1821,7 @@ impl Replayer {
                         };
                     } else {
                         unsafe {
-                            self.context.device.cmd_bind_vertex_buffers(
+                            self.realm().device.cmd_bind_vertex_buffers(
                                 buffer,
                                 *first_binding,
                                 &handles,
@@ -1793,7 +1842,7 @@ impl Replayer {
                 size,
             } => {
                 let handle = self.scene.buffer(*index)?;
-                match (size, self.context.optional.bind_index_buffer2) {
+                match (size, self.realm().optional.bind_index_buffer2) {
                     (Some(size), Some(bind)) => unsafe {
                         bind(
                             buffer,
@@ -1809,7 +1858,7 @@ impl Replayer {
                         ));
                     }
                     (None, _) => unsafe {
-                        self.context.device.cmd_bind_index_buffer(
+                        self.realm().device.cmd_bind_index_buffer(
                             buffer,
                             handle,
                             *offset,
@@ -1828,7 +1877,7 @@ impl Replayer {
                     return Err(Error::MissingObject(layout.raw()));
                 };
                 unsafe {
-                    self.context.device.cmd_push_constants(
+                    self.realm().device.cmd_push_constants(
                         buffer,
                         handle,
                         vk::ShaderStageFlags::from_raw(*stages),
@@ -1844,7 +1893,7 @@ impl Replayer {
             } => {
                 let values: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
                 if *counted {
-                    match self.context.optional.set_viewport_with_count {
+                    match self.realm().optional.set_viewport_with_count {
                         Some(set) => unsafe { set(buffer, values.len() as u32, values.as_ptr()) },
                         None => {
                             return Err(Error::UnsupportedCommand("vkCmdSetViewportWithCount"));
@@ -1852,7 +1901,7 @@ impl Replayer {
                     }
                 } else {
                     unsafe {
-                        self.context
+                        self.realm()
                             .device
                             .cmd_set_viewport(buffer, *first, &values)
                     }
@@ -1865,18 +1914,18 @@ impl Replayer {
             } => {
                 let values: Vec<vk::Rect2D> = scissors.iter().map(scissor).collect();
                 if *counted {
-                    match self.context.optional.set_scissor_with_count {
+                    match self.realm().optional.set_scissor_with_count {
                         Some(set) => unsafe { set(buffer, values.len() as u32, values.as_ptr()) },
                         None => {
                             return Err(Error::UnsupportedCommand("vkCmdSetScissorWithCount"));
                         }
                     }
                 } else {
-                    unsafe { self.context.device.cmd_set_scissor(buffer, *first, &values) };
+                    unsafe { self.realm().device.cmd_set_scissor(buffer, *first, &values) };
                 }
             }
             Command::SetDeviceMask { mask } => unsafe {
-                self.context.device.cmd_set_device_mask(buffer, *mask);
+                self.realm().device.cmd_set_device_mask(buffer, *mask);
             },
             Command::Draw {
                 vertex_count,
@@ -1884,7 +1933,7 @@ impl Replayer {
                 first_vertex,
                 first_instance,
             } => unsafe {
-                self.context.device.cmd_draw(
+                self.realm().device.cmd_draw(
                     buffer,
                     *vertex_count,
                     *instance_count,
@@ -1899,7 +1948,7 @@ impl Replayer {
                 vertex_offset,
                 first_instance,
             } => unsafe {
-                self.context.device.cmd_draw_indexed(
+                self.realm().device.cmd_draw_indexed(
                     buffer,
                     *index_count,
                     *instance_count,
@@ -1918,7 +1967,7 @@ impl Replayer {
                 let handle = self.scene.buffer(*args)?;
                 if *indexed {
                     unsafe {
-                        self.context.device.cmd_draw_indexed_indirect(
+                        self.realm().device.cmd_draw_indexed_indirect(
                             buffer,
                             handle,
                             *offset,
@@ -1928,7 +1977,7 @@ impl Replayer {
                     };
                 } else {
                     unsafe {
-                        self.context.device.cmd_draw_indirect(
+                        self.realm().device.cmd_draw_indirect(
                             buffer,
                             handle,
                             *offset,
@@ -1943,7 +1992,7 @@ impl Replayer {
                 instances,
                 first_instance,
             } => {
-                let Some(call) = self.context.optional.draw_multi else {
+                let Some(call) = self.realm().optional.draw_multi else {
                     return Err(Error::UnsupportedCommand("multi draw"));
                 };
                 let values: Vec<vk::MultiDrawInfoEXT> = draws
@@ -1970,7 +2019,7 @@ impl Replayer {
                 first_instance,
                 vertex_offset,
             } => {
-                let Some(call) = self.context.optional.draw_multi_indexed else {
+                let Some(call) = self.realm().optional.draw_multi_indexed else {
                     return Err(Error::UnsupportedCommand("multi draw indexed"));
                 };
                 let values: Vec<vk::MultiDrawIndexedInfoEXT> = draws
@@ -2002,7 +2051,7 @@ impl Replayer {
                 offset,
                 marker,
             } => {
-                let Some(call) = self.context.optional.write_buffer_marker else {
+                let Some(call) = self.realm().optional.write_buffer_marker else {
                     return Err(Error::UnsupportedCommand("buffer marker"));
                 };
                 let handle = self.scene.buffer(*target)?;
@@ -2029,7 +2078,7 @@ impl Replayer {
                 let count = self.scene.buffer(*count_buffer)?;
                 if *indexed {
                     unsafe {
-                        self.context.device.cmd_draw_indexed_indirect_count(
+                        self.realm().device.cmd_draw_indexed_indirect_count(
                             buffer,
                             args,
                             *offset,
@@ -2041,7 +2090,7 @@ impl Replayer {
                     };
                 } else {
                     unsafe {
-                        self.context.device.cmd_draw_indirect_count(
+                        self.realm().device.cmd_draw_indirect_count(
                             buffer,
                             args,
                             *offset,
@@ -2054,7 +2103,7 @@ impl Replayer {
                 }
             }
             Command::Dispatch { x, y, z } => unsafe {
-                self.context.device.cmd_dispatch(buffer, *x, *y, *z)
+                self.realm().device.cmd_dispatch(buffer, *x, *y, *z)
             },
             Command::DispatchIndirect {
                 buffer: args,
@@ -2062,7 +2111,7 @@ impl Replayer {
             } => {
                 let handle = self.scene.buffer(*args)?;
                 unsafe {
-                    self.context
+                    self.realm()
                         .device
                         .cmd_dispatch_indirect(buffer, handle, *offset)
                 };
@@ -2084,7 +2133,7 @@ impl Replayer {
                     })
                     .collect();
                 unsafe {
-                    self.context
+                    self.realm()
                         .device
                         .cmd_copy_buffer(buffer, source, destination, &regions)
                 };
@@ -2111,7 +2160,7 @@ impl Replayer {
                     regions.iter().map(buffer_image_copy).collect();
                 if *to_image {
                     unsafe {
-                        self.context.device.cmd_copy_buffer_to_image(
+                        self.realm().device.cmd_copy_buffer_to_image(
                             buffer,
                             source,
                             image,
@@ -2121,7 +2170,7 @@ impl Replayer {
                     };
                 } else {
                     unsafe {
-                        self.context.device.cmd_copy_image_to_buffer(
+                        self.realm().device.cmd_copy_image_to_buffer(
                             buffer,
                             image,
                             image_layout(*layout),
@@ -2158,7 +2207,7 @@ impl Replayer {
                 }
                 let regions: Vec<vk::ImageCopy> = regions.iter().map(image_copy).collect();
                 unsafe {
-                    self.context.device.cmd_copy_image(
+                    self.realm().device.cmd_copy_image(
                         buffer,
                         source,
                         image_layout(*source_layout),
@@ -2196,7 +2245,7 @@ impl Replayer {
                 }
                 let regions: Vec<vk::ImageBlit> = regions.iter().map(image_blit).collect();
                 unsafe {
-                    self.context.device.cmd_blit_image(
+                    self.realm().device.cmd_blit_image(
                         buffer,
                         source,
                         image_layout(*source_layout),
@@ -2234,7 +2283,7 @@ impl Replayer {
                 }
                 let regions: Vec<vk::ImageResolve> = regions.iter().map(image_resolve).collect();
                 unsafe {
-                    self.context.device.cmd_resolve_image(
+                    self.realm().device.cmd_resolve_image(
                         buffer,
                         source,
                         image_layout(*source_layout),
@@ -2258,7 +2307,7 @@ impl Replayer {
                     ranges.iter().map(subresource_range).collect();
                 let clear = raw_clear(*value);
                 unsafe {
-                    self.context.device.cmd_clear_color_image(
+                    self.realm().device.cmd_clear_color_image(
                         buffer,
                         handle,
                         image_layout(*layout),
@@ -2285,7 +2334,7 @@ impl Replayer {
                     stencil: *stencil,
                 };
                 unsafe {
-                    self.context.device.cmd_clear_depth_stencil_image(
+                    self.realm().device.cmd_clear_depth_stencil_image(
                         buffer,
                         handle,
                         image_layout(*layout),
@@ -2302,7 +2351,7 @@ impl Replayer {
             } => {
                 let handle = self.scene.buffer(*target)?;
                 unsafe {
-                    self.context
+                    self.realm()
                         .device
                         .cmd_fill_buffer(buffer, handle, *offset, *size, *data)
                 };
@@ -2316,7 +2365,7 @@ impl Replayer {
                 let mut patched = data.clone();
                 self.patcher.patch_bytes(*target, *offset, &mut patched)?;
                 unsafe {
-                    self.context
+                    self.realm()
                         .device
                         .cmd_update_buffer(buffer, handle, *offset, &patched)
                 };
@@ -2338,7 +2387,7 @@ impl Replayer {
                 )?;
                 if crate::scan::orders_builds(memory_barriers, buffer_barriers, image_barriers) {
                     let mark = self.scratch_mark;
-                    self.scene.scratch_rewind(mark);
+                    self.scene.scratch_rewind(self.recording_realm, mark);
                 }
             }
             Command::MarkerBegin { .. } | Command::MarkerEnd | Command::InsertLabel { .. } => {}
@@ -2362,7 +2411,7 @@ impl Replayer {
                 }
                 if !children.is_empty() {
                     unsafe {
-                        self.context.device.cmd_execute_commands(buffer, &children);
+                        self.realm().device.cmd_execute_commands(buffer, &children);
                     }
                 }
             }
@@ -2388,7 +2437,7 @@ impl Replayer {
                     })
                     .collect();
                 unsafe {
-                    self.context
+                    self.realm()
                         .device
                         .cmd_clear_attachments(buffer, &attachments, &rects)
                 };
@@ -2397,7 +2446,7 @@ impl Replayer {
                 group_count_x,
                 group_count_y,
                 group_count_z,
-            } => match self.context.optional.draw_mesh_tasks {
+            } => match self.realm().optional.draw_mesh_tasks {
                 Some(draw) => unsafe {
                     draw(buffer, *group_count_x, *group_count_y, *group_count_z)
                 },
@@ -2410,7 +2459,7 @@ impl Replayer {
             Command::DrawMeshTasksNv {
                 task_count,
                 first_task,
-            } => match self.context.optional.draw_mesh_tasks_nv {
+            } => match self.realm().optional.draw_mesh_tasks_nv {
                 Some(draw) => unsafe { draw(buffer, *task_count, *first_task) },
                 None => {
                     return Err(Error::UnsupportedCommand(
@@ -2423,7 +2472,7 @@ impl Replayer {
                 offset,
                 draw_count,
                 stride,
-            } => match self.context.optional.draw_mesh_tasks_indirect {
+            } => match self.realm().optional.draw_mesh_tasks_indirect {
                 Some(draw) => {
                     let handle = self.scene.buffer(*indirect)?;
                     unsafe { draw(buffer, handle, *offset, *draw_count, *stride) };
@@ -2441,7 +2490,7 @@ impl Replayer {
                 count_offset,
                 max_draw_count,
                 stride,
-            } => match self.context.optional.draw_mesh_tasks_indirect_count {
+            } => match self.realm().optional.draw_mesh_tasks_indirect_count {
                 Some(draw) => {
                     let handle = self.scene.buffer(*indirect)?;
                     let count = self.scene.buffer(*count_buffer)?;
@@ -2471,7 +2520,7 @@ impl Replayer {
                 group_count_y,
                 group_count_z,
             } => unsafe {
-                self.context.device.cmd_dispatch_base(
+                self.realm().device.cmd_dispatch_base(
                     buffer,
                     *base_x,
                     *base_y,
@@ -2502,7 +2551,7 @@ impl Replayer {
                     return Err(Error::MissingShaderGroupHandles(*pipeline));
                 }
                 unsafe {
-                    self.context.ray_tracing.cmd_trace_rays(
+                    self.realm().ray_tracing.cmd_trace_rays(
                         buffer, &raygen, &miss, &hit, &callable, *width, *height, *depth,
                     )
                 };
@@ -2527,7 +2576,7 @@ impl Replayer {
                 }
                 let address = self.scene.buffer_address(dispatch.buffer)? + dispatch.offset;
                 unsafe {
-                    self.context
+                    self.realm()
                         .ray_tracing
                         .cmd_trace_rays_indirect(buffer, &raygen, &miss, &hit, &callable, address)
                 };
@@ -2541,7 +2590,7 @@ impl Replayer {
                     return Err(Error::MissingShaderGroupHandles(*pipeline));
                 }
                 let trace = self
-                    .context
+                    .realm()
                     .optional
                     .cmd_trace_rays_indirect2
                     .ok_or(Error::MissingExtension("VK_KHR_ray_tracing_maintenance1"))?;
@@ -2554,7 +2603,7 @@ impl Replayer {
                 }
             }
             Command::SetRayTracingPipelineStackSize { size } => {
-                let Some(set) = self.context.optional.set_ray_tracing_pipeline_stack_size else {
+                let Some(set) = self.realm().optional.set_ray_tracing_pipeline_stack_size else {
                     return Err(Error::UnsupportedCommand("ray tracing pipeline stack size"));
                 };
                 unsafe { set(buffer, *size) };
@@ -2566,7 +2615,7 @@ impl Replayer {
                 first,
             } => {
                 let Some(write) = self
-                    .context
+                    .realm()
                     .optional
                     .write_acceleration_structures_properties
                 else {
@@ -2616,7 +2665,7 @@ impl Replayer {
                     .dst(destination)
                     .mode(vk::CopyAccelerationStructureModeKHR::CLONE);
                 unsafe {
-                    self.context
+                    self.realm()
                         .acceleration
                         .cmd_copy_acceleration_structure(buffer, &info)
                 };
@@ -2624,7 +2673,7 @@ impl Replayer {
             Command::ResetQueryPool { pool, first, count } => {
                 if let Some(handle) = self.scene.query_pool(*pool)? {
                     unsafe {
-                        self.context
+                        self.realm()
                             .device
                             .cmd_reset_query_pool(buffer, handle, *first, *count)
                     };
@@ -2642,12 +2691,12 @@ impl Replayer {
                     let flags = vk::QueryControlFlags::from_raw(*flags);
                     if *index == 0 {
                         unsafe {
-                            self.context
+                            self.realm()
                                 .device
                                 .cmd_begin_query(buffer, handle, *query, flags)
                         };
                     } else {
-                        let Some(begin) = self.context.optional.begin_query_indexed else {
+                        let Some(begin) = self.realm().optional.begin_query_indexed else {
                             return Err(Error::UnsupportedCommand("indexed query begin"));
                         };
                         unsafe { begin(buffer, handle, *query, flags, *index) };
@@ -2660,9 +2709,9 @@ impl Replayer {
             Command::EndQuery { pool, query, index } => {
                 if let Some(handle) = self.scene.query_pool(*pool)? {
                     if *index == 0 {
-                        unsafe { self.context.device.cmd_end_query(buffer, handle, *query) };
+                        unsafe { self.realm().device.cmd_end_query(buffer, handle, *query) };
                     } else {
-                        let Some(end) = self.context.optional.end_query_indexed else {
+                        let Some(end) = self.realm().optional.end_query_indexed else {
                             return Err(Error::UnsupportedCommand("indexed query end"));
                         };
                         unsafe { end(buffer, handle, *query, *index) };
@@ -2687,7 +2736,7 @@ impl Replayer {
                 if let Some(handle) = self.scene.query_pool(*pool)? {
                     if *sync2 {
                         unsafe {
-                            self.context.device.cmd_write_timestamp2(
+                            self.realm().device.cmd_write_timestamp2(
                                 buffer,
                                 vk::PipelineStageFlags2::from_raw(*stage),
                                 handle,
@@ -2696,7 +2745,7 @@ impl Replayer {
                         };
                     } else {
                         unsafe {
-                            self.context.device.cmd_write_timestamp(
+                            self.realm().device.cmd_write_timestamp(
                                 buffer,
                                 vk::PipelineStageFlags::from_raw(*stage as u32),
                                 handle,
@@ -2733,7 +2782,7 @@ impl Replayer {
                         .get(destination)
                         .ok_or(Error::MissingObject(destination.raw()))?;
                     unsafe {
-                        self.context.device.cmd_copy_query_pool_results(
+                        self.realm().device.cmd_copy_query_pool_results(
                             buffer,
                             handle,
                             *first,
@@ -2764,11 +2813,11 @@ impl Replayer {
                     )?;
                     let info = barriers.info(dependency.dependency_flags);
                     unsafe {
-                        self.context.device.cmd_set_event2(buffer, handle, &info);
+                        self.realm().device.cmd_set_event2(buffer, handle, &info);
                     }
                 } else {
                     unsafe {
-                        self.context.device.cmd_set_event(
+                        self.realm().device.cmd_set_event(
                             buffer,
                             handle,
                             vk::PipelineStageFlags::from_raw(dependency.source_stage as u32),
@@ -2784,7 +2833,7 @@ impl Replayer {
                 let handle = self.scene.event(*event)?;
                 if *sync2 {
                     unsafe {
-                        self.context.device.cmd_reset_event2(
+                        self.realm().device.cmd_reset_event2(
                             buffer,
                             handle,
                             vk::PipelineStageFlags2::from_raw(*stage),
@@ -2792,7 +2841,7 @@ impl Replayer {
                     }
                 } else {
                     unsafe {
-                        self.context.device.cmd_reset_event(
+                        self.realm().device.cmd_reset_event(
                             buffer,
                             handle,
                             vk::PipelineStageFlags::from_raw(*stage as u32),
@@ -2831,7 +2880,7 @@ impl Replayer {
                         .map(|(barriers, dependency)| barriers.info(dependency.dependency_flags))
                         .collect();
                     unsafe {
-                        self.context
+                        self.realm()
                             .device
                             .cmd_wait_events2(buffer, &handles, &infos);
                     }
@@ -2950,7 +2999,7 @@ impl Replayer {
                         }
                     }
                     unsafe {
-                        self.context.device.cmd_wait_events(
+                        self.realm().device.cmd_wait_events(
                             buffer,
                             &handles,
                             vk::PipelineStageFlags::from_raw(dependency.source_stage as u32),
@@ -2970,7 +3019,7 @@ impl Replayer {
                 offset,
                 flags,
             } => {
-                let Some(begin) = self.context.optional.begin_conditional_rendering else {
+                let Some(begin) = self.realm().optional.begin_conditional_rendering else {
                     return Err(Error::UnsupportedCommand("conditional rendering"));
                 };
                 let handle = self.scene.buffer(*condition)?;
@@ -2981,7 +3030,7 @@ impl Replayer {
                 unsafe { begin(buffer, &info) };
             }
             Command::ConditionalRenderingEnd => {
-                let Some(end) = self.context.optional.end_conditional_rendering else {
+                let Some(end) = self.realm().optional.end_conditional_rendering else {
                     return Err(Error::UnsupportedCommand("conditional rendering"));
                 };
                 unsafe { end(buffer) };
@@ -3112,7 +3161,7 @@ impl Replayer {
             info = info.push_next(locations);
         }
         unsafe {
-            self.context.device.cmd_begin_render_pass(
+            self.realm().device.cmd_begin_render_pass(
                 buffer,
                 &info,
                 vk::SubpassContents::from_raw(*subpass_contents as i32),
@@ -3250,7 +3299,7 @@ impl Replayer {
         if let Some(density) = density_map_info.as_mut() {
             info = info.push_next(density);
         }
-        unsafe { self.context.device.cmd_begin_rendering(buffer, &info) };
+        unsafe { self.realm().device.cmd_begin_rendering(buffer, &info) };
         self.in_rendering = true;
         passes.push(self.dynamic_pass_state(*flags, *view_mask, command));
         self.enter_attachments(&views);
@@ -3348,7 +3397,7 @@ impl Replayer {
         let destination = self.scene.acceleration_structure(build.destination)?.handle;
         record_acceleration_build(
             &mut self.scene,
-            &self.context,
+            self.federation.realm(self.recording_realm),
             capture,
             buffer,
             build,
@@ -3365,7 +3414,7 @@ impl Replayer {
     ) -> Result<(), Error> {
         record_acceleration_build(
             &mut self.scene,
-            &self.context,
+            self.federation.realm(self.recording_realm),
             capture,
             buffer,
             build,
@@ -3391,7 +3440,7 @@ impl Replayer {
                 state = rewritten;
             }
         }
-        let device = &self.context.device;
+        let device = &self.realm().device;
         unsafe {
             match state {
                 DynamicState::CullMode(value) => {
@@ -3469,14 +3518,14 @@ impl Replayer {
                     device.cmd_set_blend_constants(buffer, &values)
                 }
                 DynamicState::LogicOp(value) => {
-                    let Some(set) = self.context.optional.set_logic_op else {
+                    let Some(set) = self.realm().optional.set_logic_op else {
                         return Err(Error::UnsupportedCommand("dynamic logic op"));
                     };
                     set(buffer, vk::LogicOp::from_raw(value as i32))
                 }
                 DynamicState::LineWidth(value) => device.cmd_set_line_width(buffer, value),
                 DynamicState::ColorWriteEnable { enables } => {
-                    let Some(set) = self.context.optional.set_color_write_enable else {
+                    let Some(set) = self.realm().optional.set_color_write_enable else {
                         return Err(Error::UnsupportedCommand("dynamic color write enable"));
                     };
                     let values: Vec<vk::Bool32> = enables
@@ -3495,7 +3544,7 @@ impl Replayer {
                     representation,
                     exact,
                 } => {
-                    let Some(set) = self.context.optional.set_depth_bias2 else {
+                    let Some(set) = self.realm().optional.set_depth_bias2 else {
                         return Err(Error::UnsupportedCommand("dynamic depth bias 2"));
                     };
                     let mut representation_info = vk::DepthBiasRepresentationInfoEXT::default()
@@ -3511,7 +3560,7 @@ impl Replayer {
                     set(buffer, &info);
                 }
                 DynamicState::AlphaToCoverageEnable(value) => {
-                    let Some(set) = self.context.optional.set_alpha_to_coverage_enable else {
+                    let Some(set) = self.realm().optional.set_alpha_to_coverage_enable else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic alpha to coverage enable",
                         ));
@@ -3519,7 +3568,7 @@ impl Replayer {
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::ColorBlendEnable { first, masks } => {
-                    let Some(set) = self.context.optional.set_color_blend_enable else {
+                    let Some(set) = self.realm().optional.set_color_blend_enable else {
                         return Err(Error::UnsupportedCommand("dynamic color blend enable"));
                     };
                     let enables: Vec<vk::Bool32> = masks
@@ -3529,7 +3578,7 @@ impl Replayer {
                     set(buffer, first, enables.len() as u32, enables.as_ptr());
                 }
                 DynamicState::ColorBlendEquation { first, equations } => {
-                    let Some(set) = self.context.optional.set_color_blend_equation else {
+                    let Some(set) = self.realm().optional.set_color_blend_equation else {
                         return Err(Error::UnsupportedCommand("dynamic color blend equation"));
                     };
                     let values: Vec<vk::ColorBlendEquationEXT> = equations
@@ -3555,19 +3604,19 @@ impl Replayer {
                     set(buffer, first, values.len() as u32, values.as_ptr());
                 }
                 DynamicState::LogicOpEnable(value) => {
-                    let Some(set) = self.context.optional.set_logic_op_enable else {
+                    let Some(set) = self.realm().optional.set_logic_op_enable else {
                         return Err(Error::UnsupportedCommand("dynamic logic op enable"));
                     };
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::PatchControlPoints(value) => {
-                    let Some(set) = self.context.optional.set_patch_control_points else {
+                    let Some(set) = self.realm().optional.set_patch_control_points else {
                         return Err(Error::UnsupportedCommand("dynamic patch control points"));
                     };
                     set(buffer, value);
                 }
                 DynamicState::TessellationDomainOrigin(value) => {
-                    let Some(set) = self.context.optional.set_tessellation_domain_origin else {
+                    let Some(set) = self.realm().optional.set_tessellation_domain_origin else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic tessellation domain origin",
                         ));
@@ -3575,13 +3624,13 @@ impl Replayer {
                     set(buffer, vk::TessellationDomainOrigin::from_raw(value as i32));
                 }
                 DynamicState::DepthClipEnable(value) => {
-                    let Some(set) = self.context.optional.set_depth_clip_enable else {
+                    let Some(set) = self.realm().optional.set_depth_clip_enable else {
                         return Err(Error::UnsupportedCommand("dynamic depth clip enable"));
                     };
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::DepthClipNegativeOneToOne(value) => {
-                    let Some(set) = self.context.optional.set_depth_clip_negative_one_to_one else {
+                    let Some(set) = self.realm().optional.set_depth_clip_negative_one_to_one else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic depth clip negative one to one",
                         ));
@@ -3589,7 +3638,7 @@ impl Replayer {
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::LineStipple { factor, pattern } => {
-                    let Some(set) = self.context.optional.set_line_stipple else {
+                    let Some(set) = self.realm().optional.set_line_stipple else {
                         return Err(Error::UnsupportedCommand("dynamic line stipple"));
                     };
                     set(buffer, factor, pattern);
@@ -3599,7 +3648,7 @@ impl Replayer {
                     grid,
                     locations,
                 } => {
-                    let Some(set) = self.context.optional.set_sample_locations else {
+                    let Some(set) = self.realm().optional.set_sample_locations else {
                         return Err(Error::UnsupportedCommand("dynamic sample locations"));
                     };
                     let entries: Vec<vk::SampleLocationEXT> = locations
@@ -3618,7 +3667,7 @@ impl Replayer {
                     set(buffer, &info);
                 }
                 DynamicState::RenderingAttachmentLocations(locations) => {
-                    let Some(set) = self.context.optional.set_rendering_attachment_locations else {
+                    let Some(set) = self.realm().optional.set_rendering_attachment_locations else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic rendering attachment locations",
                         ));
@@ -3628,19 +3677,19 @@ impl Replayer {
                     set(buffer, &info);
                 }
                 DynamicState::PolygonMode(value) => {
-                    let Some(set) = self.context.optional.set_polygon_mode else {
+                    let Some(set) = self.realm().optional.set_polygon_mode else {
                         return Err(Error::UnsupportedCommand("dynamic polygon mode"));
                     };
                     set(buffer, vk::PolygonMode::from_raw(value as i32));
                 }
                 DynamicState::RasterizationSamples(value) => {
-                    let Some(set) = self.context.optional.set_rasterization_samples else {
+                    let Some(set) = self.realm().optional.set_rasterization_samples else {
                         return Err(Error::UnsupportedCommand("dynamic rasterization samples"));
                     };
                     set(buffer, vk::SampleCountFlags::from_raw(value));
                 }
                 DynamicState::SampleMask { samples, masks } => {
-                    let Some(set) = self.context.optional.set_sample_mask else {
+                    let Some(set) = self.realm().optional.set_sample_mask else {
                         return Err(Error::UnsupportedCommand("dynamic sample mask"));
                     };
                     let needed = samples.div_ceil(32).max(1) as usize;
@@ -3654,7 +3703,7 @@ impl Replayer {
                     );
                 }
                 DynamicState::ColorWriteMask { first, masks } => {
-                    let Some(set) = self.context.optional.set_color_write_mask else {
+                    let Some(set) = self.realm().optional.set_color_write_mask else {
                         return Err(Error::UnsupportedCommand("dynamic color write mask"));
                     };
                     let flags: Vec<vk::ColorComponentFlags> = masks
@@ -3664,7 +3713,7 @@ impl Replayer {
                     set(buffer, first, flags.len() as u32, flags.as_ptr());
                 }
                 DynamicState::AlphaToOneEnable(value) => {
-                    let Some(set) = self.context.optional.set_alpha_to_one_enable else {
+                    let Some(set) = self.realm().optional.set_alpha_to_one_enable else {
                         return Err(Error::UnsupportedCommand("dynamic alpha to one enable"));
                     };
                     set(buffer, vk::Bool32::from(value));
@@ -3673,7 +3722,7 @@ impl Replayer {
                     bindings,
                     attributes,
                 } => {
-                    let Some(set) = self.context.optional.set_vertex_input else {
+                    let Some(set) = self.realm().optional.set_vertex_input else {
                         return Err(Error::UnsupportedCommand("dynamic vertex input"));
                     };
                     let binding_values: Vec<vk::VertexInputBindingDescription2EXT> = bindings
@@ -3707,19 +3756,19 @@ impl Replayer {
                     );
                 }
                 DynamicState::ProvokingVertexMode(value) => {
-                    let Some(set) = self.context.optional.set_provoking_vertex_mode else {
+                    let Some(set) = self.realm().optional.set_provoking_vertex_mode else {
                         return Err(Error::UnsupportedCommand("dynamic provoking vertex mode"));
                     };
                     set(buffer, vk::ProvokingVertexModeEXT::from_raw(value as i32));
                 }
                 DynamicState::LineRasterizationMode(value) => {
-                    let Some(set) = self.context.optional.set_line_rasterization_mode else {
+                    let Some(set) = self.realm().optional.set_line_rasterization_mode else {
                         return Err(Error::UnsupportedCommand("dynamic line rasterization mode"));
                     };
                     set(buffer, vk::LineRasterizationModeKHR::from_raw(value as i32));
                 }
                 DynamicState::LineStippleEnable(value) => {
-                    let Some(set) = self.context.optional.set_line_stipple_enable else {
+                    let Some(set) = self.realm().optional.set_line_stipple_enable else {
                         return Err(Error::UnsupportedCommand("dynamic line stipple enable"));
                     };
                     set(buffer, vk::Bool32::from(value));
@@ -3729,7 +3778,7 @@ impl Replayer {
                     depth,
                     stencil,
                 } => {
-                    let Some(set) = self.context.optional.set_rendering_input_attachment_indices
+                    let Some(set) = self.realm().optional.set_rendering_input_attachment_indices
                     else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic rendering input attachment indices",
@@ -3746,19 +3795,19 @@ impl Replayer {
                     set(buffer, &info);
                 }
                 DynamicState::DepthClampEnable(value) => {
-                    let Some(set) = self.context.optional.set_depth_clamp_enable else {
+                    let Some(set) = self.realm().optional.set_depth_clamp_enable else {
                         return Err(Error::UnsupportedCommand("dynamic depth clamp enable"));
                     };
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::RasterizationStream(value) => {
-                    let Some(set) = self.context.optional.set_rasterization_stream else {
+                    let Some(set) = self.realm().optional.set_rasterization_stream else {
                         return Err(Error::UnsupportedCommand("dynamic rasterization stream"));
                     };
                     set(buffer, value);
                 }
                 DynamicState::ConservativeRasterizationMode(value) => {
-                    let Some(set) = self.context.optional.set_conservative_rasterization_mode
+                    let Some(set) = self.realm().optional.set_conservative_rasterization_mode
                     else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic conservative rasterization mode",
@@ -3771,7 +3820,7 @@ impl Replayer {
                 }
                 DynamicState::ExtraPrimitiveOverestimationSize(value) => {
                     let Some(set) = self
-                        .context
+                        .realm()
                         .optional
                         .set_extra_primitive_overestimation_size
                     else {
@@ -3782,13 +3831,13 @@ impl Replayer {
                     set(buffer, value);
                 }
                 DynamicState::SampleLocationsEnable(value) => {
-                    let Some(set) = self.context.optional.set_sample_locations_enable else {
+                    let Some(set) = self.realm().optional.set_sample_locations_enable else {
                         return Err(Error::UnsupportedCommand("dynamic sample locations enable"));
                     };
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::ColorBlendAdvanced { first, states } => {
-                    let Some(set) = self.context.optional.set_color_blend_advanced else {
+                    let Some(set) = self.realm().optional.set_color_blend_advanced else {
                         return Err(Error::UnsupportedCommand("dynamic color blend advanced"));
                     };
                     let values: Vec<vk::ColorBlendAdvancedEXT> = states
@@ -3812,7 +3861,7 @@ impl Replayer {
                     extent,
                     combiner_ops,
                 } => {
-                    let Some(set) = self.context.optional.set_fragment_shading_rate else {
+                    let Some(set) = self.realm().optional.set_fragment_shading_rate else {
                         return Err(Error::MissingExtension(
                             "VK_KHR_fragment_shading_rate, which the capture sets a fragment shading rate with",
                         ));
@@ -3828,14 +3877,14 @@ impl Replayer {
                     set(buffer, &size, &ops);
                 }
                 DynamicState::DiscardRectangle { first, rectangles } => {
-                    let Some(set) = self.context.optional.set_discard_rectangle else {
+                    let Some(set) = self.realm().optional.set_discard_rectangle else {
                         return Err(Error::UnsupportedCommand("dynamic discard rectangle"));
                     };
                     let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
                     set(buffer, first, values.len() as u32, values.as_ptr());
                 }
                 DynamicState::DiscardRectangleEnable(value) => {
-                    let Some(set) = self.context.optional.set_discard_rectangle_enable else {
+                    let Some(set) = self.realm().optional.set_discard_rectangle_enable else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic discard rectangle enable",
                         ));
@@ -3843,20 +3892,20 @@ impl Replayer {
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::DiscardRectangleMode(value) => {
-                    let Some(set) = self.context.optional.set_discard_rectangle_mode else {
+                    let Some(set) = self.realm().optional.set_discard_rectangle_mode else {
                         return Err(Error::UnsupportedCommand("dynamic discard rectangle mode"));
                     };
                     set(buffer, vk::DiscardRectangleModeEXT::from_raw(value as i32));
                 }
                 DynamicState::ExclusiveScissor { first, rectangles } => {
-                    let Some(set) = self.context.optional.set_exclusive_scissor else {
+                    let Some(set) = self.realm().optional.set_exclusive_scissor else {
                         return Err(Error::UnsupportedCommand("dynamic exclusive scissor"));
                     };
                     let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
                     set(buffer, first, values.len() as u32, values.as_ptr());
                 }
                 DynamicState::ExclusiveScissorEnable { first, enables } => {
-                    let Some(set) = self.context.optional.set_exclusive_scissor_enable else {
+                    let Some(set) = self.realm().optional.set_exclusive_scissor_enable else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic exclusive scissor enable",
                         ));
@@ -3868,7 +3917,7 @@ impl Replayer {
                     set(buffer, first, values.len() as u32, values.as_ptr());
                 }
                 DynamicState::ViewportWScaling { first, scalings } => {
-                    let Some(set) = self.context.optional.set_viewport_w_scaling else {
+                    let Some(set) = self.realm().optional.set_viewport_w_scaling else {
                         return Err(Error::UnsupportedCommand("dynamic viewport w scaling"));
                     };
                     let values: Vec<vk::ViewportWScalingNV> = scalings
@@ -3881,7 +3930,7 @@ impl Replayer {
                     set(buffer, first, values.len() as u32, values.as_ptr());
                 }
                 DynamicState::ViewportWScalingEnable(value) => {
-                    let Some(set) = self.context.optional.set_viewport_w_scaling_enable else {
+                    let Some(set) = self.realm().optional.set_viewport_w_scaling_enable else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic viewport w scaling enable",
                         ));
@@ -3892,7 +3941,7 @@ impl Replayer {
                     order_type,
                     customs,
                 } => {
-                    let Some(set) = self.context.optional.set_coarse_sample_order else {
+                    let Some(set) = self.realm().optional.set_coarse_sample_order else {
                         return Err(Error::UnsupportedCommand("dynamic coarse sample order"));
                     };
                     let locations: Vec<Vec<vk::CoarseSampleLocationNV>> = customs
@@ -3930,7 +3979,7 @@ impl Replayer {
                     );
                 }
                 DynamicState::CoverageModulationTable(table) => {
-                    let Some(set) = self.context.optional.set_coverage_modulation_table else {
+                    let Some(set) = self.realm().optional.set_coverage_modulation_table else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic coverage modulation table",
                         ));
@@ -3938,7 +3987,7 @@ impl Replayer {
                     set(buffer, table.len() as u32, table.as_ptr());
                 }
                 DynamicState::CoverageModulationMode(value) => {
-                    let Some(set) = self.context.optional.set_coverage_modulation_mode else {
+                    let Some(set) = self.realm().optional.set_coverage_modulation_mode else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic coverage modulation mode",
                         ));
@@ -3946,7 +3995,7 @@ impl Replayer {
                     set(buffer, vk::CoverageModulationModeNV::from_raw(value as i32));
                 }
                 DynamicState::CoverageModulationTableEnable(value) => {
-                    let Some(set) = self.context.optional.set_coverage_modulation_table_enable
+                    let Some(set) = self.realm().optional.set_coverage_modulation_table_enable
                     else {
                         return Err(Error::UnsupportedCommand(
                             "dynamic coverage modulation table enable",
@@ -3955,7 +4004,7 @@ impl Replayer {
                     set(buffer, vk::Bool32::from(value));
                 }
                 DynamicState::CoverageReductionMode(value) => {
-                    let Some(set) = self.context.optional.set_coverage_reduction_mode else {
+                    let Some(set) = self.realm().optional.set_coverage_reduction_mode else {
                         return Err(Error::UnsupportedCommand("dynamic coverage reduction mode"));
                     };
                     set(buffer, vk::CoverageReductionModeNV::from_raw(value as i32));
@@ -4146,7 +4195,7 @@ impl Replayer {
             .geometries(&geometries);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe {
-            self.context
+            self.realm()
                 .acceleration
                 .get_acceleration_structure_build_sizes(
                     vk::AccelerationStructureBuildTypeKHR::DEVICE,
@@ -4156,7 +4205,8 @@ impl Replayer {
                 )
         };
         let temporary = self.scene.temporary_acceleration_structure(
-            &self.context,
+            self.federation.realm(self.recording_realm),
+            self.recording_realm,
             kind,
             sizes.acceleration_structure_size.max(1),
         )?;
@@ -4167,7 +4217,7 @@ impl Replayer {
             .dst(destination)
             .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
         unsafe {
-            self.context
+            self.realm()
                 .acceleration
                 .cmd_copy_acceleration_structure(buffer, &copy)
         };
@@ -4233,8 +4283,13 @@ impl Replayer {
                 layout: layout.as_raw() as u32,
             });
         }
-        self.scene
-            .ensure_layout(&self.context.device, buffer, image, range, layout)
+        self.scene.ensure_layout(
+            &self.federation.realm(self.recording_realm).device,
+            buffer,
+            image,
+            range,
+            layout,
+        )
     }
 
     fn ensure_attachment_layouts(
@@ -4308,11 +4363,11 @@ impl Replayer {
         )?;
         if sync2 {
             let info = barriers.info(dependency_flags);
-            unsafe { self.context.device.cmd_pipeline_barrier2(buffer, &info) };
+            unsafe { self.realm().device.cmd_pipeline_barrier2(buffer, &info) };
         } else {
             let legacy = barriers.legacy(dependency_flags)?;
             unsafe {
-                self.context.device.cmd_pipeline_barrier(
+                self.realm().device.cmd_pipeline_barrier(
                     buffer,
                     legacy.source,
                     legacy.destination,
@@ -4498,14 +4553,11 @@ impl Replayer {
         match &event.kind {
             lampas_model::vulkan::HostEventKind::Event { event: target, set } => {
                 let handle = self.scene.event(*target)?;
+                let device = &self.federation.realm(self.scene.owner(*target)).device;
                 if *set {
-                    check("vkSetEvent", unsafe {
-                        self.context.device.set_event(handle)
-                    })?;
+                    check("vkSetEvent", unsafe { device.set_event(handle) })?;
                 } else {
-                    check("vkResetEvent", unsafe {
-                        self.context.device.reset_event(handle)
-                    })?;
+                    check("vkResetEvent", unsafe { device.reset_event(handle) })?;
                 }
                 Ok(())
             }
@@ -4513,11 +4565,12 @@ impl Replayer {
                 let Some(handle) = self.scene.semaphores.get(semaphore).copied() else {
                     return Ok(());
                 };
+                let device = &self.federation.realm(self.scene.owner(*semaphore)).device;
                 let info = ash::vk::SemaphoreSignalInfo::default()
                     .semaphore(handle)
                     .value(*value);
                 check("vkSignalSemaphore", unsafe {
-                    self.context.device.signal_semaphore(&info)
+                    device.signal_semaphore(&info)
                 })?;
                 Ok(())
             }
@@ -4543,7 +4596,8 @@ impl Replayer {
             return Ok(());
         };
         unsafe {
-            self.context
+            self.federation
+                .realm(self.scene.owner(reset.pool))
                 .device
                 .reset_query_pool(handle, reset.first, reset.count)
         };
@@ -4559,29 +4613,45 @@ impl Replayer {
         if prestate.is_empty() {
             return Ok(());
         }
-        let (queue, family) = self.context.upload_queue(capture, frame)?;
-        let Replayer {
-            scene,
-            context,
-            warnings,
-            ..
-        } = self;
-        let recorded = context.one_shot(queue, family, |buffer| {
-            for (_, chain) in prestate {
-                for build in chain {
-                    scene.scratch_release();
-                    let destination = scene.acceleration_structure(build.destination)?.handle;
-                    record_acceleration_build(scene, context, capture, buffer, build, destination)?;
-                    scene.barrier_builds(&context.device, buffer)?;
+        let mut grouped: BTreeMap<usize, Vec<&Vec<AccelerationStructureBuild>>> = BTreeMap::new();
+        for (_, chain) in prestate {
+            let realm = chain
+                .first()
+                .map(|build| self.federation.realm_of(capture, build.destination))
+                .unwrap_or(0);
+            grouped.entry(realm).or_default().push(chain);
+        }
+        for (realm, chains) in grouped {
+            let context = self.federation.realm(realm);
+            let (queue, family) = context.upload_queue(capture, frame)?;
+            let Replayer {
+                scene, warnings, ..
+            } = self;
+            let chain_count = chains.len();
+            let recorded = context.one_shot(queue, family, |buffer| {
+                for chain in chains {
+                    for build in chain {
+                        scene.scratch_release(realm);
+                        let destination = scene.acceleration_structure(build.destination)?.handle;
+                        record_acceleration_build(
+                            scene,
+                            context,
+                            capture,
+                            buffer,
+                            build,
+                            destination,
+                        )?;
+                        scene.barrier_builds(&context.device, buffer, realm)?;
+                    }
                 }
-            }
-            Ok::<(), Error>(())
-        });
-        recorded??;
-        warnings.push(format!(
-            "rebuilt {} acceleration structure(s) that the capture built before its frame",
-            prestate.len()
-        ));
+                Ok::<(), Error>(())
+            });
+            recorded??;
+            warnings.push(format!(
+                "rebuilt {} acceleration structure(s) that the capture built before its frame",
+                chain_count
+            ));
+        }
         Ok(())
     }
 
@@ -4594,7 +4664,11 @@ impl Replayer {
         profile: bool,
     ) -> Result<(), Error> {
         if profile {
-            self.profile = Some(crate::profile::Profiler::new(self.context.timestamp_period));
+            for (index, profiler) in self.profilers.iter_mut().enumerate() {
+                *profiler = Some(crate::profile::Profiler::new(
+                    self.federation.realm(index).timestamp_period,
+                ));
+            }
             self.profile_events = profile_events(model);
         }
         let submissions: Vec<&Submission> = capture
@@ -4663,18 +4737,51 @@ impl Replayer {
             };
             let count = submission.command_buffers.len() as u32;
             let family = self.family_of(capture, submission.queue)?;
-            let pool = self.context.pool(family)?;
+            self.recording_realm = capture
+                .queues
+                .get(&submission.queue)
+                .map(|info| info.device as usize)
+                .unwrap_or(0)
+                .min(self.federation.realms.len() - 1);
+            let pool = self.realm().pool(family)?;
             self.descriptor_sequence = submission.descriptor_sequence;
             let pending =
                 pending_writes.partition_point(|write| write.sequence < submission.sequence);
             let batch: Vec<lampas_model::vulkan::HostWrite> =
                 pending_writes.drain(..pending).collect();
-            let staging = if batch.is_empty() {
-                None
-            } else {
-                self.stage_host_writes(&batch)?
-            };
-            let lead = u32::from(staging.is_some());
+            let mut staged: Vec<(usize, usize)> = Vec::new();
+            if !batch.is_empty() {
+                staged = self.stage_host_writes(&batch)?;
+            }
+            let mut foreign: Vec<usize> = Vec::new();
+            let mut lead_indices: Vec<usize> = Vec::new();
+            for (group_realm, index) in &staged {
+                if *group_realm == self.recording_realm {
+                    lead_indices.push(*index);
+                } else {
+                    foreign.push(*index);
+                }
+            }
+            for index in foreign {
+                let realm = self.host_write_staging[index].realm;
+                let context = self.federation.realm(realm);
+                let (queue, family) = context.upload_queue(capture, frame)?;
+                let device = &self.federation.realm(realm).device;
+                let scene = &self.scene;
+                let staging_ref = &self.host_write_staging[index];
+                let aliases = &mut self.host_write_aliases;
+                context.one_shot(queue, family, |command_buffer| {
+                    record_host_write_copies(
+                        device,
+                        scene,
+                        command_buffer,
+                        staging_ref,
+                        aliases,
+                        realm,
+                    )
+                })??;
+            }
+            let lead = lead_indices.len() as u32;
             let total = count + lead;
             let buffers = if total == 0 {
                 Vec::new()
@@ -4684,28 +4791,32 @@ impl Replayer {
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(total);
                 let buffers = check("vkAllocateCommandBuffers", unsafe {
-                    self.context.device.allocate_command_buffers(&allocate)
+                    self.realm().device.allocate_command_buffers(&allocate)
                 })?;
                 self.command_buffer_count += buffers.len();
                 buffers
             };
-            if let Some(index) = staging {
-                let copies = &self.host_write_staging[index];
+            for (lead_index, index) in lead_indices.iter().enumerate() {
+                let lead_buffer = buffers[lead_index];
+                let copies = &self.host_write_staging[*index];
+                let realm = copies.realm;
                 let begin_info = vk::CommandBufferBeginInfo::default();
                 check("vkBeginCommandBuffer", unsafe {
-                    self.context
+                    self.realm()
                         .device
-                        .begin_command_buffer(buffers[0], &begin_info)
+                        .begin_command_buffer(lead_buffer, &begin_info)
                 })?;
+                let device = self.federation.realm(self.recording_realm).device.clone();
                 record_host_write_copies(
-                    &self.context.device,
+                    &device,
                     &self.scene,
-                    buffers[0],
+                    lead_buffer,
                     copies,
                     &mut self.host_write_aliases,
+                    realm,
                 )?;
                 check("vkEndCommandBuffer", unsafe {
-                    self.context.device.end_command_buffer(buffers[0])
+                    self.realm().device.end_command_buffer(lead_buffer)
                 })?;
             }
             for (buffer, recording) in buffers
@@ -4720,16 +4831,21 @@ impl Replayer {
             }
             recorded.push(Some(Recorded {
                 submission,
+                realm: self.recording_realm,
                 pool,
                 buffers,
-                host_writes: staging.is_some(),
+                host_writes: !staged.is_empty(),
             }));
             trace(&format!("recorded {count} command buffers"));
         }
-        if let Some(profiler) = self.profile.as_ref() {
-            let (queue, family) = self.context.upload_queue(capture, frame)?;
-            self.context.one_shot(queue, family, |command_buffer| {
-                profiler.reset(&self.context.device, command_buffer);
+        for (realm_index, profiler) in self.profilers.iter().enumerate() {
+            let Some(profiler) = profiler else {
+                continue;
+            };
+            let context = self.federation.realm(realm_index);
+            let (queue, family) = context.upload_queue(capture, frame)?;
+            context.one_shot(queue, family, |command_buffer| {
+                profiler.reset(&context.device, command_buffer);
                 Ok::<(), Error>(())
             })??;
         }
@@ -4756,7 +4872,7 @@ impl Replayer {
             {
                 let event = event.clone();
                 self.pending_host_images = rest.to_vec();
-                self.apply_host_image(&event)?;
+                self.apply_host_image(capture, frame, &event)?;
             }
             match operations[*index] {
                 crate::schedule::Operation::Submit(_) => {
@@ -4769,7 +4885,7 @@ impl Replayer {
                     self.submit(item, &plan.waits[*index])?;
                 }
                 crate::schedule::Operation::SparseBind(bind) => {
-                    self.bind_sparse(bind, &plan.waits[*index])?;
+                    self.bind_sparse(capture, bind, &plan.waits[*index])?;
                 }
             }
         }
@@ -4777,42 +4893,59 @@ impl Replayer {
             self.apply_host_op(operation)?;
         }
         for event in std::mem::take(&mut self.pending_host_images) {
-            self.apply_host_image(&event)?;
+            self.apply_host_image(capture, frame, &event)?;
         }
         if !pending_writes.is_empty() {
             let batch = std::mem::take(&mut pending_writes);
             self.apply_trailing_host_writes(capture, frame, &batch)?;
         }
-        check("vkDeviceWaitIdle", unsafe {
-            self.context.device.device_wait_idle()
-        })?;
+        self.federation.wait_idle()?;
         for staging in std::mem::take(&mut self.host_write_staging) {
+            let device = &self.federation.realm(staging.realm).device;
             unsafe {
-                self.context.device.destroy_buffer(staging.buffer, None);
-                self.context.device.free_memory(staging.memory, None);
+                device.destroy_buffer(staging.buffer, None);
+                device.free_memory(staging.memory, None);
             }
         }
-        for alias in std::mem::take(&mut self.host_write_aliases) {
+        for (realm, alias) in std::mem::take(&mut self.host_write_aliases) {
             unsafe {
-                self.context.device.destroy_buffer(alias, None);
+                self.federation
+                    .realm(realm)
+                    .device
+                    .destroy_buffer(alias, None);
             }
         }
-        if let Some(profiler) = self.profile.take() {
-            self.profile_data = Some(profiler.finish(&self.context.device)?);
+        let mut profile_samples = Vec::new();
+        let mut profiling = false;
+        for (realm_index, profiler) in std::mem::take(&mut self.profilers).into_iter().enumerate() {
+            let Some(profiler) = profiler else {
+                continue;
+            };
+            profiling = true;
+            let data = profiler.finish(&self.federation.realm(realm_index).device)?;
+            profile_samples.extend(data.samples);
+        }
+        if profiling {
+            profile_samples.sort_by_key(|sample| sample.event);
+            self.profile_data = Some(crate::profile::ProfileData {
+                samples: profile_samples,
+            });
         }
         for item in recorded.into_iter().flatten() {
             if !item.buffers.is_empty() {
                 unsafe {
-                    self.context
+                    self.federation
+                        .realm(item.realm)
                         .device
                         .free_command_buffers(item.pool, &item.buffers);
                 }
             }
         }
-        for (family, buffer) in std::mem::take(&mut self.secondaries) {
-            let pool = self.context.pool(family)?;
+        for (family, realm, buffer) in std::mem::take(&mut self.secondaries) {
+            let context = self.federation.realm(realm);
+            let pool = context.pool(family)?;
             unsafe {
-                self.context.device.free_command_buffers(pool, &[buffer]);
+                context.device.free_command_buffers(pool, &[buffer]);
             }
         }
         trace("submissions complete");
@@ -4822,57 +4955,70 @@ impl Replayer {
     fn stage_host_writes(
         &mut self,
         writes: &[lampas_model::vulkan::HostWrite],
-    ) -> Result<Option<usize>, Error> {
-        let mut placed: Vec<(usize, u64)> = Vec::with_capacity(writes.len());
-        let mut total = 0u64;
+    ) -> Result<Vec<(usize, usize)>, Error> {
+        let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, write) in writes.iter().enumerate() {
-            if write.data.is_empty() {
+            grouped
+                .entry(self.scene.owner(write.memory))
+                .or_default()
+                .push(index);
+        }
+        let mut staged = Vec::new();
+        for (realm, indices) in grouped {
+            let mut placed: Vec<(usize, u64)> = Vec::with_capacity(indices.len());
+            let mut total = 0u64;
+            for index in &indices {
+                if writes[*index].data.is_empty() {
+                    continue;
+                }
+                placed.push((*index, total));
+                total = align_host_write(total.saturating_add(writes[*index].data.len() as u64));
+            }
+            if total == 0 {
                 continue;
             }
-            placed.push((index, total));
-            total = align_host_write(total.saturating_add(write.data.len() as u64));
-        }
-        if total == 0 {
-            return Ok(None);
-        }
-        let staging = crate::content::create_staging(&self.context, total)?;
-        let pointer = check("vkMapMemory", unsafe {
-            self.context
-                .device
-                .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
-        })?;
-        for (index, offset) in &placed {
-            let write = &writes[*index];
-            let mut data = write.data.clone();
-            self.patcher
-                .patch_bytes(write.resource, write.offset, &mut data)?;
-            let Ok(offset) = usize::try_from(*offset) else {
-                continue;
-            };
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    pointer.cast::<u8>().add(offset),
-                    data.len(),
-                );
+            let context = self.federation.realm(realm);
+            let staging = crate::content::create_staging(context, total)?;
+            let pointer = check("vkMapMemory", unsafe {
+                context
+                    .device
+                    .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
+            })?;
+            for (index, offset) in &placed {
+                let write = &writes[*index];
+                let mut data = write.data.clone();
+                self.patcher
+                    .patch_bytes(write.resource, write.offset, &mut data)?;
+                let Ok(offset) = usize::try_from(*offset) else {
+                    continue;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        pointer.cast::<u8>().add(offset),
+                        data.len(),
+                    );
+                }
             }
+            unsafe { context.device.unmap_memory(staging.memory) };
+            let placements = placed
+                .into_iter()
+                .map(|(index, staged_offset)| HostWritePlacement {
+                    memory: writes[index].memory,
+                    memory_offset: writes[index].memory_offset,
+                    staged_offset,
+                    size: writes[index].data.len() as u64,
+                })
+                .collect();
+            self.host_write_staging.push(HostWriteStaging {
+                realm,
+                buffer: staging.buffer,
+                memory: staging.memory,
+                placements,
+            });
+            staged.push((realm, self.host_write_staging.len() - 1));
         }
-        unsafe { self.context.device.unmap_memory(staging.memory) };
-        let placements = placed
-            .into_iter()
-            .map(|(index, staged_offset)| HostWritePlacement {
-                memory: writes[index].memory,
-                memory_offset: writes[index].memory_offset,
-                staged_offset,
-                size: writes[index].data.len() as u64,
-            })
-            .collect();
-        self.host_write_staging.push(HostWriteStaging {
-            buffer: staging.buffer,
-            memory: staging.memory,
-            placements,
-        });
-        Ok(Some(self.host_write_staging.len() - 1))
+        Ok(staged)
     }
 
     fn apply_trailing_host_writes(
@@ -4881,43 +5027,48 @@ impl Replayer {
         frame: u32,
         writes: &[lampas_model::vulkan::HostWrite],
     ) -> Result<(), Error> {
-        let Some(index) = self.stage_host_writes(writes)? else {
+        let staged = self.stage_host_writes(writes)?;
+        if staged.is_empty() {
             return Ok(());
-        };
+        }
         self.drain_device()?;
-        let (queue, family) = self.context.upload_queue(capture, frame)?;
-        let device = &self.context.device;
-        let scene = &self.scene;
-        let staging = &self.host_write_staging[index];
-        let aliases = &mut self.host_write_aliases;
-        self.context.one_shot(queue, family, |command_buffer| {
-            record_host_write_copies(device, scene, command_buffer, staging, aliases)
-        })??;
+        for (realm, index) in staged {
+            let context = self.federation.realm(realm);
+            let (queue, family) = context.upload_queue(capture, frame)?;
+            let device = &self.federation.realm(realm).device;
+            let scene = &self.scene;
+            let staging = &self.host_write_staging[index];
+            let aliases = &mut self.host_write_aliases;
+            context.one_shot(queue, family, |command_buffer| {
+                record_host_write_copies(device, scene, command_buffer, staging, aliases, realm)
+            })??;
+        }
         Ok(())
     }
 
     fn apply_host_image(
         &mut self,
+        capture: &Capture,
+        frame: u32,
         event: &lampas_model::vulkan::HostImageEvent,
     ) -> Result<(), Error> {
         self.drain_device()?;
-        let (queue, family) = self.host_image_queue;
-        crate::hostimage::apply_one(&mut self.scene, &self.context, queue, family, event)?;
+        crate::hostimage::apply_one(&mut self.scene, &self.federation, capture, frame, event)?;
         self.drain_device()
     }
 
     fn drain_device(&self) -> Result<(), Error> {
-        check("vkDeviceWaitIdle", unsafe {
-            self.context.device.device_wait_idle()
-        })
+        self.federation.wait_idle()
     }
 
     fn bind_sparse(
         &self,
+        capture: &Capture,
         bind: &lampas_model::vulkan::SparseBind,
         waits: &[SemaphoreSignal],
     ) -> Result<(), Error> {
-        let queue = self.context.queue(bind.queue)?;
+        let context = self.federation.queue_realm(capture, bind.queue)?;
+        let queue = context.queue(bind.queue)?;
         let buffer_binds: Vec<Vec<vk::SparseMemoryBind>> = bind
             .buffers
             .iter()
@@ -5015,11 +5166,9 @@ impl Replayer {
             info = info.push_next(&mut timeline_info);
         }
         check("vkQueueBindSparse", unsafe {
-            self.context.device.queue_bind_sparse(
-                queue,
-                std::slice::from_ref(&info),
-                vk::Fence::null(),
-            )
+            context
+                .device
+                .queue_bind_sparse(queue, std::slice::from_ref(&info), vk::Fence::null())
         })?;
         trace(&format!(
             "bound sparse memory for sequence {}",
@@ -5134,10 +5283,11 @@ impl Replayer {
             let slot = counters + 1;
             let stride = slot * 8;
             let mut data = vec![0u64; result.count as usize * slot];
-            let read = self.context.device.fp_v1_0().get_query_pool_results;
+            let device = &self.federation.realm(self.scene.owner(result.pool)).device;
+            let read = device.fp_v1_0().get_query_pool_results;
             let status = unsafe {
                 read(
-                    self.context.device.handle(),
+                    device.handle(),
                     handle,
                     result.first,
                     result.count,
@@ -5272,7 +5422,7 @@ impl Replayer {
 
     fn submit(&self, item: &Recorded<'_>, waits: &[SemaphoreSignal]) -> Result<(), Error> {
         let submission = item.submission;
-        let queue = self.context.queue(submission.queue)?;
+        let queue = self.federation.realm(item.realm).queue(submission.queue)?;
         let result = match submission.kind {
             SubmissionKind::Submit2 => {
                 let wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
@@ -5294,9 +5444,11 @@ impl Replayer {
                     .wait_semaphore_infos(&wait_infos)
                     .signal_semaphore_infos(&signal_infos);
                 unsafe {
-                    self.context
-                        .device
-                        .queue_submit2(queue, &[info], vk::Fence::null())
+                    self.federation.realm(item.realm).device.queue_submit2(
+                        queue,
+                        &[info],
+                        vk::Fence::null(),
+                    )
                 }
             }
             SubmissionKind::Submit => {
@@ -5335,9 +5487,11 @@ impl Replayer {
                     info = info.push_next(&mut timeline_info);
                 }
                 unsafe {
-                    self.context
-                        .device
-                        .queue_submit(queue, &[info], vk::Fence::null())
+                    self.federation.realm(item.realm).device.queue_submit(
+                        queue,
+                        &[info],
+                        vk::Fence::null(),
+                    )
                 }
             }
         };
@@ -5381,7 +5535,6 @@ impl Replayer {
         frame: u32,
         ranges: &[BufferRange],
     ) -> Result<Vec<BufferRead>, Error> {
-        let mut offsets = Vec::with_capacity(ranges.len());
         let mut total = 0u64;
         for range in ranges {
             let limit = self
@@ -5407,7 +5560,6 @@ impl Replayer {
                     limit,
                 });
             }
-            offsets.push(total);
             total = align(total + range.size);
         }
         if total == 0 {
@@ -5420,44 +5572,83 @@ impl Replayer {
                 })
                 .collect());
         }
-        let staging = create_readback_buffer(&self.context, total)?;
-        let device = &self.context.device;
-        let (queue, family) = self.context.upload_queue(capture, frame)?;
-        unsafe {
-            self.context.one_shot(queue, family, |command_buffer| {
-                for (range, offset) in ranges.iter().zip(offsets.iter()) {
-                    if range.size == 0 {
-                        continue;
-                    }
-                    let source = self.scene.buffer(range.buffer)?;
-                    let region = vk::BufferCopy::default()
-                        .src_offset(range.offset)
-                        .dst_offset(*offset)
-                        .size(range.size);
-                    device.cmd_copy_buffer(command_buffer, source, staging.buffer, &[region]);
+        let mut reads: Vec<Option<BufferRead>> = Vec::new();
+        reads.resize_with(ranges.len(), || None);
+        let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (position, range) in ranges.iter().enumerate() {
+            grouped
+                .entry(self.scene.owner(range.buffer))
+                .or_default()
+                .push(position);
+        }
+        for (realm, positions) in grouped {
+            let mut group_offsets = Vec::with_capacity(positions.len());
+            let mut group_total = 0u64;
+            for position in &positions {
+                group_offsets.push(group_total);
+                group_total = align(group_total + ranges[*position].size);
+            }
+            if group_total == 0 {
+                for (position, _) in positions.iter().zip(group_offsets.iter()) {
+                    reads[*position] = Some(BufferRead {
+                        buffer: ranges[*position].buffer,
+                        offset: ranges[*position].offset,
+                        data: Vec::new(),
+                    });
                 }
-                Ok::<(), Error>(())
-            })??;
+                continue;
+            }
+            let context = self.federation.realm(realm);
+            let staging = create_readback_buffer(context, group_total)?;
+            let device = &self.federation.realm(realm).device;
+            let (queue, family) = context.upload_queue(capture, frame)?;
+            unsafe {
+                context.one_shot(queue, family, |command_buffer| {
+                    for (position, offset) in positions.iter().zip(group_offsets.iter()) {
+                        let range = &ranges[*position];
+                        if range.size == 0 {
+                            continue;
+                        }
+                        let source = self.scene.buffer(range.buffer)?;
+                        let region = vk::BufferCopy::default()
+                            .src_offset(range.offset)
+                            .dst_offset(*offset)
+                            .size(range.size);
+                        device.cmd_copy_buffer(command_buffer, source, staging.buffer, &[region]);
+                    }
+                    Ok::<(), Error>(())
+                })??;
+            }
+            let pointer = check("vkMapMemory", unsafe {
+                device.map_memory(staging.memory, 0, group_total, vk::MemoryMapFlags::empty())
+            })?;
+            let data =
+                unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), group_total as usize) };
+            for (position, offset) in positions.iter().zip(group_offsets.iter()) {
+                let range = &ranges[*position];
+                reads[*position] = Some(BufferRead {
+                    buffer: range.buffer,
+                    offset: range.offset,
+                    data: data[*offset as usize..*offset as usize + range.size as usize].to_vec(),
+                });
+            }
+            unsafe {
+                device.unmap_memory(staging.memory);
+                device.destroy_buffer(staging.buffer, None);
+                device.free_memory(staging.memory, None);
+            }
         }
-        let pointer = check("vkMapMemory", unsafe {
-            device.map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
-        })?;
-        let data = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize) };
-        let reads = ranges
-            .iter()
-            .zip(offsets.iter())
-            .map(|(range, offset)| BufferRead {
-                buffer: range.buffer,
-                offset: range.offset,
-                data: data[*offset as usize..*offset as usize + range.size as usize].to_vec(),
+        Ok(reads
+            .into_iter()
+            .zip(ranges.iter())
+            .map(|(read, range)| {
+                read.unwrap_or(BufferRead {
+                    buffer: range.buffer,
+                    offset: range.offset,
+                    data: Vec::new(),
+                })
             })
-            .collect();
-        unsafe {
-            device.unmap_memory(staging.memory);
-            device.destroy_buffer(staging.buffer, None);
-            device.free_memory(staging.memory, None);
-        }
-        Ok(reads)
+            .collect())
     }
 
     fn read_pixels(
@@ -5530,15 +5721,17 @@ impl Replayer {
         probe: &PixelProbe,
         window: lampas_image::TexelWindow,
     ) -> Result<Vec<u8>, Error> {
+        let realm = self.scene.owner(probe.image);
         let total = window.bytes();
-        let staging = create_readback_buffer(&self.context, total)?;
+        let staging = create_readback_buffer(self.federation.realm(realm), total)?;
         let handle = self.scene.image(probe.image)?;
         let merged = self.probe_transitions(probe, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-        let (queue, family) = self.context.upload_queue(capture, frame)?;
-        self.context.one_shot(queue, family, |command_buffer| {
+        let probing = self.federation.realm(realm);
+        let (queue, family) = probing.upload_queue(capture, frame)?;
+        probing.one_shot(queue, family, |command_buffer| {
             for (range, current) in &merged {
                 barrier(
-                    &self.context.device,
+                    &probing.device,
                     command_buffer,
                     handle,
                     *current,
@@ -5570,7 +5763,7 @@ impl Replayer {
                     depth: 1,
                 });
             unsafe {
-                self.context.device.cmd_copy_image_to_buffer(
+                probing.device.cmd_copy_image_to_buffer(
                     command_buffer,
                     handle,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -5581,16 +5774,16 @@ impl Replayer {
             Ok::<(), Error>(())
         })??;
         let bytes = check("vkMapMemory", unsafe {
-            self.context
+            probing
                 .device
                 .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
         })
         .map(|pointer| unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize) })
         .map(<[u8]>::to_vec)?;
         unsafe {
-            self.context.device.unmap_memory(staging.memory);
-            self.context.device.destroy_buffer(staging.buffer, None);
-            self.context.device.free_memory(staging.memory, None);
+            probing.device.unmap_memory(staging.memory);
+            probing.device.destroy_buffer(staging.buffer, None);
+            probing.device.free_memory(staging.memory, None);
         }
         Ok(bytes)
     }
@@ -5621,9 +5814,11 @@ impl Replayer {
         let samples = image.samples.max(1);
         let stride = packing.padded_plane_bytes(1, 1).max(4);
         let total = u64::from(samples) * stride;
-        let staging = create_extraction_buffer(&self.context, total)?;
+        let realm = self.scene.owner(probe.image);
+        let probing = self.federation.realm(realm);
+        let staging = create_extraction_buffer(probing, total)?;
         let handle = self.scene.image(probe.image)?;
-        let extractor = lampas_multisample::Extractor::create(&self.context.device)
+        let extractor = lampas_multisample::Extractor::create(&probing.device)
             .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -5633,13 +5828,11 @@ impl Replayer {
             .max_sets(1)
             .pool_sizes(&pool_sizes);
         let pool = check("vkCreateDescriptorPool", unsafe {
-            self.context
-                .device
-                .create_descriptor_pool(&create_pool, None)
+            probing.device.create_descriptor_pool(&create_pool, None)
         })?;
         let range = self.probe_range(probe);
         let view = check("vkCreateImageView", unsafe {
-            self.context.device.create_image_view(
+            probing.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(handle)
                     .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
@@ -5657,7 +5850,7 @@ impl Replayer {
         })?;
         let layouts = [extractor.set_layout()];
         let set = check("vkAllocateDescriptorSets", unsafe {
-            self.context.device.allocate_descriptor_sets(
+            probing.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
                     .set_layouts(&layouts),
@@ -5668,9 +5861,10 @@ impl Replayer {
             _ => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         };
         let merged = self.probe_transitions(probe, read_layout)?;
-        let (queue, family) = self.context.upload_queue(capture, frame)?;
-        let device = &self.context.device;
-        self.context.one_shot(queue, family, |command_buffer| {
+        let probing = self.federation.realm(realm);
+        let (queue, family) = probing.upload_queue(capture, frame)?;
+        let device = &probing.device;
+        probing.one_shot(queue, family, |command_buffer| {
             for (range, current) in &merged {
                 barrier(
                     device,
@@ -5763,6 +5957,11 @@ impl Replayer {
         frame: u32,
         target: Option<ObjectId>,
     ) -> Result<Readback, Error> {
+        let readback_realm = match target {
+            Some(image) => self.scene.owner(image),
+            None => 0,
+        };
+        let readback = self.federation.realm(readback_realm);
         let image = match target {
             Some(image) => image,
             None => capture
@@ -5805,7 +6004,7 @@ impl Replayer {
             offsets.push(total);
             total = align(total + layer.data.len() as u64);
         }
-        let buffer = create_readback_buffer(&self.context, total.max(1))?;
+        let buffer = create_readback_buffer(readback, total.max(1))?;
         let handle = self.scene.image(image)?;
         let mut transitions = Vec::new();
         for layer in layers {
@@ -5831,12 +6030,12 @@ impl Replayer {
             merged.push(entry);
         }
         let transitions = merged;
-        let (queue, family) = self.context.upload_queue(capture, frame)?;
+        let (queue, family) = readback.upload_queue(capture, frame)?;
         unsafe {
-            self.context.one_shot(queue, family, |command_buffer| {
+            readback.one_shot(queue, family, |command_buffer| {
                 for (range, current) in &transitions {
                     barrier(
-                        &self.context.device,
+                        &readback.device,
                         command_buffer,
                         handle,
                         *current,
@@ -5874,7 +6073,7 @@ impl Replayer {
                             height: geometry.copy_extent[1],
                             depth: geometry.copy_extent[2],
                         });
-                    self.context.device.cmd_copy_image_to_buffer(
+                    readback.device.cmd_copy_image_to_buffer(
                         command_buffer,
                         handle,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -5887,7 +6086,7 @@ impl Replayer {
                         continue;
                     }
                     barrier(
-                        &self.context.device,
+                        &readback.device,
                         command_buffer,
                         handle,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -5901,19 +6100,16 @@ impl Replayer {
             })??;
         }
         let pointer = check("vkMapMemory", unsafe {
-            self.context.device.map_memory(
-                buffer.memory,
-                0,
-                total.max(1),
-                vk::MemoryMapFlags::empty(),
-            )
+            readback
+                .device
+                .map_memory(buffer.memory, 0, total.max(1), vk::MemoryMapFlags::empty())
         })?;
         let data =
             unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize).to_vec() };
         unsafe {
-            self.context.device.unmap_memory(buffer.memory);
-            self.context.device.destroy_buffer(buffer.buffer, None);
-            self.context.device.free_memory(buffer.memory, None);
+            readback.device.unmap_memory(buffer.memory);
+            readback.device.destroy_buffer(buffer.buffer, None);
+            readback.device.free_memory(buffer.memory, None);
         }
         let first = layers.first().ok_or(Error::MissingContent(image))?;
         let mip = lampas_image::mip_extent(*extent, first.mip_level);
@@ -5936,7 +6132,7 @@ impl Replayer {
     ) -> Result<Comparison, Error> {
         let totals = crate::verify::run(
             &self.scene,
-            &self.context,
+            self.federation.realm(0),
             capture,
             frame,
             model,
@@ -6009,6 +6205,7 @@ impl Replayer {
         extent: &[u32; 3],
         layers: &[lampas_model::vulkan::ContentLayer],
     ) -> Result<Readback, Error> {
+        let extraction = self.federation.realm(self.scene.owner(image));
         let width = extent[0].max(1);
         let height = extent[1].max(1);
         let mut offsets = Vec::with_capacity(layers.len());
@@ -6017,9 +6214,9 @@ impl Replayer {
             offsets.push(total);
             total = align(total + layer.data.len() as u64);
         }
-        let buffer = create_extraction_buffer(&self.context, total.max(1))?;
+        let buffer = create_extraction_buffer(extraction, total.max(1))?;
         let handle = self.scene.image(image)?;
-        let extractor = lampas_multisample::Extractor::create(&self.context.device)
+        let extractor = lampas_multisample::Extractor::create(&extraction.device)
             .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -6035,9 +6232,7 @@ impl Replayer {
             .max_sets(512)
             .pool_sizes(&pool_sizes);
         let pool = check("vkCreateDescriptorPool", unsafe {
-            self.context
-                .device
-                .create_descriptor_pool(&create_pool, None)
+            extraction.device.create_descriptor_pool(&create_pool, None)
         })?;
         let mut views: Vec<vk::ImageView> = Vec::new();
         let mut sets: Vec<vk::DescriptorSet> = Vec::new();
@@ -6067,7 +6262,7 @@ impl Replayer {
                 _ => vk::Format::from_raw(format.vulkan_code() as i32),
             };
             let view = check("vkCreateImageView", unsafe {
-                self.context.device.create_image_view(
+                extraction.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(handle)
                         .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
@@ -6089,7 +6284,7 @@ impl Replayer {
                 .descriptor_pool(pool)
                 .set_layouts(&layouts);
             let set = check("vkAllocateDescriptorSets", unsafe {
-                self.context.device.allocate_descriptor_sets(&allocate)
+                extraction.device.allocate_descriptor_sets(&allocate)
             })?[0];
             sets.push(set);
             recordable.push((index, layer, packing, view, set));
@@ -6118,10 +6313,10 @@ impl Replayer {
             merged.push(entry);
         }
         let transitions = merged;
-        let (queue, family) = self.context.upload_queue(capture, frame)?;
-        let device = &self.context.device;
+        let (queue, family) = extraction.upload_queue(capture, frame)?;
+        let device = &extraction.device;
         let recorded = unsafe {
-            self.context.one_shot(queue, family, |command_buffer| {
+            extraction.one_shot(queue, family, |command_buffer| {
                 for (range, current) in &transitions {
                     let target = if range.aspect == vk::ImageAspectFlags::COLOR.as_raw() {
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -6280,6 +6475,7 @@ impl HostOp {
 
 struct Recorded<'a> {
     submission: &'a Submission,
+    realm: usize,
     pool: vk::CommandPool,
     buffers: Vec<vk::CommandBuffer>,
     host_writes: bool,
@@ -6575,6 +6771,7 @@ fn record_acceleration_build(
     build: &AccelerationStructureBuild,
     destination: vk::AccelerationStructureKHR,
 ) -> Result<(), Error> {
+    let realm = scene.owner(build.destination);
     let kind = match capture
         .objects
         .get(build.destination)
@@ -6613,7 +6810,7 @@ fn record_acceleration_build(
             &mut sizes,
         )
     };
-    let address = scene.scratch_allocate(sizes.build_scratch_size)?;
+    let address = scene.scratch_allocate(realm, sizes.build_scratch_size)?;
     info = info.scratch_data(vk::DeviceOrHostAddressKHR {
         device_address: address,
     });
@@ -6701,40 +6898,62 @@ pub(crate) fn build_scratch_size(
 
 fn scratch_requirement(
     scene: &Scene,
-    context: &Context,
+    federation: &crate::federation::Federation,
     capture: &Capture,
     prestate: &[(ObjectId, Vec<AccelerationStructureBuild>)],
     scan: &crate::scan::FrameScan,
-) -> Result<Option<u64>, Error> {
-    let mut total = 0u64;
-    let mut any = false;
+) -> Result<Vec<(usize, u64)>, Error> {
+    let mut totals: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut seen: BTreeMap<usize, bool> = BTreeMap::new();
     for (_, chain) in prestate {
         let mut largest = 0u64;
+        let mut realm = 0usize;
         for build in chain {
+            realm = scene.owner(build.destination);
+            let context = federation.realm(realm);
             largest = largest.max(build_scratch_size(scene, context, capture, build)?);
-            any = true;
+            seen.insert(realm, true);
         }
-        total = total.saturating_add(largest);
+        if largest != 0 {
+            *totals.entry(realm).or_insert(0) = totals
+                .get(&realm)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(largest);
+        }
     }
     for events in scan.events().values() {
         let mut used = 0u64;
         let mut largest = 0u64;
+        let mut realm = 0usize;
         for event in events {
             match event {
                 crate::scan::BuildEvent::Build(builds) => {
                     for build in builds {
+                        realm = scene.owner(build.destination);
+                        let context = federation.realm(realm);
                         let size = build_scratch_size(scene, context, capture, build)?;
                         used = crate::object::scratch_align(used).saturating_add(size);
                         largest = largest.max(used);
-                        any = true;
+                        seen.insert(realm, true);
                     }
                 }
                 crate::scan::BuildEvent::Barrier => used = 0,
             }
         }
-        total = total.saturating_add(largest);
+        if largest != 0 {
+            *totals.entry(realm).or_insert(0) = totals
+                .get(&realm)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(largest);
+        }
     }
-    Ok(any.then_some(total))
+    Ok(seen
+        .keys()
+        .copied()
+        .map(|realm| (realm, totals.get(&realm).copied().unwrap_or(0)))
+        .collect())
 }
 
 fn collect_builds(

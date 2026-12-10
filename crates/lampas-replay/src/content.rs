@@ -34,7 +34,18 @@ enum Job {
     },
 }
 
+impl Job {
+    fn object(&self) -> ObjectId {
+        match self {
+            Self::Buffer { buffer, .. } => *buffer,
+            Self::Image { image, .. } => *image,
+            Self::Memory { memory, .. } => *memory,
+        }
+    }
+}
+
 struct Chunk {
+    realm: usize,
     jobs: Vec<(Job, u64)>,
     bytes: u64,
 }
@@ -42,6 +53,7 @@ struct Chunk {
 impl Chunk {
     fn new() -> Self {
         Self {
+            realm: 0,
             jobs: Vec::new(),
             bytes: 0,
         }
@@ -66,20 +78,24 @@ struct Plan {
 
 pub fn upload(
     scene: &mut Scene,
-    context: &Context,
-    queue: vk::Queue,
-    family: u32,
+    federation: &crate::federation::Federation,
+    capture: &lampas_frame::Capture,
+    frame: u32,
     warnings: &mut Vec<String>,
     patcher: &mut Patcher,
 ) -> Result<(), Error> {
     let contents = std::mem::take(&mut scene.start_contents);
-    crate::multisample::restore_multisampled(scene, context, queue, family, &contents, warnings)?;
+    crate::multisample::restore_multisampled(
+        scene, federation, capture, frame, &contents, warnings,
+    )?;
     let mut plan = Plan::build(scene, &contents, warnings)?;
     if plan.chunks.is_empty() {
         scene.start_contents = contents;
         return Ok(());
     }
     for mut chunk in std::mem::take(&mut plan.chunks) {
+        let context = federation.realm(chunk.realm);
+        let (queue, family) = context.upload_queue(capture, frame)?;
         let staging = create_staging(context, chunk.bytes)?;
         let pointer = check("vkMapMemory", unsafe {
             context
@@ -160,10 +176,10 @@ impl Plan {
                     let mut offset = 0u64;
                     while offset < data.len() as u64 {
                         let size = (data.len() as u64 - offset).min(STAGING_CHUNK_BYTES);
-                        if chunk.bytes != 0 && chunk.bytes + size > STAGING_CHUNK_BYTES {
-                            plan.seal(&mut chunk);
-                        }
-                        chunk.push(
+                        push(
+                            &mut plan,
+                            &mut chunk,
+                            scene,
                             Job::Buffer {
                                 buffer: *id,
                                 offset,
@@ -172,9 +188,6 @@ impl Plan {
                             size,
                         );
                         offset += size;
-                        if chunk.bytes >= STAGING_CHUNK_BYTES {
-                            plan.seal(&mut chunk);
-                        }
                     }
                 }
                 Content::Image {
@@ -195,12 +208,10 @@ impl Plan {
                         plan.layouts.insert(*id, snapshot.layouts.clone());
                     }
                     for layer in layers {
-                        if chunk.bytes != 0
-                            && chunk.bytes + layer.data.len() as u64 > STAGING_CHUNK_BYTES
-                        {
-                            plan.seal(&mut chunk);
-                        }
-                        chunk.push(
+                        push(
+                            &mut plan,
+                            &mut chunk,
+                            scene,
                             Job::Image {
                                 image: *id,
                                 format: *format,
@@ -209,9 +220,6 @@ impl Plan {
                             },
                             layer.data.len() as u64,
                         );
-                        if chunk.bytes >= STAGING_CHUNK_BYTES {
-                            plan.seal(&mut chunk);
-                        }
                     }
                 }
                 Content::Memory { ranges, .. } => {
@@ -237,10 +245,10 @@ impl Plan {
                         let mut written = 0u64;
                         while written < range.data.len() as u64 {
                             let size = (range.data.len() as u64 - written).min(STAGING_CHUNK_BYTES);
-                            if chunk.bytes != 0 && chunk.bytes + size > STAGING_CHUNK_BYTES {
-                                plan.seal(&mut chunk);
-                            }
-                            chunk.push(
+                            push(
+                                &mut plan,
+                                &mut chunk,
+                                scene,
                                 Job::Memory {
                                     memory: *id,
                                     range: index,
@@ -250,9 +258,6 @@ impl Plan {
                                 size,
                             );
                             written += size;
-                            if chunk.bytes >= STAGING_CHUNK_BYTES {
-                                plan.seal(&mut chunk);
-                            }
                         }
                     }
                 }
@@ -269,6 +274,21 @@ impl Plan {
         if !sealed.is_empty() {
             self.chunks.push(sealed);
         }
+    }
+}
+
+fn push(plan: &mut Plan, chunk: &mut Chunk, scene: &Scene, job: Job, size: u64) {
+    let realm = scene.owner(job.object());
+    if chunk.bytes != 0 && chunk.realm != realm {
+        plan.seal(chunk);
+    }
+    if chunk.bytes != 0 && chunk.bytes + size > STAGING_CHUNK_BYTES {
+        plan.seal(chunk);
+    }
+    chunk.realm = realm;
+    chunk.push(job, size);
+    if chunk.bytes >= STAGING_CHUNK_BYTES {
+        plan.seal(chunk);
     }
 }
 

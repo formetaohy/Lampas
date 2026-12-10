@@ -266,14 +266,23 @@ pub(crate) const fn scratch_align(value: u64) -> u64 {
 }
 
 pub struct Scene {
-    device: ash::Device,
+    devices: Vec<ash::Device>,
+    accelerations: Vec<ash::khr::acceleration_structure::Device>,
+    ray_tracings: Vec<ash::khr::ray_tracing_pipeline::Device>,
+    owners: HashMap<ObjectId, usize>,
+    capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>>,
+    shader_object_destroys: Vec<Option<crate::context::FnDestroyShader>>,
+    pub(crate) descriptor_pools: Vec<Vec<vk::DescriptorPool>>,
+    scratch: Vec<Option<ScratchBuffer>>,
+    temporary: Vec<Vec<AccelerationStructureResources>>,
+    arenas: Vec<Arena>,
+    pub dummies: Vec<DummyResources>,
     pub buffers: HashMap<ObjectId, vk::Buffer>,
     pub buffer_sizes: HashMap<ObjectId, u64>,
     pub buffer_addresses: HashMap<ObjectId, vk::DeviceAddress>,
     pub acceleration_structures: HashMap<ObjectId, AccelerationStructureResources>,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
-    acceleration: ash::khr::acceleration_structure::Device,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
     pub image_samples: HashMap<ObjectId, vk::SampleCountFlags>,
@@ -296,11 +305,9 @@ pub struct Scene {
     pub descriptor_buffer_sets: BTreeMap<(ObjectId, u64, ObjectId, u64), vk::DescriptorSet>,
     pub descriptor_views: HashMap<(ObjectId, u64, u64, u32), vk::BufferView>,
     pub descriptor_sequences: HashMap<ObjectId, Vec<u64>>,
-    pub descriptor_pools: Vec<vk::DescriptorPool>,
     pub semaphores: HashMap<ObjectId, vk::Semaphore>,
     pub query_pools: HashMap<ObjectId, Option<vk::QueryPool>>,
     pub shader_objects: HashMap<ObjectId, vk::ShaderEXT>,
-    shader_object_destroy: Option<crate::context::FnDestroyShader>,
     pub events: HashMap<ObjectId, vk::Event>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
@@ -309,14 +316,9 @@ pub struct Scene {
     timelines: HashSet<ObjectId>,
     requirements: HashMap<ObjectId, ResourceRequirement>,
     memory_resources: HashMap<ObjectId, Vec<ObjectId>>,
-    capture_device: Option<lampas_model::vulkan::PhysicalDeviceInfo>,
     dedicated_resources: HashMap<ObjectId, ObjectId>,
     owned: HashMap<ObjectId, vk::DeviceMemory>,
     reallocated_captured_memory: bool,
-    scratch: Option<ScratchBuffer>,
-    temporary: Vec<AccelerationStructureResources>,
-    arena: Arena,
-    pub dummy: DummyResources,
 }
 
 #[derive(Default)]
@@ -331,13 +333,52 @@ pub struct DummyResources {
 
 impl Scene {
     pub fn create(
-        context: &Context,
+        federation: &crate::federation::Federation,
         capture: &Capture,
         frame: u32,
         warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
+        let realm_count = federation.realms.len();
+        let capture_devices: Vec<Option<lampas_model::vulkan::PhysicalDeviceInfo>> = capture
+            .devices
+            .iter()
+            .map(|device| {
+                capture
+                    .physical_devices
+                    .get(device.physical_device as usize)
+                    .cloned()
+            })
+            .collect();
         let mut scene = Self {
-            device: context.device.clone(),
+            devices: federation
+                .realms
+                .iter()
+                .map(|realm| realm.device.clone())
+                .collect(),
+            accelerations: federation
+                .realms
+                .iter()
+                .map(|realm| realm.acceleration.clone())
+                .collect(),
+            ray_tracings: federation
+                .realms
+                .iter()
+                .map(|realm| realm.ray_tracing.clone())
+                .collect(),
+            owners: HashMap::new(),
+            capture_devices,
+            shader_object_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_shader)
+                .collect(),
+            descriptor_pools: (0..realm_count).map(|_| Vec::new()).collect(),
+            scratch: (0..realm_count).map(|_| None).collect(),
+            temporary: (0..realm_count).map(|_| Vec::new()).collect(),
+            arenas: (0..realm_count).map(|_| Arena::default()).collect(),
+            dummies: (0..realm_count)
+                .map(|_| DummyResources::default())
+                .collect(),
             buffers: HashMap::new(),
             buffer_sizes: HashMap::new(),
             texel_views: HashMap::new(),
@@ -347,7 +388,6 @@ impl Scene {
             acceleration_structures: HashMap::new(),
             ray_tracing_pipelines: HashMap::new(),
             ray_tracing_handles: HashMap::new(),
-            acceleration: context.acceleration_device(),
             views: HashMap::new(),
             view_formats: HashMap::new(),
             view_images: HashMap::new(),
@@ -366,11 +406,9 @@ impl Scene {
             descriptor_buffer_sets: BTreeMap::new(),
             descriptor_views: HashMap::new(),
             descriptor_sequences: HashMap::new(),
-            descriptor_pools: Vec::new(),
             semaphores: HashMap::new(),
             query_pools: HashMap::new(),
             shader_objects: HashMap::new(),
-            shader_object_destroy: context.optional.destroy_shader,
             events: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
@@ -379,25 +417,25 @@ impl Scene {
             timelines: HashSet::new(),
             requirements: HashMap::new(),
             memory_resources: HashMap::new(),
-            capture_device: capture
-                .devices
-                .first()
-                .and_then(|device| {
-                    capture
-                        .physical_devices
-                        .get(device.physical_device as usize)
-                })
-                .cloned(),
             dedicated_resources: HashMap::new(),
             owned: HashMap::new(),
             reallocated_captured_memory: false,
-            scratch: None,
-            temporary: Vec::new(),
-            arena: Arena::default(),
-            dummy: DummyResources::default(),
         };
-        scene.create_dummies(context)?;
         for entry in capture.objects.iter() {
+            scene.owners.insert(
+                entry.id,
+                entry
+                    .device
+                    .map(|device| device as usize)
+                    .filter(|index| *index < realm_count)
+                    .unwrap_or(0),
+            );
+        }
+        for (index, realm) in federation.realms.iter().enumerate() {
+            scene.create_dummies(realm, index)?;
+        }
+        for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id);
             match &entry.object {
                 Object::Buffer(buffer) => {
                     scene.create_buffer(context, entry.id, buffer)?;
@@ -408,7 +446,7 @@ impl Scene {
                 _ => {}
             }
         }
-        scene.validate_sparse_images(context, capture)?;
+        scene.validate_sparse_images(federation, capture)?;
         let mut device_address_memories: std::collections::BTreeSet<ObjectId> =
             std::collections::BTreeSet::new();
         for entry in capture.objects.iter() {
@@ -422,7 +460,7 @@ impl Scene {
                 device_address_memories.insert(memory);
             }
         }
-        scene.collect_requirements(context, capture)?;
+        scene.collect_requirements(federation, capture)?;
         for entry in capture.objects.iter() {
             let Object::Memory(memory) = &entry.object else {
                 continue;
@@ -439,9 +477,16 @@ impl Scene {
                 _ => false,
             };
             let device_address = device_address_memories.contains(&entry.id) || dedicated_address;
-            scene.create_memory(context, entry.id, memory, device_address, warnings)?;
+            scene.create_memory(
+                federation.object_realm(capture, entry.id),
+                entry.id,
+                memory,
+                device_address,
+                warnings,
+            )?;
         }
         for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id);
             match &entry.object {
                 Object::Buffer(buffer) => {
                     scene.bind_buffer(context, entry.id, buffer, warnings)?;
@@ -454,15 +499,25 @@ impl Scene {
         }
         for entry in capture.objects.iter() {
             if let Object::Buffer(buffer) = &entry.object {
-                scene.register_buffer_address(context, entry.id, buffer)?;
+                scene.register_buffer_address(
+                    federation.object_realm(capture, entry.id),
+                    entry.id,
+                    buffer,
+                )?;
             }
         }
         for entry in capture.objects.iter() {
             if let Object::AccelerationStructure(structure) = &entry.object {
-                scene.create_acceleration_structure(context, capture, entry.id, structure)?;
+                scene.create_acceleration_structure(
+                    federation.object_realm(capture, entry.id),
+                    capture,
+                    entry.id,
+                    structure,
+                )?;
             }
         }
         for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id);
             match &entry.object {
                 Object::Semaphore(semaphore) => {
                     scene.create_semaphore(context, entry.id, semaphore)?;
@@ -478,10 +533,15 @@ impl Scene {
         }
         for entry in capture.objects.iter() {
             if let Object::SamplerYcbcrConversion(conversion) = &entry.object {
-                scene.create_ycbcr_conversion(context, entry.id, conversion)?;
+                scene.create_ycbcr_conversion(
+                    federation.object_realm(capture, entry.id),
+                    entry.id,
+                    conversion,
+                )?;
             }
         }
         for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id);
             match &entry.object {
                 Object::BufferView(view) => {
                     scene.create_buffer_view(context, entry.id, view)?;
@@ -500,28 +560,45 @@ impl Scene {
         }
         for entry in capture.objects.iter() {
             if let Object::RenderPass(render_pass) = &entry.object {
-                let handle = scene.create_render_pass(context, render_pass)?;
+                let handle = scene
+                    .create_render_pass(federation.object_realm(capture, entry.id), render_pass)?;
                 scene.render_passes.insert(entry.id, handle);
             }
         }
         for entry in capture.objects.iter() {
             if let Object::Framebuffer(framebuffer) = &entry.object {
-                scene.create_framebuffer(context, entry.id, framebuffer)?;
+                scene.create_framebuffer(
+                    federation.object_realm(capture, entry.id),
+                    entry.id,
+                    framebuffer,
+                )?;
             }
         }
         for entry in capture.objects.iter() {
             if let Object::DescriptorSetLayout(layout) = &entry.object {
-                scene.create_set_layout(context, entry.id, layout)?;
+                scene.create_set_layout(
+                    federation.object_realm(capture, entry.id),
+                    entry.id,
+                    layout,
+                )?;
             }
         }
         for entry in capture.objects.iter() {
             if let Object::PipelineLayout(layout) = &entry.object {
-                scene.create_pipeline_layout(context, entry.id, layout)?;
+                scene.create_pipeline_layout(
+                    federation.object_realm(capture, entry.id),
+                    entry.id,
+                    layout,
+                )?;
             }
         }
         for entry in capture.objects.iter() {
             if let Object::ShaderObject(shader) = &entry.object {
-                scene.create_shader_object(context, entry.id, shader)?;
+                scene.create_shader_object(
+                    federation.object_realm(capture, entry.id),
+                    entry.id,
+                    shader,
+                )?;
             }
         }
         for (content_frame, id) in capture.contents.keys().copied() {
@@ -536,8 +613,13 @@ impl Scene {
         Ok(scene)
     }
 
-    fn collect_requirements(&mut self, context: &Context, capture: &Capture) -> Result<(), Error> {
+    fn collect_requirements(
+        &mut self,
+        federation: &crate::federation::Federation,
+        capture: &Capture,
+    ) -> Result<(), Error> {
         for entry in capture.objects.iter() {
+            let context = federation.object_realm(capture, entry.id);
             let (id, binding, requirement) = match &entry.object {
                 Object::Buffer(buffer) => {
                     let handle = self.buffer(entry.id)?;
@@ -565,11 +647,16 @@ impl Scene {
         Ok(())
     }
 
-    fn validate_sparse_images(&self, context: &Context, capture: &Capture) -> Result<(), Error> {
+    fn validate_sparse_images(
+        &self,
+        federation: &crate::federation::Federation,
+        capture: &Capture,
+    ) -> Result<(), Error> {
         for entry in capture.objects.iter() {
             let Object::Image(image) = &entry.object else {
                 continue;
             };
+            let context = federation.object_realm(capture, entry.id);
             if !image.sparse() {
                 continue;
             }
@@ -660,6 +747,7 @@ impl Scene {
         };
         let resources = self.allocate_acceleration_structure(
             context,
+            self.owner(id),
             vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32),
             vk::AccelerationStructureCreateFlagsKHR::from_raw(structure.flags),
             size,
@@ -671,23 +759,26 @@ impl Scene {
     pub fn temporary_acceleration_structure(
         &mut self,
         context: &Context,
+        realm: usize,
         kind: vk::AccelerationStructureTypeKHR,
         size: u64,
     ) -> Result<vk::AccelerationStructureKHR, Error> {
         let resources = self.allocate_acceleration_structure(
             context,
+            realm,
             kind,
             vk::AccelerationStructureCreateFlagsKHR::empty(),
             size,
         )?;
         let handle = resources.handle;
-        self.temporary.push(resources);
+        self.temporary[realm].push(resources);
         Ok(handle)
     }
 
     fn allocate_acceleration_structure(
         &mut self,
         context: &Context,
+        realm: usize,
         kind: vk::AccelerationStructureTypeKHR,
         flags: vk::AccelerationStructureCreateFlagsKHR,
         size: u64,
@@ -719,14 +810,12 @@ impl Scene {
             .size(size)
             .ty(kind);
         let handle = check("vkCreateAccelerationStructureKHR", unsafe {
-            self.acceleration
-                .create_acceleration_structure(&create, None)
+            self.accelerations[realm].create_acceleration_structure(&create, None)
         })?;
         let address_info =
             vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
         let address = unsafe {
-            self.acceleration
-                .get_acceleration_structure_device_address(&address_info)
+            self.accelerations[realm].get_acceleration_structure_device_address(&address_info)
         };
         Ok(AccelerationStructureResources {
             handle,
@@ -755,7 +844,7 @@ impl Scene {
                     .geometries(&geometries);
                 let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
                 unsafe {
-                    self.acceleration.get_acceleration_structure_build_sizes(
+                    self.accelerations[self.owner(id)].get_acceleration_structure_build_sizes(
                         vk::AccelerationStructureBuildTypeKHR::DEVICE,
                         &info,
                         &counts,
@@ -852,14 +941,19 @@ impl Scene {
         Ok(self.buffer_address(slice.buffer)? + slice.offset)
     }
 
-    pub fn reserve_scratch(&mut self, context: &Context, size: u64) -> Result<(), Error> {
+    pub fn reserve_scratch(
+        &mut self,
+        context: &Context,
+        realm: usize,
+        size: u64,
+    ) -> Result<(), Error> {
         let size = scratch_align(size).max(1);
-        if let Some(scratch) = &self.scratch
+        if let Some(scratch) = &self.scratch[realm]
             && scratch.capacity >= size
         {
             return Ok(());
         }
-        if let Some(scratch) = self.scratch.take() {
+        if let Some(scratch) = self.scratch[realm].take() {
             unsafe {
                 context.device.destroy_buffer(scratch.buffer, None);
                 context.device.free_memory(scratch.memory, None);
@@ -885,7 +979,7 @@ impl Scene {
         })?;
         let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         let address = context.buffer_address(&address_info)?;
-        self.scratch = Some(ScratchBuffer {
+        self.scratch[realm] = Some(ScratchBuffer {
             buffer,
             memory,
             address,
@@ -895,12 +989,16 @@ impl Scene {
         Ok(())
     }
 
-    pub fn scratch(&self) -> Result<&ScratchBuffer, Error> {
-        self.scratch.as_ref().ok_or(Error::MissingScratch)
+    pub fn scratch(&self, realm: usize) -> Result<&ScratchBuffer, Error> {
+        self.scratch[realm].as_ref().ok_or(Error::MissingScratch)
     }
 
-    pub fn scratch_allocate(&mut self, size: u64) -> Result<vk::DeviceAddress, Error> {
-        let scratch = self.scratch.as_mut().ok_or(Error::MissingScratch)?;
+    pub fn scratch_allocate(
+        &mut self,
+        realm: usize,
+        size: u64,
+    ) -> Result<vk::DeviceAddress, Error> {
+        let scratch = self.scratch[realm].as_mut().ok_or(Error::MissingScratch)?;
         let offset = scratch_align(scratch.used);
         let needed = offset
             .checked_add(size.max(1))
@@ -918,21 +1016,21 @@ impl Scene {
         Ok(scratch.address + offset)
     }
 
-    pub fn scratch_release(&mut self) {
-        if let Some(scratch) = self.scratch.as_mut() {
+    pub fn scratch_release(&mut self, realm: usize) {
+        if let Some(scratch) = self.scratch[realm].as_mut() {
             scratch.used = 0;
         }
     }
 
-    pub fn scratch_mark(&self) -> u64 {
-        self.scratch
+    pub fn scratch_mark(&self, realm: usize) -> u64 {
+        self.scratch[realm]
             .as_ref()
             .map(|scratch| scratch.used)
             .unwrap_or(0)
     }
 
-    pub fn scratch_rewind(&mut self, mark: u64) {
-        if let Some(scratch) = self.scratch.as_mut() {
+    pub fn scratch_rewind(&mut self, realm: usize, mark: u64) {
+        if let Some(scratch) = self.scratch[realm].as_mut() {
             scratch.used = scratch.used.min(mark);
         }
     }
@@ -941,8 +1039,9 @@ impl Scene {
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
+        realm: usize,
     ) -> Result<(), Error> {
-        self.scratch()?;
+        self.scratch(realm)?;
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::from_raw(
                 vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw() as u32,
@@ -1117,7 +1216,9 @@ impl Scene {
         index: u32,
         warnings: &mut Vec<String>,
     ) -> Result<CapturedMemoryType, Error> {
-        let device = self.capture_device.as_ref().ok_or(Error::NoDevice)?;
+        let device = self.capture_devices[self.owner(id)]
+            .as_ref()
+            .ok_or(Error::NoDevice)?;
         let Some(recorded) = device.memory_types.get(index as usize) else {
             return Err(Error::MemoryTypeIndex {
                 memory: id.raw(),
@@ -1146,6 +1247,22 @@ impl Scene {
                 vk::MemoryPropertyFlags::empty()
             },
         })
+    }
+
+    pub fn owner(&self, id: ObjectId) -> usize {
+        self.owners.get(&id).copied().unwrap_or(0)
+    }
+
+    pub fn acceleration_loader(&self, realm: usize) -> &ash::khr::acceleration_structure::Device {
+        &self.accelerations[realm]
+    }
+
+    pub fn ray_tracing_loader(&self, realm: usize) -> &ash::khr::ray_tracing_pipeline::Device {
+        &self.ray_tracings[realm]
+    }
+
+    pub fn register_owner(&mut self, id: ObjectId, realm: usize) {
+        self.owners.insert(id, realm);
     }
 
     pub fn sharing_is_concurrent(&self, id: ObjectId) -> bool {
@@ -1208,7 +1325,8 @@ impl Scene {
             self.owned.insert(id, memory);
             return Ok((memory, offset));
         }
-        self.arena.allocate(
+        let realm = self.owner(id);
+        self.arenas[realm].allocate(
             context,
             requirements.memory_type_bits,
             requirements.size.max(1),
@@ -2348,7 +2466,7 @@ impl Scene {
             .ok_or(Error::MissingDescriptorSnapshot(layout))
     }
 
-    fn create_dummies(&mut self, context: &Context) -> Result<(), Error> {
+    fn create_dummies(&mut self, context: &Context, realm: usize) -> Result<(), Error> {
         const SIZE: u64 = 256;
         let device = &context.device;
         let buffer_info = vk::BufferCreateInfo::default()
@@ -2363,9 +2481,9 @@ impl Scene {
         let buffer = check("vkCreateBuffer", unsafe {
             device.create_buffer(&buffer_info, None)
         })?;
-        self.dummy.buffer = buffer;
+        self.dummies[realm].buffer = buffer;
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let (memory, offset) = self.arena.allocate(
+        let (memory, offset) = self.arenas[realm].allocate(
             context,
             requirements.memory_type_bits,
             requirements.size.max(1),
@@ -2386,8 +2504,8 @@ impl Scene {
                 device.create_buffer_view(&info, None)
             })
         };
-        self.dummy.uniform_view = view(vk::Format::R8G8B8A8_UNORM)?;
-        self.dummy.storage_view = view(vk::Format::R32_UINT)?;
+        self.dummies[realm].uniform_view = view(vk::Format::R8G8B8A8_UNORM)?;
+        self.dummies[realm].storage_view = view(vk::Format::R32_UINT)?;
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM)
@@ -2411,9 +2529,9 @@ impl Scene {
         let image = check("vkCreateImage", unsafe {
             device.create_image(&image_info, None)
         })?;
-        self.dummy.image = image;
+        self.dummies[realm].image = image;
         let requirements = unsafe { device.get_image_memory_requirements(image) };
-        let (memory, offset) = self.arena.allocate(
+        let (memory, offset) = self.arenas[realm].allocate(
             context,
             requirements.memory_type_bits,
             requirements.size.max(1),
@@ -2436,16 +2554,21 @@ impl Scene {
                     .base_array_layer(0)
                     .layer_count(1),
             );
-        self.dummy.image_view = check("vkCreateImageView", unsafe {
+        self.dummies[realm].image_view = check("vkCreateImageView", unsafe {
             device.create_image_view(&view_info, None)
         })?;
-        self.dummy.sampler = check("vkCreateSampler", unsafe {
+        self.dummies[realm].sampler = check("vkCreateSampler", unsafe {
             device.create_sampler(&vk::SamplerCreateInfo::default(), None)
         })?;
         Ok(())
     }
 
-    pub fn transition_dummy(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
+    pub fn transition_dummy(
+        &self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        realm: usize,
+    ) {
         let barrier = vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::GENERAL)
@@ -2453,7 +2576,7 @@ impl Scene {
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.dummy.image)
+            .image(self.dummies[realm].image)
             .subresource_range(
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -2475,122 +2598,140 @@ impl Scene {
         };
     }
 
-    pub fn destroy(&mut self, device: &ash::Device) {
+    pub fn destroy(&mut self) {
+        let devices = std::mem::take(&mut self.devices);
+        let accelerations = std::mem::take(&mut self.accelerations);
+        let _ = std::mem::take(&mut self.ray_tracings);
+        let owners = std::mem::take(&mut self.owners);
+        let device_of = |id: ObjectId| &devices[owners.get(&id).copied().unwrap_or(0)];
         unsafe {
-            if !self.shader_objects.is_empty() {
-                if let Some(destroy) = self.shader_object_destroy {
-                    for shader in std::mem::take(&mut self.shader_objects).into_values() {
-                        destroy(device.handle(), shader, std::ptr::null());
+            for (id, shader) in std::mem::take(&mut self.shader_objects) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.shader_object_destroys[realm] {
+                    destroy(devices[realm].handle(), shader, std::ptr::null());
+                }
+            }
+            for realm in 0..devices.len() {
+                let device = &devices[realm];
+                let dummy = &mut self.dummies[realm];
+                if dummy.sampler != vk::Sampler::null() {
+                    device.destroy_sampler(dummy.sampler, None);
+                    dummy.sampler = vk::Sampler::null();
+                }
+                if dummy.image_view != vk::ImageView::null() {
+                    device.destroy_image_view(dummy.image_view, None);
+                    dummy.image_view = vk::ImageView::null();
+                }
+                if dummy.image != vk::Image::null() {
+                    device.destroy_image(dummy.image, None);
+                    dummy.image = vk::Image::null();
+                }
+                for view in [dummy.uniform_view, dummy.storage_view] {
+                    if view != vk::BufferView::null() {
+                        device.destroy_buffer_view(view, None);
                     }
-                } else {
-                    self.shader_objects.clear();
+                }
+                dummy.uniform_view = vk::BufferView::null();
+                dummy.storage_view = vk::BufferView::null();
+                if dummy.buffer != vk::Buffer::null() {
+                    device.destroy_buffer(dummy.buffer, None);
+                    dummy.buffer = vk::Buffer::null();
                 }
             }
-            if self.dummy.sampler != vk::Sampler::null() {
-                device.destroy_sampler(self.dummy.sampler, None);
-                self.dummy.sampler = vk::Sampler::null();
-            }
-            if self.dummy.image_view != vk::ImageView::null() {
-                device.destroy_image_view(self.dummy.image_view, None);
-                self.dummy.image_view = vk::ImageView::null();
-            }
-            if self.dummy.image != vk::Image::null() {
-                device.destroy_image(self.dummy.image, None);
-                self.dummy.image = vk::Image::null();
-            }
-            for view in [self.dummy.uniform_view, self.dummy.storage_view] {
-                if view != vk::BufferView::null() {
-                    device.destroy_buffer_view(view, None);
-                }
-            }
-            self.dummy.uniform_view = vk::BufferView::null();
-            self.dummy.storage_view = vk::BufferView::null();
-            if self.dummy.buffer != vk::Buffer::null() {
-                device.destroy_buffer(self.dummy.buffer, None);
-                self.dummy.buffer = vk::Buffer::null();
-            }
-            for pool in std::mem::take(&mut self.descriptor_pools) {
-                device.destroy_descriptor_pool(pool, None);
-            }
-            for semaphore in std::mem::take(&mut self.semaphores).into_values() {
-                device.destroy_semaphore(semaphore, None);
-            }
-            for pool in std::mem::take(&mut self.query_pools)
-                .into_values()
-                .flatten()
-            {
-                device.destroy_query_pool(pool, None);
-            }
-            for event in std::mem::take(&mut self.events).into_values() {
-                device.destroy_event(event, None);
-            }
-            for pipeline in std::mem::take(&mut self.graphics_pipelines).into_values() {
-                device.destroy_pipeline(pipeline, None);
-            }
-            for pipeline in std::mem::take(&mut self.graphics_pipeline_variants).into_values() {
-                device.destroy_pipeline(pipeline, None);
-            }
-            for pipeline in std::mem::take(&mut self.ray_tracing_pipelines).into_values() {
-                device.destroy_pipeline(pipeline, None);
-            }
-            for pipeline in std::mem::take(&mut self.compute_pipelines).into_values() {
-                device.destroy_pipeline(pipeline, None);
-            }
-            if let Some(scratch) = self.scratch.take() {
-                device.destroy_buffer(scratch.buffer, None);
-                device.free_memory(scratch.memory, None);
-            }
-            for layout in std::mem::take(&mut self.pipeline_layouts).into_values() {
-                device.destroy_pipeline_layout(layout, None);
-            }
-            for framebuffer in std::mem::take(&mut self.framebuffers).into_values() {
-                device.destroy_framebuffer(framebuffer, None);
-            }
-            for render_pass in std::mem::take(&mut self.render_passes).into_values() {
-                device.destroy_render_pass(render_pass, None);
-            }
-            for layout in std::mem::take(&mut self.set_layouts).into_values() {
-                device.destroy_descriptor_set_layout(layout, None);
-            }
-            for view in std::mem::take(&mut self.texel_views).into_values() {
-                device.destroy_buffer_view(view, None);
-            }
-            for view in std::mem::take(&mut self.descriptor_views).into_values() {
-                device.destroy_buffer_view(view, None);
-            }
-            for view in std::mem::take(&mut self.views).into_values() {
-                device.destroy_image_view(view, None);
-            }
-            for sampler in std::mem::take(&mut self.samplers).into_values() {
-                device.destroy_sampler(sampler, None);
-            }
-            for conversion in std::mem::take(&mut self.ycbcr_conversions).into_values() {
-                device.destroy_sampler_ycbcr_conversion(conversion, None);
-            }
-            for shader in std::mem::take(&mut self.shaders).into_values() {
-                device.destroy_shader_module(shader, None);
-            }
-            for image in std::mem::take(&mut self.images).into_values() {
-                device.destroy_image(image, None);
-            }
-            for structure in std::mem::take(&mut self.temporary)
+            for (realm, pools) in std::mem::take(&mut self.descriptor_pools)
                 .into_iter()
-                .chain(std::mem::take(&mut self.acceleration_structures).into_values())
+                .enumerate()
             {
-                self.acceleration
-                    .destroy_acceleration_structure(structure.handle, None);
-                device.destroy_buffer(structure.buffer, None);
-                device.free_memory(structure.memory, None);
+                for pool in pools {
+                    devices[realm].destroy_descriptor_pool(pool, None);
+                }
             }
-            for buffer in std::mem::take(&mut self.buffers).into_values() {
-                device.destroy_buffer(buffer, None);
+            for (id, semaphore) in std::mem::take(&mut self.semaphores) {
+                device_of(id).destroy_semaphore(semaphore, None);
             }
-            self.arena.destroy(device);
-            for memory in std::mem::take(&mut self.owned).into_values() {
-                device.free_memory(memory, None);
+            for (id, pool) in std::mem::take(&mut self.query_pools) {
+                if let Some(pool) = pool {
+                    device_of(id).destroy_query_pool(pool, None);
+                }
             }
-            for memory in std::mem::take(&mut self.memories).into_values() {
-                device.free_memory(memory.handle, None);
+            for (id, event) in std::mem::take(&mut self.events) {
+                device_of(id).destroy_event(event, None);
+            }
+            for (id, pipeline) in std::mem::take(&mut self.graphics_pipelines) {
+                device_of(id).destroy_pipeline(pipeline, None);
+            }
+            for ((id, _), pipeline) in std::mem::take(&mut self.graphics_pipeline_variants) {
+                device_of(id).destroy_pipeline(pipeline, None);
+            }
+            for (id, pipeline) in std::mem::take(&mut self.ray_tracing_pipelines) {
+                device_of(id).destroy_pipeline(pipeline, None);
+            }
+            for (id, pipeline) in std::mem::take(&mut self.compute_pipelines) {
+                device_of(id).destroy_pipeline(pipeline, None);
+            }
+            for (realm, scratch) in std::mem::take(&mut self.scratch).into_iter().enumerate() {
+                if let Some(scratch) = scratch {
+                    devices[realm].destroy_buffer(scratch.buffer, None);
+                    devices[realm].free_memory(scratch.memory, None);
+                }
+            }
+            for (id, layout) in std::mem::take(&mut self.pipeline_layouts) {
+                device_of(id).destroy_pipeline_layout(layout, None);
+            }
+            for (id, framebuffer) in std::mem::take(&mut self.framebuffers) {
+                device_of(id).destroy_framebuffer(framebuffer, None);
+            }
+            for (id, render_pass) in std::mem::take(&mut self.render_passes) {
+                device_of(id).destroy_render_pass(render_pass, None);
+            }
+            for (id, layout) in std::mem::take(&mut self.set_layouts) {
+                device_of(id).destroy_descriptor_set_layout(layout, None);
+            }
+            for (id, view) in std::mem::take(&mut self.texel_views) {
+                device_of(id).destroy_buffer_view(view, None);
+            }
+            for ((set, _, _, _), view) in std::mem::take(&mut self.descriptor_views) {
+                device_of(set).destroy_buffer_view(view, None);
+            }
+            for (id, view) in std::mem::take(&mut self.views) {
+                device_of(id).destroy_image_view(view, None);
+            }
+            for (id, sampler) in std::mem::take(&mut self.samplers) {
+                device_of(id).destroy_sampler(sampler, None);
+            }
+            for (id, conversion) in std::mem::take(&mut self.ycbcr_conversions) {
+                device_of(id).destroy_sampler_ycbcr_conversion(conversion, None);
+            }
+            for (id, shader) in std::mem::take(&mut self.shaders) {
+                device_of(id).destroy_shader_module(shader, None);
+            }
+            for (id, image) in std::mem::take(&mut self.images) {
+                device_of(id).destroy_image(image, None);
+            }
+            for (realm, temporary) in std::mem::take(&mut self.temporary).into_iter().enumerate() {
+                for structure in temporary {
+                    accelerations[realm].destroy_acceleration_structure(structure.handle, None);
+                    devices[realm].destroy_buffer(structure.buffer, None);
+                    devices[realm].free_memory(structure.memory, None);
+                }
+            }
+            for (id, structure) in std::mem::take(&mut self.acceleration_structures) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                accelerations[realm].destroy_acceleration_structure(structure.handle, None);
+                devices[realm].destroy_buffer(structure.buffer, None);
+                devices[realm].free_memory(structure.memory, None);
+            }
+            for (id, buffer) in std::mem::take(&mut self.buffers) {
+                device_of(id).destroy_buffer(buffer, None);
+            }
+            for (realm, mut arena) in std::mem::take(&mut self.arenas).into_iter().enumerate() {
+                arena.destroy(&devices[realm]);
+            }
+            for (id, memory) in std::mem::take(&mut self.owned) {
+                device_of(id).free_memory(memory, None);
+            }
+            for (id, memory) in std::mem::take(&mut self.memories) {
+                device_of(id).free_memory(memory.handle, None);
             }
         }
         self.descriptor_sets.clear();
@@ -2600,8 +2741,7 @@ impl Scene {
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        let device = self.device.clone();
-        self.destroy(&device);
+        self.destroy();
     }
 }
 

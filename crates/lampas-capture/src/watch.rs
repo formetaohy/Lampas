@@ -168,7 +168,7 @@ fn fault_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn fault_critical() -> MutexGuard<'static, ()> {
+pub(crate) fn fault_critical() -> MutexGuard<'static, ()> {
     fault_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -323,11 +323,13 @@ impl Sweep {
     }
 }
 
-pub fn seed_open_pages(memory: ObjectId, start: u64, end: u64) {
+pub(crate) fn seed_pages_locked(memory: ObjectId, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
     let Some(watch) = find(memory) else {
         return;
     };
-    let _critical = fault_critical();
     let mappings = watch
         .mappings
         .lock()
@@ -335,12 +337,9 @@ pub fn seed_open_pages(memory: ObjectId, start: u64, end: u64) {
         .clone();
     let page_size = platform::page_size();
     let first_page = usize::try_from(start / page_size).unwrap_or(0);
-    let last_page = usize::try_from(end.saturating_sub(1) / page_size).unwrap_or(first_page);
+    let last_page = usize::try_from(end.saturating_sub(1) / page_size).unwrap_or(usize::MAX);
     for page in first_page..=last_page.min(watch.states.len().saturating_sub(1)) {
         if watch.baseline_seeded(page) {
-            continue;
-        }
-        if !matches!(watch.states[page].load(Ordering::Acquire), OPEN) {
             continue;
         }
         watch.seed_page(page, &mappings);
@@ -413,6 +412,7 @@ fn collect_diff(
     shadow: &[u8],
     baseline: &[u8],
     base: u64,
+    tolerance: usize,
     segments: &mut Vec<(u64, usize, usize)>,
 ) {
     let length = shadow.len().min(baseline.len());
@@ -431,10 +431,18 @@ fn collect_diff(
             continue;
         }
         let first = index;
-        while index < length && shadow[index] != baseline[index] {
+        let mut last_diff = index;
+        index += 1;
+        while index < length {
+            if shadow[index] != baseline[index] {
+                last_diff = index;
+            } else if index - last_diff > tolerance {
+                break;
+            }
             index += 1;
         }
-        segments.push((base + first as u64, first, index));
+        segments.push((base + first as u64, first, last_diff + 1));
+        index = last_diff + 1;
     }
 }
 
@@ -546,7 +554,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                     unsafe { std::slice::from_raw_parts(real as *const u8, upper - lower) };
                 let slice = &shadow[lower..upper];
                 let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-                collect_diff(slice, reference, first, &mut spans);
+                collect_diff(slice, reference, first, 64, &mut spans);
                 for (base, first, last) in spans {
                     pieces.push((base, slice[first..last].to_vec()));
                 }
@@ -559,7 +567,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 std::slice::from_raw_parts(watch.baseline.ops().add(*page * page_size), length)
             };
             let mut spans: Vec<(u64, usize, usize)> = Vec::new();
-            collect_diff(shadow, baseline, start, &mut spans);
+            collect_diff(shadow, baseline, start, 0, &mut spans);
             for (base, first, last) in spans {
                 segments.push((base, shadow[first..last].to_vec()));
             }
@@ -576,6 +584,20 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             segments.push((*base, bytes.clone(), scan.fast));
         }
     }
+    segments.sort_unstable_by_key(|(start, _, _)| *start);
+    let mut runs: Vec<(u64, Vec<u8>, bool)> = Vec::with_capacity(segments.len());
+    for (start, bytes, fast) in segments {
+        match runs.last_mut() {
+            Some((tail_start, tail_bytes, tail_fast))
+                if *tail_fast == fast
+                    && tail_start.saturating_add(tail_bytes.len() as u64) == start =>
+            {
+                tail_bytes.extend_from_slice(&bytes);
+            }
+            _ => runs.push((start, bytes, fast)),
+        }
+    }
+    let segments = runs;
     if !segments.is_empty() {
         let started = std::time::Instant::now();
         let mut waited = false;

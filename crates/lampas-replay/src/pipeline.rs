@@ -29,6 +29,77 @@ impl CompileTarget {
     }
 }
 
+pub fn split_by_realm(
+    inputs: PipelineInputs,
+    scene: &Scene,
+    realms: usize,
+) -> Vec<(usize, PipelineInputs)> {
+    let mut grouped: std::collections::BTreeMap<usize, PipelineInputs> =
+        std::collections::BTreeMap::new();
+    let tables = inputs.tables;
+    for (id, pipeline) in inputs.graphics {
+        grouped
+            .entry(scene.owner(id).min(realms - 1))
+            .or_insert_with(|| PipelineInputs {
+                tables: PipelineTables::default(),
+                graphics: Vec::new(),
+                compute: Vec::new(),
+                ray_tracing: Vec::new(),
+            })
+            .graphics
+            .push((id, pipeline));
+    }
+    for (id, pipeline) in inputs.compute {
+        grouped
+            .entry(scene.owner(id).min(realms - 1))
+            .or_insert_with(|| PipelineInputs {
+                tables: PipelineTables::default(),
+                graphics: Vec::new(),
+                compute: Vec::new(),
+                ray_tracing: Vec::new(),
+            })
+            .compute
+            .push((id, pipeline));
+    }
+    for (id, pipeline) in inputs.ray_tracing {
+        grouped
+            .entry(scene.owner(id).min(realms - 1))
+            .or_insert_with(|| PipelineInputs {
+                tables: PipelineTables::default(),
+                graphics: Vec::new(),
+                compute: Vec::new(),
+                ray_tracing: Vec::new(),
+            })
+            .ray_tracing
+            .push((id, pipeline));
+    }
+    let mut result = Vec::new();
+    for (realm, mut inputs) in grouped {
+        inputs.tables = PipelineTables {
+            shaders: tables
+                .shaders
+                .iter()
+                .filter(|(id, _)| scene.owner(**id) == realm)
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
+            pipeline_layouts: tables
+                .pipeline_layouts
+                .iter()
+                .filter(|(id, _)| scene.owner(**id) == realm)
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
+            render_passes: tables
+                .render_passes
+                .iter()
+                .filter(|(id, _)| scene.owner(**id) == realm)
+                .map(|(id, handle)| (*id, *handle))
+                .collect(),
+        };
+        result.push((realm, inputs));
+    }
+    result
+}
+
 #[derive(Clone, Default)]
 pub struct PipelineTables {
     pub shaders: std::collections::BTreeMap<ObjectId, vk::ShaderModule>,
@@ -446,7 +517,6 @@ pub fn compile_pipelines(
 impl Scene {
     pub fn adopt_pipelines(
         &mut self,
-        context: &Context,
         compiled: &CompiledPipelines,
         capture: &Capture,
     ) -> Result<(), Error> {
@@ -475,12 +545,13 @@ impl Scene {
             }
             let handle_size = captured.len() / group_count;
             let replay = unsafe {
-                context.ray_tracing.get_ray_tracing_shader_group_handles(
-                    *handle,
-                    0,
-                    group_count as u32,
-                    captured.len(),
-                )
+                self.ray_tracing_loader(self.owner(*id))
+                    .get_ray_tracing_shader_group_handles(
+                        *handle,
+                        0,
+                        group_count as u32,
+                        captured.len(),
+                    )
             }
             .map_err(|source| Error::Vulkan {
                 call: "vkGetRayTracingShaderGroupHandlesKHR",

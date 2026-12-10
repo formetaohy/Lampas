@@ -16,7 +16,7 @@ const COMMAND: Policy = Policy {
     long_distance: false,
 };
 const GEOMETRY: Policy = Policy {
-    level: 9,
+    level: 3,
     threshold: 512,
     long_distance: true,
 };

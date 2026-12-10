@@ -25,13 +25,8 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn of(capture: &Capture) -> Result<Self, Error> {
-        if capture.devices.len() > 1 {
-            return Err(Error::MultipleDevices {
-                count: capture.devices.len(),
-            });
-        }
-        let device = capture.devices.first().ok_or(Error::NoDevice)?;
+    pub fn of(capture: &Capture, device_index: usize) -> Result<Self, Error> {
+        let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
         let instance = capture.instance.as_ref();
         let (core, blocks) = split_core(&device.enabled_features);
         Ok(Self {
@@ -48,6 +43,18 @@ impl Profile {
             blocks,
             queues: device.queue_families.clone(),
         })
+    }
+
+    pub fn shared(capture: &Capture) -> Result<Self, Error> {
+        let mut profile = Self::of(capture, 0)?;
+        let mut device_api_version = profile.device_api_version;
+        for device in capture.devices.iter().skip(1) {
+            device_api_version = device_api_version.max(device.api_version);
+        }
+        if capture.instance.is_none() {
+            profile.instance_api_version = profile.instance_api_version.max(device_api_version);
+        }
+        Ok(profile)
     }
 
     pub fn require_buffer_device_address(&mut self) {

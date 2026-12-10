@@ -96,22 +96,32 @@ impl Totals {
     }
 
     fn bytes(&mut self, base: u64, expected: &[u8], actual: &[u8]) {
-        for (index, (left, right)) in expected.iter().zip(actual.iter()).enumerate() {
-            self.compared += 1;
-            if left != right {
-                self.differing += 1;
-                self.max_difference = self.max_difference.max(left.abs_diff(*right));
-                if self.first_difference.is_none() {
-                    self.first_difference = Some(base.saturating_add(index as u64));
-                }
-            }
+        let expected_len = expected.len();
+        let actual_len = actual.len();
+        let shared = expected_len.min(actual_len);
+        let mut differing = 0u64;
+        let mut widest = 0u8;
+        for (left, right) in expected[..shared].iter().zip(actual[..shared].iter()) {
+            differing += u64::from(left != right);
+            widest = widest.max(left.abs_diff(*right));
         }
-        if actual.len() < expected.len() {
-            let missing = (expected.len() - actual.len()) as u64;
-            self.compared += missing;
-            self.differing += missing;
+        self.compared = self.compared.saturating_add(shared as u64);
+        self.differing = self.differing.saturating_add(differing);
+        self.max_difference = self.max_difference.max(widest);
+        if differing > 0 && self.first_difference.is_none() {
+            let first = expected[..shared]
+                .iter()
+                .zip(actual[..shared].iter())
+                .position(|(left, right)| left != right)
+                .unwrap_or(0);
+            self.first_difference = Some(base.saturating_add(first as u64));
+        }
+        if actual_len < expected_len {
+            let missing = (expected_len - actual_len) as u64;
+            self.compared = self.compared.saturating_add(missing);
+            self.differing = self.differing.saturating_add(missing);
             if self.first_difference.is_none() {
-                self.first_difference = Some(base.saturating_add(actual.len() as u64));
+                self.first_difference = Some(base.saturating_add(actual_len as u64));
             }
         }
     }
