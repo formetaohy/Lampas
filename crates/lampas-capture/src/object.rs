@@ -142,7 +142,13 @@ pub unsafe extern "system" fn create_buffer(
         readable,
         owner: crate::state::Ownership::of(used.sharing_mode),
     };
-    state::register_object_shared(ObjectKind::Buffer, handle_of(created), object, entry);
+    state::register_object_shared(
+        device,
+        ObjectKind::Buffer,
+        handle_of(created),
+        object,
+        entry,
+    );
     if sparse && created != vk::Buffer::null() {
         state::probe_sparse_buffer_shared(device, created);
     }
@@ -236,6 +242,7 @@ pub unsafe extern "system" fn create_image(
         owner: crate::state::Ownership::of(used.sharing_mode),
     };
     state::register_object_shared(
+        device,
         ObjectKind::Image,
         handle_of(created),
         Object::Image(translate::image(&used)),
@@ -286,6 +293,7 @@ pub unsafe extern "system" fn create_image_view(
         _ => lampas_core::ObjectId::NONE,
     };
     state::register_object_shared(
+        device,
         ObjectKind::ImageView,
         handle_of(unsafe { *image_view }),
         object,
@@ -326,6 +334,7 @@ pub unsafe extern "system" fn create_buffer_view(
     let buffer = state::object_id_of(ObjectKind::Buffer, handle_of(info.buffer));
     let object = Object::BufferView(translate::buffer_view(info, buffer));
     state::register_object_shared(
+        device,
         ObjectKind::BufferView,
         handle_of(unsafe { *buffer_view }),
         object,
@@ -364,6 +373,7 @@ pub unsafe extern "system" fn create_sampler(
     }
     let object = Object::Sampler(translate::sampler(unsafe { &*create_info }));
     state::register_object_shared(
+        device,
         ObjectKind::Sampler,
         handle_of(unsafe { *sampler }),
         object,
@@ -401,6 +411,7 @@ pub unsafe extern "system" fn create_shaders(
     for (info, shader) in infos.iter().zip(created.iter()) {
         let object = Object::ShaderObject(translate::shader_object(info));
         state::register_object_shared(
+            device,
             ObjectKind::ShaderObject,
             handle_of(*shader),
             object,
@@ -451,6 +462,7 @@ pub unsafe extern "system" fn create_sampler_ycbcr_conversion(
         &*create_info
     }));
     state::register_object_shared(
+        device,
         ObjectKind::SamplerYcbcrConversion,
         handle_of(unsafe { *conversion }),
         object,
@@ -508,6 +520,7 @@ pub unsafe extern "system" fn create_shader_module(
     }
     let object = Object::Shader(translate::shader(unsafe { &*create_info }));
     state::register_object_shared(
+        device,
         ObjectKind::Shader,
         handle_of(unsafe { *shader_module }),
         object,
@@ -545,7 +558,7 @@ pub unsafe extern "system" fn create_render_pass(
         return result;
     }
     let object = Object::RenderPass(translate::render_pass(unsafe { &*create_info }));
-    register_render_pass(unsafe { *render_pass }, object);
+    register_render_pass(device, unsafe { *render_pass }, object);
     result
 }
 
@@ -569,11 +582,11 @@ pub unsafe extern "system" fn create_render_pass2(
         return result;
     }
     let object = Object::RenderPass(translate::render_pass2(unsafe { &*create_info }));
-    register_render_pass(unsafe { *render_pass }, object);
+    register_render_pass(device, unsafe { *render_pass }, object);
     result
 }
 
-fn register_render_pass(render_pass: vk::RenderPass, object: Object) {
+fn register_render_pass(device: vk::Device, render_pass: vk::RenderPass, object: Object) {
     let final_layouts = match &object {
         Object::RenderPass(pass) => pass
             .attachments
@@ -586,6 +599,7 @@ fn register_render_pass(render_pass: vk::RenderPass, object: Object) {
         _ => Vec::new(),
     };
     let id = state::register_object_shared(
+        device,
         ObjectKind::RenderPass,
         handle_of(render_pass),
         object,
@@ -739,6 +753,7 @@ pub unsafe extern "system" fn create_framebuffer(
         _ => Vec::new(),
     };
     let id = state::register_object_shared(
+        device,
         ObjectKind::Framebuffer,
         handle_of(unsafe { *framebuffer }),
         object,
@@ -802,6 +817,7 @@ pub unsafe extern "system" fn create_descriptor_set_layout(
             descriptor_buffer_layout(&next, device, unsafe { *layout }, layout_object);
     }
     state::register_object_shared(
+        device,
         ObjectKind::DescriptorSetLayout,
         handle_of(unsafe { *layout }),
         object,
@@ -1066,6 +1082,7 @@ pub unsafe extern "system" fn create_pipeline_layout(
     }
     let object = Object::PipelineLayout(translate::pipeline_layout(unsafe { &*create_info }));
     state::register_object_shared(
+        device,
         ObjectKind::PipelineLayout,
         handle_of(unsafe { *layout }),
         object,
@@ -1121,6 +1138,7 @@ pub unsafe extern "system" fn create_graphics_pipelines(
         }
         let object = Object::GraphicsPipeline(Box::new(translate::graphics_pipeline(info)));
         state::register_object_shared(
+            device,
             ObjectKind::GraphicsPipeline,
             handle_of(*pipeline),
             object,
@@ -1165,6 +1183,7 @@ pub unsafe extern "system" fn create_compute_pipelines(
         }
         let object = Object::ComputePipeline(translate::compute_pipeline(info));
         state::register_object_shared(
+            device,
             ObjectKind::ComputePipeline,
             handle_of(*pipeline),
             object,
@@ -1225,6 +1244,7 @@ pub unsafe extern "system" fn allocate_descriptor_sets(
             continue;
         };
         let id = state::register_object_shared(
+            device,
             ObjectKind::DescriptorSet,
             handle_of(*set),
             Object::DescriptorSet(DescriptorSet {
@@ -1880,6 +1900,7 @@ pub unsafe extern "system" fn create_swapchain(
     );
     let object = Object::Swapchain(translate::swapchain(info));
     state::register_object_shared(
+        device,
         ObjectKind::Swapchain,
         handle_of(unsafe { *swapchain }),
         object,
@@ -2157,7 +2178,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             mutable: false,
             owner: crate::state::Ownership::Unused,
         };
-        let id = state::register_object_shared(ObjectKind::Image, handle, object, entry);
+        let id = state::register_object_shared(device, ObjectKind::Image, handle, object, entry);
         state::register_swapchain_image_shared(swapchain, id);
     }
     let swapchain_id = state::object_id_of(ObjectKind::Swapchain, handle_of(swapchain));
@@ -2276,6 +2297,7 @@ pub unsafe extern "system" fn allocate_memory(
         dedicated: dedicated_target(info.p_next),
     });
     state::register_object_shared(
+        device,
         ObjectKind::Memory,
         handle_of(created),
         object,
@@ -2644,6 +2666,7 @@ pub unsafe extern "system" fn create_semaphore(
         initial_value: timeline.unwrap_or(0),
     });
     state::register_object_shared(
+        device,
         ObjectKind::Semaphore,
         handle_of(unsafe { *semaphore }),
         object,
@@ -2683,6 +2706,7 @@ pub unsafe extern "system" fn create_command_pool(
     }
     let info = unsafe { &*create_info };
     state::register_object_shared(
+        device,
         ObjectKind::CommandPool,
         handle_of(unsafe { *command_pool }),
         Object::CommandPool(CommandPool {
@@ -2732,6 +2756,7 @@ pub unsafe extern "system" fn create_query_pool(
         _ => QueryKind::Other,
     };
     state::register_object_shared(
+        device,
         ObjectKind::QueryPool,
         handle_of(unsafe { *query_pool }),
         Object::QueryPool(lampas_model::vulkan::QueryPool {
@@ -2849,6 +2874,7 @@ pub unsafe extern "system" fn create_event(
         unsafe { (*create_info).flags.as_raw() }
     };
     state::register_object_shared(
+        device,
         ObjectKind::Event,
         handle_of(unsafe { *event }),
         Object::Event(lampas_model::vulkan::EventObject { flags }),
@@ -2895,6 +2921,7 @@ pub unsafe extern "system" fn create_acceleration_structure(
     let object =
         Object::AccelerationStructure(translate::acceleration_structure(unsafe { &*create_info }));
     state::register_object_shared(
+        device,
         ObjectKind::AccelerationStructure,
         handle_of(created),
         object,
@@ -3031,6 +3058,7 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
         }
         let object = Object::RayTracingPipeline(translate::ray_tracing_pipeline(info));
         state::register_object_shared(
+            device,
             ObjectKind::RayTracingPipeline,
             handle_of(*pipeline),
             object,

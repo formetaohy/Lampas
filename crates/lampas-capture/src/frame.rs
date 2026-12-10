@@ -469,7 +469,7 @@ impl Layer {
         self.commit_descriptor_snapshots(scan.descriptor_sets);
         let descriptor_sequence =
             self.commit_descriptor_buffer_snapshots(scan.descriptor_buffers, scan.write_generation);
-        let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        let queue_id = self.queue_id_or_none(queue);
         let queue_data = crate::state::queue_data_of(queue);
         if captures_frame
             && let Some(device) = queue_data.as_ref().map(|data| data.device)
@@ -598,7 +598,13 @@ impl Layer {
         self.ensure_frame_open();
         self.seed_sparse_binds(queue);
         let sequence = self.next_sequence();
-        let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        let queue_id = self.queue_id_or_none(queue);
+        for batch in buffers.iter().chain(opaque_images.iter()) {
+            crate::dirty::note_write(batch.resource, 0, u64::MAX);
+        }
+        for batch in &images {
+            crate::dirty::note_write(batch.resource, 0, u64::MAX);
+        }
         {
             let mut table = tables()
                 .sparse_binds
@@ -709,6 +715,10 @@ impl Layer {
             .map(|recording| recording.recording)
             .collect();
         self.commit_submit(&ordered, &scans, &resources, family, queue_handle);
+        if tables().capturing() {
+            crate::dirty::merge_scan_writes(&scans);
+            crate::dirty::translate_scan_writes(&scans);
+        }
         for recording in &recordings {
             let entry = tables()
                 .recordings_read()
@@ -1598,7 +1608,7 @@ impl Layer {
         if buffers.is_empty() && opaque_images.is_empty() && images.is_empty() {
             return;
         }
-        let queue_id = self.queue_info(queue).map(|info| info.id).unwrap_or(0);
+        let queue_id = self.queue_id_or_none(queue);
         let sequence = self.next_sequence();
         self.extend_frame_stream(Record::SparseBind(lampas_model::vulkan::SparseBind {
             sequence,
@@ -1663,6 +1673,18 @@ impl Layer {
             content_snapshots: content_snapshots as u32,
             readback_bytes,
             content_nanos,
+            drain_nanos: tables()
+                .overhead_drain_nanos
+                .load(std::sync::atomic::Ordering::Relaxed),
+            gate_nanos: tables()
+                .overhead_gate_nanos
+                .load(std::sync::atomic::Ordering::Relaxed),
+            join_nanos: tables()
+                .overhead_join_nanos
+                .load(std::sync::atomic::Ordering::Relaxed),
+            finalize_nanos: tables()
+                .overhead_finalize_nanos
+                .load(std::sync::atomic::Ordering::Relaxed),
         };
         self.record(Record::CaptureOverhead(overhead));
         tables().finish_capture();
@@ -1880,7 +1902,7 @@ pub fn begin_recording_shared(
         stream,
         block: lampas_model::CommandBlockEncoder::with_capacity(
             recording,
-            crate::io::BLOCK_TARGET_BYTES,
+            lampas_model::COMMAND_BLOCK_TARGET_BYTES,
         ),
         sink: tables().blockpipe.sink(recording),
         commands: 0,

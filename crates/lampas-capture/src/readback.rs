@@ -22,7 +22,8 @@ use crate::state::DeviceFeatures;
 use crate::state::tables;
 
 const SUBRESOURCE_ALIGNMENT: u64 = 16;
-const STAGING_BLOCK_BYTES: u64 = 256 * 1024 * 1024;
+const STAGING_TIERS: [u64; 4] = [4 << 20, 16 << 20, 64 << 20, 256 << 20];
+const STAGING_MAX_BLOCKS: u64 = 8;
 const FENCE_TIMEOUT_NANOSECONDS: u64 = 10_000_000_000;
 const STAGING_BUDGET_BYTES: u64 = 1 << 30;
 
@@ -145,6 +146,17 @@ struct Placement<T> {
     size: u64,
     block: usize,
     block_offset: u64,
+    segments: Vec<(u64, u64)>,
+}
+
+impl<T> Placement<T> {
+    fn full_segments(size: u64) -> Vec<(u64, u64)> {
+        if size == 0 {
+            Vec::new()
+        } else {
+            vec![(0, size)]
+        }
+    }
 }
 
 struct ImageGroup<'a> {
@@ -201,25 +213,46 @@ struct CommandSlot {
     descriptors: vk::DescriptorPool,
 }
 
+pub const SLOT_FREE: u8 = 0;
+pub const SLOT_RECORDING: u8 = 1;
+pub const SLOT_GPU_IN_FLIGHT: u8 = 2;
+pub const SLOT_READING: u8 = 3;
+
+pub type SlotState = Arc<std::sync::atomic::AtomicU8>;
+
+fn slot_state(state: &SlotState) -> u8 {
+    state.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn slot_transition(state: &SlotState, next: u8) {
+    state.store(next, std::sync::atomic::Ordering::Release);
+}
+
 struct Slot {
     stagings: Vec<Staging>,
     commands: Option<CommandSlot>,
     pending_views: Vec<vk::ImageView>,
     pending_buffers: Vec<vk::Buffer>,
-    busy: bool,
+    state: SlotState,
     poisoned: bool,
 }
 
 impl Slot {
     fn suits(&self, sizes: &[u64]) -> bool {
-        !self.busy
+        slot_state(&self.state) == SLOT_FREE
             && !self.poisoned
-            && self.stagings.len() == sizes.len()
-            && self
-                .stagings
+            && self.stagings.len() >= sizes.len()
+            && sizes
                 .iter()
-                .zip(sizes)
-                .all(|(staging, size)| staging.size >= *size)
+                .enumerate()
+                .all(|(index, size)| self.stagings[index].size >= *size)
+    }
+
+    fn bytes(&self) -> u64 {
+        self.stagings
+            .iter()
+            .map(|staging| staging.size)
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -266,10 +299,13 @@ impl Domain {
         self.discarded.insert(sequence);
     }
 
-    pub fn in_flight_resources(&self) -> BTreeSet<ObjectId> {
+    pub fn read_controls(
+        &self,
+        hazard: impl Fn(&crate::executor::Flight) -> bool,
+    ) -> Vec<Arc<crate::executor::ReadControl>> {
         match self.executor.as_ref() {
-            Some(executor) => executor.in_flight_resources(),
-            None => BTreeSet::new(),
+            Some(executor) => executor.shared().referencing(hazard),
+            None => Vec::new(),
         }
     }
 
@@ -323,7 +359,7 @@ impl Domain {
                             pending.merge(staged);
                             break;
                         }
-                        self.join_content();
+                        self.wait_earliest();
                     }
                 }
             }
@@ -332,10 +368,21 @@ impl Domain {
         pending.warnings = messages;
         let executor = self
             .executor
-            .get_or_insert_with(|| crate::executor::Executor::new(tables().spool.clone()));
+            .get_or_insert_with(crate::executor::Executor::new);
         let sequence = executor.submit(pending);
         self.account(started.elapsed());
         Some(sequence)
+    }
+
+    fn wait_earliest(&mut self) {
+        let sequence = self.content_sequence;
+        let Some(executor) = self.executor.as_mut() else {
+            return;
+        };
+        if let Some(resolved) = executor.wait(sequence) {
+            self.content_sequence = sequence.saturating_add(1);
+            self.append_resolved(resolved);
+        }
     }
 
     fn content_in_flight(&self) -> bool {
@@ -344,17 +391,9 @@ impl Domain {
             .is_some_and(|executor| executor.next_sequence() > self.content_sequence)
     }
 
-    pub fn blocking_readbacks(
-        &self,
-        queue: usize,
-    ) -> Vec<(u64, std::sync::Arc<crate::executor::Shared>)> {
+    pub fn blocking_readbacks(&self, queue: usize) -> Vec<Arc<crate::executor::ReadControl>> {
         match self.executor.as_ref() {
-            Some(executor) => executor
-                .shared()
-                .blocking_sequences(queue)
-                .into_iter()
-                .map(|sequence| (sequence, executor.shared()))
-                .collect(),
+            Some(executor) => executor.shared().blocking_reads(queue),
             None => Vec::new(),
         }
     }
@@ -472,23 +511,22 @@ impl Pool {
 
     pub fn release(&mut self, index: usize) {
         if let Some(slot) = self.slots.get_mut(index) {
-            slot.busy = false;
+            slot_transition(&slot.state, SLOT_FREE);
         }
     }
 
     pub fn poison(&mut self, index: usize) {
         if let Some(slot) = self.slots.get_mut(index) {
-            slot.busy = false;
             slot.poisoned = true;
+            slot_transition(&slot.state, SLOT_FREE);
         }
     }
 
     pub fn busy_bytes(&self) -> u64 {
         self.slots
             .iter()
-            .filter(|slot| slot.busy && !slot.poisoned)
-            .flat_map(|slot| &slot.stagings)
-            .map(|staging| staging.size)
+            .filter(|slot| slot_state(&slot.state) != SLOT_FREE && !slot.poisoned)
+            .map(Slot::bytes)
             .fold(0u64, u64::saturating_add)
     }
 
@@ -508,7 +546,7 @@ impl Pool {
                 break;
             }
             let slot = &self.slots[index];
-            if slot.busy || slot.poisoned || slot.stagings.is_empty() {
+            if slot_state(&slot.state) != SLOT_FREE || slot.poisoned || slot.stagings.is_empty() {
                 continue;
             }
             let released = slot
@@ -523,7 +561,7 @@ impl Pool {
                     commands: None,
                     pending_views: Vec::new(),
                     pending_buffers: Vec::new(),
-                    busy: false,
+                    state: Arc::new(std::sync::atomic::AtomicU8::new(SLOT_FREE)),
                     poisoned: false,
                 },
             ));
@@ -538,7 +576,7 @@ impl Pool {
 
     fn claim(&mut self, sizes: &[u64]) -> Option<usize> {
         let index = self.slots.iter().position(|slot| slot.suits(sizes))?;
-        self.slots[index].busy = true;
+        slot_transition(&self.slots[index].state, SLOT_RECORDING);
         Some(index)
     }
 
@@ -573,12 +611,247 @@ impl Pool {
     }
 }
 
-struct Item {
-    read: usize,
+pub struct Item {
     captured: Captured,
     layers: Vec<Option<LayerFeed>>,
     buffer: Option<Feed>,
     gaps: Vec<lampas_model::vulkan::ContentGap>,
+    pub stitch: Stitch,
+}
+
+#[derive(Clone, Copy)]
+pub struct SegmentPlacement {
+    pub start: u64,
+    pub length: u64,
+    pub block: usize,
+    pub block_offset: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StitchLayer {
+    Copy,
+    Inherit,
+    Partial,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LayerKey {
+    Memory(u64, u64),
+    Image(u32, u32, u32, u32),
+}
+
+#[derive(Clone)]
+pub struct LayerStitch {
+    pub key: LayerKey,
+    pub decision: StitchLayer,
+    pub segments: Vec<SegmentPlacement>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BufferStitch {
+    Copy,
+    Inherit,
+    Partial,
+}
+
+#[derive(Clone, Default)]
+pub struct Stitch {
+    pub buffer: Option<(BufferStitch, Vec<SegmentPlacement>)>,
+    pub layers: Vec<LayerStitch>,
+}
+
+impl Stitch {
+    pub fn needs_prepare(&self) -> bool {
+        self.buffer.is_some() || !self.layers.is_empty()
+    }
+}
+
+fn aspect_key(aspect: ImageAspect) -> u32 {
+    aspect as u32
+}
+
+impl Item {
+    pub fn apply_stitch(&mut self, prepared: Option<&Arc<PreparedRead>>) {
+        if !self.stitch.needs_prepare() {
+            return;
+        }
+        let stitch = std::mem::take(&mut self.stitch);
+        let id = self.captured.content.resource();
+        let mut refresh = crate::dirty::baseline_of(id).unwrap_or_default();
+        if let Some((decision, segments)) = stitch.buffer {
+            self.stitch_buffer(prepared, &mut refresh, decision, &segments);
+        }
+        for layer in stitch.layers {
+            self.stitch_layer(prepared, &mut refresh, layer);
+        }
+        crate::dirty::update_baseline(id, |target| *target = refresh);
+    }
+
+    fn stitch_buffer(
+        &mut self,
+        prepared: Option<&Arc<PreparedRead>>,
+        refresh: &mut crate::dirty::ResourceBaseline,
+        decision: BufferStitch,
+        segments: &[SegmentPlacement],
+    ) {
+        let baseline = refresh.clone();
+        let Content::Buffer { data, .. } = &mut self.captured.content else {
+            return;
+        };
+        let feed = self.buffer;
+        match decision {
+            BufferStitch::Copy => {
+                if let Some(feed) = feed {
+                    let prepared = prepared
+                        .expect("lampas buffer copy stitch requires a prepared staging read");
+                    let bytes = prepared.bytes(feed.block, feed.offset, feed.size).to_vec();
+                    if !bytes.is_empty() {
+                        refresh.buffer = Some(Arc::new(bytes));
+                    }
+                } else if !data.is_empty() {
+                    refresh.buffer = Some(Arc::new(data.clone()));
+                }
+                return;
+            }
+            BufferStitch::Inherit => {
+                if let Some(anchor) = &baseline.buffer {
+                    *data = anchor.as_ref().clone();
+                }
+            }
+            BufferStitch::Partial => {
+                let mut bytes = baseline
+                    .buffer
+                    .as_ref()
+                    .map(|bytes| bytes.as_ref().clone())
+                    .unwrap_or_default();
+                for segment in segments {
+                    let prepared = prepared
+                        .expect("lampas buffer partial stitch requires a prepared staging read");
+                    let copied =
+                        prepared.bytes(segment.block, segment.block_offset, segment.length);
+                    let start = usize::try_from(segment.start).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(copied.len());
+                    if end > bytes.len() {
+                        bytes.resize(end, 0);
+                    }
+                    bytes[start..end].copy_from_slice(copied);
+                }
+                *data = bytes;
+            }
+        }
+        self.buffer = None;
+        if !data.is_empty() {
+            refresh.buffer = Some(Arc::new(data.clone()));
+        }
+    }
+
+    fn stitch_layer(
+        &mut self,
+        prepared: Option<&Arc<PreparedRead>>,
+        refresh: &mut crate::dirty::ResourceBaseline,
+        plan: LayerStitch,
+    ) {
+        let baseline = refresh.clone();
+        let index = self.layer_position(plan.key);
+        let feed = index.and_then(|index| self.layers.get(index).copied().flatten());
+        let host = index.and_then(|index| self.host_layer(index));
+        let anchor = match plan.key {
+            LayerKey::Memory(offset, size) => baseline.memory_ranges.get(&(offset, size)),
+            LayerKey::Image(aspect, mip, layer, sample) => {
+                baseline.image_layers.get(&(aspect, mip, layer, sample))
+            }
+        };
+        let bytes: Vec<u8> = match plan.decision {
+            StitchLayer::Inherit => anchor
+                .map(|bytes| bytes.as_ref().clone())
+                .unwrap_or_default(),
+            StitchLayer::Copy => match feed {
+                Some(LayerFeed::Device(feed)) => prepared
+                    .expect("lampas layer copy stitch requires a prepared staging read")
+                    .bytes(feed.block, feed.offset, feed.size)
+                    .to_vec(),
+                Some(LayerFeed::Host { .. }) | None => host.map(<[u8]>::to_vec).unwrap_or_default(),
+            },
+            StitchLayer::Partial => {
+                let mut bytes = anchor
+                    .map(|bytes| bytes.as_ref().clone())
+                    .unwrap_or_default();
+                for segment in &plan.segments {
+                    let copied_segment = prepared
+                        .expect("lampas layer partial stitch requires a prepared staging read")
+                        .bytes(segment.block, segment.block_offset, segment.length);
+                    let start = usize::try_from(segment.start).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(copied_segment.len());
+                    if end > bytes.len() {
+                        bytes.resize(end, 0);
+                    }
+                    bytes[start..end].copy_from_slice(copied_segment);
+                }
+                bytes
+            }
+        };
+        if !bytes.is_empty() || plan.decision != StitchLayer::Copy {
+            match plan.key {
+                LayerKey::Memory(offset, size) => {
+                    refresh
+                        .memory_ranges
+                        .insert((offset, size), Arc::new(bytes.clone()));
+                }
+                LayerKey::Image(aspect, mip, layer, sample) => {
+                    refresh
+                        .image_layers
+                        .insert((aspect, mip, layer, sample), Arc::new(bytes.clone()));
+                }
+            }
+        }
+        if plan.decision == StitchLayer::Copy {
+            return;
+        }
+        if let Some(index) = index {
+            let size = bytes.len() as u64;
+            match &mut self.captured.content {
+                Content::Image { layers, .. } => {
+                    if let Some(entry) = layers.get_mut(index) {
+                        entry.data = bytes;
+                    }
+                }
+                Content::Memory { ranges, .. } => {
+                    if let Some(entry) = ranges.get_mut(index) {
+                        entry.data = bytes;
+                    }
+                }
+                Content::Buffer { .. } => {}
+            }
+            if let Some(feed) = self.layers.get_mut(index) {
+                *feed = Some(LayerFeed::Host { size });
+            }
+        }
+    }
+
+    fn host_layer(&self, layer: usize) -> Option<&[u8]> {
+        match &self.captured.content {
+            Content::Image { layers, .. } => layers.get(layer).map(|layer| layer.data.as_slice()),
+            Content::Memory { ranges, .. } => ranges.get(layer).map(|range| range.data.as_slice()),
+            Content::Buffer { data, .. } => Some(data.as_slice()),
+        }
+    }
+
+    fn layer_position(&self, key: LayerKey) -> Option<usize> {
+        match (&self.captured.content, key) {
+            (Content::Image { layers, .. }, LayerKey::Image(aspect, mip, layer, sample)) => {
+                layers.iter().position(|entry| {
+                    aspect_key(entry.aspect) == aspect
+                        && entry.mip_level == mip
+                        && entry.array_layer == layer
+                        && entry.sample == sample
+                })
+            }
+            (Content::Memory { ranges, .. }, LayerKey::Memory(offset, _)) => {
+                ranges.iter().position(|entry| entry.offset == offset)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Item {
@@ -640,6 +913,16 @@ impl Item {
                 .sum(),
         }
     }
+
+    fn has_device_feed(&self) -> bool {
+        if self.buffer.is_some() {
+            return true;
+        }
+        self.layers
+            .iter()
+            .flatten()
+            .any(|feed| matches!(feed, LayerFeed::Device(_)))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -665,9 +948,11 @@ pub struct DeviceRead {
     ash: Arc<ash::Device>,
     fence: vk::Fence,
     blocks: Vec<BlockView>,
-    items: Vec<usize>,
-    slot: SlotId,
+    pub items: Vec<usize>,
+    pub slot: SlotId,
+    pub slot_state: SlotState,
     pub queue: vk::Queue,
+    pub control: Arc<crate::executor::ReadControl>,
 }
 
 struct MappedBlock {
@@ -676,10 +961,13 @@ struct MappedBlock {
     size: u64,
 }
 
-struct PreparedRead {
+pub struct PreparedRead {
     ash: Arc<ash::Device>,
     blocks: Vec<MappedBlock>,
 }
+
+unsafe impl Send for PreparedRead {}
+unsafe impl Sync for PreparedRead {}
 
 impl PreparedRead {
     fn bytes(&self, block: usize, offset: u64, size: u64) -> &[u8] {
@@ -709,18 +997,26 @@ pub struct Pending {
     pub sequence: u64,
     pub stage: ContentStage,
     pub frame_index: u32,
-    spool: SpoolTarget,
+    pub spool: SpoolTarget,
     pub warnings: Vec<String>,
-    pub resources: BTreeSet<ObjectId>,
-    items: Vec<Option<Item>>,
+    pub device_resources: BTreeSet<ObjectId>,
+    pub memories: BTreeSet<ObjectId>,
+    pub items: Vec<Option<Item>>,
+    pub hosts: Vec<usize>,
     pub reads: Vec<DeviceRead>,
 }
 
-struct Failure {
-    message: String,
-    abandoned: bool,
-    slot: SlotId,
-    items: Vec<usize>,
+impl Pending {
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+}
+
+pub struct Failure {
+    pub message: String,
+    pub abandoned: bool,
+    pub slot: SlotId,
+    pub items: Vec<usize>,
 }
 
 struct Recorded {
@@ -731,7 +1027,7 @@ struct Recorded {
 
 struct ItemData<'a> {
     item: &'a Item,
-    reads: &'a [Option<PreparedRead>],
+    prepared: Option<&'a PreparedRead>,
 }
 
 impl ItemData<'_> {
@@ -772,9 +1068,8 @@ impl LayerData for ItemData<'_> {
     fn layer_bytes(&self, layer: usize, sink: &mut dyn PayloadSink) {
         match self.feed(layer) {
             Some(LayerFeed::Device(feed)) => {
-                let read = self.item.read;
-                let prepared = self.reads[read]
-                    .as_ref()
+                let prepared = self
+                    .prepared
                     .expect("lampas content feed reads a prepared staging block");
                 sink.bytes(prepared.bytes(feed.block, feed.offset, feed.size));
             }
@@ -788,98 +1083,62 @@ impl LayerData for ItemData<'_> {
     }
 }
 
+impl Item {
+    pub(crate) fn encode(
+        &mut self,
+        prepared: Option<&Arc<PreparedRead>>,
+        spool: &SpoolTarget,
+        stage: ContentStage,
+        frame: u32,
+    ) -> Option<(ChunkSpool, u64)> {
+        self.captured.completeness = self.completeness();
+        let bytes = self.byte_len();
+        let resource = self.captured.content.resource();
+        let mut stream = ChunkSpool::new(spool);
+        push_record(
+            &mut stream,
+            Record::ContentHeader {
+                resource,
+                stage,
+                frame,
+            },
+        );
+        push_record(
+            &mut stream,
+            Record::ContentSummary {
+                resource,
+                stage,
+                frame,
+                bytes,
+                source_samples: self.captured.content.source_samples(),
+                samples: self.captured.content.samples(),
+            },
+        );
+        let mut record = stream.stream(ids::CONTENT, self.captured.content.category());
+        ContentSnapshot::encode_parts(
+            &mut record,
+            stage,
+            &self.captured.layouts,
+            &self.captured.completeness,
+            &self.captured.content,
+            &ItemData {
+                item: self,
+                prepared: prepared.map(Arc::as_ref),
+            },
+        )
+        .expect("lampas content encoding must succeed");
+        record.finish();
+        Some((stream, bytes))
+    }
+}
+
 pub struct Resolved {
-    pub stage: ContentStage,
     pub sequence: u64,
-    pub frame_index: u32,
     pub stream: ChunkSpool,
     pub warnings: Vec<String>,
     pub slots: Vec<SlotId>,
     pub poisoned: Vec<SlotId>,
-    pub resources: BTreeSet<ObjectId>,
     pub bytes: u64,
-}
-
-impl Pending {
-    pub fn resolve(mut self) -> Resolved {
-        let stage = self.stage;
-        let mut warnings = std::mem::take(&mut self.warnings);
-        let mut slots = Vec::with_capacity(self.reads.len());
-        let mut poisoned = Vec::new();
-        let mut reads: Vec<Option<PreparedRead>> = Vec::with_capacity(self.reads.len());
-        for read in std::mem::take(&mut self.reads) {
-            slots.push(read.slot);
-            match read.prepare(&mut warnings) {
-                Ok(prepared) => reads.push(Some(prepared)),
-                Err(failure) => {
-                    warnings.push(failure.message);
-                    if failure.abandoned {
-                        poisoned.push(failure.slot);
-                        warnings.push(format!(
-                            "content snapshot on vk device 0x{:x} was abandoned, so its staging memory stays allocated instead of racing the driver",
-                            failure.slot.device
-                        ));
-                    }
-                    for item in failure.items {
-                        self.items[item] = None;
-                    }
-                    reads.push(None);
-                }
-            }
-        }
-        let mut stream = ChunkSpool::new(&self.spool);
-        let mut bytes = 0u64;
-        for item in self.items.into_iter().flatten() {
-            let mut item = item;
-            item.captured.completeness = item.completeness();
-            let resource = item.captured.content.resource();
-            bytes = bytes.saturating_add(item.byte_len());
-            push_record(
-                &mut stream,
-                Record::ContentHeader {
-                    resource,
-                    stage,
-                    frame: self.frame_index,
-                },
-            );
-            push_record(
-                &mut stream,
-                Record::ContentSummary {
-                    resource,
-                    stage,
-                    frame: self.frame_index,
-                    bytes: item.byte_len(),
-                    source_samples: item.captured.content.source_samples(),
-                    samples: item.captured.content.samples(),
-                },
-            );
-            let mut record = stream.stream(ids::CONTENT, item.captured.content.category());
-            ContentSnapshot::encode_parts(
-                &mut record,
-                stage,
-                &item.captured.layouts,
-                &item.captured.completeness,
-                &item.captured.content,
-                &ItemData {
-                    item: &item,
-                    reads: &reads,
-                },
-            )
-            .expect("lampas content encoding must succeed");
-            record.finish();
-        }
-        Resolved {
-            stage,
-            sequence: self.sequence,
-            frame_index: self.frame_index,
-            stream,
-            warnings,
-            slots,
-            poisoned,
-            resources: std::mem::take(&mut self.resources),
-            bytes,
-        }
-    }
 }
 
 fn push_record(stream: &mut ChunkSpool, record: Record) {
@@ -892,7 +1151,8 @@ fn push_record(stream: &mut ChunkSpool, record: Record) {
 }
 
 impl DeviceRead {
-    fn prepare(self, warnings: &mut Vec<String>) -> Result<PreparedRead, Failure> {
+    pub fn prepare(self, warnings: &mut Vec<String>) -> Result<PreparedRead, Failure> {
+        slot_transition(&self.slot_state, SLOT_READING);
         let device = &*self.ash;
         let mut reported = false;
         loop {
@@ -974,12 +1234,70 @@ impl Snapshot {
         warnings: &mut Vec<String>,
         busy: u64,
     ) -> Staged {
+        let plan = self.plan();
+        let tier = Packer::tier(&plan);
         let Plan {
             mut buffers,
             mut images,
             mut memories,
             total,
-        } = self.plan();
+        } = plan;
+        if stage == ContentStage::End {
+            for placement in &buffers {
+                if placement.route == Route::Device && placement.segments.is_empty() {
+                    continue;
+                }
+                crate::dirty::consume_resource(placement.request.id);
+            }
+            {
+                let mut consumed_images = BTreeSet::new();
+                for placement in &images {
+                    if placement.route == Route::Device && placement.segments.is_empty() {
+                        continue;
+                    }
+                    if consumed_images.insert(placement.request.id) {
+                        crate::dirty::consume_resource(placement.request.id);
+                    }
+                }
+            }
+            for placement in &memories {
+                if placement.route == Route::Device && placement.segments.is_empty() {
+                    continue;
+                }
+                let whole = placement.segments.is_empty()
+                    || (placement.segments.len() == 1
+                        && placement.segments[0] == (0, placement.size))
+                    || placement.route == Route::Host;
+                if whole {
+                    crate::dirty::consume_memory_ranges(
+                        placement.request.id,
+                        &[(
+                            placement.request.range_offset,
+                            placement
+                                .request
+                                .range_offset
+                                .saturating_add(placement.size),
+                        )],
+                    );
+                } else {
+                    let ranges: Vec<(u64, u64)> = placement
+                        .segments
+                        .iter()
+                        .map(|&(start, length)| {
+                            (
+                                placement.request.range_offset.saturating_add(start),
+                                placement
+                                    .request
+                                    .range_offset
+                                    .saturating_add(start)
+                                    .saturating_add(length),
+                            )
+                        })
+                        .collect();
+                    crate::dirty::consume_memory_ranges(placement.request.id, &ranges);
+                }
+            }
+        }
         if total == 0 {
             return Staged::Ready(Pending::new(stage, frame_index, &self.spool));
         }
@@ -989,7 +1307,6 @@ impl Snapshot {
         for placement in &buffers {
             buffer_items.push(items.len());
             items.push(Some(Item {
-                read: 0,
                 captured: Captured {
                     completeness: lampas_model::vulkan::Completeness::complete(),
                     content: Content::Buffer {
@@ -1001,13 +1318,13 @@ impl Snapshot {
                 layers: Vec::new(),
                 buffer: None,
                 gaps: Vec::new(),
+                stitch: Stitch::default(),
             }));
         }
         let mut memory_items: Vec<(ObjectId, usize)> = Vec::new();
         for request in &self.memories {
             let first = items.len();
             items.push(Some(Item {
-                read: 0,
                 captured: Captured {
                     completeness: lampas_model::vulkan::Completeness::complete(),
                     content: Content::Memory {
@@ -1028,36 +1345,52 @@ impl Snapshot {
                 layers: vec![None; request.ranges.len()],
                 buffer: None,
                 gaps: Vec::new(),
+                stitch: Stitch::default(),
             }));
             memory_items.push((request.id, first));
         }
         let device = &*self.ash;
-        let mut packer = Packer::default();
-        packer.assign(buffers.iter_mut());
-        packer.assign(memories.iter_mut());
+        let mut packer = Packer {
+            blocks: Vec::new(),
+            capacity: tier,
+        };
+        packer.assign(
+            buffers
+                .iter_mut()
+                .filter(|placement| placement.route == Route::Device),
+        );
+        packer.assign(
+            memories
+                .iter_mut()
+                .filter(|placement| placement.route == Route::Device),
+        );
         packer.assign(
             images
                 .iter_mut()
                 .filter(|placement| placement.route == Route::Device),
         );
         let blocks = packer.blocks.clone();
-        let sizes: Vec<u64> = blocks.iter().map(|block| block.size.max(1)).collect();
+        let sizes: Vec<u64> = blocks.iter().map(|_| tier).collect();
+        let has_device_content = !sizes.is_empty();
         let required = sizes
             .iter()
             .fold(0u64, |total, size| total.saturating_add(*size));
-        if !pool.has_suitable(&sizes) {
-            if busy > 0 && busy.saturating_add(required) > STAGING_BUDGET_BYTES {
-                return Staged::Deferred;
+        let mut index = None;
+        if has_device_content {
+            if !pool.has_suitable(&sizes) {
+                if busy > 0 && busy.saturating_add(required) > STAGING_BUDGET_BYTES {
+                    return Staged::Deferred;
+                }
+                self.trim_pool(pool, required);
             }
-            self.trim_pool(pool, required);
+            index = match pool.claim(&sizes) {
+                Some(claimed) => Some(claimed),
+                None => self.create_slot(pool, &sizes, warnings),
+            };
+            if index.is_none() {
+                return Staged::Ready(Pending::new(stage, frame_index, &self.spool));
+            }
         }
-        let index = match pool.claim(&sizes) {
-            Some(index) => index,
-            None => match self.create_slot(pool, &sizes, warnings) {
-                Some(index) => index,
-                None => return Staged::Ready(Pending::new(stage, frame_index, &self.spool)),
-            },
-        };
         let groups = group_images(&images);
         let mut extractable: BTreeMap<ObjectId, bool> = BTreeMap::new();
         let mut group_gaps: BTreeMap<ObjectId, lampas_model::vulkan::ContentGap> = BTreeMap::new();
@@ -1134,7 +1467,6 @@ impl Snapshot {
                 gaps.push(lampas_model::vulkan::ContentGap::HostUnreachable);
             }
             items.push(Some(Item {
-                read: 0,
                 captured: Captured {
                     completeness: lampas_model::vulkan::Completeness::complete(),
                     content: Content::Image {
@@ -1150,6 +1482,7 @@ impl Snapshot {
                 layers: vec![None; group.placements.len()],
                 buffer: None,
                 gaps,
+                stitch: Stitch::default(),
             }));
             group_items.insert(*id, (first, group));
         }
@@ -1177,37 +1510,75 @@ impl Snapshot {
                 }
             }
         }
-        let recorded = if needs_extraction {
-            let extractor = pool
-                .extractor
-                .as_ref()
-                .and_then(|entry| entry.as_ref().ok());
-            self.record_device(
-                device,
-                extractor,
-                &mut pool.slots[index],
-                &buffers,
-                &memories,
-                &group_items,
-                &extractable,
-                warnings,
-            )
-        } else {
-            self.record_device(
-                device,
-                None,
-                &mut pool.slots[index],
-                &buffers,
-                &memories,
-                &group_items,
-                &extractable,
-                warnings,
-            )
-        };
+        let recorded = index.map(|index| {
+            if needs_extraction {
+                let extractor = pool
+                    .extractor
+                    .as_ref()
+                    .and_then(|entry| entry.as_ref().ok());
+                self.record_device(
+                    device,
+                    extractor,
+                    &mut pool.slots[index],
+                    &buffers,
+                    &memories,
+                    &group_items,
+                    &extractable,
+                    warnings,
+                )
+            } else {
+                self.record_device(
+                    device,
+                    None,
+                    &mut pool.slots[index],
+                    &buffers,
+                    &memories,
+                    &group_items,
+                    &extractable,
+                    warnings,
+                )
+            }
+        });
+        let recorded = recorded.flatten();
+        for placement in &memories {
+            if placement.route != Route::Host {
+                continue;
+            }
+            let Some((_, first)) = memory_items
+                .iter()
+                .find(|(id, _)| *id == placement.request.id)
+            else {
+                continue;
+            };
+            if let Some(Some(item)) = items.get_mut(*first)
+                && let Some(feed) = item.layers.get_mut(placement.request.index)
+            {
+                *feed = Some(LayerFeed::Host {
+                    size: placement.size,
+                });
+            }
+        }
+        for (first, group) in group_items.values() {
+            for (position, placement) in group.placements.iter().enumerate() {
+                if placement.route != Route::Host {
+                    continue;
+                }
+                if let Some(Some(item)) = items.get_mut(*first)
+                    && let Some(feed) = item.layers.get_mut(position)
+                {
+                    *feed = Some(LayerFeed::Host {
+                        size: placement.size,
+                    });
+                }
+            }
+        }
         let mut reads = Vec::new();
         if let Some(recorded) = &recorded {
             for (position, placement) in buffers.iter().enumerate() {
                 if placement.route == Route::Host {
+                    continue;
+                }
+                if placement.segments.is_empty() {
                     continue;
                 }
                 if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
@@ -1220,19 +1591,9 @@ impl Snapshot {
             }
             for placement in &memories {
                 if placement.route == Route::Host {
-                    let Some((_, first)) = memory_items
-                        .iter()
-                        .find(|(id, _)| *id == placement.request.id)
-                    else {
-                        continue;
-                    };
-                    if let Some(Some(item)) = items.get_mut(*first)
-                        && let Some(feed) = item.layers.get_mut(placement.request.index)
-                    {
-                        *feed = Some(LayerFeed::Host {
-                            size: placement.size,
-                        });
-                    }
+                    continue;
+                }
+                if placement.segments.is_empty() {
                     continue;
                 }
                 if !recorded
@@ -1278,18 +1639,15 @@ impl Snapshot {
             for (id, (first, group)) in &group_items {
                 let positions = recorded.positions.get(id);
                 for (position, placement) in group.placements.iter().enumerate() {
+                    if placement.route == Route::Host {
+                        continue;
+                    }
                     let Some(Some(item)) = items.get_mut(*first) else {
                         continue;
                     };
                     let Some(feed) = item.layers.get_mut(position) else {
                         continue;
                     };
-                    if placement.route == Route::Host {
-                        *feed = Some(LayerFeed::Host {
-                            size: placement.size,
-                        });
-                        continue;
-                    }
                     if !positions.is_some_and(|recorded| recorded.contains(&position)) {
                         continue;
                     }
@@ -1301,22 +1659,16 @@ impl Snapshot {
                 }
             }
         }
-        let slot = SlotId {
-            device: self.device.as_raw() as usize,
-            family: self.family,
-            index,
-        };
-        if recorded.is_some() {
+        if let (Some(index), true) = (index, recorded.is_some()) {
+            let slot = SlotId {
+                device: self.device.as_raw() as usize,
+                family: self.family,
+                index,
+            };
             let commands = pool.slots[index]
                 .commands
                 .as_ref()
                 .expect("lampas readback slot keeps its command resources");
-            let items_by_read: Vec<usize> = group_items
-                .values()
-                .map(|(first, _)| *first)
-                .chain(buffer_items.iter().copied())
-                .chain(memory_items.iter().map(|(_, first)| *first))
-                .collect();
             reads.push(DeviceRead {
                 ash: Arc::clone(&self.ash),
                 fence: commands.fence,
@@ -1329,20 +1681,16 @@ impl Snapshot {
                         host_coherent: staging.host_coherent,
                     })
                     .collect(),
-                items: items_by_read,
+                items: Vec::new(),
                 slot,
+                slot_state: Arc::clone(&pool.slots[index].state),
                 queue: self.queue,
+                control: Arc::new(crate::executor::ReadControl::new(
+                    self.queue.as_raw() as usize
+                )),
             });
-        } else {
-            for item in &buffer_items {
-                items[*item] = None;
-            }
-            for (_, first) in &memory_items {
-                items[*first] = None;
-            }
-            for (first, _) in group_items.values() {
-                items[*first] = None;
-            }
+            slot_transition(&pool.slots[index].state, SLOT_GPU_IN_FLIGHT);
+        } else if let Some(index) = index {
             pool.release(index);
         }
         self.host_written_content(
@@ -1356,18 +1704,153 @@ impl Snapshot {
             warnings,
         );
         self.host_content(device, mappings, &group_items, &mut items, warnings);
-        let mut resources: BTreeSet<ObjectId> =
-            buffers.iter().map(|buffer| buffer.request.id).collect();
-        resources.extend(group_items.keys().copied());
-        resources.extend(memory_items.iter().map(|(id, _)| *id));
+        let mut memories_referenced: BTreeSet<ObjectId> = BTreeSet::new();
+        for placement in &memories {
+            if placement.route == Route::Device {
+                memories_referenced.insert(placement.request.id);
+            }
+        }
+        let mut hosts = Vec::new();
+        let all_items: Vec<usize> = buffer_items
+            .iter()
+            .copied()
+            .chain(memory_items.iter().map(|(_, first)| *first))
+            .chain(group_items.values().map(|(first, _)| *first))
+            .collect();
+        for (position, placement) in buffers.iter().enumerate() {
+            let Some(Some(item)) = items.get_mut(buffer_items[position]) else {
+                continue;
+            };
+            if placement.route == Route::Host {
+                if placement.size > 0 {
+                    item.stitch.buffer = Some((BufferStitch::Copy, Vec::new()));
+                }
+                continue;
+            }
+            let decision = if placement.segments.is_empty() {
+                BufferStitch::Inherit
+            } else if placement.segments.len() == 1 && placement.segments[0] == (0, placement.size)
+            {
+                BufferStitch::Copy
+            } else {
+                BufferStitch::Partial
+            };
+            let segments = placement
+                .segments
+                .iter()
+                .map(|&(start, length)| SegmentPlacement {
+                    start,
+                    length,
+                    block: placement.block,
+                    block_offset: placement.block_offset + start,
+                })
+                .collect();
+            item.stitch.buffer = Some((decision, segments));
+        }
+        for placement in &memories {
+            let Some((_, first)) = memory_items
+                .iter()
+                .find(|(id, _)| *id == placement.request.id)
+            else {
+                continue;
+            };
+            let Some(Some(item)) = items.get_mut(*first) else {
+                continue;
+            };
+            let key = LayerKey::Memory(placement.request.range_offset, placement.size);
+            let decision = if placement.route == Route::Host {
+                StitchLayer::Copy
+            } else if placement.segments.is_empty() {
+                StitchLayer::Inherit
+            } else if placement.segments.len() == 1 && placement.segments[0] == (0, placement.size)
+            {
+                StitchLayer::Copy
+            } else {
+                StitchLayer::Partial
+            };
+            let segments = placement
+                .segments
+                .iter()
+                .map(|&(start, length)| SegmentPlacement {
+                    start,
+                    length,
+                    block: placement.block,
+                    block_offset: placement.block_offset + start,
+                })
+                .collect();
+            item.stitch.layers.push(LayerStitch {
+                key,
+                decision,
+                segments,
+            });
+        }
+        for (first, group) in group_items.values() {
+            let Some(Some(item)) = items.get_mut(*first) else {
+                continue;
+            };
+            for placement in group.placements.iter() {
+                let key = LayerKey::Image(
+                    aspect_key(placement.request.aspect),
+                    placement.mip_level,
+                    placement.array_layer,
+                    placement.sample,
+                );
+                let decision = if placement.route == Route::Host {
+                    StitchLayer::Copy
+                } else if placement.segments.is_empty() {
+                    StitchLayer::Inherit
+                } else {
+                    StitchLayer::Copy
+                };
+                item.stitch.layers.push(LayerStitch {
+                    key,
+                    decision,
+                    segments: Vec::new(),
+                });
+            }
+        }
+        for index in all_items {
+            let needs_prepare = items
+                .get(index)
+                .and_then(|item| item.as_ref())
+                .is_some_and(|item| item.has_device_feed() || item.stitch.needs_prepare());
+            if needs_prepare {
+                if let Some(read) = reads.last_mut() {
+                    read.items.push(index);
+                } else {
+                    hosts.push(index);
+                }
+            } else {
+                hosts.push(index);
+            }
+        }
+        let mut device_resources: BTreeSet<ObjectId> = buffers
+            .iter()
+            .filter(|placement| placement.route == Route::Device)
+            .map(|placement| placement.request.id)
+            .collect();
+        device_resources.extend(memories.iter().filter_map(|placement| {
+            (placement.route == Route::Device).then_some(placement.request.id)
+        }));
+        for (id, (_, group)) in &group_items {
+            if group
+                .placements
+                .iter()
+                .any(|placement| placement.route == Route::Device)
+            {
+                device_resources.insert(*id);
+            }
+        }
         Staged::Ready(Pending {
             sequence: 0,
             stage,
             frame_index,
             spool: self.spool.clone(),
             warnings: Vec::new(),
-            resources,
+            device_resources,
+            memories: memories_referenced,
             items,
+            hosts,
             reads,
         })
     }
@@ -1447,7 +1930,7 @@ impl Snapshot {
             commands: Some(commands),
             pending_views: Vec::new(),
             pending_buffers: Vec::new(),
-            busy: true,
+            state: Arc::new(std::sync::atomic::AtomicU8::new(SLOT_RECORDING)),
             poisoned: false,
         });
         Some(index)
@@ -1534,6 +2017,15 @@ impl Snapshot {
             } else {
                 Route::Device
             };
+            let segments = if route == Route::Host {
+                Vec::new()
+            } else {
+                match crate::dirty::clip_ranges(request.id, 0, size) {
+                    crate::dirty::Clip::Skip => Vec::new(),
+                    crate::dirty::Clip::Full => Placement::<BufferRequest>::full_segments(size),
+                    crate::dirty::Clip::Partial(segments) => segments,
+                }
+            };
             buffers.push(Placement {
                 request: *request,
                 route,
@@ -1544,6 +2036,7 @@ impl Snapshot {
                 size,
                 block: 0,
                 block_offset: 0,
+                segments,
             });
             offset = align(offset + size);
         }
@@ -1556,6 +2049,29 @@ impl Snapshot {
                     .of(request.id)
                     .iter()
                     .any(|&(lo, hi)| lo < end && range_offset < hi);
+                let route = if host_written {
+                    Route::Host
+                } else {
+                    Route::Device
+                };
+                let segments = if route == Route::Host {
+                    Vec::new()
+                } else if !crate::dirty::baseline_covers_memory_range(
+                    request.id,
+                    range_offset,
+                    size,
+                ) {
+                    Placement::<MemoryChunk>::full_segments(size)
+                } else {
+                    match crate::dirty::clip_ranges(request.id, range_offset, size) {
+                        crate::dirty::Clip::Skip => Vec::new(),
+                        crate::dirty::Clip::Full => Placement::<MemoryChunk>::full_segments(size),
+                        crate::dirty::Clip::Partial(segments) => segments
+                            .iter()
+                            .map(|&(start, length)| (start - range_offset, length))
+                            .collect(),
+                    }
+                };
                 memories.push(Placement {
                     request: MemoryChunk {
                         id: request.id,
@@ -1563,11 +2079,7 @@ impl Snapshot {
                         range_offset,
                         index,
                     },
-                    route: if host_written {
-                        Route::Host
-                    } else {
-                        Route::Device
-                    },
+                    route,
                     mip_level: 0,
                     array_layer: 0,
                     sample: 0,
@@ -1575,6 +2087,7 @@ impl Snapshot {
                     size,
                     block: 0,
                     block_offset: 0,
+                    segments,
                 });
                 offset = align(offset + size);
             }
@@ -1629,12 +2142,44 @@ impl Snapshot {
                                     size,
                                     block: 0,
                                     block_offset: 0,
+                                    segments: Placement::<ImageRequest>::full_segments(size),
                                 });
                                 offset = align(offset + size);
                             }
                         }
                     }
                 }
+            }
+        }
+        let mut skips: BTreeMap<ObjectId, bool> = BTreeMap::new();
+        for placement in &images {
+            if placement.route != Route::Device {
+                continue;
+            }
+            let entry = skips.entry(placement.request.id).or_insert(true);
+            let key = (
+                placement.request.aspect as u32,
+                placement.mip_level,
+                placement.array_layer,
+                placement.sample,
+            );
+            if !crate::dirty::baseline_covers_image_layer(placement.request.id, key) {
+                *entry = false;
+            }
+        }
+        let dirty_images: BTreeSet<ObjectId> = images
+            .iter()
+            .filter(|placement| placement.route == Route::Device)
+            .filter(|placement| crate::dirty::copy_needed(placement.request.id))
+            .map(|placement| placement.request.id)
+            .collect();
+        for placement in &mut images {
+            if placement.route != Route::Device {
+                continue;
+            }
+            let covered = skips.get(&placement.request.id).copied().unwrap_or(false);
+            if covered && !dirty_images.contains(&placement.request.id) {
+                placement.segments.clear();
             }
         }
         Plan {
@@ -1692,19 +2237,34 @@ impl Snapshot {
             return None;
         }
         Self::record_availability(device, command_buffer);
+        let mut copied_bytes = 0u64;
+        let mut full_bytes = 0u64;
         for placement in buffers {
-            let region = vk::BufferCopy::default()
-                .src_offset(0)
-                .dst_offset(placement.block_offset)
-                .size(placement.size);
-            unsafe {
-                device.cmd_copy_buffer(
-                    command_buffer,
-                    placement.request.buffer,
-                    slot.stagings[placement.block].buffer,
-                    &[region],
-                )
-            };
+            if placement.route == Route::Host {
+                continue;
+            }
+            full_bytes = full_bytes.saturating_add(placement.size);
+            copied_bytes = copied_bytes.saturating_add(
+                placement
+                    .segments
+                    .iter()
+                    .map(|&(_, length)| length)
+                    .sum::<u64>(),
+            );
+            for &(start, length) in &placement.segments {
+                let region = vk::BufferCopy::default()
+                    .src_offset(start)
+                    .dst_offset(placement.block_offset + start)
+                    .size(length);
+                unsafe {
+                    device.cmd_copy_buffer(
+                        command_buffer,
+                        placement.request.buffer,
+                        slot.stagings[placement.block].buffer,
+                        &[region],
+                    )
+                };
+            }
         }
         let mut extraction_gaps: Vec<(ObjectId, lampas_model::vulkan::ContentGap)> = Vec::new();
         let mut memory_positions: BTreeSet<(ObjectId, usize)> = BTreeSet::new();
@@ -1713,6 +2273,19 @@ impl Snapshot {
                 memory_positions.insert((placement.request.id, placement.request.index));
                 continue;
             }
+            if placement.segments.is_empty() {
+                memory_positions.insert((placement.request.id, placement.request.index));
+                full_bytes = full_bytes.saturating_add(placement.size);
+                continue;
+            }
+            full_bytes = full_bytes.saturating_add(placement.size);
+            copied_bytes = copied_bytes.saturating_add(
+                placement
+                    .segments
+                    .iter()
+                    .map(|&(_, length)| length)
+                    .sum::<u64>(),
+            );
             let Some((alias, head)) = self.alias_buffer(
                 device,
                 placement.request.memory,
@@ -1723,18 +2296,20 @@ impl Snapshot {
             ) else {
                 continue;
             };
-            let region = vk::BufferCopy::default()
-                .src_offset(head)
-                .dst_offset(placement.block_offset)
-                .size(placement.size);
-            unsafe {
-                device.cmd_copy_buffer(
-                    command_buffer,
-                    alias,
-                    slot.stagings[placement.block].buffer,
-                    &[region],
-                )
-            };
+            for &(start, length) in &placement.segments {
+                let region = vk::BufferCopy::default()
+                    .src_offset(head + start)
+                    .dst_offset(placement.block_offset + start)
+                    .size(length);
+                unsafe {
+                    device.cmd_copy_buffer(
+                        command_buffer,
+                        alias,
+                        slot.stagings[placement.block].buffer,
+                        &[region],
+                    )
+                };
+            }
             memory_positions.insert((placement.request.id, placement.request.index));
         }
         let mut recorded: BTreeMap<ObjectId, BTreeSet<usize>> = BTreeMap::new();
@@ -1771,20 +2346,66 @@ impl Snapshot {
             return None;
         }
         let command_buffers = [command_buffer];
-        let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+        let timeline = crate::state::queue_timeline_sync(self.queue).map(|(owner, sync)| {
+            let mut waits: Vec<(vk::Semaphore, u64)> = Vec::new();
+            for (handle, sibling) in crate::state::device_queue_syncs(owner) {
+                if handle == self.queue.as_raw() as usize {
+                    continue;
+                }
+                let water = sibling.work.high_water();
+                if water > 0 {
+                    waits.push((sibling.work.semaphore, water));
+                }
+            }
+            (sync, waits)
+        });
         if unsafe { device.reset_fences(&[fence]) }.is_err() {
             warnings.push("content snapshot fence could not be reset".to_owned());
             return None;
         }
-        if unsafe {
-            let _call = crate::gate::driver().enter(self.queue);
-            device.queue_submit(self.queue, &submits, fence)
-        }
-        .is_err()
-        {
+        let submitted = match &timeline {
+            Some((sync, waits)) => {
+                let value = sync.copies.allocate();
+                let built = crate::timelines::InjectedSubmits::build(
+                    &[vk::SubmitInfo::default().command_buffers(&command_buffers)],
+                    waits,
+                    Some((sync.copies.semaphore, value)),
+                )
+                .expect("lampas copy submissions carry no chained structures");
+                unsafe {
+                    let _call = crate::gate::driver().enter(self.queue);
+                    device.queue_submit(self.queue, built.infos(), fence)
+                }
+            }
+            None => {
+                let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+                unsafe {
+                    let _call = crate::gate::driver().enter(self.queue);
+                    device.queue_submit(self.queue, &submits, fence)
+                }
+            }
+        };
+        if submitted.is_err() {
             warnings.push("content snapshot could not be submitted".to_owned());
             return None;
         }
+        let mut copied_image_bytes = 0u64;
+        let mut image_full_bytes = 0u64;
+        for (_, group) in groups.values() {
+            for placement in &group.placements {
+                if placement.route != Route::Device {
+                    continue;
+                }
+                image_full_bytes = image_full_bytes.saturating_add(placement.size);
+                if !placement.segments.is_empty() {
+                    copied_image_bytes = copied_image_bytes.saturating_add(placement.size);
+                }
+            }
+        }
+        crate::state::account_copy(
+            copied_bytes.saturating_add(copied_image_bytes),
+            full_bytes.saturating_add(image_full_bytes),
+        );
         Some(Recorded {
             positions: recorded,
             memories: memory_positions,
@@ -1904,7 +2525,9 @@ impl Snapshot {
             .placements
             .iter()
             .enumerate()
-            .filter(|(_, placement)| placement.route == Route::Device)
+            .filter(|(_, placement)| {
+                placement.route == Route::Device && !placement.segments.is_empty()
+            })
             .map(|(position, _)| position)
     }
 
@@ -1924,6 +2547,9 @@ impl Snapshot {
             true,
         );
         for placement in group.route(Route::Device) {
+            if placement.segments.is_empty() {
+                continue;
+            }
             self.record_image_copy(device, command_buffer, slot, placement);
         }
         self.record_group_layouts(
@@ -2475,26 +3101,29 @@ impl Pending {
             frame_index,
             spool: spool.clone(),
             warnings: Vec::new(),
-            resources: BTreeSet::new(),
+            device_resources: BTreeSet::new(),
+            memories: BTreeSet::new(),
             items: Vec::new(),
+            hosts: Vec::new(),
             reads: Vec::new(),
         }
     }
 
     pub fn merge(&mut self, mut other: Self) {
         let item_base = self.items.len();
-        let read_base = self.reads.len();
-        for item in other.items.iter_mut().flatten() {
-            item.read += read_base;
-        }
         for item in &mut other.reads {
             for index in &mut item.items {
                 *index += item_base;
             }
         }
+        for index in &mut other.hosts {
+            *index += item_base;
+        }
         self.items.append(&mut other.items);
+        self.hosts.append(&mut other.hosts);
         self.reads.append(&mut other.reads);
-        self.resources.append(&mut other.resources);
+        self.device_resources.append(&mut other.device_resources);
+        self.memories.append(&mut other.memories);
         self.warnings.append(&mut other.warnings);
     }
 }
@@ -2553,18 +3182,39 @@ struct Block {
     size: u64,
 }
 
-#[derive(Default)]
 struct Packer {
     blocks: Vec<Block>,
+    capacity: u64,
 }
 
 impl Packer {
+    fn tier(plan: &Plan) -> u64 {
+        fn largest_of<T>(placements: &[Placement<T>]) -> u64 {
+            placements
+                .iter()
+                .filter(|placement| placement.route == Route::Device)
+                .map(|placement| placement.size)
+                .max()
+                .unwrap_or(0)
+        }
+        let largest = largest_of(&plan.buffers)
+            .max(largest_of(&plan.memories))
+            .max(largest_of(&plan.images))
+            .max(1);
+        for tier in STAGING_TIERS {
+            if largest <= tier && plan.total.div_ceil(tier) <= STAGING_MAX_BLOCKS {
+                return tier;
+            }
+        }
+        *STAGING_TIERS.last().expect("lampas staging tiers exist")
+    }
+
     fn assign<'a, T: 'a>(&mut self, placements: impl Iterator<Item = &'a mut Placement<T>>) {
         for placement in placements {
             let overflow = self
                 .blocks
                 .last()
-                .is_some_and(|block| block.size + placement.size > STAGING_BLOCK_BYTES);
+                .is_some_and(|block| block.size + placement.size > self.capacity);
             if self.blocks.is_empty() || overflow {
                 self.blocks.push(Block {
                     base: placement.offset,
@@ -2605,10 +3255,22 @@ impl Staging {
             .iter()
             .enumerate()
             .filter(|(index, _)| requirements.memory_type_bits & (1 << index) != 0)
-            .find(|(_, memory_type)| {
+            .filter(|(_, memory_type)| {
                 memory_type
                     .property_flags
                     .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            })
+            .max_by_key(|(_, memory_type)| {
+                u8::from(
+                    memory_type
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::HOST_CACHED),
+                ) * 2
+                    + u8::from(
+                        memory_type
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::HOST_COHERENT),
+                    )
             })
             .map(|(index, memory_type)| {
                 (

@@ -617,6 +617,7 @@ pub struct ResourceEdge {
     pub resource: ObjectId,
     pub access: ResourceAccess,
     pub span: ResourceSpan,
+    pub detail: crate::access::AccessDetail,
 }
 
 impl ResourceEdge {
@@ -633,6 +634,7 @@ impl ResourceEdge {
             resource,
             access,
             span: ResourceSpan::Whole,
+            detail: crate::access::AccessDetail::UNKNOWN,
         }
     }
 
@@ -653,7 +655,13 @@ impl ResourceEdge {
             resource,
             access,
             span,
+            detail: crate::access::AccessDetail::UNKNOWN,
         }
+    }
+
+    pub const fn detailed(mut self, detail: crate::access::AccessDetail) -> Self {
+        self.detail = detail;
+        self
     }
 }
 
@@ -670,11 +678,69 @@ pub struct OwnershipTransfer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SyncMasks {
+    pub source_stage: u64,
+    pub source_access: u64,
+    pub destination_stage: u64,
+    pub destination_access: u64,
+}
+
+impl SyncMasks {
+    pub const UNKNOWABLE: Self = Self {
+        source_stage: crate::access::stage::NONE,
+        source_access: crate::access::bits::NONE,
+        destination_stage: crate::access::stage::NONE,
+        destination_access: crate::access::bits::NONE,
+    };
+
+    pub const fn of(
+        source_stage: u64,
+        source_access: u64,
+        destination_stage: u64,
+        destination_access: u64,
+    ) -> Self {
+        Self {
+            source_stage,
+            source_access,
+            destination_stage,
+            destination_access,
+        }
+    }
+
+    pub fn first_scope_stages(self) -> u64 {
+        crate::access::expand_stage_mask(self.source_stage)
+    }
+
+    pub fn second_scope_stages(self) -> u64 {
+        crate::access::expand_stage_mask(self.destination_stage)
+    }
+
+    pub fn first_scope_writes(self) -> u64 {
+        crate::access::expand_access_mask(self.source_access)
+    }
+
+    pub fn second_scope_accesses(self) -> u64 {
+        crate::access::expand_access_mask(self.destination_access)
+    }
+
+    pub fn fully_wide(self) -> bool {
+        self.first_scope_stages() & crate::access::stage::DEVICE == crate::access::stage::DEVICE
+            && self.second_scope_stages() & crate::access::stage::DEVICE
+                == crate::access::stage::DEVICE
+            && self.first_scope_writes() & crate::access::bits::DEVICE_WRITES
+                == crate::access::bits::DEVICE_WRITES
+            && self.second_scope_accesses() & crate::access::bits::DEVICE_READS
+                == crate::access::bits::DEVICE_READS
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SyncPoint {
     pub resource: ObjectId,
     pub span: ResourceSpan,
     pub transition: Option<LayoutTransition>,
     pub ownership: Option<OwnershipTransfer>,
+    pub masks: SyncMasks,
 }
 
 impl SyncPoint {
@@ -684,6 +750,17 @@ impl SyncPoint {
             span,
             transition: None,
             ownership: None,
+            masks: SyncMasks::UNKNOWABLE,
+        }
+    }
+
+    pub const fn masked(resource: ObjectId, span: ResourceSpan, masks: SyncMasks) -> Self {
+        Self {
+            resource,
+            span,
+            transition: None,
+            ownership: None,
+            masks,
         }
     }
 
@@ -698,6 +775,23 @@ impl SyncPoint {
             span,
             transition: Some(LayoutTransition { previous, next }),
             ownership: None,
+            masks: SyncMasks::UNKNOWABLE,
+        }
+    }
+
+    pub const fn transition_masked(
+        resource: ObjectId,
+        span: ResourceSpan,
+        previous: u32,
+        next: u32,
+        masks: SyncMasks,
+    ) -> Self {
+        Self {
+            resource,
+            span,
+            transition: Some(LayoutTransition { previous, next }),
+            ownership: None,
+            masks,
         }
     }
 
@@ -715,6 +809,26 @@ impl SyncPoint {
                 source_family,
                 destination_family,
             }),
+            masks: SyncMasks::UNKNOWABLE,
+        }
+    }
+
+    pub const fn transferring_masked(
+        resource: ObjectId,
+        span: ResourceSpan,
+        source_family: u32,
+        destination_family: u32,
+        masks: SyncMasks,
+    ) -> Self {
+        Self {
+            resource,
+            span,
+            transition: None,
+            ownership: Some(OwnershipTransfer {
+                source_family,
+                destination_family,
+            }),
+            masks,
         }
     }
 }
@@ -747,6 +861,7 @@ pub struct Event {
     pub label: String,
     pub queue: u32,
     pub submission: u64,
+    pub command: Option<(u32, u32)>,
     pub pipeline: Option<ObjectId>,
     pub bind_point: u32,
     pub targets: Vec<ObjectId>,
@@ -833,7 +948,10 @@ fn merge_edges_into(target: &mut Vec<ResourceEdge>, extra: Vec<ResourceEdge>) {
             .iter_mut()
             .find(|existing| existing.resource == edge.resource && existing.span == edge.span)
         {
-            Some(existing) => existing.access = existing.access.combine(edge.access),
+            Some(existing) => {
+                existing.access = existing.access.combine(edge.access);
+                existing.detail = existing.detail.combine(edge.detail);
+            }
             None => target.push(edge),
         }
     }
@@ -1089,46 +1207,58 @@ fn host_image_event(
         }
         HostImageOp::Upload(writes) => {
             for write in writes {
-                edges.push(ResourceEdge::write_span(
-                    write.image,
-                    image_span(
-                        capture,
+                edges.push(
+                    ResourceEdge::write_span(
                         write.image,
-                        Some(SubresourceRange::of_layers(write.subresource)),
-                    ),
-                ));
+                        image_span(
+                            capture,
+                            write.image,
+                            Some(SubresourceRange::of_layers(write.subresource)),
+                        ),
+                    )
+                    .detailed(crate::access::HOST_WRITE_DETAIL),
+                );
             }
         }
         HostImageOp::Download(ranges) => {
             for range in ranges {
-                edges.push(ResourceEdge::read_span(
-                    range.image,
-                    image_span(
-                        capture,
+                edges.push(
+                    ResourceEdge::read_span(
                         range.image,
-                        Some(SubresourceRange::of_layers(range.subresource)),
-                    ),
-                ));
+                        image_span(
+                            capture,
+                            range.image,
+                            Some(SubresourceRange::of_layers(range.subresource)),
+                        ),
+                    )
+                    .detailed(crate::access::HOST_READ_DETAIL),
+                );
             }
         }
         HostImageOp::Copy(regions) => {
             for region in regions {
-                edges.push(ResourceEdge::read_span(
-                    region.source,
-                    image_span(
-                        capture,
+                edges.push(
+                    ResourceEdge::read_span(
                         region.source,
-                        Some(SubresourceRange::of_layers(region.source_subresource)),
-                    ),
-                ));
-                edges.push(ResourceEdge::write_span(
-                    region.destination,
-                    image_span(
-                        capture,
+                        image_span(
+                            capture,
+                            region.source,
+                            Some(SubresourceRange::of_layers(region.source_subresource)),
+                        ),
+                    )
+                    .detailed(crate::access::HOST_READ_DETAIL),
+                );
+                edges.push(
+                    ResourceEdge::write_span(
                         region.destination,
-                        Some(SubresourceRange::of_layers(region.destination_subresource)),
-                    ),
-                ));
+                        image_span(
+                            capture,
+                            region.destination,
+                            Some(SubresourceRange::of_layers(region.destination_subresource)),
+                        ),
+                    )
+                    .detailed(crate::access::HOST_WRITE_DETAIL),
+                );
             }
         }
     }
@@ -1514,10 +1644,13 @@ impl Frame {
                     walker.push_leaf_with(
                         EventKind::HostWrite,
                         label,
-                        vec![ResourceEdge::write_span(
-                            write.resource,
-                            ResourceSpan::bytes(write.offset, write.data.len() as u64),
-                        )],
+                        vec![
+                            ResourceEdge::write_span(
+                                write.resource,
+                                ResourceSpan::bytes(write.offset, write.data.len() as u64),
+                            )
+                            .detailed(crate::access::HOST_WRITE_DETAIL),
+                        ],
                     );
                 }
                 FrameOp::QueryPoolReset(reset) => {
@@ -1782,6 +1915,7 @@ impl<'a> Walker<'a> {
             label,
             queue: self.queue,
             submission: self.submission,
+            command: self.command_key,
             pipeline: None,
             bind_point: GRAPHICS_BIND_POINT,
             targets: if carries_pass(kind) {
@@ -2453,10 +2587,13 @@ impl<'a> Walker<'a> {
                 let mut edges = Vec::new();
                 for clear in attachments {
                     if let Some(attachment) = self.cleared_attachment(clear) {
-                        edges.push(ResourceEdge::write_span(
-                            attachment.image,
-                            self.attachment_span(&attachment),
-                        ));
+                        edges.push(
+                            ResourceEdge::write_span(
+                                attachment.image,
+                                self.attachment_span(&attachment),
+                            )
+                            .detailed(crate::access::COLOR_ATTACHMENT_WRITE_DETAIL),
+                        );
                     }
                 }
                 let label = format!("ClearAttachments({} attachments)", attachments.len());
@@ -2521,10 +2658,13 @@ impl<'a> Walker<'a> {
                 self.push_draw_with(
                     label,
                     *indexed,
-                    vec![ResourceEdge::read_span(
-                        *buffer,
-                        buffer_span(self.capture, *buffer, *offset, Some(commands)),
-                    )],
+                    vec![
+                        ResourceEdge::read_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(commands)),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    ],
                     DrawCall::Indirect {
                         buffer: *buffer,
                         offset: *offset,
@@ -2557,11 +2697,13 @@ impl<'a> Walker<'a> {
                         ResourceEdge::read_span(
                             *buffer,
                             buffer_span(self.capture, *buffer, *offset, Some(commands)),
-                        ),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
                         ResourceEdge::read_span(
                             *count_buffer,
                             buffer_span(self.capture, *count_buffer, *count_offset, Some(4)),
-                        ),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
                     ],
                     DrawCall::IndirectCount {
                         buffer: *buffer,
@@ -2649,10 +2791,13 @@ impl<'a> Walker<'a> {
                 self.push_leaf_with(
                     EventKind::Marker,
                     label,
-                    vec![ResourceEdge::write_span(
-                        *buffer,
-                        buffer_span(self.capture, *buffer, *offset, Some(4)),
-                    )],
+                    vec![
+                        ResourceEdge::write_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(4)),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
                 );
             }
             Command::DrawMeshTasks {
@@ -2695,10 +2840,13 @@ impl<'a> Walker<'a> {
                 self.push_draw_with(
                     label,
                     false,
-                    vec![ResourceEdge::read_span(
-                        *buffer,
-                        buffer_span(self.capture, *buffer, *offset, Some(commands)),
-                    )],
+                    vec![
+                        ResourceEdge::read_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(commands)),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    ],
                     DrawCall::MeshTasksIndirect {
                         buffer: *buffer,
                         offset: *offset,
@@ -2724,11 +2872,13 @@ impl<'a> Walker<'a> {
                         ResourceEdge::read_span(
                             *buffer,
                             buffer_span(self.capture, *buffer, *offset, Some(commands)),
-                        ),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
                         ResourceEdge::read_span(
                             *count_buffer,
                             buffer_span(self.capture, *count_buffer, *count_offset, Some(4)),
-                        ),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
                     ],
                     DrawCall::MeshTasksIndirectCount {
                         buffer: *buffer,
@@ -2759,10 +2909,13 @@ impl<'a> Walker<'a> {
             }
             Command::DispatchIndirect { buffer, offset } => {
                 let mut edges = self.dispatch_edges(COMPUTE_BIND_POINT);
-                edges.push(ResourceEdge::read_span(
-                    *buffer,
-                    buffer_span(self.capture, *buffer, *offset, Some(12)),
-                ));
+                edges.push(
+                    ResourceEdge::read_span(
+                        *buffer,
+                        buffer_span(self.capture, *buffer, *offset, Some(12)),
+                    )
+                    .detailed(crate::access::INDIRECT_READ),
+                );
                 let index = self.push_leaf_at(
                     EventKind::Dispatch,
                     "DispatchIndirect".to_owned(),
@@ -2782,15 +2935,18 @@ impl<'a> Walker<'a> {
                 let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT);
                 for region in [raygen, miss, hit, callable] {
                     if !region.buffer.is_none() {
-                        edges.push(ResourceEdge::read_span(
-                            region.buffer,
-                            buffer_span(
-                                self.capture,
+                        edges.push(
+                            ResourceEdge::read_span(
                                 region.buffer,
-                                region.offset,
-                                Some(region.size),
-                            ),
-                        ));
+                                buffer_span(
+                                    self.capture,
+                                    region.buffer,
+                                    region.offset,
+                                    Some(region.size),
+                                ),
+                            )
+                            .detailed(crate::access::RAY_TRACING_READ_DETAIL),
+                        );
                     }
                 }
                 let index = self.push_leaf_at(
@@ -2810,22 +2966,28 @@ impl<'a> Walker<'a> {
                 let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT);
                 for region in [raygen, miss, hit, callable] {
                     if !region.buffer.is_none() {
-                        edges.push(ResourceEdge::read_span(
-                            region.buffer,
-                            buffer_span(
-                                self.capture,
+                        edges.push(
+                            ResourceEdge::read_span(
                                 region.buffer,
-                                region.offset,
-                                Some(region.size),
-                            ),
-                        ));
+                                buffer_span(
+                                    self.capture,
+                                    region.buffer,
+                                    region.offset,
+                                    Some(region.size),
+                                ),
+                            )
+                            .detailed(crate::access::RAY_TRACING_READ_DETAIL),
+                        );
                     }
                 }
                 if !dispatch.buffer.is_none() {
-                    edges.push(ResourceEdge::read_span(
-                        dispatch.buffer,
-                        buffer_span(self.capture, dispatch.buffer, dispatch.offset, None),
-                    ));
+                    edges.push(
+                        ResourceEdge::read_span(
+                            dispatch.buffer,
+                            buffer_span(self.capture, dispatch.buffer, dispatch.offset, None),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    );
                 }
                 let index = self.push_leaf_at(
                     EventKind::Dispatch,
@@ -2840,10 +3002,13 @@ impl<'a> Walker<'a> {
             Command::TraceRaysIndirect2 { dispatch } => {
                 let mut edges = self.dispatch_edges(RAY_TRACING_BIND_POINT);
                 if !dispatch.buffer.is_none() {
-                    edges.push(ResourceEdge::read_span(
-                        dispatch.buffer,
-                        buffer_span(self.capture, dispatch.buffer, dispatch.offset, None),
-                    ));
+                    edges.push(
+                        ResourceEdge::read_span(
+                            dispatch.buffer,
+                            buffer_span(self.capture, dispatch.buffer, dispatch.offset, None),
+                        )
+                        .detailed(crate::access::INDIRECT_READ),
+                    );
                 }
                 let declaration = self
                     .command_key
@@ -2879,10 +3044,13 @@ impl<'a> Walker<'a> {
                 for build in builds {
                     for geometry in &build.geometries {
                         for slice in geometry_buffers(geometry) {
-                            edges.push(ResourceEdge::read_span(
-                                slice.buffer,
-                                buffer_span(self.capture, slice.buffer, slice.offset, None),
-                            ));
+                            edges.push(
+                                ResourceEdge::read_span(
+                                    slice.buffer,
+                                    buffer_span(self.capture, slice.buffer, slice.offset, None),
+                                )
+                                .detailed(crate::access::AS_BUILD_READ_DETAIL),
+                            );
                         }
                     }
                     if let Some((indirect, _)) = build.ranges.indirect()
@@ -2890,18 +3058,24 @@ impl<'a> Walker<'a> {
                     {
                         let commands = u64::from(indirect.geometry_count)
                             .saturating_mul(u64::from(indirect.stride));
-                        edges.push(ResourceEdge::read_span(
-                            indirect.address.buffer,
-                            buffer_span(
-                                self.capture,
+                        edges.push(
+                            ResourceEdge::read_span(
                                 indirect.address.buffer,
-                                indirect.address.offset,
-                                Some(commands),
-                            ),
-                        ));
+                                buffer_span(
+                                    self.capture,
+                                    indirect.address.buffer,
+                                    indirect.address.offset,
+                                    Some(commands),
+                                ),
+                            )
+                            .detailed(crate::access::AS_BUILD_READ_DETAIL),
+                        );
                     }
                     if !build.destination.is_none() {
-                        edges.push(ResourceEdge::write(build.destination));
+                        edges.push(
+                            ResourceEdge::write(build.destination)
+                                .detailed(crate::access::AS_BUILD_WRITE_DETAIL),
+                        );
                     }
                 }
                 self.push_leaf_with(
@@ -2919,8 +3093,8 @@ impl<'a> Walker<'a> {
                     EventKind::Copy,
                     format!("CopyAccelerationStructure(mode {mode})"),
                     vec![
-                        ResourceEdge::read(*source),
-                        ResourceEdge::write(*destination),
+                        ResourceEdge::read(*source).detailed(crate::access::AS_COPY_DETAIL),
+                        ResourceEdge::write(*destination).detailed(crate::access::AS_COPY_DETAIL),
                     ],
                 );
             }
@@ -2934,7 +3108,9 @@ impl<'a> Walker<'a> {
                 let mut edges = Vec::new();
                 for structure in structures {
                     if !structure.is_none() {
-                        edges.push(ResourceEdge::read(*structure));
+                        edges.push(
+                            ResourceEdge::read(*structure).detailed(crate::access::AS_COPY_DETAIL),
+                        );
                     }
                 }
                 let label = format!(
@@ -2952,24 +3128,30 @@ impl<'a> Walker<'a> {
                 let label = format!("CopyBuffer({} regions)", regions.len());
                 let mut edges = Vec::new();
                 for region in regions {
-                    edges.push(ResourceEdge::read_span(
-                        *source,
-                        buffer_span(
-                            self.capture,
+                    edges.push(
+                        ResourceEdge::read_span(
                             *source,
-                            region.source_offset,
-                            Some(region.size),
-                        ),
-                    ));
-                    edges.push(ResourceEdge::write_span(
-                        *destination,
-                        buffer_span(
-                            self.capture,
+                            buffer_span(
+                                self.capture,
+                                *source,
+                                region.source_offset,
+                                Some(region.size),
+                            ),
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(
                             *destination,
-                            region.destination_offset,
-                            Some(region.size),
-                        ),
-                    ));
+                            buffer_span(
+                                self.capture,
+                                *destination,
+                                region.destination_offset,
+                                Some(region.size),
+                            ),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
                 }
                 self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
             }
@@ -2996,12 +3178,24 @@ impl<'a> Walker<'a> {
                     let bytes = copy_buffer_region_span(self.capture, *buffer, *image, region);
                     match *to_image {
                         true => {
-                            edges.push(ResourceEdge::read_span(*buffer, bytes));
-                            edges.push(ResourceEdge::write_span(*image, span));
+                            edges.push(
+                                ResourceEdge::read_span(*buffer, bytes)
+                                    .detailed(crate::access::TRANSFER_READ_DETAIL),
+                            );
+                            edges.push(
+                                ResourceEdge::write_span(*image, span)
+                                    .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                            );
                         }
                         false => {
-                            edges.push(ResourceEdge::read_span(*image, span));
-                            edges.push(ResourceEdge::write_span(*buffer, bytes));
+                            edges.push(
+                                ResourceEdge::read_span(*image, span)
+                                    .detailed(crate::access::TRANSFER_READ_DETAIL),
+                            );
+                            edges.push(
+                                ResourceEdge::write_span(*buffer, bytes)
+                                    .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                            );
                         }
                     }
                 }
@@ -3016,22 +3210,28 @@ impl<'a> Walker<'a> {
                 let label = format!("CopyImage({} regions)", regions.len());
                 let mut edges = Vec::new();
                 for region in regions {
-                    edges.push(ResourceEdge::read_span(
-                        *source,
-                        image_span(
-                            self.capture,
+                    edges.push(
+                        ResourceEdge::read_span(
                             *source,
-                            Some(SubresourceRange::of_layers(region.source_subresource)),
-                        ),
-                    ));
-                    edges.push(ResourceEdge::write_span(
-                        *destination,
-                        image_span(
-                            self.capture,
+                            image_span(
+                                self.capture,
+                                *source,
+                                Some(SubresourceRange::of_layers(region.source_subresource)),
+                            ),
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(
                             *destination,
-                            Some(SubresourceRange::of_layers(region.destination_subresource)),
-                        ),
-                    ));
+                            image_span(
+                                self.capture,
+                                *destination,
+                                Some(SubresourceRange::of_layers(region.destination_subresource)),
+                            ),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
                 }
                 self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
             }
@@ -3044,22 +3244,28 @@ impl<'a> Walker<'a> {
                 let label = format!("BlitImage({} regions)", regions.len());
                 let mut edges = Vec::new();
                 for region in regions {
-                    edges.push(ResourceEdge::read_span(
-                        *source,
-                        image_span(
-                            self.capture,
+                    edges.push(
+                        ResourceEdge::read_span(
                             *source,
-                            Some(SubresourceRange::of_layers(region.source_subresource)),
-                        ),
-                    ));
-                    edges.push(ResourceEdge::write_span(
-                        *destination,
-                        image_span(
-                            self.capture,
+                            image_span(
+                                self.capture,
+                                *source,
+                                Some(SubresourceRange::of_layers(region.source_subresource)),
+                            ),
+                        )
+                        .detailed(crate::access::BLIT_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(
                             *destination,
-                            Some(SubresourceRange::of_layers(region.destination_subresource)),
-                        ),
-                    ));
+                            image_span(
+                                self.capture,
+                                *destination,
+                                Some(SubresourceRange::of_layers(region.destination_subresource)),
+                            ),
+                        )
+                        .detailed(crate::access::BLIT_WRITE_DETAIL),
+                    );
                 }
                 self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
             }
@@ -3072,22 +3278,28 @@ impl<'a> Walker<'a> {
                 let label = format!("ResolveImage({} regions)", regions.len());
                 let mut edges = Vec::new();
                 for region in regions {
-                    edges.push(ResourceEdge::read_span(
-                        *source,
-                        image_span(
-                            self.capture,
+                    edges.push(
+                        ResourceEdge::read_span(
                             *source,
-                            Some(SubresourceRange::of_layers(region.source_subresource)),
-                        ),
-                    ));
-                    edges.push(ResourceEdge::write_span(
-                        *destination,
-                        image_span(
-                            self.capture,
+                            image_span(
+                                self.capture,
+                                *source,
+                                Some(SubresourceRange::of_layers(region.source_subresource)),
+                            ),
+                        )
+                        .detailed(crate::access::RESOLVE_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(
                             *destination,
-                            Some(SubresourceRange::of_layers(region.destination_subresource)),
-                        ),
-                    ));
+                            image_span(
+                                self.capture,
+                                *destination,
+                                Some(SubresourceRange::of_layers(region.destination_subresource)),
+                            ),
+                        )
+                        .detailed(crate::access::RESOLVE_WRITE_DETAIL),
+                    );
                 }
                 self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
             }
@@ -3104,6 +3316,7 @@ impl<'a> Walker<'a> {
                             *image,
                             image_span(self.capture, *image, Some(*range)),
                         )
+                        .detailed(crate::access::CLEAR_TRANSFER_WRITE_DETAIL)
                     })
                     .collect::<Vec<_>>();
                 self.push_leaf_with(EventKind::Clear, label, merge_edges(edges));
@@ -3121,6 +3334,7 @@ impl<'a> Walker<'a> {
                             *image,
                             image_span(self.capture, *image, Some(*range)),
                         )
+                        .detailed(crate::access::CLEAR_TRANSFER_WRITE_DETAIL)
                     })
                     .collect::<Vec<_>>();
                 self.push_leaf_with(EventKind::Clear, label, merge_edges(edges));
@@ -3138,10 +3352,13 @@ impl<'a> Walker<'a> {
                 self.push_leaf_with(
                     EventKind::Copy,
                     label,
-                    vec![ResourceEdge::write_span(
-                        *buffer,
-                        buffer_span(self.capture, *buffer, *offset, Some(*size)),
-                    )],
+                    vec![
+                        ResourceEdge::write_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(*size)),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
                 );
             }
             Command::UpdateBuffer {
@@ -3158,10 +3375,13 @@ impl<'a> Walker<'a> {
                 self.push_leaf_with(
                     EventKind::Copy,
                     label,
-                    vec![ResourceEdge::write_span(
-                        *buffer,
-                        buffer_span(self.capture, *buffer, *offset, Some(data.len() as u64)),
-                    )],
+                    vec![
+                        ResourceEdge::write_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(data.len() as u64)),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
                 );
             }
             Command::Barrier {
@@ -3177,24 +3397,43 @@ impl<'a> Walker<'a> {
                     memory_barriers.len()
                 );
                 let mut syncs = Vec::new();
+                for barrier in memory_barriers {
+                    syncs.push(SyncPoint::masked(
+                        ObjectId::NONE,
+                        ResourceSpan::Whole,
+                        SyncMasks::of(
+                            barrier.source_stage,
+                            barrier.source_access,
+                            barrier.destination_stage,
+                            barrier.destination_access,
+                        ),
+                    ));
+                }
                 for barrier in buffer_barriers {
                     if let Some(buffer) = barrier.buffer
                         && !buffer.is_none()
                     {
                         let span =
                             buffer_span(self.capture, buffer, barrier.offset, Some(barrier.size));
+                        let masks = SyncMasks::of(
+                            barrier.source_stage,
+                            barrier.source_access,
+                            barrier.destination_stage,
+                            barrier.destination_access,
+                        );
                         syncs.push(
                             match ownership_transfer(
                                 barrier.source_queue_family,
                                 barrier.destination_queue_family,
                             ) {
-                                Some(transfer) => SyncPoint::transferring(
+                                Some(transfer) => SyncPoint::transferring_masked(
                                     buffer,
                                     span,
                                     transfer.source_family,
                                     transfer.destination_family,
+                                    masks,
                                 ),
-                                None => SyncPoint::of(buffer, span),
+                                None => SyncPoint::masked(buffer, span, masks),
                             },
                         );
                     }
@@ -3204,24 +3443,32 @@ impl<'a> Walker<'a> {
                         && !image.is_none()
                     {
                         let span = image_span(self.capture, image, Some(barrier.range));
+                        let masks = SyncMasks::of(
+                            barrier.source_stage,
+                            barrier.source_access,
+                            barrier.destination_stage,
+                            barrier.destination_access,
+                        );
                         let transfer = ownership_transfer(
                             barrier.source_queue_family,
                             barrier.destination_queue_family,
                         );
                         syncs.push(match (transfer, barrier.old_layout != barrier.new_layout) {
-                            (Some(transfer), _) => SyncPoint::transferring(
+                            (Some(transfer), _) => SyncPoint::transferring_masked(
                                 image,
                                 span,
                                 transfer.source_family,
                                 transfer.destination_family,
+                                masks,
                             ),
-                            (None, true) => SyncPoint::transition(
+                            (None, true) => SyncPoint::transition_masked(
                                 image,
                                 span,
                                 barrier.old_layout,
                                 barrier.new_layout,
+                                masks,
                             ),
-                            (None, false) => SyncPoint::of(image, span),
+                            (None, false) => SyncPoint::masked(image, span, masks),
                         });
                     }
                 }
@@ -3304,10 +3551,13 @@ impl<'a> Walker<'a> {
                 self.push_leaf_with(
                     EventKind::Copy,
                     label,
-                    vec![ResourceEdge::write_span(
-                        *destination,
-                        buffer_span(self.capture, *destination, *offset, Some(size)),
-                    )],
+                    vec![
+                        ResourceEdge::write_span(
+                            *destination,
+                            buffer_span(self.capture, *destination, *offset, Some(size)),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
                 );
             }
             Command::SetEvent { event, .. } => {
@@ -3402,10 +3652,13 @@ impl<'a> Walker<'a> {
                 self.open_with(
                     EventKind::Condition,
                     label,
-                    vec![ResourceEdge::read_span(
-                        *buffer,
-                        buffer_span(self.capture, *buffer, *offset, Some(4)),
-                    )],
+                    vec![
+                        ResourceEdge::read_span(
+                            *buffer,
+                            buffer_span(self.capture, *buffer, *offset, Some(4)),
+                        )
+                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    ],
                 );
             }
             Command::ConditionalRenderingEnd => self.close(EventKind::Condition),
@@ -3884,11 +4137,35 @@ impl<'a> Walker<'a> {
             (false, true) => ResourceAccess::Write,
             (false, false) => return,
         };
-        edges.push(ResourceEdge::accessed_span(
-            attachment.image,
-            access,
-            self.attachment_span(attachment),
-        ));
+        let detail = match attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
+            true => crate::access::AccessDetail::of(
+                crate::access::stage::EARLY_FRAGMENT_TESTS
+                    | crate::access::stage::LATE_FRAGMENT_TESTS,
+                match reads {
+                    true => crate::access::bits::DEPTH_STENCIL_ATTACHMENT_READ,
+                    false => crate::access::bits::NONE,
+                },
+                match writes {
+                    true => crate::access::bits::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    false => crate::access::bits::NONE,
+                },
+            ),
+            false => crate::access::AccessDetail::of(
+                crate::access::stage::COLOR_ATTACHMENT_OUTPUT,
+                match reads {
+                    true => crate::access::bits::COLOR_ATTACHMENT_READ,
+                    false => crate::access::bits::NONE,
+                },
+                match writes {
+                    true => crate::access::bits::COLOR_ATTACHMENT_WRITE,
+                    false => crate::access::bits::NONE,
+                },
+            ),
+        };
+        edges.push(
+            ResourceEdge::accessed_span(attachment.image, access, self.attachment_span(attachment))
+                .detailed(detail),
+        );
     }
 
     fn record_pass_transitions(&mut self) -> Vec<SyncPoint> {
@@ -3946,39 +4223,61 @@ impl<'a> Walker<'a> {
                 continue;
             }
             let span = self.attachment_span(attachment);
+            let depth = attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
+            let write_detail = match depth {
+                true => crate::access::DEPTH_STENCIL_WRITE_DETAIL,
+                false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
+            };
+            let read_detail = match depth {
+                true => crate::access::DEPTH_STENCIL_READ_DETAIL,
+                false => crate::access::COLOR_ATTACHMENT_READ_DETAIL,
+            };
             let rate = attachment.usage.contains(AttachmentUsage::SHADING_RATE)
                 || attachment.usage.contains(AttachmentUsage::DENSITY_MAP);
             let loads = [attachment.load_op, attachment.stencil_load_op];
             let stores = [attachment.store_op, attachment.stencil_store_op];
             if !rate {
                 if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
-                    edges.push(ResourceEdge::write_span(attachment.image, span));
+                    edges.push(
+                        ResourceEdge::write_span(attachment.image, span).detailed(write_detail),
+                    );
                 }
                 if loads.contains(&ATTACHMENT_LOAD_LOAD) {
-                    edges.push(ResourceEdge::read_span(attachment.image, span));
+                    edges.push(
+                        ResourceEdge::read_span(attachment.image, span).detailed(read_detail),
+                    );
                 }
                 if stores.contains(&ATTACHMENT_STORE_STORE) {
-                    edges.push(ResourceEdge::write_span(attachment.image, span));
+                    edges.push(
+                        ResourceEdge::write_span(attachment.image, span).detailed(write_detail),
+                    );
                 }
             }
             if attachment.usage.contains(AttachmentUsage::INPUT) {
-                edges.push(ResourceEdge::read_span(attachment.image, span));
+                edges.push(
+                    ResourceEdge::read_span(attachment.image, span)
+                        .detailed(crate::access::INPUT_ATTACHMENT_READ_DETAIL),
+                );
             }
             if rate {
-                edges.push(ResourceEdge::read_span(attachment.image, span));
+                edges.push(
+                    ResourceEdge::read_span(attachment.image, span)
+                        .detailed(crate::access::SHADING_RATE_READ_DETAIL),
+                );
             }
-            if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
-                && depth_read_only(attachment.layout)
-            {
-                edges.push(ResourceEdge::read_span(attachment.image, span));
+            if depth && depth_read_only(attachment.layout) {
+                edges.push(
+                    ResourceEdge::read_span(attachment.image, span)
+                        .detailed(crate::access::DEPTH_STENCIL_READ_DETAIL),
+                );
             }
             if let Some(resolve) = attachment.resolve
                 && !resolve.is_none()
             {
-                edges.push(ResourceEdge::write_span(
-                    resolve,
-                    self.resolve_span(attachment, resolve),
-                ));
+                edges.push(
+                    ResourceEdge::write_span(resolve, self.resolve_span(attachment, resolve))
+                        .detailed(crate::access::RESOLVE_WRITE_DETAIL),
+                );
             }
         }
         merge_edges(edges)
@@ -3992,20 +4291,26 @@ impl<'a> Walker<'a> {
             }
             let span = self.attachment_span(attachment);
             if attachment.usage.contains(AttachmentUsage::INPUT) {
-                edges.push(ResourceEdge::read_span(attachment.image, span));
+                edges.push(
+                    ResourceEdge::read_span(attachment.image, span)
+                        .detailed(crate::access::INPUT_ATTACHMENT_READ_DETAIL),
+                );
             }
             if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
                 && depth_read_only(attachment.layout)
             {
-                edges.push(ResourceEdge::read_span(attachment.image, span));
+                edges.push(
+                    ResourceEdge::read_span(attachment.image, span)
+                        .detailed(crate::access::DEPTH_STENCIL_READ_DETAIL),
+                );
             }
             if let Some(resolve) = attachment.resolve
                 && !resolve.is_none()
             {
-                edges.push(ResourceEdge::write_span(
-                    resolve,
-                    self.resolve_span(attachment, resolve),
-                ));
+                edges.push(
+                    ResourceEdge::write_span(resolve, self.resolve_span(attachment, resolve))
+                        .detailed(crate::access::RESOLVE_WRITE_DETAIL),
+                );
             }
         }
         merge_edges(edges)
@@ -4083,20 +4388,26 @@ impl<'a> Walker<'a> {
         }
         for vertex in &self.state.vertex_buffers {
             if !vertex.buffer.is_none() {
-                edges.push(ResourceEdge::read_span(
-                    vertex.buffer,
-                    buffer_span(self.capture, vertex.buffer, vertex.offset, vertex.size),
-                ));
+                edges.push(
+                    ResourceEdge::read_span(
+                        vertex.buffer,
+                        buffer_span(self.capture, vertex.buffer, vertex.offset, vertex.size),
+                    )
+                    .detailed(crate::access::VERTEX_INPUT_READ),
+                );
             }
         }
         if indexed
             && let Some(index) = &self.state.index_buffer
             && !index.buffer.is_none()
         {
-            edges.push(ResourceEdge::read_span(
-                index.buffer,
-                buffer_span(self.capture, index.buffer, index.offset, index.size),
-            ));
+            edges.push(
+                ResourceEdge::read_span(
+                    index.buffer,
+                    buffer_span(self.capture, index.buffer, index.offset, index.size),
+                )
+                .detailed(crate::access::INDEX_INPUT_READ),
+            );
         }
         for slot in &self.state.descriptor_sets {
             self.slot_edges(slot, &mut edges);
@@ -4104,11 +4415,68 @@ impl<'a> Walker<'a> {
         edges
     }
 
+    fn pipeline_shader_stages(&self) -> u64 {
+        let Some(pipeline) = self.state.pipeline else {
+            return crate::access::stage::GRAPHICS_CORE | crate::access::stage::COMPUTE_SHADER;
+        };
+        match self
+            .capture
+            .objects
+            .get(pipeline)
+            .map(|entry| &entry.object)
+        {
+            Some(lampas_model::vulkan::Object::GraphicsPipeline(pipeline)) => pipeline
+                .stages
+                .iter()
+                .fold(crate::access::stage::NONE, |bits, stage| {
+                    bits | crate::access::shader_stage_bits(stage.stage)
+                }),
+            Some(lampas_model::vulkan::Object::ComputePipeline(pipeline)) => {
+                crate::access::shader_stage_bits(pipeline.stage.stage)
+            }
+            Some(lampas_model::vulkan::Object::RayTracingPipeline(_)) => {
+                crate::access::stage::RAY_TRACING_SHADER
+            }
+            _ => crate::access::stage::GRAPHICS_CORE | crate::access::stage::COMPUTE_SHADER,
+        }
+    }
+
     fn binding_edge(&self, binding: &DescriptorBindingContent, edges: &mut Vec<ResourceEdge>) {
         let access = if binding.descriptor_type.writable() {
             ResourceAccess::ReadWrite
         } else {
             ResourceAccess::Read
+        };
+        let stages = self.pipeline_shader_stages();
+        let detail = match binding.descriptor_type {
+            lampas_model::vulkan::DescriptorKind::UniformBuffer
+            | lampas_model::vulkan::DescriptorKind::UniformBufferDynamic
+            | lampas_model::vulkan::DescriptorKind::InlineUniformBlock => {
+                crate::access::uniform_read_detail(stages)
+            }
+            lampas_model::vulkan::DescriptorKind::Sampler
+            | lampas_model::vulkan::DescriptorKind::CombinedImageSampler
+            | lampas_model::vulkan::DescriptorKind::SampledImage
+            | lampas_model::vulkan::DescriptorKind::UniformTexelBuffer => {
+                crate::access::sampled_read_detail(stages)
+            }
+            lampas_model::vulkan::DescriptorKind::InputAttachment => {
+                crate::access::INPUT_ATTACHMENT_READ_DETAIL
+            }
+            lampas_model::vulkan::DescriptorKind::AccelerationStructure => {
+                crate::access::AccessDetail::of(
+                    stages,
+                    crate::access::bits::ACCELERATION_STRUCTURE_READ,
+                    crate::access::bits::NONE,
+                )
+            }
+            lampas_model::vulkan::DescriptorKind::StorageImage
+            | lampas_model::vulkan::DescriptorKind::StorageTexelBuffer
+            | lampas_model::vulkan::DescriptorKind::StorageBuffer
+            | lampas_model::vulkan::DescriptorKind::StorageBufferDynamic
+            | lampas_model::vulkan::DescriptorKind::Mutable => {
+                crate::access::storage_readwrite_detail(stages)
+            }
         };
         let (resource, span) = match &binding.content {
             DescriptorContent::Buffer {
@@ -4144,7 +4512,7 @@ impl<'a> Walker<'a> {
             }
         };
         if !resource.is_none() {
-            edges.push(ResourceEdge::accessed_span(resource, access, span));
+            edges.push(ResourceEdge::accessed_span(resource, access, span).detailed(detail));
         }
     }
 

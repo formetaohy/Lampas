@@ -56,11 +56,10 @@ pub fn restore_multisampled(
         let lampas_model::vulkan::ContentSamples::Sampled { samples: stored } = samples else {
             continue;
         };
-        if *stored != *source_samples {
+        if *stored < *source_samples {
             warnings.push(format!(
-                "image #{id} holds {stored} of {source_samples} samples, so replay cannot restore its full multisampled content"
+                "image #{id} holds {stored} of {source_samples} samples, so replay restores only the stored samples and leaves the rest undefined"
             ));
-            continue;
         }
         images.insert(
             *id,
@@ -69,7 +68,7 @@ pub fn restore_multisampled(
                 format: vk::Format::from_raw(format.vulkan_code() as i32),
                 pixel: *format,
                 extent: *extent,
-                samples: *stored,
+                samples: *source_samples,
                 layers: layers
                     .iter()
                     .map(|layer| (layer.clone(), layer.data.len() as u64))

@@ -237,6 +237,7 @@ pub type FnGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut vk::PhysicalDeviceMemoryProperties);
 pub type FnGetPhysicalDeviceQueueFamilyProperties =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut vk::QueueFamilyProperties);
+pub type FnGetPhysicalDeviceFeatures2 = unsafe extern "system" fn(vk::PhysicalDevice, *mut c_void);
 pub type FnGetPhysicalDeviceProperties2 =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut c_void);
 pub type FnGetPhysicalDeviceMemoryProperties2 =
@@ -273,6 +274,7 @@ pub struct InstanceNext {
     pub get_physical_device_memory_properties: FnGetPhysicalDeviceMemoryProperties,
     pub get_physical_device_queue_family_properties: FnGetPhysicalDeviceQueueFamilyProperties,
     pub get_physical_device_properties2: Option<FnGetPhysicalDeviceProperties2>,
+    pub get_physical_device_features2: Option<FnGetPhysicalDeviceFeatures2>,
     pub get_physical_device_memory_properties2: Option<FnGetPhysicalDeviceMemoryProperties2>,
     pub get_physical_device_queue_family_properties2:
         Option<FnGetPhysicalDeviceQueueFamilyProperties2>,
@@ -340,6 +342,10 @@ impl InstanceNext {
                 get_physical_device_memory_properties2: load_alias!(
                     c"vkGetPhysicalDeviceMemoryProperties2KHR",
                     c"vkGetPhysicalDeviceMemoryProperties2"
+                ),
+                get_physical_device_features2: load_alias!(
+                    c"vkGetPhysicalDeviceFeatures2KHR",
+                    c"vkGetPhysicalDeviceFeatures2"
                 ),
                 get_physical_device_queue_family_properties2: load_alias!(
                     c"vkGetPhysicalDeviceQueueFamilyProperties2KHR",

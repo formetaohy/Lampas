@@ -31,6 +31,7 @@ pub unsafe extern "system" fn create_fence(
                 .contains(vk::FenceCreateFlags::SIGNALED)
         };
     state::register_object_shared(
+        device,
         ObjectKind::Fence,
         handle_of(unsafe { *fence }),
         Object::Fence(FenceObject { signaled }),

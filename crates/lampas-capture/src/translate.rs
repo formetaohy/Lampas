@@ -98,6 +98,7 @@ pub fn device_features(info: &vk::DeviceCreateInfo<'_>) -> crate::state::DeviceF
 pub struct DeviceCreatePatch {
     names: Vec<std::ffi::CString>,
     pointers: Vec<*const std::ffi::c_char>,
+    timeline_features: Option<Box<vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>>>,
     info: vk::DeviceCreateInfo<'static>,
 }
 
@@ -108,23 +109,99 @@ impl DeviceCreatePatch {
             self.info.enabled_extension_count as usize,
             self.pointers.len()
         );
+        if let Some(features) = &self.timeline_features {
+            debug_assert_eq!(
+                self.info.p_next,
+                (features.as_ref() as *const vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>)
+                    .cast::<std::ffi::c_void>(),
+                "an injected timeline feature struct heads the patched chain"
+            );
+        }
         &self.info
     }
 }
 
-pub fn with_calibrated_timestamps(
+pub fn patched_device_create(
+    info: &vk::DeviceCreateInfo<'_>,
+    extra_extensions: &[&'static CStr],
+    timeline_feature: bool,
+) -> Option<DeviceCreatePatch> {
+    let existing = if info.pp_enabled_extension_names.is_null() {
+        &[][..]
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.pp_enabled_extension_names,
+                info.enabled_extension_count as usize,
+            )
+        }
+    };
+    let mut names: Vec<std::ffi::CString> = existing
+        .iter()
+        .map(|pointer| unsafe { CStr::from_ptr(*pointer) }.to_owned())
+        .collect();
+    let mut added = false;
+    for extension in extra_extensions {
+        if names
+            .iter()
+            .any(|name| name.as_c_str().to_bytes() == extension.to_bytes())
+        {
+            continue;
+        }
+        names.push((*extension).to_owned());
+        added = true;
+    }
+    let mut patched = unsafe {
+        std::mem::transmute::<vk::DeviceCreateInfo<'_>, vk::DeviceCreateInfo<'static>>(*info)
+    };
+    let timeline_features = if timeline_feature {
+        let mut features =
+            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        features.p_next = patched.p_next as *mut std::ffi::c_void;
+        let features = unsafe {
+            std::mem::transmute::<
+                vk::PhysicalDeviceTimelineSemaphoreFeatures<'_>,
+                vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>,
+            >(features)
+        };
+        added = true;
+        Some(Box::new(features))
+    } else {
+        None
+    };
+    if !added {
+        return None;
+    }
+    let pointers: Vec<*const std::ffi::c_char> = names.iter().map(|name| name.as_ptr()).collect();
+    patched.enabled_extension_count = pointers.len() as u32;
+    patched.pp_enabled_extension_names = pointers.as_ptr();
+    if let Some(features) = &timeline_features {
+        patched.p_next = (features.as_ref()
+            as *const vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>)
+            .cast::<std::ffi::c_void>();
+    }
+    Some(DeviceCreatePatch {
+        names,
+        pointers,
+        timeline_features,
+        info: patched,
+    })
+}
+
+pub unsafe fn device_extension_supported(
     get_instance_proc_addr: crate::ffi::GetInstanceProcAddr,
     instance: vk::Instance,
     physical_device: vk::PhysicalDevice,
-    info: &vk::DeviceCreateInfo<'_>,
-) -> Option<DeviceCreatePatch> {
-    const NAME: &std::ffi::CStr = c"VK_KHR_calibrated_timestamps";
-    let enumerate = unsafe {
+    name: &CStr,
+) -> bool {
+    let Some(enumerate) = (unsafe {
         crate::ffi::instance_function_optional::<crate::ffi::FnEnumerateDeviceExtensionProperties>(
             get_instance_proc_addr,
             instance,
             c"vkEnumerateDeviceExtensionProperties",
-        )?
+        )
+    }) else {
+        return false;
     };
     let mut count = 0u32;
     if unsafe {
@@ -136,7 +213,7 @@ pub fn with_calibrated_timestamps(
         )
     } != vk::Result::SUCCESS
     {
-        return None;
+        return false;
     }
     let mut properties = vec![vk::ExtensionProperties::default(); count as usize];
     if unsafe {
@@ -148,47 +225,37 @@ pub fn with_calibrated_timestamps(
         )
     } != vk::Result::SUCCESS
     {
-        return None;
+        return false;
     }
     properties.truncate(count as usize);
-    let supported = properties.iter().any(|entry| {
-        unsafe { CStr::from_ptr(entry.extension_name.as_ptr()) }.to_bytes() == NAME.to_bytes()
-    });
-    if !supported {
-        return None;
-    }
-    let existing = if info.pp_enabled_extension_names.is_null() {
-        &[][..]
-    } else {
-        unsafe {
-            std::slice::from_raw_parts(
-                info.pp_enabled_extension_names,
-                info.enabled_extension_count as usize,
-            )
-        }
-    };
-    if existing
-        .iter()
-        .any(|pointer| unsafe { CStr::from_ptr(*pointer) }.to_bytes() == NAME.to_bytes())
-    {
-        return None;
-    }
-    let mut names: Vec<std::ffi::CString> = existing
-        .iter()
-        .map(|pointer| unsafe { CStr::from_ptr(*pointer) }.to_owned())
-        .collect();
-    names.push(NAME.to_owned());
-    let pointers: Vec<*const std::ffi::c_char> = names.iter().map(|name| name.as_ptr()).collect();
-    let mut patched = unsafe {
-        std::mem::transmute::<vk::DeviceCreateInfo<'_>, vk::DeviceCreateInfo<'static>>(*info)
-    };
-    patched.enabled_extension_count = pointers.len() as u32;
-    patched.pp_enabled_extension_names = pointers.as_ptr();
-    Some(DeviceCreatePatch {
-        names,
-        pointers,
-        info: patched,
+    properties.iter().any(|entry| {
+        unsafe { CStr::from_ptr(entry.extension_name.as_ptr()) }.to_bytes() == name.to_bytes()
     })
+}
+
+pub fn timeline_features_in_chain(info: &vk::DeviceCreateInfo<'_>) -> Option<bool> {
+    let features = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceTimelineSemaphoreFeatures>(
+            info.p_next,
+            vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES.as_raw(),
+        )
+    }?;
+    Some(unsafe { &*features }.timeline_semaphore == vk::TRUE)
+}
+
+pub fn timeline_semaphore_supported(
+    physical_device: vk::PhysicalDevice,
+    features2: crate::ffi::FnGetPhysicalDeviceFeatures2,
+) -> bool {
+    let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
+    unsafe {
+        features2(
+            physical_device,
+            (&mut features as *mut vk::PhysicalDeviceFeatures2<'_>).cast::<std::ffi::c_void>(),
+        )
+    };
+    timeline.timeline_semaphore == vk::TRUE
 }
 
 pub fn pixel_format(format: vk::Format) -> Option<PixelFormat> {
@@ -2241,6 +2308,12 @@ pub fn queue_family_properties(properties: &[vk::QueueFamilyProperties]) -> Vec<
             index: index as u32,
             queue_count: property.queue_count,
             flags: property.queue_flags.as_raw(),
+            timestamp_valid_bits: property.timestamp_valid_bits,
+            min_image_transfer_granularity: [
+                property.min_image_transfer_granularity.width,
+                property.min_image_transfer_granularity.height,
+                property.min_image_transfer_granularity.depth,
+            ],
         })
         .collect()
 }

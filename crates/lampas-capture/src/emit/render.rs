@@ -79,6 +79,19 @@ pub fn attachment(info: &vk::RenderingAttachmentInfo<'_>, depth_stencil: bool) -
 }
 
 fn note_rendering_attachment(state: &mut RecordingState, attachment: &Attachment) {
+    let written = attachment.store_op == vk::AttachmentStoreOp::STORE.as_raw() as u32
+        || attachment.store_op == vk::AttachmentStoreOp::NONE.as_raw() as u32
+        || attachment.load_op == vk::AttachmentLoadOp::CLEAR.as_raw() as u32;
+    if written {
+        if let Some((image, _)) = view_range_shared(attachment.view) {
+            state.transfer_writes.push((image, 0, u64::MAX));
+        }
+        if let Some(resolve) = attachment.resolve_view
+            && let Some((image, _)) = view_range_shared(resolve)
+        {
+            state.transfer_writes.push((image, 0, u64::MAX));
+        }
+    }
     if let Some((image, range)) = view_range_shared(attachment.view) {
         state.updates.push(RecordingUpdate::Layout {
             image,
@@ -416,11 +429,13 @@ pub fn begin_render_pass(
                 .unwrap_or_default();
             for image in images {
                 state.use_resource(image);
+                state.transfer_writes.push((image, 0, u64::MAX));
             }
         } else {
             for view in &attachments {
                 if let Some(image) = crate::emit::image_of_view_shared(*view) {
                     state.use_resource(image);
+                    state.transfer_writes.push((image, 0, u64::MAX));
                 }
             }
         }
@@ -460,7 +475,14 @@ pub fn clear_attachments(
     } else {
         unsafe { std::slice::from_raw_parts(rects, rect_count as usize) }
     };
-    emit_command(entry, |_state, writer| {
+    emit_command(entry, |state, writer| {
+        if let ColorState::Views(views) = &state.colors {
+            for view in views {
+                if let Some(image) = crate::emit::image_of_view_shared(*view) {
+                    state.transfer_writes.push((image, 0, u64::MAX));
+                }
+            }
+        }
         writer.u8(tag::CLEAR_ATTACHMENTS);
         writer
             .count(sources.len())

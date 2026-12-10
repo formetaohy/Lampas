@@ -46,6 +46,10 @@ pub enum Error {
     UnsupportedFeatures { features: String },
     #[error("no Vulkan device")]
     NoDevice,
+    #[error(
+        "the capture spans {count} logical devices, but replay supports a single device; replaying it would need a multi-device replay that this build does not implement"
+    )]
+    MultipleDevices { count: usize },
     #[error("no physical device matches the captured device")]
     NoPhysicalDevice,
     #[error("the captured queue family {0} is not available")]

@@ -68,13 +68,13 @@ impl InstanceInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryHeap {
     pub size: u64,
     pub device_local: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryType {
     pub flags: u32,
     pub heap: u32,
@@ -93,6 +93,11 @@ pub struct PhysicalDeviceInfo {
     pub driver_info: String,
     pub memory_heaps: Vec<MemoryHeap>,
     pub memory_types: Vec<MemoryType>,
+    pub queue_families: Vec<QueueFamilyInfo>,
+    pub noncoherent_atom: u64,
+    pub timestamp_period: f32,
+    pub device_uuid: [u8; 16],
+    pub driver_uuid: [u8; 16],
 }
 
 impl PhysicalDeviceInfo {
@@ -116,6 +121,14 @@ impl PhysicalDeviceInfo {
             writer.u32(memory_type.flags);
             writer.u32(memory_type.heap);
         }
+        writer.count(self.queue_families.len())?;
+        for family in &self.queue_families {
+            family.encode(writer);
+        }
+        writer.u64(self.noncoherent_atom);
+        writer.f32(self.timestamp_period);
+        writer.bytes(&self.device_uuid);
+        writer.bytes(&self.driver_uuid);
         Ok(())
     }
 
@@ -145,6 +158,21 @@ impl PhysicalDeviceInfo {
                 heap: reader.u32()?,
             });
         }
+        let family_count = reader.count()?;
+        let mut queue_families = Vec::with_capacity(family_count.min(64));
+        for _ in 0..family_count {
+            queue_families.push(QueueFamilyInfo::decode(reader)?);
+        }
+        let noncoherent_atom = reader.u64()?;
+        let timestamp_period = reader.f32()?;
+        let device_uuid: [u8; 16] = reader
+            .slice(16)?
+            .try_into()
+            .expect("lampas device uuid is 16 bytes");
+        let driver_uuid: [u8; 16] = reader
+            .slice(16)?
+            .try_into()
+            .expect("lampas driver uuid is 16 bytes");
         Ok(Self {
             index,
             name,
@@ -157,15 +185,44 @@ impl PhysicalDeviceInfo {
             driver_info,
             memory_heaps,
             memory_types,
+            queue_families,
+            noncoherent_atom,
+            timestamp_period,
+            device_uuid,
+            driver_uuid,
         })
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueFamilyInfo {
     pub index: u32,
     pub queue_count: u32,
     pub flags: u32,
+    pub timestamp_valid_bits: u32,
+    pub min_image_transfer_granularity: [u32; 3],
+}
+
+impl QueueFamilyInfo {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.index);
+        writer.u32(self.queue_count);
+        writer.u32(self.flags);
+        writer.u32(self.timestamp_valid_bits);
+        for dimension in self.min_image_transfer_granularity {
+            writer.u32(dimension);
+        }
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            index: reader.u32()?,
+            queue_count: reader.u32()?,
+            flags: reader.u32()?,
+            timestamp_valid_bits: reader.u32()?,
+            min_image_transfer_granularity: [reader.u32()?, reader.u32()?, reader.u32()?],
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,6 +284,7 @@ impl FeatureBlock {
 #[derive(Clone, Copy, Debug)]
 pub struct QueueInfo {
     pub id: u32,
+    pub device: u32,
     pub family: u32,
     pub index: u32,
 }
@@ -234,6 +292,7 @@ pub struct QueueInfo {
 impl QueueInfo {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.id);
+        writer.u32(self.device);
         writer.u32(self.family);
         writer.u32(self.index);
         Ok(())
@@ -242,6 +301,7 @@ impl QueueInfo {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             id: reader.u32()?,
+            device: reader.u32()?,
             family: reader.u32()?,
             index: reader.u32()?,
         })

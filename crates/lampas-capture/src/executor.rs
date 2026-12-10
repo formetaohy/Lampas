@@ -1,141 +1,445 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use ash::vk::Handle;
 use lampas_core::ObjectId;
 use lampas_format::{ChunkSpool, SpoolTarget};
 use lampas_model::vulkan::ContentStage;
 
-use crate::readback::Pending;
 pub use crate::readback::Resolved;
+use crate::readback::{Pending, PreparedRead, SlotId};
 
 pub struct Flight {
-    pub resources: BTreeSet<ObjectId>,
-    pub queues: BTreeSet<usize>,
+    pub device_resources: BTreeSet<ObjectId>,
+    pub memories: BTreeSet<ObjectId>,
 }
 
-pub struct Shared {
-    completed: Mutex<BTreeMap<u64, Resolved>>,
-    in_flight: Mutex<BTreeMap<u64, Flight>>,
+pub struct ReadControl {
+    pub queue: usize,
+    signaled: AtomicBool,
+    state: Mutex<()>,
     ready: Condvar,
 }
 
-impl Shared {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Resolved>> {
-        self.completed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+impl ReadControl {
+    pub fn new(queue: usize) -> Self {
+        Self {
+            queue,
+            signaled: AtomicBool::new(false),
+            state: Mutex::new(()),
+            ready: Condvar::new(),
+        }
     }
 
-    fn reserve(&self, sequence: u64, flight: Flight) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(sequence, flight);
+    pub fn is_signaled(&self) -> bool {
+        self.signaled.load(Ordering::Acquire)
     }
 
-    fn deposit(&self, resolved: Resolved) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&resolved.sequence);
-        self.lock().insert(resolved.sequence, resolved);
+    pub fn signal(&self) {
+        self.signaled.store(true, Ordering::Release);
+        let _guard = lock(&self.state);
         self.ready.notify_all();
     }
 
-    pub fn blocking_sequences(&self, queue: usize) -> Vec<u64> {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter(|(_, flight)| !flight.queues.contains(&queue))
-            .map(|(sequence, _)| *sequence)
-            .collect()
-    }
-
-    pub fn wait(&self, sequence: u64) {
-        let mut completed = self.lock();
-        loop {
-            if completed.contains_key(&sequence) {
-                return;
-            }
-            let in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let tracked = in_flight.contains_key(&sequence);
-            drop(in_flight);
-            if !tracked {
-                return;
-            }
-            let (guard, _) = self
+    pub fn wait_signaled(&self) {
+        if self.is_signaled() {
+            return;
+        }
+        let mut guard = lock(&self.state);
+        while !self.is_signaled() {
+            let (next, _) = self
                 .ready
-                .wait_timeout(completed, Duration::from_millis(50))
+                .wait_timeout(guard, Duration::from_millis(50))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            completed = guard;
+            guard = next;
         }
     }
 }
 
-fn abandoned(
-    sequence: u64,
-    stage: ContentStage,
-    frame_index: u32,
-    spool: &SpoolTarget,
-) -> Resolved {
-    Resolved {
-        stage,
-        sequence,
-        frame_index,
-        stream: ChunkSpool::new(spool),
-        warnings: vec![format!(
-            "content snapshot {sequence} was lost because the readback worker failed"
-        )],
-        slots: Vec::new(),
-        poisoned: Vec::new(),
-        resources: std::collections::BTreeSet::new(),
-        bytes: 0,
+struct InFlight {
+    flight: Flight,
+    reads: Vec<Arc<ReadControl>>,
+}
+
+struct TaskQueue<T> {
+    tasks: Mutex<VecDeque<T>>,
+    ready: Condvar,
+    closed: AtomicBool,
+}
+
+impl<T> Default for TaskQueue<T> {
+    fn default() -> Self {
+        Self {
+            tasks: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
     }
 }
 
-fn serve(receiver: &Receiver<Pending>, shared: &Shared, spool: &SpoolTarget) {
-    while let Ok(pending) = receiver.recv() {
-        let sequence = pending.sequence;
-        let stage = pending.stage;
-        let frame_index = pending.frame_index;
-        let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pending.resolve()))
-            .unwrap_or_else(|_| abandoned(sequence, stage, frame_index, spool));
-        shared.deposit(resolved);
+impl<T> TaskQueue<T> {
+    fn push(&self, task: T) {
+        lock(&self.tasks).push_back(task);
+        self.ready.notify_one();
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut guard = lock(&self.tasks);
+        loop {
+            if let Some(task) = guard.pop_front() {
+                return Some(task);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let (next, _) = self
+                .ready
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.notify_all();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn worker_count() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZero::get)
+        .unwrap_or(2);
+    (cores / 2).clamp(2, 16)
+}
+
+pub struct EncodeTask {
+    sequence: u64,
+    index: usize,
+    prepared: Option<Arc<PreparedRead>>,
+}
+
+enum PrepareTask {
+    Read {
+        sequence: u64,
+        read: crate::readback::DeviceRead,
+    },
+    Stitch {
+        sequence: u64,
+        indices: Vec<usize>,
+    },
+}
+
+pub(crate) struct JobState {
+    stage: ContentStage,
+    frame_index: u32,
+    spool: SpoolTarget,
+    warnings: Mutex<Vec<String>>,
+    slots: Mutex<Vec<SlotId>>,
+    poisoned: Mutex<Vec<SlotId>>,
+    items: Mutex<Vec<Option<crate::readback::Item>>>,
+    encoded: Mutex<Vec<Option<ChunkSpool>>>,
+    remaining: AtomicUsize,
+    bytes: AtomicU64,
+}
+
+impl JobState {
+    fn warn(&self, message: String) {
+        lock(&self.warnings).push(message);
+    }
+
+    fn finish_item(&self, sequence: u64, lanes: &Lanes) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.assemble(sequence, lanes);
+        }
+    }
+
+    fn assemble(&self, sequence: u64, lanes: &Lanes) {
+        lanes.jobs.remove(sequence);
+        let mut stream = ChunkSpool::new(&self.spool);
+        {
+            let mut encoded = lock(&self.encoded);
+            for slot in encoded.iter_mut() {
+                if let Some(segment) = slot.take() {
+                    stream
+                        .merge(segment)
+                        .expect("lampas content stream merge must succeed");
+                }
+            }
+        }
+        let resolved = Resolved {
+            sequence,
+            stream,
+            warnings: std::mem::take(&mut *lock(&self.warnings)),
+            slots: std::mem::take(&mut *lock(&self.slots)),
+            poisoned: std::mem::take(&mut *lock(&self.poisoned)),
+            bytes: self.bytes.load(Ordering::Acquire),
+        };
+        lanes.shared.deposit(resolved);
+    }
+}
+
+pub struct Shared {
+    completed: Mutex<BTreeMap<u64, Resolved>>,
+    in_flight: Mutex<BTreeMap<u64, InFlight>>,
+    ready: Condvar,
+}
+
+impl Shared {
+    fn completed_lock(&self) -> MutexGuard<'_, BTreeMap<u64, Resolved>> {
+        lock(&self.completed)
+    }
+
+    fn deposit(&self, resolved: Resolved) {
+        lock(&self.in_flight).remove(&resolved.sequence);
+        self.completed_lock().insert(resolved.sequence, resolved);
+        self.ready.notify_all();
+    }
+
+    pub fn blocking_reads(&self, queue: usize) -> Vec<Arc<ReadControl>> {
+        lock(&self.in_flight)
+            .values()
+            .flat_map(|in_flight| in_flight.reads.iter().cloned())
+            .filter(|control| control.queue != queue)
+            .filter(|control| !control.is_signaled())
+            .collect()
+    }
+
+    pub fn referencing(&self, hazard: impl Fn(&Flight) -> bool) -> Vec<Arc<ReadControl>> {
+        lock(&self.in_flight)
+            .values()
+            .filter(|in_flight| hazard(&in_flight.flight))
+            .flat_map(|in_flight| in_flight.reads.iter().cloned())
+            .filter(|control| !control.is_signaled())
+            .collect()
+    }
+}
+
+fn prepare_stitch(sequence: u64, indices: Vec<usize>, lanes: &Lanes) {
+    let Some(job) = lanes.jobs.get(&sequence) else {
+        return;
+    };
+    {
+        let mut items = lock(&job.items);
+        for index in &indices {
+            if let Some(Some(item)) = items.get_mut(*index) {
+                item.apply_stitch(None);
+            }
+        }
+    }
+    for index in indices {
+        lanes.encode.push(EncodeTask {
+            sequence,
+            index,
+            prepared: None,
+        });
+    }
+}
+
+fn prepare(task: PrepareTask, lanes: &Lanes) {
+    let (sequence, read) = match task {
+        PrepareTask::Read { sequence, read } => (sequence, read),
+        PrepareTask::Stitch { sequence, indices } => {
+            prepare_stitch(sequence, indices, lanes);
+            return;
+        }
+    };
+    let control = Arc::clone(&read.control);
+    let indices = read.items.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut warnings = Vec::new();
+        let result = read.prepare(&mut warnings);
+        (result, warnings)
+    }));
+    control.signal();
+    let Some(job) = lanes.jobs.get(&sequence) else {
+        return;
+    };
+    match outcome {
+        Err(_) => {
+            job.warn(format!(
+                "content snapshot {sequence} readback preparation panicked"
+            ));
+            countdown(&job, sequence, lanes, indices);
+        }
+        Ok((Ok(prepared), warnings)) => {
+            for warning in warnings {
+                job.warn(warning);
+            }
+            let prepared = Arc::new(prepared);
+            {
+                let mut items = lock(&job.items);
+                for index in &indices {
+                    if let Some(Some(item)) = items.get_mut(*index) {
+                        item.apply_stitch(Some(&prepared));
+                    }
+                }
+            }
+            for index in indices {
+                lanes.encode.push(EncodeTask {
+                    sequence,
+                    index,
+                    prepared: Some(Arc::clone(&prepared)),
+                });
+            }
+        }
+        Ok((Err(failure), warnings)) => {
+            for warning in warnings {
+                job.warn(warning);
+            }
+            job.warn(failure.message);
+            if failure.abandoned {
+                job.warn(format!(
+                    "content snapshot on vk device 0x{:x} was abandoned, so its staging memory stays allocated instead of racing the driver",
+                    failure.slot.device
+                ));
+                lock(&job.poisoned).push(failure.slot);
+            }
+            countdown(&job, sequence, lanes, failure.items);
+        }
+    }
+}
+
+fn countdown(job: &JobState, sequence: u64, lanes: &Lanes, indices: Vec<usize>) {
+    let mut count = 0usize;
+    {
+        let mut items = lock(&job.items);
+        for index in indices {
+            if let Some(slot) = items.get_mut(index)
+                && slot.take().is_some()
+            {
+                count += 1;
+            }
+        }
+    }
+    for _ in 0..count {
+        job.finish_item(sequence, lanes);
+    }
+}
+
+fn encode(task: EncodeTask, lanes: &Lanes) {
+    let EncodeTask {
+        sequence,
+        index,
+        prepared,
+    } = task;
+    let Some(job) = lanes.jobs.get(&sequence) else {
+        return;
+    };
+    let taken = {
+        let mut items = lock(&job.items);
+        items.get_mut(index).and_then(Option::take)
+    };
+    let Some(mut content_item) = taken else {
+        job.finish_item(sequence, lanes);
+        return;
+    };
+    let segment = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        content_item.encode(prepared.as_ref(), &job.spool, job.stage, job.frame_index)
+    }))
+    .unwrap_or_else(|_| {
+        job.warn(format!(
+            "content item {index} of snapshot {sequence} could not be encoded because the compression worker panicked"
+        ));
+        None
+    });
+    if let Some((segment, bytes)) = segment {
+        job.bytes.fetch_add(bytes, Ordering::AcqRel);
+        let mut encoded = lock(&job.encoded);
+        if index < encoded.len() {
+            encoded[index] = Some(segment);
+        }
+    }
+    job.finish_item(sequence, lanes);
+}
+
+pub(crate) struct Lanes {
+    shared: Arc<Shared>,
+    prepare: Arc<TaskQueue<PrepareTask>>,
+    encode: Arc<TaskQueue<EncodeTask>>,
+    jobs: Jobs,
+}
+
+pub(crate) struct Jobs {
+    map: Mutex<BTreeMap<u64, Arc<JobState>>>,
+}
+
+impl Jobs {
+    fn get(&self, sequence: &u64) -> Option<Arc<JobState>> {
+        lock(&self.map).get(sequence).cloned()
+    }
+
+    fn insert(&self, sequence: u64, job: Arc<JobState>) {
+        lock(&self.map).insert(sequence, job);
+    }
+
+    fn remove(&self, sequence: u64) {
+        lock(&self.map).remove(&sequence);
+    }
+}
+
+fn serve_prepare(lanes: Arc<Lanes>) {
+    while let Some(task) = lanes.prepare.pop() {
+        prepare(task, &lanes);
+    }
+}
+
+fn serve_encode(lanes: Arc<Lanes>) {
+    while let Some(task) = lanes.encode.pop() {
+        encode(task, &lanes);
     }
 }
 
 pub struct Executor {
-    sender: Option<Sender<Pending>>,
-    shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
+    lanes: Arc<Lanes>,
+    prepare_worker: Option<JoinHandle<()>>,
+    encode_workers: Vec<JoinHandle<()>>,
     sequence: u64,
 }
 
 impl Executor {
-    pub fn new(spool: SpoolTarget) -> Self {
-        let shared = Arc::new(Shared {
-            completed: Mutex::new(BTreeMap::new()),
-            in_flight: Mutex::new(BTreeMap::new()),
-            ready: Condvar::new(),
+    pub fn new() -> Self {
+        let lanes = Arc::new(Lanes {
+            shared: Arc::new(Shared {
+                completed: Mutex::new(BTreeMap::new()),
+                in_flight: Mutex::new(BTreeMap::new()),
+                ready: Condvar::new(),
+            }),
+            prepare: Arc::new(TaskQueue::default()),
+            encode: Arc::new(TaskQueue::default()),
+            jobs: Jobs {
+                map: Mutex::new(BTreeMap::new()),
+            },
         });
-        let (sender, receiver) = channel::<Pending>();
-        let local = Arc::clone(&shared);
-        let worker = std::thread::Builder::new()
-            .name("lampas-readback".to_owned())
-            .spawn(move || serve(&receiver, &local, &spool))
-            .expect("lampas readback worker must start");
+        let prepare_worker = {
+            let lanes = Arc::clone(&lanes);
+            std::thread::Builder::new()
+                .name("lampas-readback-prepare".to_owned())
+                .spawn(move || serve_prepare(lanes))
+                .expect("lampas readback prepare worker must start")
+        };
+        let mut encode_workers = Vec::new();
+        for index in 0..worker_count() {
+            let lanes = Arc::clone(&lanes);
+            encode_workers.push(
+                std::thread::Builder::new()
+                    .name(format!("lampas-readback-encode-{index}"))
+                    .spawn(move || serve_encode(lanes))
+                    .expect("lampas readback encode worker must start"),
+            );
+        }
         Self {
-            sender: Some(sender),
-            shared,
-            worker: Some(worker),
+            lanes,
+            prepare_worker: Some(prepare_worker),
+            encode_workers,
             sequence: 0,
         }
     }
@@ -144,51 +448,96 @@ impl Executor {
         let sequence = self.sequence;
         self.sequence = self.sequence.saturating_add(1);
         pending.sequence = sequence;
-        let queues = pending
-            .reads
-            .iter()
-            .map(|read| read.queue.as_raw() as usize)
-            .collect();
-        self.shared.reserve(
+        let total = pending.item_count();
+        let reads = std::mem::take(&mut pending.reads);
+        let hosts = std::mem::take(&mut pending.hosts);
+        let mut controls = Vec::new();
+        for read in &reads {
+            controls.push(Arc::clone(&read.control));
+        }
+        lock(&self.lanes.shared.in_flight).insert(
             sequence,
-            Flight {
-                resources: pending.resources.clone(),
-                queues,
+            InFlight {
+                flight: Flight {
+                    device_resources: std::mem::take(&mut pending.device_resources),
+                    memories: std::mem::take(&mut pending.memories),
+                },
+                reads: controls,
             },
         );
-        if let Some(sender) = self.sender.as_ref()
-            && let Err(std::sync::mpsc::SendError(returned)) = sender.send(pending)
+        let job = Arc::new(JobState {
+            stage: pending.stage,
+            frame_index: pending.frame_index,
+            spool: pending.spool.clone(),
+            warnings: Mutex::new(std::mem::take(&mut pending.warnings)),
+            slots: Mutex::new(reads.iter().map(|read| read.slot).collect()),
+            poisoned: Mutex::new(Vec::new()),
+            items: Mutex::new(std::mem::take(&mut pending.items)),
+            encoded: Mutex::new(std::iter::repeat_with(|| None).take(total).collect()),
+            remaining: AtomicUsize::new(total),
+            bytes: AtomicU64::new(0),
+        });
+        self.lanes.jobs.insert(sequence, Arc::clone(&job));
+        for read in reads {
+            self.lanes
+                .prepare
+                .push(PrepareTask::Read { sequence, read });
+        }
+        let mut plain_hosts = Vec::new();
+        let mut stitch_hosts = Vec::new();
         {
-            self.shared.deposit(returned.resolve());
+            let items = lock(&job.items);
+            for index in hosts {
+                let stitch = items
+                    .get(index)
+                    .and_then(|item| item.as_ref())
+                    .is_some_and(|item| item.stitch.needs_prepare());
+                if stitch {
+                    stitch_hosts.push(index);
+                } else {
+                    plain_hosts.push(index);
+                }
+            }
+        }
+        if !stitch_hosts.is_empty() {
+            self.lanes.prepare.push(PrepareTask::Stitch {
+                sequence,
+                indices: stitch_hosts,
+            });
+        }
+        for index in plain_hosts {
+            self.lanes.encode.push(EncodeTask {
+                sequence,
+                index,
+                prepared: None,
+            });
+        }
+        if total == 0 {
+            job.assemble(sequence, &self.lanes);
         }
         sequence
     }
 
     pub fn shared(&self) -> Arc<Shared> {
-        Arc::clone(&self.shared)
-    }
-
-    pub fn in_flight_resources(&self) -> BTreeSet<ObjectId> {
-        self.shared
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .flat_map(|flight| flight.resources.iter().copied())
-            .collect()
+        Arc::clone(&self.lanes.shared)
     }
 
     pub fn take(&self, sequence: u64) -> Option<Resolved> {
-        self.shared.lock().remove(&sequence)
+        self.lanes.shared.completed_lock().remove(&sequence)
     }
 
     pub fn wait(&self, sequence: u64) -> Option<Resolved> {
-        let mut completed = self.shared.lock();
+        let mut completed = self.lanes.shared.completed_lock();
         loop {
             if let Some(resolved) = completed.remove(&sequence) {
                 return Some(resolved);
             }
+            let tracked = lock(&self.lanes.shared.in_flight).contains_key(&sequence);
+            if !tracked {
+                return None;
+            }
             let (guard, _) = self
+                .lanes
                 .shared
                 .ready
                 .wait_timeout(completed, Duration::from_millis(50))
@@ -204,8 +553,12 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        self.sender = None;
-        if let Some(worker) = self.worker.take() {
+        self.lanes.prepare.close();
+        self.lanes.encode.close();
+        if let Some(worker) = self.prepare_worker.take() {
+            let _ = worker.join();
+        }
+        for worker in std::mem::take(&mut self.encode_workers) {
             let _ = worker.join();
         }
     }

@@ -26,6 +26,11 @@ pub struct Profile {
 
 impl Profile {
     pub fn of(capture: &Capture) -> Result<Self, Error> {
+        if capture.devices.len() > 1 {
+            return Err(Error::MultipleDevices {
+                count: capture.devices.len(),
+            });
+        }
         let device = capture.devices.first().ok_or(Error::NoDevice)?;
         let instance = capture.instance.as_ref();
         let (core, blocks) = split_core(&device.enabled_features);

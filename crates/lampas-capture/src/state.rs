@@ -9,8 +9,8 @@ use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, DescriptorBindingContent, DescriptorContent,
-    DescriptorCounts, DescriptorKind, LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType,
-    Object, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult,
+    DescriptorCounts, DescriptorKind, DeviceInfo, LinearImageMemory, MemoryBinding, MemoryHeap,
+    MemoryType, Object, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult,
     QueueFamilyInfo, QueueInfo, RecordingBegin, SubresourceLayouts, SubresourceMemory,
     SubresourceRange,
 };
@@ -89,12 +89,15 @@ pub struct DeviceData {
     pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
     pub features: DeviceFeatures,
     pub ash: Arc<ash::Device>,
+    pub sync: Arc<crate::timelines::DeviceSync>,
+    pub index: u32,
 }
 
 pub struct QueueData {
     pub next: Arc<DeviceNext>,
     pub info: QueueInfo,
     pub device: usize,
+    pub sync: Option<Arc<crate::timelines::QueueSync>>,
 }
 pub struct CommandBufferData {
     pub id: ObjectId,
@@ -250,6 +253,8 @@ pub struct PhysicalDeviceData {
     pub query_period: f32,
     pub query_valid_bits: u32,
     pub noncoherent_atom: u64,
+    pub device_uuid: [u8; 16],
+    pub driver_uuid: [u8; 16],
     pub depth_resolve_modes: u32,
     pub stencil_resolve_modes: u32,
     pub resolve_modes_known: bool,
@@ -273,6 +278,8 @@ impl PhysicalDeviceData {
             query_period: 0.0,
             query_valid_bits: 0,
             noncoherent_atom: 1,
+            device_uuid: [0; 16],
+            driver_uuid: [0; 16],
             depth_resolve_modes: 0,
             stencil_resolve_modes: 0,
             resolve_modes_known: false,
@@ -292,6 +299,11 @@ impl PhysicalDeviceData {
             driver_info: self.driver_info.clone(),
             memory_heaps: self.memory_heaps.clone(),
             memory_types: self.memory_types.clone(),
+            queue_families: self.queue_families.clone(),
+            noncoherent_atom: self.noncoherent_atom,
+            timestamp_period: self.query_period,
+            device_uuid: self.device_uuid,
+            driver_uuid: self.driver_uuid,
         }
     }
 }
@@ -518,6 +530,7 @@ impl SparseBindEntry {
 }
 
 pub struct PendingObject {
+    pub device: Option<u32>,
     pub name: String,
     pub object: Object,
     pub written: bool,
@@ -641,7 +654,9 @@ impl RecordingBuffer {
     }
 
     pub fn emit<R>(&mut self, write: impl FnOnce(&mut RecordingState, &mut Writer) -> R) -> R {
-        if self.block.commands() > 0 && self.block.bytes() >= crate::io::BLOCK_TARGET_BYTES {
+        if self.block.commands() > 0
+            && self.block.bytes() >= lampas_model::COMMAND_BLOCK_TARGET_BYTES
+        {
             self.seal()
                 .expect("lampas capture stream append must succeed");
         }
@@ -661,7 +676,7 @@ impl RecordingBuffer {
             &mut self.block,
             lampas_model::CommandBlockEncoder::with_capacity(
                 self.recording,
-                crate::io::BLOCK_TARGET_BYTES,
+                lampas_model::COMMAND_BLOCK_TARGET_BYTES,
             ),
         );
         let payload = block.finish();
@@ -1052,6 +1067,12 @@ pub struct Tables {
     pub recording_sequence: std::sync::atomic::AtomicU32,
     pub overhead_record_commands: std::sync::atomic::AtomicU64,
     pub overhead_record_nanos: std::sync::atomic::AtomicU64,
+    pub copy_bytes: std::sync::atomic::AtomicU64,
+    pub copy_bytes_full: std::sync::atomic::AtomicU64,
+    pub overhead_drain_nanos: std::sync::atomic::AtomicU64,
+    pub overhead_gate_nanos: std::sync::atomic::AtomicU64,
+    pub overhead_join_nanos: std::sync::atomic::AtomicU64,
+    pub overhead_finalize_nanos: std::sync::atomic::AtomicU64,
     pub queue_sequence: std::sync::atomic::AtomicU32,
     pub handles: HandleTable,
     pub referenced: ReferencedSet,
@@ -1103,6 +1124,7 @@ pub struct Registry {
     pub queues: HashMap<usize, QueueData>,
     pub physical_devices: HashMap<usize, PhysicalDeviceData>,
     pub physical_device_instances: HashMap<usize, vk::Instance>,
+    pub device_sequence: u32,
 }
 
 impl Tables {
@@ -1119,6 +1141,12 @@ impl Tables {
             recording_sequence: std::sync::atomic::AtomicU32::new(0),
             overhead_record_commands: std::sync::atomic::AtomicU64::new(0),
             overhead_record_nanos: std::sync::atomic::AtomicU64::new(0),
+            copy_bytes: std::sync::atomic::AtomicU64::new(0),
+            copy_bytes_full: std::sync::atomic::AtomicU64::new(0),
+            overhead_drain_nanos: std::sync::atomic::AtomicU64::new(0),
+            overhead_gate_nanos: std::sync::atomic::AtomicU64::new(0),
+            overhead_join_nanos: std::sync::atomic::AtomicU64::new(0),
+            overhead_finalize_nanos: std::sync::atomic::AtomicU64::new(0),
             queue_sequence: std::sync::atomic::AtomicU32::new(0),
             handles: HandleTable::new(),
             referenced: ReferencedSet::new(),
@@ -1475,28 +1503,45 @@ pub fn write_object_shared(id: ObjectId) {
             return;
         }
         entry.written = true;
-        (entry.name.clone(), entry.object.clone())
+        (entry.device, entry.name.clone(), entry.object.clone())
     };
     tables().push_object_record_for(
         id,
         Record::ObjectCreated {
             id,
-            name: snapshot.0,
-            object: Box::new(snapshot.1),
+            device: snapshot.0,
+            name: snapshot.1,
+            object: Box::new(snapshot.2),
         },
     );
 }
 
+pub fn device_index_of_handle(device: usize) -> Option<u32> {
+    tables()
+        .registry_read()
+        .devices
+        .get(&device)
+        .map(|data| data.index)
+}
+
 pub fn register_object_shared(
+    device: vk::Device,
     kind: ObjectKind,
     handle: usize,
     object: Object,
     entry: ResourceEntry,
 ) -> ObjectId {
     let id = allocate_object_id(kind, handle);
+    let owner = device_index_of_handle(device.as_raw() as usize);
+    if owner.is_none() {
+        warning_now(format!(
+            "vk object 0x{handle:x} was registered for a device the capture does not know, so its device ownership was not recorded"
+        ));
+    }
     tables().pending_write().insert(
         id,
         PendingObject {
+            device: owner,
             name: String::new(),
             object,
             written: false,
@@ -1519,6 +1564,7 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
     let Some(id) = tables().handles().unregister(kind, handle) else {
         return;
     };
+    crate::dirty::forget_resource(id);
     if kind == ObjectKind::Buffer {
         let mut addresses = tables().addresses_write();
         if let Some(address) = addresses.buffer_address_of_handle.remove(&handle) {
@@ -1653,10 +1699,33 @@ pub fn register_queue_shared(
     let id = tables()
         .queue_sequence
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let info = QueueInfo { id, family, index };
-    registry
-        .queues
-        .insert(queue.as_raw() as usize, QueueData { next, info, device });
+    let owner = registry
+        .devices
+        .get(&device)
+        .expect("lampas capture only registers queues of registered devices")
+        .index;
+    let info = QueueInfo {
+        id,
+        device: owner,
+        family,
+        index,
+    };
+    let sync = registry.devices.get(&device).and_then(|device_data| {
+        device_data
+            .sync
+            .timeline()
+            .then(|| crate::timelines::attach(vk::Device::null(), &device_data.ash))
+            .flatten()
+    });
+    registry.queues.insert(
+        queue.as_raw() as usize,
+        QueueData {
+            next,
+            info,
+            device,
+            sync,
+        },
+    );
     drop(registry);
     if tables().capturing() {
         tables().push_meta_record(Record::Queue(info));
@@ -1704,6 +1773,19 @@ pub fn name_object_shared(kind: ObjectKind, handle: usize, name: String) {
 }
 
 pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64, size: u64) {
+    let previously_bound = tables()
+        .pending_read()
+        .get(&id)
+        .map(|entry| &entry.object)
+        .and_then(|object| match object {
+            Object::Buffer(buffer) => buffer.memory.memory,
+            Object::Image(image) => image.memory.memory,
+            _ => None,
+        })
+        .is_some_and(|memory| !memory.is_none());
+    if tables().capturing() && previously_bound {
+        crate::dirty::break_proof(id);
+    }
     let binding = MemoryBinding {
         memory: Some(memory),
         offset,
@@ -1991,6 +2073,18 @@ pub fn note_acceleration_clone(source: ObjectId, destination: ObjectId) {
         })
         .collect();
     builds.insert(destination, chain);
+}
+
+pub fn acceleration_backing(structure: ObjectId) -> Option<(ObjectId, u64)> {
+    let entry = tables().pending_read();
+    let object = entry.get(&structure)?;
+    let Object::AccelerationStructure(structure) = &object.object else {
+        return None;
+    };
+    structure
+        .backing
+        .filter(|backing| !backing.is_none())
+        .map(|backing| (backing, structure.backing_offset))
 }
 
 pub fn acceleration_inputs(targets: &mut BTreeSet<ObjectId>) {
@@ -2519,10 +2613,7 @@ impl Layer {
         }
         self.record(Record::Acquire(Acquire {
             sequence,
-            queue: queue
-                .and_then(|queue| self.queue_info(queue))
-                .map(|info| info.id)
-                .unwrap_or(0),
+            queue: queue.map(|queue| self.queue_id_or_none(queue)).unwrap_or(0),
             swapchain: swapchain_id,
             image: image.unwrap_or(ObjectId::NONE),
             image_index,
@@ -2538,6 +2629,19 @@ impl Layer {
             .queues
             .get(&(queue.as_raw() as usize))
             .map(|data| data.info)
+    }
+
+    pub fn queue_id_or_none(&self, queue: vk::Queue) -> u32 {
+        match self.queue_info(queue) {
+            Some(info) => info.id,
+            None => {
+                warning_now(format!(
+                    "queue 0x{:x} was never retrieved through vkGetDeviceQueue, so its activity is attributed to the host queue",
+                    queue.as_raw()
+                ));
+                0
+            }
+        }
     }
 
     pub fn record(&mut self, record: Record) {
@@ -2564,12 +2668,13 @@ impl Layer {
 
     pub fn register_object(
         &mut self,
+        device: vk::Device,
         kind: ObjectKind,
         handle: usize,
         object: Object,
         entry: ResourceEntry,
     ) -> ObjectId {
-        register_object_shared(kind, handle, object, entry)
+        register_object_shared(device, kind, handle, object, entry)
     }
 
     pub fn update_object(&mut self, id: ObjectId, update: impl FnOnce(&mut Object)) {
@@ -3504,18 +3609,45 @@ pub fn update_physical_device_shared(
     }
 }
 
-pub fn register_device_shared(device: vk::Device, data: DeviceData) {
-    tables()
-        .registry_write()
-        .devices
-        .insert(device.as_raw() as usize, data);
+pub fn register_device_shared(device: vk::Device, data: DeviceData, info: DeviceInfo) {
+    {
+        let mut registry = tables().registry_write();
+        let index = registry.device_sequence;
+        registry.device_sequence = registry.device_sequence.saturating_add(1);
+        let mut data = data;
+        data.index = index;
+        registry.devices.insert(device.as_raw() as usize, data);
+        tables().push_meta_record(Record::Device(info));
+    }
 }
 
 pub fn unregister_device_shared(device: vk::Device) {
     let handle = device.as_raw() as usize;
     let mut registry = tables().registry_write();
-    registry.devices.remove(&handle);
+    let device_data = registry.devices.remove(&handle);
+    let queues: Vec<Option<Arc<crate::timelines::QueueSync>>> = registry
+        .queues
+        .values()
+        .filter(|data| data.device == handle)
+        .map(|data| data.sync.clone())
+        .collect();
     registry.queues.retain(|_, data| data.device != handle);
+    drop(registry);
+    if let Some(data) = device_data {
+        for sync in queues.into_iter().flatten() {
+            crate::timelines::detach(&data.ash, &sync);
+        }
+    }
+}
+
+pub fn device_queue_syncs(device: usize) -> Vec<(usize, Arc<crate::timelines::QueueSync>)> {
+    tables()
+        .registry_read()
+        .queues
+        .iter()
+        .filter(|(_, data)| data.device == device)
+        .filter_map(|(queue, data)| data.sync.as_ref().map(|sync| (*queue, Arc::clone(sync))))
+        .collect()
 }
 
 pub fn instance_for_physical_device_shared(
@@ -3799,6 +3931,7 @@ pub fn queue_data_of(queue: vk::Queue) -> Option<QueueData> {
             next: Arc::clone(&data.next),
             info: data.info,
             device: data.device,
+            sync: data.sync.clone(),
         })
 }
 
@@ -3940,6 +4073,69 @@ pub fn instance_for_physical_device(physical_device: vk::PhysicalDevice) -> Opti
     instance
 }
 
+pub fn queue_timeline_sync(queue: vk::Queue) -> Option<(usize, Arc<crate::timelines::QueueSync>)> {
+    let registry = tables().registry_read();
+    let data = registry.queues.get(&(queue.as_raw() as usize))?;
+    let sync = data.sync.as_ref().map(Arc::clone)?;
+    let device = registry.devices.get(&data.device)?;
+    device.sync.timeline().then_some((data.device, sync))
+}
+
+pub fn queue_timeline_active(queue: vk::Queue) -> bool {
+    queue_timeline_sync(queue).is_some()
+}
+
+pub fn downgrade_device_sync(device: usize) {
+    let registry = tables().registry_read();
+    if let Some(data) = registry.devices.get(&device) {
+        data.sync.downgrade();
+    }
+    warning_now(
+        "content capture could not rewrite a submission for timeline ordering, so that device fell back to host-side drain synchronization".to_owned(),
+    );
+}
+
+pub fn drain_activation(triggers: &BTreeSet<usize>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let devices: BTreeSet<usize> = {
+        let registry = tables().registry_read();
+        triggers
+            .iter()
+            .filter_map(|handle| registry.queues.get(handle).map(|data| data.device))
+            .collect()
+    };
+    for device in devices {
+        let entry = {
+            let registry = tables().registry_read();
+            let queue = registry
+                .queues
+                .iter()
+                .find(|(_, data)| data.device == device)
+                .map(|(handle, _)| vk::Queue::from_raw(*handle as u64));
+            registry.devices.get(&device).and_then(|data| {
+                queue.map(|queue| (Arc::clone(&data.ash), Arc::clone(&data.sync), queue))
+            })
+        };
+        let Some((ash, sync, queue)) = entry else {
+            continue;
+        };
+        if !sync.needs_drain() {
+            continue;
+        }
+        let result = unsafe {
+            let _call = crate::gate::driver().enter(queue);
+            ash.device_wait_idle()
+        };
+        if result.is_err() {
+            warnings.push(format!(
+                "content capture could not drain vk device 0x{device:x} before its first snapshot: {result:?}"
+            ));
+        }
+        sync.mark_drained();
+    }
+    warnings
+}
+
 pub fn note_dirty_queue(queue: vk::Queue) {
     dirty_queues()
         .lock()
@@ -4000,21 +4196,32 @@ pub fn take_drain_waits(
 }
 
 pub fn settle_resources(ids: impl IntoIterator<Item = ObjectId>) {
-    let mut domain = crate::readback::readback();
-    let pending = domain.in_flight_resources();
-    if pending.is_empty() {
+    let targets: BTreeSet<ObjectId> = ids.into_iter().collect();
+    if targets.is_empty() {
         return;
     }
-    let waiting: Vec<ObjectId> = ids.into_iter().filter(|id| pending.contains(id)).collect();
-    if waiting.is_empty() {
+    let controls = {
+        let domain = crate::readback::readback();
+        domain.read_controls(|flight| {
+            flight
+                .device_resources
+                .iter()
+                .any(|id| targets.contains(id))
+        })
+    };
+    if controls.is_empty() {
         return;
     }
-    for id in waiting {
+    for id in &targets {
         warning_now(format!(
             "object #{id} was destroyed while a content snapshot still referenced it, so the capture waited for those copies before releasing it"
         ));
     }
-    domain.join_content();
+    let started = std::time::Instant::now();
+    for control in controls {
+        control.wait_signaled();
+    }
+    account_join(started.elapsed());
 }
 
 pub fn settle_handle(kind: ObjectKind, handle: usize) {
@@ -4035,21 +4242,63 @@ fn bound_memory(id: ObjectId) -> Option<ObjectId> {
     }
 }
 
-pub fn settle_memory(handle: usize) {
-    let mut domain = crate::readback::readback();
-    let pending = domain.in_flight_resources();
-    if pending.is_empty() {
-        return;
+pub fn binding_of(id: ObjectId) -> Option<(ObjectId, u64, u64)> {
+    match tables()
+        .pending_read()
+        .get(&id)
+        .map(|entry| &entry.object)?
+    {
+        Object::Buffer(buffer) => Some((
+            buffer.memory.memory?,
+            buffer.memory.offset,
+            buffer.memory.size,
+        )),
+        Object::Image(image) => {
+            Some((image.memory.memory?, image.memory.offset, image.memory.size))
+        }
+        _ => None,
     }
-    let Some(memory) = tables().handles().id(ObjectKind::Memory, handle) else {
+}
+
+pub fn reads_referencing_memory(memory: ObjectId) -> Vec<Arc<crate::executor::ReadControl>> {
+    let domain = crate::readback::readback();
+    domain.read_controls(|flight| {
+        flight.memories.contains(&memory)
+            || flight
+                .device_resources
+                .iter()
+                .any(|id| bound_memory(*id) == Some(memory))
+    })
+}
+
+pub fn settle_memory(handle: usize) {
+    let memory = tables()
+        .handles()
+        .id(ObjectKind::Memory, handle)
+        .or_else(|| {
+            tables()
+                .memory_objects
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .find(|(_, object)| object.handle == handle)
+                .map(|(id, _)| *id)
+        });
+    let Some(memory) = memory else {
         return;
     };
-    if pending.iter().any(|id| bound_memory(*id) == Some(memory)) {
-        warning_now(format!(
-            "memory 0x{handle:x} was freed while a content snapshot still referenced resources it backs, so the capture waited for those copies before releasing it"
-        ));
-        domain.join_content();
+    let controls = reads_referencing_memory(memory);
+    if controls.is_empty() {
+        return;
     }
+    warning_now(format!(
+        "memory 0x{handle:x} was freed while a content snapshot still referenced resources it backs, so the capture waited for those copies before releasing it"
+    ));
+    let started = std::time::Instant::now();
+    for control in controls {
+        control.wait_signaled();
+    }
+    account_join(started.elapsed());
 }
 
 pub fn object_id_or_none(kind: ObjectKind, handle: usize) -> ObjectId {
@@ -4080,12 +4329,18 @@ pub fn complete_capture() {
     gate.close();
     gate.wait_idle();
     let (counters, contents) = {
+        let started = std::time::Instant::now();
         let mut domain = crate::readback::readback();
         domain.join_content();
+        account_join(started.elapsed());
         domain.release();
         (domain.counters(), domain.take_contents())
     };
     layer().complete(counters, contents);
+    crate::dirty::reset();
+    for data in tables().registry_read().devices.values() {
+        data.sync.reset();
+    }
 }
 
 pub fn detach_capture(
@@ -4137,4 +4392,62 @@ pub fn detach_capture(
     };
     layer.release_capture_state();
     Ok(Some(payload))
+}
+
+pub fn account_copy(bytes: u64, full: u64) {
+    tables()
+        .copy_bytes
+        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    tables()
+        .copy_bytes_full
+        .fetch_add(full, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn copy_metering() -> (u64, u64) {
+    let table = tables();
+    (
+        table.copy_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        table
+            .copy_bytes_full
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub fn account_drain(elapsed: std::time::Duration) {
+    tables().overhead_drain_nanos.fetch_add(
+        elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn account_gate(elapsed: std::time::Duration) {
+    tables().overhead_gate_nanos.fetch_add(
+        elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn account_join(elapsed: std::time::Duration) {
+    tables().overhead_join_nanos.fetch_add(
+        elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn account_finalize(elapsed: std::time::Duration) {
+    tables().overhead_finalize_nanos.fetch_add(
+        elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn overhead_segments() -> (u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering;
+    let table = tables();
+    (
+        table.overhead_drain_nanos.load(Ordering::Relaxed),
+        table.overhead_gate_nanos.load(Ordering::Relaxed),
+        table.overhead_join_nanos.load(Ordering::Relaxed),
+        table.overhead_finalize_nanos.load(Ordering::Relaxed),
+    )
 }

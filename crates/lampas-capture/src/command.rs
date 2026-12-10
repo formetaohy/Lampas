@@ -28,6 +28,7 @@ pub unsafe extern "system" fn allocate_command_buffers(
     for command_buffer in created {
         let id = if capturing {
             state::register_object_shared(
+                device,
                 ObjectKind::CommandBuffer,
                 handle_of(*command_buffer),
                 lampas_model::vulkan::Object::CommandBuffer(lampas_model::vulkan::CommandBuffer {

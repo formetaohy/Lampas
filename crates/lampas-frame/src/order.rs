@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{Object, Submission, SubresourceRange};
 
+use crate::access;
 use crate::capture::{Capture, FrameOp};
-use crate::frame::{Event, HOST_QUEUE, ResourceEdge, SyncPoint};
+use crate::frame::{Event, HOST_QUEUE, ResourceEdge, SyncMasks};
 use crate::span::ResourceSpan;
 
 const ASPECT_SLOT: [u32; 6] = [1, 2, 4, 16, 32, 64];
@@ -24,8 +25,14 @@ impl UnorderedSpan {
 
 #[derive(Clone, Copy, Debug)]
 enum Space {
-    Buffer { size: u64 },
-    Image { mips: u64, layers: u64 },
+    Buffer {
+        size: u64,
+    },
+    Image {
+        mips: u64,
+        layers: u64,
+        aspects: u32,
+    },
     Opaque,
 }
 
@@ -33,11 +40,25 @@ impl Space {
     fn len(self) -> u64 {
         match self {
             Self::Buffer { size } => size.max(1),
-            Self::Image { mips, layers } => {
-                mips.max(1).saturating_mul(layers.max(1)) * ASPECT_SLOT.len() as u64
+            Self::Image {
+                mips,
+                layers,
+                aspects,
+            } => {
+                let slots = u64::from(aspects.count_ones()).max(1);
+                mips.max(1).saturating_mul(layers.max(1)) * slots
             }
             Self::Opaque => 1,
         }
+    }
+
+    fn image_slots(aspects: u32) -> Vec<(u64, u32)> {
+        ASPECT_SLOT
+            .iter()
+            .enumerate()
+            .filter(|(_, bit)| aspects & *bit != 0)
+            .map(|(slot, bit)| (slot as u64, *bit))
+            .collect()
     }
 
     fn intervals(self, span: ResourceSpan) -> Vec<(u64, u64)> {
@@ -56,7 +77,14 @@ impl Space {
                     false => Vec::new(),
                 }
             }
-            (Self::Image { mips, layers }, ResourceSpan::Subresource(range)) => {
+            (
+                Self::Image {
+                    mips,
+                    layers,
+                    aspects,
+                },
+                ResourceSpan::Subresource(range),
+            ) => {
                 let mips = mips.max(1);
                 let layers = layers.max(1);
                 let cells = mips * layers;
@@ -66,13 +94,18 @@ impl Space {
                 let base_layer = u64::from(range.base_array_layer).min(layers - 1);
                 let last_layer = (base_layer + u64::from(range.layer_count.max(1)))
                     .clamp(base_layer + 1, layers);
+                let slots = Self::image_slots(aspects);
+                let effective = match slots.is_empty() {
+                    true => vec![(0u64, 1u32)],
+                    false => slots,
+                };
                 let mut intervals = Vec::new();
-                for (slot, bit) in ASPECT_SLOT.iter().enumerate() {
+                for (slot, bit) in effective {
                     if range.aspect & bit == 0 {
                         continue;
                     }
                     for mip in base_mip..last_mip {
-                        let start = slot as u64 * cells + mip * layers + base_layer;
+                        let start = slot * cells + mip * layers + base_layer;
                         intervals.push((start, start + (last_layer - base_layer)));
                     }
                 }
@@ -87,18 +120,29 @@ impl Space {
     fn spans(self, start: u64, end: u64, out: &mut Vec<ResourceSpan>) {
         match self {
             Self::Buffer { .. } => out.push(ResourceSpan::bytes(start, end - start)),
-            Self::Image { mips, layers } => {
+            Self::Image {
+                mips,
+                layers,
+                aspects,
+            } => {
                 let mips = mips.max(1);
                 let layers = layers.max(1);
                 let cells = mips * layers;
+                let slots = match Self::image_slots(aspects).is_empty() {
+                    true => vec![(0u64, 1u32)],
+                    false => Self::image_slots(aspects),
+                };
                 let mut cursor = start;
                 while cursor < end {
-                    let slot = cursor / cells;
+                    let slot_index = cursor / cells;
                     let offset = cursor % cells;
                     let mip = offset / layers;
                     let layer = offset % layers;
                     let run = (end - cursor).min(layers - layer).min(cells - offset);
-                    let aspect = ASPECT_SLOT.get(slot as usize).copied().unwrap_or(0);
+                    let aspect = slots
+                        .get(slot_index as usize)
+                        .map(|(_, bit)| *bit)
+                        .unwrap_or(0);
                     out.push(ResourceSpan::subresource(SubresourceRange {
                         aspect,
                         base_mip_level: u32::try_from(mip).unwrap_or(u32::MAX),
@@ -120,13 +164,10 @@ struct Access {
     index: usize,
     queue: u32,
     submission: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Barrier {
-    index: usize,
-    start: u64,
-    end: u64,
+    stage: u64,
+    reads: u64,
+    writes: u64,
+    pass: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,7 +197,6 @@ struct Cell {
 struct Track {
     space: Space,
     cells: BTreeMap<u64, Cell>,
-    barriers: BTreeMap<u32, Vec<Barrier>>,
     transfers: Vec<Transfer>,
     pairs: Vec<TransferPair>,
 }
@@ -178,6 +218,125 @@ enum ConflictKind {
     Host,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    index: usize,
+    masks: SyncMasks,
+    resource: ObjectId,
+    spans_start: u64,
+    spans_end: u64,
+    pass: Option<usize>,
+}
+
+impl Link {
+    fn covers(&self, resource: ObjectId, start: u64, end: u64) -> bool {
+        if self.resource.is_none() {
+            return true;
+        }
+        if self.resource != resource {
+            return false;
+        }
+        self.spans_start <= start && end <= self.spans_end
+    }
+}
+
+struct Barriers {
+    links: BTreeMap<u32, Vec<Link>>,
+}
+
+impl Barriers {
+    fn build(capture: &Capture, events: &[Event], pass_of: &[Option<usize>]) -> Self {
+        let mut links: BTreeMap<u32, Vec<Link>> = BTreeMap::new();
+        for (index, event) in events.iter().enumerate() {
+            if event.syncs.is_empty() {
+                continue;
+            }
+            let pass = pass_of.get(index).copied().flatten();
+            for point in &event.syncs {
+                if point.resource.is_none() {
+                    links.entry(event.queue).or_default().push(Link {
+                        index,
+                        masks: point.masks,
+                        resource: ObjectId::NONE,
+                        spans_start: 0,
+                        spans_end: u64::MAX,
+                        pass,
+                    });
+                    continue;
+                }
+                let space = space_of(capture, point.resource);
+                for (start, end) in space.intervals(point.span) {
+                    links.entry(event.queue).or_default().push(Link {
+                        index,
+                        masks: point.masks,
+                        resource: point.resource,
+                        spans_start: start,
+                        spans_end: end,
+                        pass,
+                    });
+                }
+            }
+        }
+        Self { links }
+    }
+
+    fn proves(
+        &self,
+        resource: ObjectId,
+        start: u64,
+        end: u64,
+        previous: Access,
+        current: Access,
+    ) -> bool {
+        if previous.stage == access::stage::NONE || current.stage == access::stage::NONE {
+            return false;
+        }
+        let Some(links) = self.links.get(&previous.queue) else {
+            return false;
+        };
+        let execution_only = previous.writes == 0 && current.writes != 0;
+        let mut chain_stages = 0u64;
+        let mut live = false;
+        let mut final_dst_stage = 0u64;
+        let mut final_dst_access = 0u64;
+        for link in links
+            .iter()
+            .filter(|link| link.index > previous.index && link.index < current.index)
+        {
+            if !link.covers(resource, start, end) {
+                continue;
+            }
+            if link.pass.is_some() && !(previous.pass == link.pass && current.pass == link.pass) {
+                continue;
+            }
+            let src_stage = link.masks.first_scope_stages();
+            let src_access = link.masks.first_scope_writes();
+            let fresh = src_stage & previous.stage == previous.stage
+                && (execution_only || src_access & previous.writes == previous.writes);
+            let joins = live
+                && src_stage & chain_stages != 0
+                && (execution_only || src_access & previous.writes == previous.writes);
+            if !fresh && !joins {
+                continue;
+            }
+            live = true;
+            chain_stages = link.masks.second_scope_stages();
+            final_dst_stage = chain_stages;
+            final_dst_access = link.masks.second_scope_accesses();
+        }
+        if !live {
+            return false;
+        }
+        if final_dst_stage & current.stage != current.stage {
+            return false;
+        }
+        if execution_only {
+            return true;
+        }
+        final_dst_access & (current.reads | current.writes) == (current.reads | current.writes)
+    }
+}
+
 impl Track {
     fn new(space: Space) -> Self {
         let mut cells = BTreeMap::new();
@@ -193,19 +352,17 @@ impl Track {
         Self {
             space,
             cells,
-            barriers: BTreeMap::new(),
             transfers: Vec::new(),
             pairs: Vec::new(),
         }
     }
 
-    fn sync(&mut self, index: usize, event: &Event, point: &SyncPoint) {
-        for (start, end) in self.space.intervals(point.span) {
-            self.barriers
-                .entry(event.queue)
-                .or_default()
-                .push(Barrier { index, start, end });
-            if let Some(ownership) = point.ownership {
+    fn sync(&mut self, index: usize, event: &Event, point: &crate::frame::SyncPoint) {
+        if point.resource.is_none() {
+            return;
+        }
+        if let Some(ownership) = point.ownership {
+            for (start, end) in self.space.intervals(point.span) {
                 self.transfers.push(Transfer {
                     index,
                     queue: event.queue,
@@ -257,16 +414,22 @@ impl Track {
         event: &Event,
         edge: &ResourceEdge,
         order: &SubmissionOrder,
+        barriers: &Barriers,
         families: &BTreeMap<u32, u32>,
         conflicts: &mut Vec<Conflict>,
         seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
         resource: ObjectId,
+        pass_of: &[Option<usize>],
     ) {
         let access = Access {
             event: event.id.raw(),
             index,
             queue: event.queue,
             submission: event.submission,
+            stage: access::expand_stage_mask(edge.detail.stage),
+            reads: access::expand_access_mask(edge.detail.reads),
+            writes: access::expand_access_mask(edge.detail.writes),
+            pass: pass_of.get(index).copied().flatten(),
         };
         let writes = edge.access.writes();
         for (start, end) in self.space.intervals(edge.span) {
@@ -285,7 +448,9 @@ impl Track {
                     candidates.extend(previous_readers.iter().copied());
                 }
                 for previous in candidates {
-                    if !self.unordered(previous, access, key, stop, order, families) {
+                    if !self.unordered(
+                        previous, access, key, stop, order, barriers, families, resource,
+                    ) {
                         continue;
                     }
                     cell_unresolved = true;
@@ -381,6 +546,20 @@ impl Track {
         })
     }
 
+    fn attachment_ordered(previous: Access, current: Access) -> bool {
+        const ATTACHMENT_READS: u64 =
+            access::bits::COLOR_ATTACHMENT_READ | access::bits::DEPTH_STENCIL_ATTACHMENT_READ;
+        const ATTACHMENT_WRITES: u64 =
+            access::bits::COLOR_ATTACHMENT_WRITE | access::bits::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let attachment_accesses = |access: Access| {
+            access.writes & ATTACHMENT_WRITES != 0 || access.reads & ATTACHMENT_READS != 0
+        };
+        previous.pass.is_some()
+            && previous.pass == current.pass
+            && attachment_accesses(previous)
+            && attachment_accesses(current)
+    }
+
     fn unordered(
         &self,
         previous: Access,
@@ -388,39 +567,34 @@ impl Track {
         start: u64,
         end: u64,
         order: &SubmissionOrder,
+        barriers: &Barriers,
         families: &BTreeMap<u32, u32>,
+        resource: ObjectId,
     ) -> bool {
+        if Self::attachment_ordered(previous, current) {
+            return false;
+        }
         if previous.queue == HOST_QUEUE || current.queue == HOST_QUEUE {
             if previous.queue == HOST_QUEUE && current.queue == HOST_QUEUE {
                 return false;
             }
-            if previous.queue == HOST_QUEUE && current.queue != HOST_QUEUE {
-                return false;
+            if previous.queue == HOST_QUEUE {
+                return previous.submission >= current.submission;
             }
             return !order.ordered_after_wait(previous.submission, current.submission);
-        }
-        if previous.queue == current.queue {
-            if previous.submission == current.submission {
-                return false;
-            }
-            if order.ordered(previous.submission, current.submission) {
-                return false;
-            }
-            return !self.barriers.get(&previous.queue).is_some_and(|points| {
-                points.iter().any(|point| {
-                    point.index > previous.index
-                        && point.index < current.index
-                        && point.start < end
-                        && start < point.end
-                })
-            });
         }
         if order.ordered(previous.submission, current.submission)
             || order.ordered(current.submission, previous.submission)
         {
             return false;
         }
-        !self.transfer_ordered(previous, current, start, end, families)
+        if previous.queue != current.queue {
+            return !self.transfer_ordered(previous, current, start, end, families);
+        }
+        if self.transfer_ordered(previous, current, start, end, families) {
+            return false;
+        }
+        !barriers.proves(resource, start, end, previous, current)
     }
 
     fn unproven(&self) -> Vec<(u64, u64)> {
@@ -438,6 +612,24 @@ impl Track {
     }
 }
 
+fn pass_ancestors(events: &[Event]) -> Vec<Option<usize>> {
+    let mut result = vec![None; events.len()];
+    for (index, event) in events.iter().enumerate() {
+        let mut cursor = match event.kind == crate::frame::EventKind::Pass {
+            true => Some(index),
+            false => event.parent,
+        };
+        while let Some(node) = cursor {
+            if events[node].kind == crate::frame::EventKind::Pass {
+                result[index] = Some(node);
+                break;
+            }
+            cursor = events[node].parent;
+        }
+    }
+    result
+}
+
 pub fn analyze(
     capture: &Capture,
     frame: u32,
@@ -445,6 +637,8 @@ pub fn analyze(
     warnings: &mut Vec<String>,
 ) -> Vec<UnorderedSpan> {
     let order = SubmissionOrder::build(capture, frame);
+    let pass_of = pass_ancestors(events);
+    let barriers = Barriers::build(capture, events, &pass_of);
     let families: BTreeMap<u32, u32> = capture
         .queues
         .values()
@@ -468,6 +662,12 @@ pub fn analyze(
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (index, event) in events.iter().enumerate() {
+        if matches!(
+            event.kind,
+            crate::frame::EventKind::Acquire | crate::frame::EventKind::Present
+        ) {
+            continue;
+        }
         for edge in &event.edges {
             if edge.resource.is_none() {
                 continue;
@@ -480,10 +680,12 @@ pub fn analyze(
                     event,
                     edge,
                     &order,
+                    &barriers,
                     &families,
                     &mut conflicts,
                     &mut seen,
                     edge.resource,
+                    &pass_of,
                 );
         }
     }
@@ -535,7 +737,7 @@ pub fn analyze(
 fn describe(conflict: &Conflict, resource: ObjectId, place: &str) -> String {
     match conflict.kind {
         ConflictKind::SameQueue => format!(
-            "event {} and event {} both access resource #{} at {place} on queue {} from different submissions with no barrier between them, so the content there is undefined and replay cannot prove it",
+            "event {} and event {} both access resource #{} at {place} on queue {} with no synchronization chain covering the access types between them, so the content there is undefined and replay cannot prove it",
             conflict.earlier.event,
             conflict.later.event,
             resource.raw(),
@@ -568,10 +770,64 @@ fn describe(conflict: &Conflict, resource: ObjectId, place: &str) -> String {
 fn space_of(capture: &Capture, resource: ObjectId) -> Space {
     match capture.objects.get(resource).map(|entry| &entry.object) {
         Some(Object::Buffer(buffer)) => Space::Buffer { size: buffer.size },
-        Some(Object::Image(image)) => Space::Image {
-            mips: u64::from(image.mip_levels),
-            layers: u64::from(image.array_layers),
-        },
+        Some(Object::Image(image)) => {
+            let mut aspects = 0u32;
+            if let Some(format) = lampas_image::PixelFormat::from_vulkan_raw(image.format) {
+                if format
+                    .aspect_bytes(lampas_image::ImageAspect::Color)
+                    .is_some()
+                    || (format
+                        .aspect_bytes(lampas_image::ImageAspect::Depth)
+                        .is_none()
+                        && format
+                            .aspect_bytes(lampas_image::ImageAspect::Stencil)
+                            .is_none()
+                        && format
+                            .aspect_bytes(lampas_image::ImageAspect::Plane0)
+                            .is_none())
+                {
+                    aspects |= lampas_model::vulkan::layout::ASPECT_COLOR;
+                }
+                if format
+                    .aspect_bytes(lampas_image::ImageAspect::Depth)
+                    .is_some()
+                {
+                    aspects |= lampas_model::vulkan::layout::ASPECT_DEPTH;
+                }
+                if format
+                    .aspect_bytes(lampas_image::ImageAspect::Stencil)
+                    .is_some()
+                {
+                    aspects |= lampas_model::vulkan::layout::ASPECT_STENCIL;
+                }
+                for (aspect, flag) in [
+                    (
+                        lampas_image::ImageAspect::Plane0,
+                        lampas_model::vulkan::layout::ASPECT_PLANE_0,
+                    ),
+                    (
+                        lampas_image::ImageAspect::Plane1,
+                        lampas_model::vulkan::layout::ASPECT_PLANE_1,
+                    ),
+                    (
+                        lampas_image::ImageAspect::Plane2,
+                        lampas_model::vulkan::layout::ASPECT_PLANE_2,
+                    ),
+                ] {
+                    if format.aspect_bytes(aspect).is_some() {
+                        aspects |= flag;
+                    }
+                }
+            }
+            if aspects == 0 {
+                aspects = lampas_model::vulkan::layout::ASPECT_COLOR;
+            }
+            Space::Image {
+                mips: u64::from(image.mip_levels),
+                layers: u64::from(image.array_layers),
+                aspects,
+            }
+        }
         _ => Space::Opaque,
     }
 }
@@ -714,67 +970,45 @@ impl SubmissionOrder {
                             .push((event.sequence, *value));
                     }
                 }
-                FrameOp::HostImage(_)
-                | FrameOp::HostWrite(_)
+                FrameOp::HostWrite(_)
+                | FrameOp::HostImage(_)
                 | FrameOp::QueryPoolReset(_)
                 | FrameOp::SparseBind(_) => {}
             }
         }
-        for candidates in signals.values_mut() {
-            candidates.sort_by_key(|(sequence, _)| *sequence);
-        }
         let mut successors: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        let mut consumed: BTreeMap<ObjectId, std::collections::BTreeSet<u64>> = BTreeMap::new();
-        for (consumer, semaphore, value) in &waits {
-            let Some(candidates) = signals.get(semaphore) else {
+        for (consumer, semaphore, value) in waits {
+            let Some(&consumer_index) = index_of.get(&consumer) else {
                 continue;
             };
-            let producers: Vec<u64> = if timeline.contains(semaphore) {
-                candidates
-                    .iter()
-                    .filter(|(sequence, signaled)| sequence != consumer && signaled >= value)
-                    .min_by_key(|(sequence, signaled)| (*signaled, *sequence))
-                    .map(|(sequence, _)| vec![*sequence])
-                    .unwrap_or_default()
-            } else {
-                let candidate = candidates
-                    .iter()
-                    .filter(|(sequence, _)| sequence < consumer)
-                    .filter(|(sequence, _)| {
-                        !consumed
-                            .get(semaphore)
-                            .is_some_and(|used| used.contains(sequence))
-                    })
-                    .max_by_key(|(sequence, _)| *sequence);
-                match candidate {
-                    Some((sequence, _)) => {
-                        consumed.entry(*semaphore).or_default().insert(*sequence);
-                        vec![*sequence]
-                    }
-                    None => Vec::new(),
-                }
-            };
-            let Some(&to) = index_of.get(consumer) else {
+            let Some(candidates) = signals.get(&semaphore) else {
                 continue;
             };
-            for producer in producers {
-                let Some(&from) = index_of.get(&producer) else {
+            for (producer, signal_value) in candidates {
+                let Some(&producer_index) = index_of.get(producer) else {
                     continue;
                 };
-                if from != to && !successors[from].contains(&to) {
-                    successors[from].push(to);
+                if timeline.contains(&semaphore) {
+                    if *signal_value < value {
+                        continue;
+                    }
+                } else if producer >= &consumer {
+                    continue;
                 }
+                successors[producer_index].push(consumer_index);
             }
         }
         let mut reachable = vec![vec![false; nodes.len()]; nodes.len()];
-        for (start, entry) in reachable.iter_mut().enumerate() {
-            let mut pending = successors[start].clone();
+        for (start, row) in reachable.iter_mut().enumerate() {
+            let mut pending: Vec<usize> = vec![start];
             while let Some(node) = pending.pop() {
-                if entry[node] {
-                    continue;
+                for successor in successors[node].iter().copied() {
+                    if row[successor] {
+                        continue;
+                    }
+                    row[successor] = true;
+                    pending.push(successor);
                 }
-                entry[node] = true;
-                pending.extend(successors[node].iter().copied());
             }
         }
         Self {
@@ -792,7 +1026,7 @@ impl SubmissionOrder {
 
     fn ordered(&self, producer: u64, consumer: u64) -> bool {
         if producer == consumer {
-            return true;
+            return false;
         }
         match (self.index_of.get(&producer), self.index_of.get(&consumer)) {
             (Some(&from), Some(&to)) => self.reachable[from][to],

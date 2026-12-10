@@ -153,6 +153,7 @@ enum PropertyArg {
     Differs,
     Fails,
     Identical,
+    Validation,
 }
 
 impl From<PropertyArg> for lampas_minimize::Property {
@@ -161,6 +162,7 @@ impl From<PropertyArg> for lampas_minimize::Property {
             PropertyArg::Differs => Self::Differs,
             PropertyArg::Fails => Self::Fails,
             PropertyArg::Identical => Self::Identical,
+            PropertyArg::Validation => Self::Validation,
         }
     }
 }
@@ -551,6 +553,22 @@ enum Command {
             help = "Run a custom oracle instead, as the last arguments; {capture} expands to the candidate path, exit code 0 means the property holds"
         )]
         oracle: Vec<String>,
+        #[arg(
+            long,
+            help = "Frame index the capture minimizes down to; defaults to the last captured frame"
+        )]
+        frame: Option<u32>,
+        #[arg(
+            long,
+            conflicts_with = "no_validate",
+            help = "Drive the replay oracle with the Vulkan validation layer active; this is the default"
+        )]
+        validate: bool,
+        #[arg(
+            long,
+            help = "Disable the Vulkan validation layer in the replay oracle"
+        )]
+        no_validate: bool,
     },
     #[command(about = "Compare two captures")]
     Diff {
@@ -1185,12 +1203,18 @@ pub fn run() -> Result<(), Error> {
             out,
             property,
             oracle,
+            frame,
+            no_validate,
+            ..
         } => {
-            let plan = lampas_minimize::CapturePlan::load(&capture).map_err(Error::Minimize)?;
+            let plan =
+                lampas_minimize::CapturePlan::load(&capture, frame).map_err(Error::Minimize)?;
             let kind = if oracle.is_empty() {
                 lampas_minimize::OracleKind::Replay {
                     property: property.into(),
                     lampas: lampas_minimize::lampas_executable().map_err(Error::Minimize)?,
+                    validate: !no_validate,
+                    frame,
                 }
             } else {
                 let mut arguments = oracle;
@@ -1200,7 +1224,7 @@ pub fn run() -> Result<(), Error> {
             let mut tester = lampas_minimize::ProcessOracle::new(kind);
             let outcome = lampas_minimize::minimize(&plan, &capture, &out, &mut tester)
                 .map_err(Error::Minimize)?;
-            report::minimize(&outcome)
+            report::minimize(&outcome, tester.notes())
         }
         Command::Diff {
             left,

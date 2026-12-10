@@ -16,6 +16,10 @@ fn identified(name: &str, fallback: &str) -> String {
     }
 }
 
+fn hex_text(value: &[u8]) -> String {
+    value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn timestamp(seconds: u64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(seconds as i64) {
         Ok(value) => format!(
@@ -378,16 +382,17 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
         );
     }
     for device in &capture.physical_devices {
-        fact(
-            "gpu",
-            format!(
-                "{} {} {} driver={}",
-                quote(&identified(&device.name, "-")),
-                names::physical_device_type(device.device_type).unwrap_or("?"),
-                api_version(device.api_version),
-                device.driver_version
-            ),
+        let mut gpu = format!(
+            "{} {} {} driver={}",
+            quote(&identified(&device.name, "-")),
+            names::physical_device_type(device.device_type).unwrap_or("?"),
+            api_version(device.api_version),
+            device.driver_version
         );
+        if device.device_uuid != [0; 16] {
+            gpu.push_str(&format!(" uuid={}", hex_text(&device.device_uuid)));
+        }
+        fact("gpu", gpu);
         if !device.memory_heaps.is_empty() {
             let memory: u64 = device.memory_heaps.iter().map(|heap| heap.size).sum();
             fact(
@@ -400,13 +405,31 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 ),
             );
         }
+        for family in &device.queue_families {
+            fact(
+                "queueFamily",
+                format!(
+                    "{} queues={} {} bits={}",
+                    family.index,
+                    family.queue_count,
+                    names::queue_flag(family.flags),
+                    family.timestamp_valid_bits
+                ),
+            );
+        }
     }
-    if let Some(device) = capture.devices.first() {
+    let logical = capture.devices.len() > 1;
+    for (device_index, device) in capture.devices.iter().enumerate() {
+        let prefix = if logical {
+            format!("d{device_index} ")
+        } else {
+            String::new()
+        };
         for family in &device.queue_families {
             fact(
                 "family",
                 format!(
-                    "{} queues={} {}",
+                    "{prefix}{} queues={} {}",
                     family.index,
                     family.queue_count(),
                     names::queue_flag(family.flags)
@@ -416,7 +439,7 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
         fact(
             "features",
             format!(
-                "blocks={} values={} enabled={}",
+                "{prefix}blocks={} values={} enabled={}",
                 device.enabled_features.len(),
                 device
                     .enabled_features
@@ -434,7 +457,10 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
     for queue in capture.queues.values() {
         fact(
             "queue",
-            format!("{} family={} index={}", queue.id, queue.family, queue.index),
+            format!(
+                "{} device={} family={} index={}",
+                queue.id, queue.device, queue.family, queue.index
+            ),
         );
     }
     let mut indices = capture.frames.clone();
@@ -558,6 +584,16 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 bytes(overhead.readback_bytes),
                 overhead.record_commands,
                 duration(overhead.record_nanos)
+            ),
+        );
+        fact(
+            "overheadSegments",
+            format!(
+                "drain={} gate={} join={} finalize={}",
+                duration(overhead.drain_nanos),
+                duration(overhead.gate_nanos),
+                duration(overhead.join_nanos),
+                duration(overhead.finalize_nanos)
             ),
         );
     }
@@ -3155,7 +3191,7 @@ pub fn history(history: &lampas_frame::history::History) -> String {
     out
 }
 
-pub fn minimize(outcome: &lampas_minimize::Outcome) -> String {
+pub fn minimize(outcome: &lampas_minimize::Outcome, notes: &[String]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "minimized {}
@@ -3168,6 +3204,11 @@ pub fn minimize(outcome: &lampas_minimize::Outcome) -> String {
         outcome.progress.kept, outcome.progress.total
     ));
     out.push_str(&format!(
+        "commands {}/{}
+",
+        outcome.progress.units_kept, outcome.progress.units_total
+    ));
+    out.push_str(&format!(
         "bytes {} of {}
 ",
         bytes(outcome.progress.bytes),
@@ -3178,7 +3219,7 @@ pub fn minimize(outcome: &lampas_minimize::Outcome) -> String {
 ",
         outcome.progress.iterations
     ));
-    for line in &outcome.progress.log {
+    for line in notes.iter().chain(outcome.progress.log.iter()) {
         out.push_str(&format!(
             "note {}
 ",

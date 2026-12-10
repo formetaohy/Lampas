@@ -38,6 +38,8 @@ impl CommandRun {
     }
 }
 
+pub const COMMAND_BLOCK_TARGET_BYTES: usize = 256 << 10;
+
 pub struct CommandBlockEncoder {
     writer: Writer,
     commands: usize,
@@ -149,6 +151,67 @@ impl Iterator for CommandBlockDecoder {
 
 impl ExactSizeIterator for CommandBlockDecoder {}
 
+pub struct CommandBlockScanner<'a> {
+    data: &'a [u8],
+    position: usize,
+    remaining: usize,
+}
+
+impl<'a> CommandBlockScanner<'a> {
+    pub fn new(data: &'a [u8]) -> Result<(Self, u32)> {
+        let mut reader = Reader::new(data);
+        let recording = reader.u32()?;
+        let commands = reader.count()?;
+        let position = reader.position();
+        Ok((
+            Self {
+                data,
+                position,
+                remaining: commands,
+            },
+            recording,
+        ))
+    }
+
+    pub fn entries(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl<'a> Iterator for CommandBlockScanner<'a> {
+    type Item = Result<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let start = self.position;
+        let mut reader = Reader::new(&self.data[start..]);
+        let result: Result<&'a [u8]> = (|| {
+            let length = reader.count()?;
+            reader.slice(length)?;
+            Ok(&self.data[start..start + reader.position()])
+        })();
+        match result {
+            Ok(bytes) => {
+                self.position += reader.position();
+                Some(Ok(bytes))
+            }
+            Err(error) => {
+                self.remaining = 0;
+                Some(Err(error))
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a> ExactSizeIterator for CommandBlockScanner<'a> {}
+
 #[derive(Clone, Debug)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
@@ -158,6 +221,7 @@ pub enum Record {
     Queue(QueueInfo),
     ObjectCreated {
         id: ObjectId,
+        device: Option<u32>,
         name: String,
         object: Box<Object>,
     },
@@ -306,8 +370,14 @@ impl Record {
             Self::PhysicalDevice(info) => info.encode(&mut writer)?,
             Self::Device(info) => info.encode(&mut writer)?,
             Self::Queue(info) => info.encode(&mut writer)?,
-            Self::ObjectCreated { id, name, object } => {
+            Self::ObjectCreated {
+                id,
+                device,
+                name,
+                object,
+            } => {
                 writer.u32(id.raw());
+                crate::codec::put_option_u32(&mut writer, *device);
                 writer.string(name)?;
                 object.encode(&mut writer)?;
             }
@@ -452,6 +522,7 @@ impl Record {
         } else if id == ids::OBJECT_CREATED {
             Self::ObjectCreated {
                 id: ObjectId::from_raw(reader.u32()?),
+                device: crate::codec::get_option_u32(&mut reader)?,
                 name: reader.string()?,
                 object: Box::new(Object::decode(&mut reader)?),
             }

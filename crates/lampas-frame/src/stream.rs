@@ -87,7 +87,10 @@ impl CommandStream {
                 found: decoder.recording(),
             });
         }
-        if decoder.remaining() == 0 || decoder.remaining() as u32 > self.remaining {
+        if decoder.remaining() == 0 {
+            return Ok(true);
+        }
+        if decoder.remaining() as u32 > self.remaining {
             return Err(Error::StreamCount {
                 recording: self.recording,
             });

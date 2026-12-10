@@ -4,5 +4,8 @@ pub mod record;
 pub mod vulkan;
 
 pub use error::{Error, Result};
-pub use record::{CommandBlockDecoder, CommandBlockEncoder, CommandRun, Record};
+pub use record::{
+    COMMAND_BLOCK_TARGET_BYTES, CommandBlockDecoder, CommandBlockEncoder, CommandBlockScanner,
+    CommandRun, Record,
+};
 pub use vulkan::names;

@@ -1510,6 +1510,43 @@ fn get_dependency(reader: &mut Reader<'_>) -> Result<EventDependency> {
 }
 
 impl Command {
+    pub fn is_action(&self) -> bool {
+        matches!(
+            self,
+            Self::Draw { .. }
+                | Self::DrawIndexed { .. }
+                | Self::DrawIndirect { .. }
+                | Self::DrawIndirectCount { .. }
+                | Self::DrawMulti { .. }
+                | Self::DrawMultiIndexed { .. }
+                | Self::DrawMeshTasks { .. }
+                | Self::DrawMeshTasksNv { .. }
+                | Self::DrawMeshTasksIndirect { .. }
+                | Self::DrawMeshTasksIndirectCount { .. }
+                | Self::Dispatch { .. }
+                | Self::DispatchIndirect { .. }
+                | Self::DispatchBase { .. }
+                | Self::TraceRays { .. }
+                | Self::TraceRaysIndirect { .. }
+                | Self::TraceRaysIndirect2 { .. }
+                | Self::CopyBuffer { .. }
+                | Self::CopyBufferImage { .. }
+                | Self::CopyImage { .. }
+                | Self::BlitImage { .. }
+                | Self::ResolveImage { .. }
+                | Self::ClearColorImage { .. }
+                | Self::ClearDepthStencilImage { .. }
+                | Self::ClearAttachments { .. }
+                | Self::FillBuffer { .. }
+                | Self::UpdateBuffer { .. }
+                | Self::WriteBufferMarker { .. }
+                | Self::CopyQueryPoolResults { .. }
+                | Self::BuildAccelerationStructures { .. }
+                | Self::CopyAccelerationStructure { .. }
+                | Self::WriteAccelerationStructuresProperties { .. }
+        )
+    }
+
     pub fn sbt_regions(&self) -> Option<[&SbtRegion; 4]> {
         match self {
             Self::TraceRays {

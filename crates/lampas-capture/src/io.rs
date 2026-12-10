@@ -7,8 +7,6 @@ use lampas_model::Record as CaptureRecord;
 
 use crate::state::RecordingBuffer;
 
-pub const BLOCK_TARGET_BYTES: usize = 256 << 10;
-
 pub struct CapturePayload {
     pub path: PathBuf,
     pub spool: SpoolTarget,
@@ -20,7 +18,10 @@ pub struct CapturePayload {
 
 impl CapturePayload {
     pub fn write(mut self) -> Result<PathBuf, lampas_format::Error> {
+        let started = std::time::Instant::now();
         let recordings = encode_recordings(&mut self.recordings, &self.spool)?;
+        crate::state::account_finalize(started.elapsed());
+        let written_started = std::time::Instant::now();
         let sections = [
             Section {
                 kind: SectionKind::Objects,
@@ -39,7 +40,23 @@ impl CapturePayload {
                 spool: &self.frames,
             },
         ];
-        lampas_format::write(&self.path, GraphicsApi::Vulkan, &sections).map(|written| written.path)
+        let written = lampas_format::write(&self.path, GraphicsApi::Vulkan, &sections)
+            .map(|written| written.path);
+        crate::state::account_finalize(written_started.elapsed());
+        if std::env::var_os("LAMPAS_CAPTURE_TRACE").is_some() {
+            let (drain, gate, join, finalize) = crate::state::overhead_segments();
+            let (copied, copied_full) = crate::state::copy_metering();
+            eprintln!(
+                "w capture overhead segments drain {} ms, gate {} ms, join {} ms, finalize {} ms, copies {} MiB of {} MiB full",
+                drain as f64 / 1e6,
+                gate as f64 / 1e6,
+                join as f64 / 1e6,
+                finalize as f64 / 1e6,
+                copied as f64 / 1048576.0,
+                copied_full as f64 / 1048576.0
+            );
+        }
+        written
     }
 }
 

@@ -268,18 +268,32 @@ pub fn ordered_stage(job: Option<crate::readback::CaptureJob>) -> Option<u64> {
         .iter()
         .map(|snapshot| snapshot.queue.as_raw() as usize)
         .collect();
+    let started = std::time::Instant::now();
+    let mut warnings = state::drain_activation(&triggers);
     let waits = state::take_drain_waits(&triggers);
-    let mut warnings = drain_queues(waits);
+    let waits: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> = waits
+        .into_iter()
+        .filter(|(queue, _)| !state::queue_timeline_active(*queue))
+        .collect();
+    warnings.append(&mut drain_queues(waits));
+    state::account_drain(started.elapsed());
     read_queries(&job, &mut warnings);
     crate::readback::readback().stage_job(job, warnings)
 }
 
 pub fn gate_readbacks(queue: vk::Queue) {
-    let blocking: Vec<(u64, std::sync::Arc<crate::executor::Shared>)> =
-        { crate::readback::readback().blocking_readbacks(queue.as_raw() as usize) };
-    for (sequence, shared) in blocking {
-        shared.wait(sequence);
+    if state::queue_timeline_active(queue) {
+        return;
     }
+    let controls = { crate::readback::readback().blocking_readbacks(queue.as_raw() as usize) };
+    if controls.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    for control in controls {
+        control.wait_signaled();
+    }
+    state::account_gate(started.elapsed());
 }
 
 fn discard_staged(staged: Option<u64>) {
@@ -288,13 +302,118 @@ fn discard_staged(staged: Option<u64>) {
     }
 }
 
-unsafe fn submit_impl(
+pub enum SubmitSlice<'a> {
+    Legacy(&'a [vk::SubmitInfo<'a>]),
+    Extended(&'a [vk::SubmitInfo2<'a>]),
+}
+
+pub struct SubmitEntry {
+    pub legacy: crate::ffi::FnQueueSubmit,
+    pub extended: Option<crate::ffi::FnQueueSubmit2>,
+}
+
+impl SubmitSlice<'_> {
+    fn len(&self) -> u32 {
+        match self {
+            SubmitSlice::Legacy(submits) => submits.len() as u32,
+            SubmitSlice::Extended(submits) => submits.len() as u32,
+        }
+    }
+}
+
+fn plain_submit(
+    entry: &SubmitEntry,
     queue: vk::Queue,
-    submit_count: u32,
-    captures: Vec<SubmitCapture>,
-    driver: impl FnOnce() -> vk::Result,
+    submits: &SubmitSlice<'_>,
     fence: vk::Fence,
 ) -> vk::Result {
+    let _call = crate::gate::driver().enter(queue);
+    match submits {
+        SubmitSlice::Legacy(submits) => unsafe {
+            (entry.legacy)(queue, submits.len() as u32, submits.as_ptr(), fence)
+        },
+        SubmitSlice::Extended(submits) => match entry.extended {
+            Some(extended) => unsafe {
+                extended(queue, submits.len() as u32, submits.as_ptr(), fence)
+            },
+            None => vk::Result::ERROR_INITIALIZATION_FAILED,
+        },
+    }
+}
+
+fn sibling_copy_waits(device: usize, queue: vk::Queue) -> Vec<(vk::Semaphore, u64)> {
+    let mut waits = Vec::new();
+    for (handle, sync) in state::device_queue_syncs(device) {
+        if handle == queue.as_raw() as usize {
+            continue;
+        }
+        let water = sync.copies.high_water();
+        if water > 0 {
+            waits.push((sync.copies.semaphore, water));
+        }
+    }
+    waits
+}
+
+fn injected_submit(
+    entry: &SubmitEntry,
+    queue: vk::Queue,
+    device: usize,
+    sync: &crate::timelines::QueueSync,
+    submits: &SubmitSlice<'_>,
+    fence: vk::Fence,
+) -> Option<vk::Result> {
+    let waits = sibling_copy_waits(device, queue);
+    let _call = crate::gate::driver().enter(queue);
+    match submits {
+        SubmitSlice::Legacy(slice) => {
+            if !crate::timelines::InjectedSubmits::valid(slice) {
+                return None;
+            }
+            let value = sync.work.allocate();
+            let built = crate::timelines::InjectedSubmits::build(
+                slice,
+                &waits,
+                Some((sync.work.semaphore, value)),
+            )
+            .expect("lampas validated submit chains before injection");
+            Some(unsafe {
+                (entry.legacy)(
+                    queue,
+                    built.infos().len() as u32,
+                    built.infos().as_ptr(),
+                    fence,
+                )
+            })
+        }
+        SubmitSlice::Extended(slice) => {
+            let extended = entry.extended?;
+            let value = sync.work.allocate();
+            let built = crate::timelines::InjectedSubmits2::build(
+                slice,
+                &waits,
+                Some((sync.work.semaphore, value)),
+            );
+            Some(unsafe {
+                extended(
+                    queue,
+                    built.infos().len() as u32,
+                    built.infos().as_ptr(),
+                    fence,
+                )
+            })
+        }
+    }
+}
+
+unsafe fn submit_impl(
+    queue: vk::Queue,
+    captures: Vec<SubmitCapture>,
+    submits: SubmitSlice<'_>,
+    entry: SubmitEntry,
+    fence: vk::Fence,
+) -> vk::Result {
+    let submit_count = submits.len();
     let mut scan = crate::scan::scan_submit(&captures);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
@@ -308,7 +427,24 @@ unsafe fn submit_impl(
         layer.plan_submit(queue, &captures, scan, resolved)
     };
     let staged = ordered_stage(plan.take_job());
-    let result = driver();
+    let sync = state::queue_timeline_sync(queue);
+    let result = match sync {
+        Some((device, sync)) => {
+            match injected_submit(&entry, queue, device, &sync, &submits, fence) {
+                Some(result) => result,
+                None => {
+                    state::downgrade_device_sync(device);
+                    for control in
+                        crate::readback::readback().blocking_readbacks(queue.as_raw() as usize)
+                    {
+                        control.wait_signaled();
+                    }
+                    plain_submit(&entry, queue, &submits, fence)
+                }
+            }
+        }
+        None => plain_submit(&entry, queue, &submits, fence),
+    };
     if result != vk::Result::SUCCESS {
         discard_staged(staged);
         let mut layer = state::layer();
@@ -350,11 +486,11 @@ pub unsafe extern "system" fn submit(
     let result = unsafe {
         submit_impl(
             queue,
-            submit_count,
             captures,
-            || {
-                let _call = crate::gate::driver().enter(queue);
-                (next.queue_submit)(queue, submit_count, submits.as_ptr(), fence)
+            SubmitSlice::Legacy(submits),
+            SubmitEntry {
+                legacy: next.queue_submit,
+                extended: None,
             },
             fence,
         )
@@ -390,11 +526,11 @@ pub unsafe extern "system" fn submit2(
     let result = unsafe {
         submit_impl(
             queue,
-            submit_count,
             captures,
-            || {
-                let _call = crate::gate::driver().enter(queue);
-                next_submit(queue, submit_count, submits.as_ptr(), fence)
+            SubmitSlice::Extended(submits),
+            SubmitEntry {
+                legacy: next.queue_submit,
+                extended: next.queue_submit2,
             },
             fence,
         )
@@ -708,7 +844,7 @@ pub unsafe extern "system" fn present(
         let sequence = layer.reserve_sequence();
         let present = Present {
             sequence,
-            queue: layer.queue_info(queue).map(|info| info.id).unwrap_or(0),
+            queue: layer.queue_id_or_none(queue),
             frame_index,
             present_id: present_id(info),
             swapchains: scan.swapchains.clone(),
@@ -739,7 +875,45 @@ pub unsafe extern "system" fn present(
         let _call = crate::gate::driver().enter(queue);
         next_present(queue, present_info)
     };
-    let presented = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);
+    let aggregate_success = matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR);
+    let results: Option<Vec<vk::Result>> = if info.p_results.is_null() || !aggregate_success {
+        None
+    } else {
+        Some(unsafe {
+            std::slice::from_raw_parts(info.p_results, info.swapchain_count as usize).to_vec()
+        })
+    };
+    let successful = |index: usize| match &results {
+        Some(results) => results.get(index).is_some_and(|entry| {
+            matches!(*entry, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR)
+        }),
+        None => aggregate_success,
+    };
+    let successes = (0..scan.swapchains.len())
+        .filter(|index| successful(*index))
+        .count();
+    let presented = successes > 0;
+    let mut failed_swapchains: Vec<usize> = Vec::new();
+    if presented {
+        for (index, entry) in scan.swapchains.iter().enumerate() {
+            if successful(index) {
+                continue;
+            }
+            failed_swapchains.push(index);
+            state::layer().warning(format!(
+                "present of swapchain #{} image {} on queue 0x{:x} failed while other swapchains succeeded, so that swapchain is excluded from the frame's present attribution",
+                entry.swapchain,
+                entry.image,
+                queue.as_raw()
+            ));
+        }
+    }
+    let refine = |mut present: Present| {
+        for index in failed_swapchains.iter().rev() {
+            present.swapchains.remove(*index);
+        }
+        present
+    };
     if !presented {
         if record_only.is_some() || snapshot.is_some() || boundary.is_some() {
             discard_staged(staged);
@@ -751,13 +925,13 @@ pub unsafe extern "system" fn present(
         }
     } else {
         if let Some(present) = record_only {
-            state::layer().finish_present(present);
+            state::layer().finish_present(refine(present));
         }
         if let Some(present) = snapshot {
-            state::layer().finish_present(present);
+            state::layer().finish_present(refine(present));
         }
         if let Some(present) = boundary {
-            state::layer().finish_present(present);
+            state::layer().finish_present(refine(present));
         }
         if staged.is_some() && final_frame {
             drop(_order);

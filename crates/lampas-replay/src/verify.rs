@@ -902,6 +902,7 @@ pub fn run(
     }
     let nondeterministic = &opaque;
     let coverages = write_coverage(model);
+    let residency = lampas_frame::residency(capture, frame);
     let mut ids: std::collections::BTreeSet<ObjectId> = capture
         .contents
         .keys()
@@ -910,9 +911,43 @@ pub fn run(
     ids.extend(frame_resources.iter().copied());
     let empty: Vec<Span> = Vec::new();
     let none: Vec<ResourceSpan> = Vec::new();
+    let mut gap_ranges: std::collections::BTreeSet<(ObjectId, u64, u64)> =
+        std::collections::BTreeSet::new();
     for id in ids {
         let content = capture.resource_content(frame, id);
         let Some(content) = content else {
+            if let Some(sparse) = residency.get(&id) {
+                let mut gap_bytes: u64 = 0;
+                for &(memory, offset, size) in &sparse.memory_ranges {
+                    let backing = capture.resource_content(frame, memory);
+                    let covered = backing.is_some_and(|backing| {
+                        backing
+                            .end
+                            .as_ref()
+                            .is_some_and(ContentSnapshot::is_complete)
+                    });
+                    if covered {
+                        continue;
+                    }
+                    if !gap_ranges.insert((memory, offset, size)) {
+                        continue;
+                    }
+                    gap_bytes = gap_bytes.saturating_add(size);
+                }
+                let compared_bytes = sparse.resident_bytes.saturating_sub(gap_bytes);
+                if gap_bytes != 0 {
+                    totals.uncaptured += 1;
+                    totals.uncaptured_bytes = totals.uncaptured_bytes.saturating_add(gap_bytes);
+                    crate::replay::trace(&format!(
+                        "resource #{id} is a sparse resource whose bindings reach memory the capture holds no complete content for, so {gap_bytes} byte(s) cannot be compared"
+                    ));
+                } else if compared_bytes != 0 {
+                    crate::replay::trace(&format!(
+                        "resource #{id} is a sparse resource; its {compared_bytes} resident byte(s) are compared through the memory objects backing its bindings"
+                    ));
+                }
+                continue;
+            }
             if comparable_resource(capture, id) {
                 totals.uncaptured += 1;
                 totals.uncaptured_bytes = totals
@@ -1314,9 +1349,12 @@ fn compare_samples(
         source_samples,
     } = request;
     let actual = reader.samples(id, format, extent, after)?;
-    let mut groups = std::collections::BTreeSet::new();
+    let mut groups: std::collections::BTreeMap<(u32, u32, lampas_image::ImageAspect), u64> =
+        std::collections::BTreeMap::new();
     for (layer, read) in after.iter().zip(&actual) {
-        groups.insert((layer.mip_level, layer.array_layer, layer.aspect));
+        groups
+            .entry((layer.mip_level, layer.array_layer, layer.aspect))
+            .or_insert(layer.data.len() as u64);
         if unordered_layer(spans, layer) {
             totals.unordered_bytes = totals
                 .unordered_bytes
@@ -1352,15 +1390,12 @@ fn compare_samples(
         }
         totals.excluded_bytes(0, &layer.data, read, skips);
     }
-    let stored = samples.stored_samples();
-    if stored < source_samples {
-        for layer in after {
-            if !groups.contains(&(layer.mip_level, layer.array_layer, layer.aspect)) {
-                continue;
-            }
-            totals.unverified = totals.unverified.saturating_add(
-                layer.data.len() as u64 * u64::from(source_samples.saturating_sub(stored)),
-            );
+    let missing = source_samples.saturating_sub(samples.stored_samples());
+    if missing != 0 {
+        for len in groups.values() {
+            totals.unverified = totals
+                .unverified
+                .saturating_add(len.saturating_mul(u64::from(missing)));
         }
     }
     Ok(())

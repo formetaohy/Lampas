@@ -260,6 +260,18 @@ fn emit_build_acceleration_structures(
         }
         for build in builds {
             note_build_resources(state, build);
+            if !build.scratch.buffer.is_none() {
+                state
+                    .transfer_writes
+                    .push((build.scratch.buffer, 0, u64::MAX));
+            }
+            if let Some((backing, backing_offset)) =
+                crate::state::acceleration_backing(build.destination)
+            {
+                state
+                    .transfer_writes
+                    .push((backing, backing_offset, u64::MAX));
+            }
         }
     });
 }
@@ -415,6 +427,11 @@ pub fn copy_acceleration_structure(
         writer.u32(mode);
         state.use_resource(source);
         state.use_resource(destination);
+        if let Some((backing, backing_offset)) = crate::state::acceleration_backing(destination) {
+            state
+                .transfer_writes
+                .push((backing, backing_offset, u64::MAX));
+        }
     });
 }
 

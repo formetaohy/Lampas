@@ -119,11 +119,9 @@ impl Layer {
         {
             let mut ranges = tables().host_write_ranges_write();
             for write in &attributed {
-                ranges.insert(
-                    write.memory,
-                    write.memory_offset,
-                    write.memory_offset.saturating_add(write.data.len() as u64),
-                );
+                let end = write.memory_offset.saturating_add(write.data.len() as u64);
+                ranges.insert(write.memory, write.memory_offset, end);
+                crate::dirty::note_memory_write(write.memory, write.memory_offset, end);
             }
         }
         for write in attributed {

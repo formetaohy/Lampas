@@ -12,8 +12,12 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("model: {0}")]
     Model(#[from] lampas_model::Error),
+    #[error("binary: {0}")]
+    Binary(#[from] lampas_core::binary::Error),
     #[error("the capture holds no frame")]
     NoFrame,
+    #[error("the capture has no frame {0}")]
+    MissingFrame(u32),
     #[error("the oracle never held on the full capture, so nothing can be minimized")]
     NeverHeld,
     #[error("oracle child process failed to spawn: {0}")]
@@ -22,6 +26,12 @@ pub enum Error {
     OracleOutput,
     #[error("the capture holds no submitted command buffers to minimize")]
     EmptyUniverse,
+    #[error("frame level pruning broke the oracle on the untouched capture, so pruning is unsound")]
+    PruneUnsound,
+    #[error("the final minimized capture no longer satisfies the oracle")]
+    FinalOracle,
+    #[error("destination exists: {0}")]
+    DestinationExists(std::path::PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,4 +43,8 @@ pub enum Verdict {
 
 pub trait Oracle {
     fn test(&mut self, candidate: &Path) -> Verdict;
+
+    fn calibrate(&mut self, input: &Path) -> Verdict {
+        self.test(input)
+    }
 }

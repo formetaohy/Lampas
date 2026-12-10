@@ -439,6 +439,17 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    if !segments.is_empty() {
+        let started = std::time::Instant::now();
+        let mut waited = false;
+        for control in crate::state::reads_referencing_memory(watch.memory) {
+            control.wait_signaled();
+            waited = true;
+        }
+        if waited {
+            crate::state::account_gate(started.elapsed());
+        }
+    }
     let mut written: Vec<(u64, u64)> = Vec::new();
     for (start, bytes) in &segments {
         let end = start.saturating_add(bytes.len() as u64);

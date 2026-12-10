@@ -103,6 +103,7 @@ impl ResourceContent {
 #[derive(Clone, Debug)]
 pub struct ObjectEntry {
     pub id: ObjectId,
+    pub device: Option<u32>,
     pub name: String,
     pub object: Object,
     pub bindings: Vec<DescriptorBindingContent>,
@@ -134,11 +135,12 @@ impl ObjectTable {
             .filter(|name| !name.is_empty())
     }
 
-    pub fn insert(&mut self, id: ObjectId, name: String, object: Object) {
+    pub fn insert(&mut self, id: ObjectId, device: Option<u32>, name: String, object: Object) {
         self.entries.insert(
             id,
             ObjectEntry {
                 id,
+                device,
                 name,
                 object,
                 bindings: Vec::new(),
@@ -441,8 +443,13 @@ impl Capture {
                 Record::Queue(info) => {
                     capture.queues.insert(info.id, info);
                 }
-                Record::ObjectCreated { id, name, object } => {
-                    capture.objects.insert(id, name, *object);
+                Record::ObjectCreated {
+                    id,
+                    device,
+                    name,
+                    object,
+                } => {
+                    capture.objects.insert(id, device, name, *object);
                 }
                 Record::ObjectDestroyed(id) => capture.objects.mark_destroyed(id),
                 Record::ObjectNamed { id, name } => capture.objects.rename(id, name),
@@ -1265,5 +1272,20 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     }
     if !incoming.memory_types.is_empty() {
         target.memory_types = incoming.memory_types;
+    }
+    if !incoming.queue_families.is_empty() {
+        target.queue_families = incoming.queue_families;
+    }
+    if incoming.noncoherent_atom != 0 {
+        target.noncoherent_atom = incoming.noncoherent_atom;
+    }
+    if incoming.timestamp_period != 0.0 {
+        target.timestamp_period = incoming.timestamp_period;
+    }
+    if incoming.device_uuid != [0; 16] {
+        target.device_uuid = incoming.device_uuid;
+    }
+    if incoming.driver_uuid != [0; 16] {
+        target.driver_uuid = incoming.driver_uuid;
     }
 }
