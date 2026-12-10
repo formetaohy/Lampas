@@ -16,6 +16,7 @@ pub mod realm;
 pub mod replay;
 pub mod scan;
 pub mod schedule;
+pub mod transfer;
 pub mod verify;
 
 pub use error::Error;

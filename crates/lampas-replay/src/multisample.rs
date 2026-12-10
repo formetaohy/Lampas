@@ -33,6 +33,7 @@ pub fn restore_multisampled(
     frame: u32,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     warnings: &mut Vec<String>,
+    transfers: &mut [Option<crate::transfer::Transfer>],
 ) -> Result<(), Error> {
     let mut images: BTreeMap<ObjectId, ImageRestore> = BTreeMap::new();
     for (id, snapshot) in contents {
@@ -85,8 +86,8 @@ pub fn restore_multisampled(
         grouped.entry(scene.owner(id)).or_default().push(image);
     }
     for (realm, group) in grouped {
+        let transfer = crate::content::transfer_for(transfers, federation, capture, frame, realm)?;
         let context = federation.realm(realm);
-        let (queue, family) = context.upload_queue(capture, frame)?;
         let mut restorer = lampas_multisample::Restorer::create(&context.device)
             .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
         let pool_sizes = [vk::DescriptorPoolSize {
@@ -103,26 +104,23 @@ pub fn restore_multisampled(
             restore_image(
                 scene,
                 context,
-                queue,
-                family,
+                transfer,
                 image,
                 &mut restorer,
                 pool,
                 warnings,
             )?;
         }
-        unsafe { context.device.destroy_descriptor_pool(pool, None) };
-        restorer.destroy(&context.device);
+        transfer.retain(crate::transfer::Garbage::DescriptorPool(pool));
+        transfer.retain(crate::transfer::Garbage::Restorer(Box::new(restorer)));
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn restore_image(
     scene: &mut Scene,
     context: &Context,
-    queue: vk::Queue,
-    family: u32,
+    transfer: &mut crate::transfer::Transfer,
     image: &ImageRestore,
     restorer: &mut lampas_multisample::Restorer,
     pool: vk::DescriptorPool,
@@ -134,15 +132,26 @@ fn restore_image(
         .map(|(_, len)| len.div_ceil(16) * 16)
         .sum::<u64>()
         .max(1);
-    let staging = crate::content::create_staging(context, total)?;
-    let pointer = check("vkMapMemory", unsafe {
-        context
-            .device
-            .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
-    })?;
+    let mut lease = transfer.acquire()?;
+    let dedicated = match total <= lease.capacity() {
+        true => None,
+        false => Some(crate::content::create_staging(context, total)?),
+    };
+    let staging_buffer = match &dedicated {
+        Some(staging) => staging.buffer,
+        None => lease.buffer(),
+    };
+    let base = match &dedicated {
+        Some(staging) => check("vkMapMemory", unsafe {
+            context
+                .device
+                .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
+        })?
+        .cast::<u8>(),
+        None => lease.memory(),
+    };
     let mut offsets: BTreeMap<(u32, u32, u32, ImageAspect), u64> = BTreeMap::new();
     let mut cursor = 0u64;
-    let base = pointer.cast::<u8>();
     for (layer, len) in &image.layers {
         if *len > 0 {
             unsafe {
@@ -164,40 +173,41 @@ fn restore_image(
         );
         cursor += len.div_ceil(16) * 16;
     }
-    unsafe { context.device.unmap_memory(staging.memory) };
+    if let Some(staging) = &dedicated {
+        unsafe { context.device.unmap_memory(staging.memory) };
+    }
     let handle = *scene
         .images
         .get(&image.id)
         .ok_or(Error::MissingObject(image.id.raw()))?;
     let mut transient_views: Vec<vk::ImageView> = Vec::new();
     let mut transient_framebuffers: Vec<vk::Framebuffer> = Vec::new();
-    let outcome = context.one_shot(queue, family, |command_buffer| {
-        record_image(
-            scene,
-            context,
-            command_buffer,
-            image,
-            handle,
-            staging.buffer,
-            &offsets,
-            restorer,
-            pool,
-            &mut transient_views,
-            &mut transient_framebuffers,
-            warnings,
-        )
-    })?;
+    record_image(
+        scene,
+        context,
+        lease.command(),
+        image,
+        handle,
+        staging_buffer,
+        &offsets,
+        restorer,
+        pool,
+        &mut transient_views,
+        &mut transient_framebuffers,
+        warnings,
+    )?;
     for view in transient_views {
-        unsafe { context.device.destroy_image_view(view, None) };
+        lease.defer(crate::transfer::Garbage::ImageView(view));
     }
     for framebuffer in transient_framebuffers {
-        unsafe { context.device.destroy_framebuffer(framebuffer, None) };
+        lease.defer(crate::transfer::Garbage::Framebuffer(framebuffer));
     }
-    unsafe {
-        context.device.destroy_buffer(staging.buffer, None);
-        context.device.free_memory(staging.memory, None);
+    if let Some(staging) = dedicated {
+        lease.defer(crate::transfer::Garbage::Buffer(staging.buffer));
+        lease.defer(crate::transfer::Garbage::Memory(staging.memory));
     }
-    outcome
+    lease.submit()?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

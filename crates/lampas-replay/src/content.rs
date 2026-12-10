@@ -83,51 +83,68 @@ pub fn upload(
     frame: u32,
     warnings: &mut Vec<String>,
     patcher: &mut Patcher,
-) -> Result<(), Error> {
+) -> Result<Vec<Option<crate::transfer::Transfer>>, Error> {
     let contents = std::mem::take(&mut scene.start_contents);
+    let mut transfers: Vec<Option<crate::transfer::Transfer>> =
+        (0..federation.realms.len()).map(|_| None).collect();
     crate::multisample::restore_multisampled(
-        scene, federation, capture, frame, &contents, warnings,
+        scene,
+        federation,
+        capture,
+        frame,
+        &contents,
+        warnings,
+        &mut transfers,
     )?;
     let mut plan = Plan::build(scene, &contents, warnings)?;
     if plan.chunks.is_empty() {
         scene.start_contents = contents;
-        return Ok(());
+        return Ok(transfers);
     }
     for mut chunk in std::mem::take(&mut plan.chunks) {
-        let context = federation.realm(chunk.realm);
-        let (queue, family) = context.upload_queue(capture, frame)?;
-        let staging = create_staging(context, chunk.bytes)?;
-        let pointer = check("vkMapMemory", unsafe {
-            context
-                .device
-                .map_memory(staging.memory, 0, chunk.bytes, vk::MemoryMapFlags::empty())
-        })?;
-        write_chunk(pointer, &chunk, &contents, patcher)?;
-        unsafe { context.device.unmap_memory(staging.memory) };
-        let mut aliases: Vec<vk::Buffer> = Vec::new();
-        let recorded = context.one_shot(queue, family, |command_buffer| {
-            record_chunk(
-                &context.device,
-                command_buffer,
-                staging.buffer,
-                &mut chunk,
-                scene,
-                &mut plan,
-                &contents,
-                &mut aliases,
-            )
-        })?;
-        for alias in aliases {
-            unsafe { context.device.destroy_buffer(alias, None) };
-        }
-        unsafe {
-            context.device.destroy_buffer(staging.buffer, None);
-            context.device.free_memory(staging.memory, None);
-        }
-        recorded?;
+        let realm = chunk.realm;
+        let transfer = transfer_for(&mut transfers, federation, capture, frame, realm)?;
+        let mut lease = transfer.acquire()?;
+        write_chunk(lease.memory().cast(), &chunk, &contents, patcher)?;
+        let device = &federation.realm(realm).device;
+        record_chunk(
+            device,
+            lease.command(),
+            lease.buffer(),
+            &mut chunk,
+            scene,
+            &mut plan,
+            &contents,
+            &mut lease,
+        )?;
+        lease.submit()?;
     }
     scene.start_contents = contents;
-    Ok(())
+    Ok(transfers)
+}
+
+pub(crate) fn transfer_for<'a>(
+    transfers: &'a mut [Option<crate::transfer::Transfer>],
+    federation: &crate::federation::Federation,
+    capture: &lampas_frame::Capture,
+    frame: u32,
+    realm: usize,
+) -> Result<&'a mut crate::transfer::Transfer, Error> {
+    if transfers[realm].is_none() {
+        let context = federation.realm(realm);
+        let (queue, family) = context.upload_queue(capture, frame)?;
+        transfers[realm] = Some(crate::transfer::Transfer::create(
+            context,
+            queue,
+            family,
+            STAGING_CHUNK_BYTES,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER,
+            true,
+        )?);
+    }
+    Ok(transfers[realm]
+        .as_mut()
+        .expect("lampas upload transfer exists after creation"))
 }
 
 impl Plan {
@@ -411,7 +428,7 @@ fn record_chunk(
     scene: &mut Scene,
     plan: &mut Plan,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
-    aliases: &mut Vec<vk::Buffer>,
+    lease: &mut crate::transfer::Lease<'_>,
 ) -> Result<(), Error> {
     let mut prepared: Vec<ObjectId> = Vec::new();
     for (job, _) in &chunk.jobs {
@@ -481,7 +498,7 @@ fn record_chunk(
                     allocation,
                     vk::BufferUsageFlags::TRANSFER_DST,
                 )?;
-                aliases.push(alias);
+                lease.defer(crate::transfer::Garbage::Buffer(alias));
                 let region = vk::BufferCopy::default()
                     .src_offset(*offset)
                     .dst_offset(pad)

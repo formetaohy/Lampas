@@ -294,3 +294,11 @@ pub fn memory_summary(memory: ObjectId) -> String {
 pub fn memories() -> Vec<ObjectId> {
     journal_write().memories.keys().copied().collect()
 }
+
+pub fn poisoned_memories() -> Vec<ObjectId> {
+    journal_write()
+        .memories
+        .iter()
+        .filter_map(|(&memory, entry)| entry.poisoned.then_some(memory))
+        .collect()
+}

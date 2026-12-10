@@ -461,6 +461,11 @@ impl Layer {
                     targets.insert(*id);
                 }
             }
+            for id in Self::bda_targets() {
+                if self.frame.insert(id) {
+                    targets.insert(id);
+                }
+            }
             crate::state::acceleration_inputs(&mut targets);
             targets
         });
@@ -917,6 +922,7 @@ impl Layer {
         }
         let mut targets: BTreeSet<ObjectId> = self.frame.iter().collect();
         targets.extend(self.host_written.iter().copied());
+        targets.extend(Self::bda_targets());
         crate::state::acceleration_inputs(&mut targets);
         if let Some(presented) = presented.filter(|presented| !presented.is_none()) {
             targets.insert(presented);
@@ -1310,6 +1316,28 @@ impl Layer {
             frame_index,
             terminal: flush || (stage == ContentStage::End && frame_index >= self.capture_last()),
         }
+    }
+
+    fn bda_targets() -> BTreeSet<ObjectId> {
+        let mut targets = BTreeSet::new();
+        for memory in crate::writerproof::poisoned_memories() {
+            let owners = tables()
+                .memory_owners_read()
+                .get(&memory)
+                .cloned()
+                .unwrap_or_default();
+            for owner in owners {
+                let buffer = crate::state::object_clone_of(owner.resource);
+                if matches!(
+                    buffer,
+                    Some(Object::Buffer(object))
+                        if object.usage & vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw() != 0
+                ) {
+                    targets.insert(owner.resource);
+                }
+            }
+        }
+        targets
     }
 
     fn buffer_host_read(id: ObjectId) -> Option<(vk::DeviceMemory, u64)> {

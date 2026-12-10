@@ -110,6 +110,60 @@ impl Profile {
         }
     }
 
+    pub fn require_timeline_semaphore(&mut self) {
+        const VULKAN12: u32 =
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
+        const KHR_TIMELINE: u32 =
+            vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES.as_raw() as u32;
+        let offset = (std::mem::offset_of!(vk::PhysicalDeviceVulkan12Features, timeline_semaphore)
+            - HEADER_BYTES)
+            / 4;
+        if let Some(block) = self
+            .blocks
+            .iter_mut()
+            .find(|block| block.structure_type == VULKAN12)
+        {
+            block.values.resize(offset + 1, 0);
+            block.values[offset] = 1;
+            return;
+        }
+        if let Some(block) = self
+            .blocks
+            .iter_mut()
+            .find(|block| block.structure_type == KHR_TIMELINE)
+        {
+            if block.values.is_empty() {
+                block.values.push(1);
+            } else {
+                block.values[0] = 1;
+            }
+            return;
+        }
+        if self.device_api_version >= vk::API_VERSION_1_2 {
+            let mut values = vec![0u32; offset + 1];
+            values[offset] = 1;
+            self.blocks.push(FeatureBlock::of(
+                VULKAN12,
+                "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES",
+                values,
+            ));
+            return;
+        }
+        self.blocks.push(FeatureBlock::of(
+            KHR_TIMELINE,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES",
+            vec![1],
+        ));
+        if !self
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_timeline_semaphore")
+        {
+            self.enabled_extensions
+                .push("VK_KHR_timeline_semaphore".to_owned());
+        }
+    }
+
     pub fn instance_api_version(&self) -> u32 {
         self.instance_api_version
     }

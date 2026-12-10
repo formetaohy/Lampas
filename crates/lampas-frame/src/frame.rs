@@ -67,6 +67,7 @@ pub enum EventKind {
     HostImage,
     HostWrite,
     Bind,
+    Snapshot,
 }
 
 impl EventKind {
@@ -92,6 +93,7 @@ impl EventKind {
             Self::HostImage => "host image",
             Self::HostWrite => "host write",
             Self::Bind => "bind",
+            Self::Snapshot => "snapshot",
         }
     }
 
@@ -888,7 +890,8 @@ pub enum DeviceEvent {
     Set { event: ObjectId, stage: u64 },
     Reset { event: ObjectId, stage: u64 },
     Wait { events: Vec<ObjectId> },
-    Host { event: ObjectId },
+    HostSet { event: ObjectId },
+    HostReset { event: ObjectId },
 }
 
 const fn carries_pass(kind: EventKind) -> bool {
@@ -1197,6 +1200,43 @@ pub struct QueueTree {
     pub family: u32,
     pub index: u32,
     pub dependencies: Vec<QueueDependency>,
+}
+
+fn last_device_submission(capture: &Capture, frame: u32) -> Option<(u32, u64)> {
+    capture
+        .frame_ops_for(frame)
+        .filter_map(|operation| match operation {
+            FrameOp::Submit(submission) => Some((submission.queue, submission.sequence)),
+            _ => None,
+        })
+        .last()
+}
+
+fn bda_write_edge(edge: &ResourceEdge) -> bool {
+    edge.span == ResourceSpan::Whole
+        && edge.access == ResourceAccess::Write
+        && edge.detail.reads == crate::access::bits::NONE
+        && edge.detail.writes == crate::access::bits::SHADER_WRITE
+}
+
+fn dedup_bda_writes(events: &mut [Event]) {
+    let mut emitted: BTreeMap<(u64, ObjectId), (usize, usize)> = BTreeMap::new();
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        for (edge_index, edge) in event.edges.iter().enumerate() {
+            if !bda_write_edge(edge) {
+                continue;
+            }
+            let key = (event.submission, edge.resource);
+            if let Some(removal) = emitted.insert(key, (index, edge_index)) {
+                removals.push(removal);
+            }
+        }
+    }
+    removals.sort_unstable_by(|left, right| right.cmp(left));
+    for (event_index, edge_index) in removals {
+        events[event_index].edges.remove(edge_index);
+    }
 }
 
 fn host_image_event(
@@ -1515,7 +1555,12 @@ impl Frame {
     pub fn build(capture: &Capture, frame: u32) -> Result<Self, crate::Error> {
         let mut walker = Walker::new(capture);
         walker.capture_frame = frame;
+        let mut snapshots_injected = false;
         for operation in capture.frame_ops_for(frame) {
+            if !snapshots_injected && matches!(operation, FrameOp::Present(_)) {
+                walker.inject_snapshot_reads(capture, frame);
+                snapshots_injected = true;
+            }
             if walker.budget.is_some() {
                 break;
             }
@@ -1638,11 +1683,13 @@ impl Frame {
                         }
                     };
                     let index = walker.push_leaf_with(kind, label, Vec::new());
-                    if let lampas_model::vulkan::HostEventKind::Event { event: target, .. } =
+                    if let lampas_model::vulkan::HostEventKind::Event { event: target, set } =
                         &event.kind
                     {
-                        walker.events[index].device_event =
-                            Some(DeviceEvent::Host { event: *target });
+                        walker.events[index].device_event = match set {
+                            true => Some(DeviceEvent::HostSet { event: *target }),
+                            false => Some(DeviceEvent::HostReset { event: *target }),
+                        };
                     }
                 }
                 FrameOp::HostImage(event) => {
@@ -1690,6 +1737,10 @@ impl Frame {
                 }
             }
         }
+        if !snapshots_injected {
+            walker.inject_snapshot_reads(capture, frame);
+        }
+        dedup_bda_writes(&mut walker.events);
         let mut queues = walker.queues;
         link_dependencies(capture, frame, &mut queues);
         if let Some(budget) = walker.budget {
@@ -1752,7 +1803,8 @@ impl Frame {
                 | EventKind::SparseBind
                 | EventKind::HostImage
                 | EventKind::HostWrite
-                | EventKind::Bind => {}
+                | EventKind::Bind
+                | EventKind::Snapshot => {}
             }
         }
         stats
@@ -1817,6 +1869,7 @@ struct Walker<'a> {
     budget: Option<CommandBudget>,
     capture_frame: u32,
     warnings: Vec<String>,
+    bda: crate::bda::BdaModel,
 }
 
 impl<'a> Walker<'a> {
@@ -1858,6 +1911,7 @@ impl<'a> Walker<'a> {
             budget: None,
             capture_frame: 0,
             warnings: Vec::new(),
+            bda: crate::bda::BdaModel::build(capture),
         }
     }
 
@@ -2124,6 +2178,66 @@ impl<'a> Walker<'a> {
             if let Some(event) = self.events.get_mut(index) {
                 event.close_command_end = ordinal;
             }
+        }
+    }
+
+    fn inject_snapshot_reads(&mut self, capture: &Capture, frame: u32) {
+        let resources = crate::bda::end_snapshot_resources(capture, frame);
+        if resources.is_empty() {
+            return;
+        }
+        let mut device_edges = Vec::new();
+        let mut device_syncs = Vec::new();
+        let mut host_edges = Vec::new();
+        let masks = SyncMasks::of(
+            crate::access::stage::ALL_COMMANDS,
+            crate::access::bits::MEMORY_WRITE,
+            crate::access::stage::TRANSFER,
+            crate::access::bits::TRANSFER_READ,
+        );
+        for (resource, route) in resources {
+            match route {
+                crate::bda::SnapshotRoute::Device => {
+                    device_edges.push(
+                        ResourceEdge::read(resource).detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    device_syncs.push(SyncPoint::masked(resource, ResourceSpan::Whole, masks));
+                }
+                crate::bda::SnapshotRoute::Host => {
+                    host_edges.push(
+                        ResourceEdge::read(resource).detailed(crate::access::HOST_READ_DETAIL),
+                    );
+                }
+            }
+        }
+        self.stack.clear();
+        if !device_edges.is_empty()
+            && let Some((queue, submission)) = last_device_submission(capture, frame)
+        {
+            self.enter_queue(queue, submission);
+            let barrier_label = format!(
+                "capture snapshot visibility for {} device-routed resource(s)",
+                device_edges.len()
+            );
+            self.push_leaf_syncs(EventKind::Snapshot, barrier_label, Vec::new(), device_syncs);
+            let label = format!(
+                "capture snapshot reads {} device-routed resource(s)",
+                device_edges.len()
+            );
+            self.push_leaf_syncs(EventKind::Snapshot, label, device_edges, Vec::new());
+        }
+        if !host_edges.is_empty() {
+            let latest = capture
+                .frame_ops_for(frame)
+                .map(FrameOp::sequence)
+                .max()
+                .unwrap_or(0);
+            self.enter_queue(HOST_QUEUE, latest.saturating_add(1));
+            let label = format!(
+                "capture snapshot reads {} host-routed resource(s)",
+                host_edges.len()
+            );
+            self.push_leaf_with(EventKind::Snapshot, label, host_edges);
         }
     }
 
@@ -3862,6 +3976,7 @@ impl<'a> Walker<'a> {
         for slot in self.state.slots_at(bind_point) {
             self.slot_edges(slot, &mut edges);
         }
+        self.bda_edges(bind_point, &mut edges);
         edges
     }
 
@@ -4541,7 +4656,27 @@ impl<'a> Walker<'a> {
         for slot in &self.state.descriptor_sets {
             self.slot_edges(slot, &mut edges);
         }
+        self.bda_edges(GRAPHICS_BIND_POINT, &mut edges);
         edges
+    }
+
+    fn bda_edges(&self, bind_point: u32, edges: &mut Vec<ResourceEdge>) {
+        if self.bda.is_empty() {
+            return;
+        }
+        let pipeline = self.state.pipeline_at(bind_point);
+        let stages = self.bda.writes(pipeline, &self.state.shader_objects);
+        if stages == crate::access::stage::NONE {
+            return;
+        }
+        let detail = crate::access::AccessDetail::of(
+            stages,
+            crate::access::bits::NONE,
+            crate::access::bits::SHADER_WRITE,
+        );
+        for buffer in &self.bda.buffers {
+            edges.push(ResourceEdge::write(*buffer).detailed(detail));
+        }
     }
 
     fn pipeline_shader_stages(&self) -> u64 {

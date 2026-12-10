@@ -174,6 +174,10 @@ pub enum Error {
     },
     #[error("this device cannot report buffer device addresses, which the capture needs")]
     MissingDeviceAddress,
+    #[error(
+        "this device exposes no timeline semaphore entry points, which replay needs to pipeline its transfers"
+    )]
+    MissingTimeline,
     #[error("ray tracing pipeline {0} has no captured shader group handles")]
     MissingShaderGroupHandles(ObjectId),
     #[error("acceleration structure {0} carries no size and no captured build to size it from")]

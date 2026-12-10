@@ -1,3 +1,4 @@
+pub mod bda;
 pub mod binding;
 pub mod error;
 pub mod interface;
@@ -5,6 +6,7 @@ pub mod meshout;
 pub mod reflect;
 pub mod rewrite;
 
+pub use bda::BdaUse;
 pub use binding::{Binding, BindingKind, BufferSize};
 pub use error::{Error, Result};
 pub use interface::{

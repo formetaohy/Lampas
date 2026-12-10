@@ -160,31 +160,77 @@ impl Space {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueuePos {
+    queue: u32,
+    sequence: u64,
+    index: usize,
+}
+
+impl QueuePos {
+    fn key(self) -> (u64, usize) {
+        (self.sequence, self.index)
+    }
+
+    fn precedes(self, other: Self) -> bool {
+        self.queue == other.queue && self.key() < other.key()
+    }
+
+    fn at_or_before(self, other: Self) -> bool {
+        self.queue == other.queue && self.key() <= other.key()
+    }
+}
+
+fn validate_queue_order(events: &[Event]) {
+    let mut latest: BTreeMap<u32, u64> = BTreeMap::new();
+    for event in events {
+        if event.queue == HOST_QUEUE {
+            continue;
+        }
+        if let Some(previous) = latest.get(&event.queue) {
+            assert!(
+                event.submission >= *previous,
+                "lampas frame events on one queue must expand in submission order"
+            );
+        }
+        latest.insert(event.queue, event.submission);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Access {
     event: u32,
-    index: usize,
-    queue: u32,
-    submission: u64,
+    pos: QueuePos,
     stage: u64,
     reads: u64,
     writes: u64,
     pass: Option<(usize, u32)>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Transfer {
-    index: usize,
-    queue: u32,
-    start: u64,
-    end: u64,
+impl Access {
+    fn execution(pos: QueuePos) -> Self {
+        Self {
+            event: 0,
+            pos,
+            stage: access::stage::DEVICE,
+            reads: access::bits::NONE,
+            writes: access::bits::NONE,
+            pass: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TransferOp {
+    pos: QueuePos,
+    spans: Vec<(u64, u64)>,
     source_family: u32,
     destination_family: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TransferPair {
-    release: Transfer,
-    acquire: Transfer,
+    release: TransferOp,
+    acquire: TransferOp,
 }
 
 #[derive(Clone, Debug)]
@@ -198,7 +244,7 @@ struct Cell {
 struct Track {
     space: Space,
     cells: BTreeMap<u64, Cell>,
-    transfers: Vec<Transfer>,
+    transfers: Vec<TransferOp>,
     pairs: Vec<TransferPair>,
 }
 
@@ -222,14 +268,13 @@ enum ConflictKind {
 #[derive(Clone, Copy, Debug)]
 struct EventSignal {
     set_index: usize,
-    set_submission: u64,
+    set_sequence: u64,
     set_scope: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Link {
-    index: usize,
-    submission: u64,
+    pos: QueuePos,
     masks: SyncMasks,
     resource: ObjectId,
     spans_start: u64,
@@ -268,29 +313,11 @@ fn pass_attribution(events: &[Event], index: usize) -> Option<(usize, u32)> {
     }
 }
 
-fn device_host_touched(events: &[Event], object: ObjectId) -> bool {
-    events.iter().any(|event| {
-        matches!(
-            &event.device_event,
-            Some(DeviceEvent::Host { event: host }) if *host == object
-        )
-    })
-}
-
-fn device_reset_between(events: &[Event], object: ObjectId, from: usize, to: usize) -> bool {
-    events.iter().enumerate().any(|(index, event)| {
-        index > from
-            && index < to
-            && matches!(
-                &event.device_event,
-                Some(DeviceEvent::Reset { event: reset, .. }) if *reset == object
-            )
-    })
-}
-
 fn event_pairings(events: &[Event]) -> BTreeMap<usize, Vec<EventSignal>> {
-    let mut signals: BTreeMap<ObjectId, Vec<(usize, u64, u32, u64)>> = BTreeMap::new();
-    let mut waits: Vec<(usize, u32, u64, Vec<ObjectId>)> = Vec::new();
+    let mut signals: BTreeMap<ObjectId, Vec<(usize, u32, u64, u64)>> = BTreeMap::new();
+    let mut waits: Vec<(usize, u32, Vec<ObjectId>)> = Vec::new();
+    let mut device_resets: BTreeMap<ObjectId, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut host_resets: BTreeMap<ObjectId, u64> = BTreeMap::new();
     for (index, event) in events.iter().enumerate() {
         match &event.device_event {
             Some(DeviceEvent::Set {
@@ -299,53 +326,65 @@ fn event_pairings(events: &[Event]) -> BTreeMap<usize, Vec<EventSignal>> {
             }) => {
                 signals.entry(*object).or_default().push((
                     index,
-                    event.submission,
                     event.queue,
+                    event.submission,
                     *stage,
                 ));
             }
             Some(DeviceEvent::Wait { events: objects }) => {
-                waits.push((index, event.queue, event.submission, objects.clone()));
+                waits.push((index, event.queue, objects.clone()));
             }
-            _ => {}
+            Some(DeviceEvent::Reset { event: object, .. }) => {
+                device_resets
+                    .entry(*object)
+                    .or_default()
+                    .push((index, event.queue));
+            }
+            Some(DeviceEvent::HostReset { event: object }) => {
+                let entry = host_resets.entry(*object).or_insert(0);
+                *entry = (*entry).max(event.submission);
+            }
+            Some(DeviceEvent::HostSet { .. }) | None => {}
         }
     }
     let mut pairings: BTreeMap<usize, Vec<EventSignal>> = BTreeMap::new();
-    for (wait_index, wait_queue, wait_submission, objects) in waits {
+    for (wait_index, wait_queue, objects) in waits {
         let mut matched = Vec::new();
         for object in objects {
-            if device_host_touched(events, object) {
-                continue;
-            }
             let Some(candidates) = signals.get(&object) else {
                 continue;
             };
-            let mut best: Option<(usize, u64, u32, u64)> = None;
-            for candidate in candidates {
-                let (set_index, set_submission, set_queue, _) = *candidate;
-                if set_queue != wait_queue {
+            let host_reset = host_resets.get(&object).copied().unwrap_or(0);
+            let resets = device_resets.get(&object);
+            let mut best: Option<(usize, u64, u64)> = None;
+            for &(set_index, set_queue, set_sequence, stage) in candidates {
+                if set_queue != wait_queue || set_index >= wait_index {
                     continue;
                 }
-                let before = set_submission < wait_submission
-                    || (set_submission == wait_submission && set_index < wait_index);
-                if !before {
+                if host_reset >= set_sequence {
                     continue;
                 }
-                if device_reset_between(events, object, set_index, wait_index) {
-                    continue;
-                }
-                let newer = best.is_none_or(|chosen| {
-                    set_submission > chosen.1
-                        || (set_submission == chosen.1 && set_index > chosen.0)
+                let reset_kills = resets.is_some_and(|list| {
+                    list.iter().any(
+                        |&(reset_index, reset_queue)| match reset_queue == wait_queue {
+                            true => reset_index > set_index && reset_index < wait_index,
+                            false => true,
+                        },
+                    )
                 });
+                if reset_kills {
+                    continue;
+                }
+                let newer =
+                    best.is_none_or(|chosen| (set_sequence, set_index) > (chosen.1, chosen.0));
                 if newer {
-                    best = Some(*candidate);
+                    best = Some((set_index, set_sequence, stage));
                 }
             }
-            if let Some((set_index, set_submission, _, stage)) = best {
+            if let Some((set_index, set_sequence, stage)) = best {
                 matched.push(EventSignal {
                     set_index,
-                    set_submission,
+                    set_sequence,
                     set_scope: stage,
                 });
             }
@@ -371,6 +410,11 @@ impl Barriers {
                 continue;
             }
             let pass = pass_attribution(events, index);
+            let pos = QueuePos {
+                queue: event.queue,
+                sequence: event.submission,
+                index,
+            };
             let mut signals: Vec<Option<EventSignal>> = pairings
                 .get(&index)
                 .map(|matches| matches.iter().copied().map(Some).collect())
@@ -382,8 +426,7 @@ impl Barriers {
                 if point.resource.is_none() {
                     for signal in &signals {
                         links.entry(event.queue).or_default().push(Link {
-                            index,
-                            submission: event.submission,
+                            pos,
                             masks: point.masks,
                             resource: ObjectId::NONE,
                             spans_start: 0,
@@ -398,8 +441,7 @@ impl Barriers {
                 for (start, end) in space.intervals(point.span) {
                     for signal in &signals {
                         links.entry(event.queue).or_default().push(Link {
-                            index,
-                            submission: event.submission,
+                            pos,
                             masks: point.masks,
                             resource: point.resource,
                             spans_start: start,
@@ -425,13 +467,13 @@ impl Barriers {
         if previous.stage == access::stage::NONE || current.stage == access::stage::NONE {
             return false;
         }
-        let Some(links) = self.links.get(&previous.queue) else {
+        let Some(links) = self.links.get(&previous.pos.queue) else {
             return false;
         };
         let needs_visibility = previous.writes != 0 && current.writes == 0;
         let relevant: Vec<Link> = links
             .iter()
-            .filter(|link| link.index > previous.index && link.index < current.index)
+            .filter(|link| previous.pos.precedes(link.pos) && link.pos.precedes(current.pos))
             .filter(|link| link.covers(resource, start, end))
             .filter(|link| link.scoped(previous, current))
             .copied()
@@ -442,6 +484,7 @@ impl Barriers {
         for link in links
             .iter()
             .filter(|link| link.covers(resource, start, end))
+            .filter(|link| link.scoped(previous, current))
         {
             if let Some(signal) = link.event
                 && event_proves(*link, signal, previous, current, needs_visibility)
@@ -451,6 +494,19 @@ impl Barriers {
         }
         false
     }
+
+    fn execution_proves(&self, earlier: Access, later: Access) -> bool {
+        let Some(links) = self.links.get(&earlier.pos.queue) else {
+            return false;
+        };
+        let relevant: Vec<Link> = links
+            .iter()
+            .filter(|link| earlier.pos.precedes(link.pos) && link.pos.precedes(later.pos))
+            .filter(|link| link.scoped(earlier, later))
+            .copied()
+            .collect();
+        chain_proves(&relevant, earlier, later, false)
+    }
 }
 
 fn chain_proves(links: &[Link], previous: Access, current: Access, needs_visibility: bool) -> bool {
@@ -459,9 +515,6 @@ fn chain_proves(links: &[Link], previous: Access, current: Access, needs_visibil
     let mut final_dst_stage = 0u64;
     let mut final_dst_access = 0u64;
     for link in links {
-        if link.submission != previous.submission || link.submission != current.submission {
-            continue;
-        }
         let src_stage = link.masks.first_scope_stages();
         let src_access = link.masks.first_scope_writes();
         let fresh = src_stage & previous.stage == previous.stage
@@ -508,10 +561,15 @@ fn event_proves(
     if previous.stage & set_scope != previous.stage {
         return false;
     }
-    if previous.submission != signal.set_submission || previous.index > signal.set_index {
+    let set_pos = QueuePos {
+        queue: previous.pos.queue,
+        sequence: signal.set_sequence,
+        index: signal.set_index,
+    };
+    if !previous.pos.at_or_before(set_pos) {
         return false;
     }
-    if current.submission != link.submission || current.index <= link.index {
+    if !link.pos.precedes(current.pos) {
         return false;
     }
     let second_stage = link.masks.second_scope_stages();
@@ -689,10 +747,10 @@ fn pass_side(access: Access, pass: usize, end: usize) -> PassSide {
             false => PassSide::Foreign,
         };
     }
-    if access.index < pass {
+    if access.pos.index < pass {
         return PassSide::Before;
     }
-    if access.index >= end {
+    if access.pos.index >= end {
         return PassSide::After;
     }
     PassSide::Foreign
@@ -703,7 +761,7 @@ fn subpass_dependency_proves(
     previous: Access,
     current: Access,
 ) -> bool {
-    if previous.queue != current.queue || previous.submission != current.submission {
+    if previous.pos.queue != current.pos.queue {
         return false;
     }
     let needs_visibility = previous.writes != 0 && current.writes == 0;
@@ -714,8 +772,8 @@ fn subpass_dependency_proves(
         .collect();
     if candidates.is_empty() {
         for (&pass, instance) in instances {
-            let inside = (pass..instance.end).contains(&previous.index)
-                || (pass..instance.end).contains(&current.index);
+            let inside = (pass..instance.end).contains(&previous.pos.index)
+                || (pass..instance.end).contains(&current.pos.index);
             if inside {
                 candidates.push(pass);
             }
@@ -847,6 +905,23 @@ fn dependency_chain_proves(
     second_access & current.reads == current.reads
 }
 
+fn spans_cover(spans: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let mut cursor = start;
+    for &(span_start, span_end) in spans {
+        if span_end <= cursor {
+            continue;
+        }
+        if span_start > cursor {
+            return false;
+        }
+        cursor = cursor.max(span_end);
+        if cursor >= end {
+            return true;
+        }
+    }
+    cursor >= end
+}
+
 impl Track {
     fn new(space: Space) -> Self {
         let mut cells = BTreeMap::new();
@@ -872,23 +947,33 @@ impl Track {
             return;
         }
         if let Some(ownership) = point.ownership {
-            for (start, end) in self.space.intervals(point.span) {
-                self.transfers.push(Transfer {
-                    index,
-                    queue: event.queue,
-                    start,
-                    end,
-                    source_family: ownership.source_family,
-                    destination_family: ownership.destination_family,
-                });
+            let mut spans: Vec<(u64, u64)> = self.space.intervals(point.span);
+            spans.sort_unstable();
+            spans.dedup();
+            if spans.is_empty() {
+                return;
             }
+            self.transfers.push(TransferOp {
+                pos: QueuePos {
+                    queue: event.queue,
+                    sequence: event.submission,
+                    index,
+                },
+                spans,
+                source_family: ownership.source_family,
+                destination_family: ownership.destination_family,
+            });
         }
     }
 
-    fn resolve_transfers(&mut self, families: &BTreeMap<u32, u32>) {
+    fn resolve_transfers(
+        &mut self,
+        families: &BTreeMap<u32, u32>,
+        dependency: &dyn Fn(&TransferOp, &TransferOp) -> bool,
+    ) {
         let mut pairs = Vec::new();
         for acquire in &self.transfers {
-            let Some(family) = families.get(&acquire.queue).copied() else {
+            let Some(family) = families.get(&acquire.pos.queue).copied() else {
                 continue;
             };
             if family != acquire.destination_family {
@@ -898,22 +983,24 @@ impl Track {
                 .transfers
                 .iter()
                 .filter(|release| {
-                    release.index < acquire.index
+                    release.pos.index < acquire.pos.index
                         && release.source_family == acquire.source_family
                         && release.destination_family == acquire.destination_family
-                        && release.start < acquire.end
-                        && acquire.start < release.end
-                        && families.get(&release.queue).copied() == Some(release.source_family)
+                        && release.spans == acquire.spans
+                        && families.get(&release.pos.queue).copied() == Some(release.source_family)
                 })
-                .copied()
                 .collect::<Vec<_>>();
-            releases.sort_by_key(|release| release.index);
-            if let Some(release) = releases.last() {
-                pairs.push(TransferPair {
-                    release: *release,
-                    acquire: *acquire,
-                });
+            releases.sort_by_key(|release| release.pos.index);
+            let Some(release) = releases.last() else {
+                continue;
+            };
+            if !dependency(release, acquire) {
+                continue;
             }
+            pairs.push(TransferPair {
+                release: (*release).clone(),
+                acquire: acquire.clone(),
+            });
         }
         self.pairs = pairs;
     }
@@ -934,14 +1021,19 @@ impl Track {
     ) {
         let access = Access {
             event: event.id.raw(),
-            index,
-            queue: event.queue,
-            submission: event.submission,
+            pos: QueuePos {
+                queue: event.queue,
+                sequence: event.submission,
+                index,
+            },
             stage: access::expand_stage_mask(edge.detail.stage),
             reads: access::expand_access_mask(edge.detail.reads),
             writes: access::expand_access_mask(edge.detail.writes),
             pass: pass_attribution(events, index),
         };
+        let drained_read = event.kind == crate::frame::EventKind::Snapshot
+            && event.queue != HOST_QUEUE
+            && !edge.access.writes();
         let writes = edge.access.writes();
         for (start, end) in self.space.intervals(edge.span) {
             self.align(start, end);
@@ -957,6 +1049,9 @@ impl Track {
                 let mut racing_writers: Vec<Access> = Vec::new();
                 let mut racing_readers: Vec<Access> = Vec::new();
                 for previous in &previous_writers {
+                    if drained_read {
+                        continue;
+                    }
                     if self.unordered(
                         *previous, access, key, stop, order, barriers, families, instances,
                         resource,
@@ -972,9 +1067,11 @@ impl Track {
                             later: access,
                             start: key,
                             end: stop,
-                            kind: match previous.queue == HOST_QUEUE || access.queue == HOST_QUEUE {
+                            kind: match previous.pos.queue == HOST_QUEUE
+                                || access.pos.queue == HOST_QUEUE
+                            {
                                 true => ConflictKind::Host,
-                                false => match previous.queue == access.queue {
+                                false => match previous.pos.queue == access.pos.queue {
                                     true => ConflictKind::SameQueue,
                                     false => ConflictKind::CrossQueue,
                                 },
@@ -999,11 +1096,11 @@ impl Track {
                                 later: access,
                                 start: key,
                                 end: stop,
-                                kind: match previous.queue == HOST_QUEUE
-                                    || access.queue == HOST_QUEUE
+                                kind: match previous.pos.queue == HOST_QUEUE
+                                    || access.pos.queue == HOST_QUEUE
                                 {
                                     true => ConflictKind::Host,
-                                    false => match previous.queue == access.queue {
+                                    false => match previous.pos.queue == access.pos.queue {
                                         true => ConflictKind::SameQueue,
                                         false => ConflictKind::CrossQueue,
                                     },
@@ -1067,23 +1164,20 @@ impl Track {
         families: &BTreeMap<u32, u32>,
     ) -> bool {
         let (Some(previous_family), Some(current_family)) = (
-            families.get(&previous.queue).copied(),
-            families.get(&current.queue).copied(),
+            families.get(&previous.pos.queue).copied(),
+            families.get(&current.pos.queue).copied(),
         ) else {
             return false;
         };
         self.pairs.iter().any(|pair| {
-            pair.acquire.queue == current.queue
+            pair.acquire.pos.queue == current.pos.queue
                 && pair.acquire.source_family == previous_family
                 && pair.acquire.destination_family == current_family
-                && pair.release.queue == previous.queue
-                && previous.index < pair.release.index
-                && pair.release.index < pair.acquire.index
-                && pair.acquire.index < current.index
-                && pair.release.start <= start
-                && end <= pair.release.end
-                && pair.acquire.start <= start
-                && end <= pair.acquire.end
+                && pair.release.pos.queue == previous.pos.queue
+                && previous.pos.precedes(pair.release.pos)
+                && pair.release.pos.index < pair.acquire.pos.index
+                && pair.acquire.pos.precedes(current.pos)
+                && spans_cover(&pair.release.spans, start, end)
         })
     }
 
@@ -1109,27 +1203,27 @@ impl Track {
         instances: &BTreeMap<usize, PassInstance>,
         resource: ObjectId,
     ) -> bool {
-        if previous.index == current.index {
+        if previous.pos.index == current.pos.index {
             return false;
         }
         if Self::attachment_ordered(previous, current) {
             return false;
         }
-        if previous.queue == HOST_QUEUE || current.queue == HOST_QUEUE {
-            if previous.queue == HOST_QUEUE && current.queue == HOST_QUEUE {
+        if previous.pos.queue == HOST_QUEUE || current.pos.queue == HOST_QUEUE {
+            if previous.pos.queue == HOST_QUEUE && current.pos.queue == HOST_QUEUE {
                 return false;
             }
-            if previous.queue == HOST_QUEUE {
-                return previous.submission >= current.submission;
+            if previous.pos.queue == HOST_QUEUE {
+                return previous.pos.sequence >= current.pos.sequence;
             }
-            return !order.ordered_after_wait(previous.submission, current.submission);
+            return !order.ordered_after_wait(previous.pos.sequence, current.pos.sequence);
         }
-        if order.ordered(previous.submission, current.submission)
-            || order.ordered(current.submission, previous.submission)
+        if order.ordered(previous.pos.sequence, current.pos.sequence)
+            || order.ordered(current.pos.sequence, previous.pos.sequence)
         {
             return false;
         }
-        if previous.queue != current.queue {
+        if previous.pos.queue != current.pos.queue {
             return !self.transfer_ordered(previous, current, start, end, families);
         }
         if self.transfer_ordered(previous, current, start, end, families) {
@@ -1162,6 +1256,7 @@ pub fn analyze(
     events: &[Event],
     warnings: &mut Vec<String>,
 ) -> Vec<UnorderedSpan> {
+    validate_queue_order(events);
     let order = SubmissionOrder::build(capture, frame);
     let pairings = event_pairings(events);
     let barriers = Barriers::build(capture, events, &pairings);
@@ -1183,8 +1278,17 @@ pub fn analyze(
                 .sync(index, event, point);
         }
     }
+    let dependency = |release: &TransferOp, acquire: &TransferOp| -> bool {
+        match release.pos.queue == acquire.pos.queue {
+            true => barriers.execution_proves(
+                Access::execution(release.pos),
+                Access::execution(acquire.pos),
+            ),
+            false => order.ordered(release.pos.sequence, acquire.pos.sequence),
+        }
+    };
     for track in tracks.values_mut() {
-        track.resolve_transfers(&families);
+        track.resolve_transfers(&families, &dependency);
     }
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -1269,18 +1373,18 @@ fn describe(conflict: &Conflict, resource: ObjectId, place: &str) -> String {
             conflict.earlier.event,
             conflict.later.event,
             resource.raw(),
-            conflict.later.queue
+            conflict.later.pos.queue
         ),
         ConflictKind::CrossQueue => format!(
             "event {} on queue {} and event {} on queue {} both access resource #{} at {place} with no semaphore chain ordering the two submissions, so the capture only reflects one possible interleaving and replay cannot prove it",
             conflict.earlier.event,
-            conflict.earlier.queue,
+            conflict.earlier.pos.queue,
             conflict.later.event,
-            conflict.later.queue,
+            conflict.later.pos.queue,
             resource.raw()
         ),
         ConflictKind::Host => {
-            let (host, device) = match conflict.earlier.queue == HOST_QUEUE {
+            let (host, device) = match conflict.earlier.pos.queue == HOST_QUEUE {
                 true => (conflict.earlier, conflict.later),
                 false => (conflict.later, conflict.earlier),
             };
@@ -1288,7 +1392,7 @@ fn describe(conflict: &Conflict, resource: ObjectId, place: &str) -> String {
                 "host event {} and event {} on queue {} both access resource #{} at {place} with no host synchronization recorded between them, so the capture only reflects one possible interleaving and replay cannot prove it",
                 host.event,
                 device.event,
-                device.queue,
+                device.pos.queue,
                 resource.raw()
             )
         }
@@ -1368,77 +1472,13 @@ struct SubmissionOrder {
 
 impl SubmissionOrder {
     fn build(capture: &Capture, frame: u32) -> Self {
-        let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();
-        {
-            let mut covers = |submission: u64, wait: u64| {
-                host_coverage
-                    .entry(submission)
-                    .and_modify(|covered| *covered = (*covered).min(wait))
-                    .or_insert(wait);
-            };
-            let submissions: Vec<&Submission> = capture
-                .frame_ops_for(frame)
-                .filter_map(|operation| match operation {
-                    FrameOp::Submit(submission) => Some(submission),
-                    _ => None,
-                })
-                .collect();
-            for operation in capture.frame_ops_for(frame) {
-                let FrameOp::HostEvent(event) = operation else {
-                    continue;
-                };
-                match &event.kind {
-                    lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
-                        for submission in &submissions {
-                            if submission.queue == *queue && submission.sequence < event.sequence {
-                                covers(submission.sequence, event.sequence);
-                            }
-                        }
-                    }
-                    lampas_model::vulkan::HostEventKind::FenceWait { fences, .. } => {
-                        for fence in fences {
-                            let latest = submissions
-                                .iter()
-                                .filter(|submission| {
-                                    submission.fence == *fence
-                                        && submission.sequence < event.sequence
-                                })
-                                .max_by_key(|submission| submission.sequence);
-                            if let Some(submission) = latest {
-                                covers(submission.sequence, event.sequence);
-                            }
-                        }
-                    }
-                    lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
-                        for (semaphore, value) in semaphores {
-                            let timeline = capture.objects.iter().any(|entry| {
-                                entry.id == *semaphore
-                                    && matches!(&entry.object, Object::Semaphore(object) if object.timeline)
-                            });
-                            if !timeline {
-                                continue;
-                            }
-                            let candidates: Vec<u64> = submissions
-                                .iter()
-                                .filter(|submission| {
-                                    submission.sequence < event.sequence
-                                        && submission.signals.iter().any(|signal| {
-                                            signal.semaphore == *semaphore && signal.value >= *value
-                                        })
-                                })
-                                .map(|submission| submission.sequence)
-                                .collect();
-                            if let [submission] = candidates.as_slice() {
-                                covers(*submission, event.sequence);
-                            }
-                        }
-                    }
-                    lampas_model::vulkan::HostEventKind::Event { .. } => {}
-                    lampas_model::vulkan::HostEventKind::SemaphoreSignal { .. }
-                    | lampas_model::vulkan::HostEventKind::FenceReset { .. } => {}
-                }
-            }
-        }
+        let submissions: Vec<&Submission> = capture
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                FrameOp::Submit(submission) => Some(submission),
+                _ => None,
+            })
+            .collect();
         let timeline: std::collections::BTreeSet<ObjectId> = capture
             .objects
             .iter()
@@ -1536,6 +1576,101 @@ impl SubmissionOrder {
                     }
                     row[successor] = true;
                     pending.push(successor);
+                }
+            }
+        }
+        let lattice_ordered = |producer: u64, consumer: u64| -> bool {
+            match (index_of.get(&producer), index_of.get(&consumer)) {
+                (Some(&from), Some(&to)) => from != to && reachable[from][to],
+                _ => false,
+            }
+        };
+        let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();
+        {
+            let mut covers = |submission: u64, wait: u64| {
+                host_coverage
+                    .entry(submission)
+                    .and_modify(|covered| *covered = (*covered).min(wait))
+                    .or_insert(wait);
+            };
+            for operation in capture.frame_ops_for(frame) {
+                let FrameOp::HostEvent(event) = operation else {
+                    continue;
+                };
+                match &event.kind {
+                    lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
+                        for submission in &submissions {
+                            if submission.queue == *queue && submission.sequence < event.sequence {
+                                covers(submission.sequence, event.sequence);
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::FenceWait { fences, .. } => {
+                        for fence in fences {
+                            let latest = submissions
+                                .iter()
+                                .filter(|submission| {
+                                    submission.fence == *fence
+                                        && submission.sequence < event.sequence
+                                })
+                                .max_by_key(|submission| submission.sequence);
+                            if let Some(submission) = latest {
+                                covers(submission.sequence, event.sequence);
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
+                        for (semaphore, value) in semaphores {
+                            let timeline_semaphore = capture.objects.iter().any(|entry| {
+                                entry.id == *semaphore
+                                    && matches!(&entry.object, Object::Semaphore(object) if object.timeline)
+                            });
+                            if !timeline_semaphore {
+                                continue;
+                            }
+                            let candidates: Vec<(u64, u32)> = submissions
+                                .iter()
+                                .filter(|submission| {
+                                    submission.sequence < event.sequence
+                                        && submission.signals.iter().any(|signal| {
+                                            signal.semaphore == *semaphore && signal.value >= *value
+                                        })
+                                })
+                                .map(|submission| (submission.sequence, submission.queue))
+                                .collect();
+                            if candidates.is_empty() {
+                                continue;
+                            }
+                            let queues: std::collections::BTreeSet<u32> =
+                                candidates.iter().map(|(_, queue)| *queue).collect();
+                            if queues.len() == 1 {
+                                let queue = queues.iter().next().copied().unwrap_or(u32::MAX);
+                                let satisfier = candidates
+                                    .iter()
+                                    .map(|(sequence, _)| *sequence)
+                                    .min()
+                                    .unwrap_or(0);
+                                for submission in &submissions {
+                                    if submission.queue == queue && submission.sequence <= satisfier
+                                    {
+                                        covers(submission.sequence, event.sequence);
+                                    }
+                                }
+                            } else {
+                                for submission in &submissions {
+                                    let before_all = candidates.iter().all(|(sequence, _)| {
+                                        lattice_ordered(submission.sequence, *sequence)
+                                    });
+                                    if before_all {
+                                        covers(submission.sequence, event.sequence);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::Event { .. } => {}
+                    lampas_model::vulkan::HostEventKind::SemaphoreSignal { .. }
+                    | lampas_model::vulkan::HostEventKind::FenceReset { .. } => {}
                 }
             }
         }

@@ -13,6 +13,7 @@ pub struct Realm {
     pub acceleration: ash::khr::acceleration_structure::Device,
     pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
     pub device_address: Option<vk::PFN_vkGetBufferDeviceAddress>,
+    pub timeline_commands: Option<crate::transfer::TimelineCommands>,
     pub queues: BTreeMap<u32, vk::Queue>,
     pub pools: BTreeMap<u32, vk::CommandPool>,
     pub upload_family: Option<u32>,
@@ -42,6 +43,7 @@ impl Realm {
         if buffer_device_address {
             profile.require_buffer_device_address();
         }
+        profile.require_timeline_semaphore();
         let physical = select_physical_device(instance, capture, device_index, warnings)?;
         trace(&format!("device {device_index} physical selected"));
         let properties = unsafe { instance.get_physical_device_properties(physical) };
@@ -244,12 +246,36 @@ impl Realm {
             command_pointer(instance, device.handle(), c"vkGetBufferDeviceAddressKHR")
                 .or_else(|| command_pointer(instance, device.handle(), c"vkGetBufferDeviceAddress"))
                 .map(|pointer| unsafe { std::mem::transmute(pointer) });
+        let timeline_commands = command_pointer(instance, device.handle(), c"vkWaitSemaphores")
+            .or_else(|| command_pointer(instance, device.handle(), c"vkWaitSemaphoresKHR"))
+            .and_then(|wait| {
+                command_pointer(instance, device.handle(), c"vkGetSemaphoreCounterValue")
+                    .or_else(|| {
+                        command_pointer(instance, device.handle(), c"vkGetSemaphoreCounterValueKHR")
+                    })
+                    .map(|counter| (wait, counter))
+            })
+            .map(|(wait, counter)| crate::transfer::TimelineCommands {
+                wait: unsafe {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn(),
+                        crate::transfer::FnWaitSemaphores,
+                    >(wait)
+                },
+                counter: unsafe {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn(),
+                        crate::transfer::FnGetSemaphoreCounterValue,
+                    >(counter)
+                },
+            });
         Ok(Self {
             device,
             physical,
             acceleration,
             ray_tracing,
             device_address,
+            timeline_commands,
             queues,
             pools,
             upload_family,

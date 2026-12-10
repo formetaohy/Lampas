@@ -421,7 +421,7 @@ fn execute_core(
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &federation, capture)?;
     trace("upload contents");
-    crate::content::upload(
+    let transfers = crate::content::upload(
         &mut scene,
         &federation,
         capture,
@@ -463,6 +463,7 @@ fn execute_core(
     }
     let profiler_count = federation.realms.len();
     let mut replayer = Replayer {
+        transfers,
         scene,
         federation,
         recording_realm: 0,
@@ -604,6 +605,9 @@ fn write_mesh_patch(
 fn frame_resources(model: &lampas_frame::Frame) -> BTreeSet<ObjectId> {
     let mut resources = BTreeSet::new();
     for event in &model.events {
+        if event.kind == lampas_frame::EventKind::Snapshot {
+            continue;
+        }
         for edge in &event.edges {
             if !edge.resource.is_none() {
                 resources.insert(edge.resource);
@@ -775,6 +779,7 @@ fn sparse_binds(capture: &Capture, frame: u32) -> Vec<lampas_model::vulkan::Spar
 }
 
 struct Replayer {
+    transfers: Vec<Option<crate::transfer::Transfer>>,
     scene: Scene,
     federation: crate::federation::Federation,
     recording_realm: usize,
@@ -1876,13 +1881,15 @@ impl Replayer {
                 let Some(handle) = self.scene.pipeline_layouts.get(layout).copied() else {
                     return Err(Error::MissingObject(layout.raw()));
                 };
+                let mut patched = data.clone();
+                self.patcher.relocate_addresses(&mut patched)?;
                 unsafe {
                     self.realm().device.cmd_push_constants(
                         buffer,
                         handle,
                         vk::ShaderStageFlags::from_raw(*stages),
                         *offset,
-                        data,
+                        &patched,
                     )
                 };
             }
@@ -4900,6 +4907,7 @@ impl Replayer {
             self.apply_trailing_host_writes(capture, frame, &batch)?;
         }
         self.federation.wait_idle()?;
+        drop(std::mem::take(&mut self.transfers));
         for staging in std::mem::take(&mut self.host_write_staging) {
             let device = &self.federation.realm(staging.realm).device;
             unsafe {
@@ -5062,11 +5070,18 @@ impl Replayer {
     }
 
     fn bind_sparse(
-        &self,
+        &mut self,
         capture: &Capture,
         bind: &lampas_model::vulkan::SparseBind,
         waits: &[SemaphoreSignal],
     ) -> Result<(), Error> {
+        let realm_index = capture
+            .queues
+            .get(&bind.queue)
+            .map(|info| info.device as usize)
+            .unwrap_or(0)
+            .min(self.federation.realms.len().saturating_sub(1));
+        let injected = self.upload_wait(realm_index);
         let context = self.federation.queue_realm(capture, bind.queue)?;
         let queue = context.queue(bind.queue)?;
         let buffer_binds: Vec<Vec<vk::SparseMemoryBind>> = bind
@@ -5138,10 +5153,13 @@ impl Replayer {
                 )
             })
             .collect::<Result<_, _>>()?;
-        let wait_semaphores: Vec<vk::Semaphore> = waits
+        let mut wait_semaphores: Vec<vk::Semaphore> = waits
             .iter()
             .map(|wait| self.sparse_semaphore(wait))
             .collect::<Result<_, _>>()?;
+        if let Some((semaphore, _)) = injected {
+            wait_semaphores.push(semaphore);
+        }
         let signal_semaphores: Vec<vk::Semaphore> = bind
             .signals
             .iter()
@@ -5153,12 +5171,16 @@ impl Replayer {
             .image_opaque_binds(&opaque_infos)
             .image_binds(&image_infos)
             .signal_semaphores(&signal_semaphores);
-        let wait_values: Vec<u64> = waits.iter().map(|wait| wait.value).collect();
+        let mut wait_values: Vec<u64> = waits.iter().map(|wait| wait.value).collect();
+        if let Some((_, value)) = injected {
+            wait_values.push(value);
+        }
         let signal_values: Vec<u64> = bind.signals.iter().map(|signal| signal.value).collect();
-        let timeline = waits
-            .iter()
-            .chain(bind.signals.iter())
-            .any(|signal| self.scene.timeline(signal.semaphore));
+        let timeline = injected.is_some()
+            || waits
+                .iter()
+                .chain(bind.signals.iter())
+                .any(|signal| self.scene.timeline(signal.semaphore));
         let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
             .wait_semaphore_values(&wait_values)
             .signal_semaphore_values(&signal_values);
@@ -5420,15 +5442,32 @@ impl Replayer {
             .ok_or(Error::MissingQueue(queue))
     }
 
-    fn submit(&self, item: &Recorded<'_>, waits: &[SemaphoreSignal]) -> Result<(), Error> {
+    fn upload_wait(&self, realm: usize) -> Option<(vk::Semaphore, u64)> {
+        let transfer = self.transfers.get(realm)?.as_ref()?;
+        if transfer.final_value() == 0 {
+            return None;
+        }
+        Some((transfer.semaphore(), transfer.final_value()))
+    }
+
+    fn submit(&mut self, item: &Recorded<'_>, waits: &[SemaphoreSignal]) -> Result<(), Error> {
         let submission = item.submission;
         let queue = self.federation.realm(item.realm).queue(submission.queue)?;
+        let injected = self.upload_wait(item.realm);
         let result = match submission.kind {
             SubmissionKind::Submit2 => {
-                let wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
+                let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = waits
                     .iter()
                     .map(|wait| self.semaphore_submit(wait))
                     .collect::<Result<_, _>>()?;
+                if let Some((semaphore, value)) = injected {
+                    wait_infos.push(
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(semaphore)
+                            .value(value)
+                            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                    );
+                }
                 let signal_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = submission
                     .signals
                     .iter()
@@ -5452,7 +5491,7 @@ impl Replayer {
                 }
             }
             SubmissionKind::Submit => {
-                let wait_semaphores: Vec<vk::Semaphore> = waits
+                let mut wait_semaphores: Vec<vk::Semaphore> = waits
                     .iter()
                     .map(|wait| self.semaphore_handle(wait))
                     .collect::<Result<_, _>>()?;
@@ -5461,11 +5500,18 @@ impl Replayer {
                     .iter()
                     .map(|signal| self.semaphore_handle(signal))
                     .collect::<Result<_, _>>()?;
-                let stages: Vec<vk::PipelineStageFlags> = waits
+                let mut stages: Vec<vk::PipelineStageFlags> = waits
                     .iter()
                     .map(|wait| vk::PipelineStageFlags::from_raw(wait.stage_mask as u32))
                     .collect();
-                let wait_values: Vec<u64> = waits.iter().map(|wait| wait.value).collect();
+                if let Some((semaphore, _)) = injected {
+                    wait_semaphores.push(semaphore);
+                    stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+                }
+                let mut wait_values: Vec<u64> = waits.iter().map(|wait| wait.value).collect();
+                if let Some((_, value)) = injected {
+                    wait_values.push(value);
+                }
                 let signal_values: Vec<u64> = submission
                     .signals
                     .iter()
@@ -5479,10 +5525,11 @@ impl Replayer {
                     .wait_semaphores(&wait_semaphores)
                     .wait_dst_stage_mask(&stages)
                     .signal_semaphores(&signal_semaphores);
-                let timeline = waits
-                    .iter()
-                    .chain(submission.signals.iter())
-                    .any(|signal| self.scene.timeline(signal.semaphore));
+                let timeline = injected.is_some()
+                    || waits
+                        .iter()
+                        .chain(submission.signals.iter())
+                        .any(|signal| self.scene.timeline(signal.semaphore));
                 if timeline {
                     info = info.push_next(&mut timeline_info);
                 }
@@ -6132,7 +6179,7 @@ impl Replayer {
     ) -> Result<Comparison, Error> {
         let totals = crate::verify::run(
             &self.scene,
-            self.federation.realm(0),
+            &self.federation,
             capture,
             frame,
             model,

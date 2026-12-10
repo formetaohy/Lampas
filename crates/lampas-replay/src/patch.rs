@@ -109,7 +109,7 @@ impl Patcher {
         scene: &Scene,
         recordings: &BTreeSet<u32>,
     ) -> Result<Self, Error> {
-        let mut tokens = BTreeMap::new();
+        let mut tokens: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut handle_size = 0usize;
         for table in scene.ray_tracing_handles.values() {
             if table.handle_size == 0 {
@@ -127,6 +127,14 @@ impl Patcher {
                 .chunks_exact(table.handle_size)
                 .zip(table.replay.chunks_exact(table.handle_size))
             {
+                if let Some(existing) = tokens.get(shot)
+                    && existing.as_slice() != replay
+                {
+                    return Err(Error::UnsupportedCapture(
+                        "two ray tracing shader groups captured identical handle bytes but map to different replay handles, so replay cannot rewrite shader binding tables without risking silent corruption"
+                            .to_owned(),
+                    ));
+                }
                 tokens.insert(shot.to_vec(), replay.to_vec());
             }
         }
@@ -223,6 +231,32 @@ impl Patcher {
         data: &mut [u8],
     ) -> Result<(), Error> {
         self.patch(buffer, offset, data)
+    }
+
+    pub fn relocate_addresses(&self, data: &mut [u8]) -> Result<(), Error> {
+        if self.addresses.captured.is_empty() || data.len() < DEVICE_ADDRESS_BYTES as usize {
+            return Ok(());
+        }
+        for index in 0..=data.len() - DEVICE_ADDRESS_BYTES as usize {
+            let captured = u64::from_le_bytes(
+                data[index..index + DEVICE_ADDRESS_BYTES as usize]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if captured == 0 {
+                continue;
+            }
+            let Some((target, offset)) = self.addresses.locate(captured) else {
+                continue;
+            };
+            let address = self
+                .addresses
+                .replay_address(target)?
+                .saturating_add(offset);
+            data[index..index + DEVICE_ADDRESS_BYTES as usize]
+                .copy_from_slice(&address.to_le_bytes());
+        }
+        Ok(())
     }
 
     pub fn relocated(&self) -> &BTreeMap<ObjectId, Vec<Span>> {

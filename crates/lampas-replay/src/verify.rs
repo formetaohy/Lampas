@@ -1,18 +1,17 @@
+use std::collections::VecDeque;
+
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, ResourceSpan, UnorderedSpan};
 use lampas_image::{ImageAspect, PixelFormat, mip_extent};
-use lampas_model::vulkan::{
-    Content, ContentLayer, ContentSamples, ContentSnapshot, SubresourceRange,
-};
+use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, SubresourceRange};
 
 use crate::context::{Context, image_layout};
 use crate::error::{Error, check};
 use crate::object::Scene;
 use crate::patch::Span;
-use crate::replay::{
-    ReadbackBuffer, barrier, create_extraction_buffer, create_readback_buffer, subresource_range,
-};
+use crate::replay::{barrier, subresource_range};
+use crate::transfer::{Garbage, Lease, Transfer};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Difference {
@@ -395,69 +394,11 @@ fn unordered_layer(spans: &[ResourceSpan], layer: &ContentLayer) -> bool {
     })
 }
 
-struct Reader<'a> {
-    scene: &'a Scene,
-    context: &'a Context,
-    queue: vk::Queue,
-    family: u32,
-    extraction: Option<Extraction>,
-}
-
-struct Extraction {
-    extractor: lampas_multisample::Extractor,
-    pool: vk::DescriptorPool,
-}
-
-struct SamplePlan<'a> {
-    layer: &'a ContentLayer,
-    packing: lampas_multisample::SamplePacking,
-    extent: [u32; 3],
-    size: u64,
-    offset: u64,
-    view: vk::ImageView,
-    set: vk::DescriptorSet,
-}
-
 const SAMPLE_ALIGNMENT: u64 = 16;
+const RING_CHUNK_BYTES: u64 = 64 << 20;
 
 fn align(value: u64) -> u64 {
     value.div_ceil(SAMPLE_ALIGNMENT) * SAMPLE_ALIGNMENT
-}
-
-impl Extraction {
-    fn create(context: &Context) -> Result<Self, Error> {
-        let extractor = lampas_multisample::Extractor::create(&context.device)
-            .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
-        let sizes = [
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(4096),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(4096),
-        ];
-        let info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(4096)
-            .pool_sizes(&sizes);
-        let pool = check("vkCreateDescriptorPool", unsafe {
-            context.device.create_descriptor_pool(&info, None)
-        })?;
-        Ok(Self { extractor, pool })
-    }
-}
-
-impl Drop for Reader<'_> {
-    fn drop(&mut self) {
-        let Some(extraction) = self.extraction.take() else {
-            return;
-        };
-        unsafe {
-            self.context
-                .device
-                .destroy_descriptor_pool(extraction.pool, None);
-        }
-        extraction.extractor.destroy(&self.context.device);
-    }
 }
 
 fn read_layout(aspect: ImageAspect) -> vk::ImageLayout {
@@ -468,265 +409,240 @@ fn read_layout(aspect: ImageAspect) -> vk::ImageLayout {
     }
 }
 
-impl Reader<'_> {
-    fn extraction(&mut self) -> Result<&Extraction, Error> {
-        if self.extraction.is_none() {
-            self.extraction = Some(Extraction::create(self.context)?);
-        }
-        Ok(self
-            .extraction
-            .as_ref()
-            .expect("lampas extraction is created before it is used"))
+struct Extraction {
+    extractor: lampas_multisample::Extractor,
+}
+
+impl Extraction {
+    fn create(device: &ash::Device) -> Result<Self, Error> {
+        let extractor = lampas_multisample::Extractor::create(device)
+            .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
+        Ok(Self { extractor })
     }
 
-    fn samples(
-        &mut self,
-        id: ObjectId,
-        format: PixelFormat,
-        extent: [u32; 3],
-        layers: &[ContentLayer],
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        let context = self.context;
-        let device = &context.device;
-        let scene = self.scene;
-        let queue = self.queue;
-        let family = self.family;
-        let image = scene.image(id)?;
-        let mut plans: Vec<SamplePlan<'_>> = Vec::with_capacity(layers.len());
-        let mut total = 0u64;
-        for layer in layers {
-            let Some(packing) = lampas_multisample::SamplePacking::of(format, layer.aspect) else {
-                return Err(Error::UnreadableSample {
-                    id,
-                    format: format.name(),
-                    aspect: layer.aspect.name(),
-                });
-            };
-            let mip = mip_extent(extent, layer.mip_level);
-            let size = packing.padded_plane_bytes(mip[0], mip[1]);
-            let offset = align(total);
-            plans.push(SamplePlan {
-                layer,
-                packing,
-                extent: mip,
-                size,
-                offset,
-                view: vk::ImageView::null(),
-                set: vk::DescriptorSet::null(),
-            });
-            total = offset.saturating_add(size.max(1));
-        }
-        let staging = create_extraction_buffer(context, total.max(4))?;
-        let extraction = self.extraction()?;
-        unsafe {
-            device.reset_descriptor_pool(extraction.pool, vk::DescriptorPoolResetFlags::empty())
-        }
-        .map_err(|source| Error::Vulkan {
-            call: "vkResetDescriptorPool",
-            source,
-        })?;
-        let set_layouts = [extraction.extractor.set_layout()];
-        for plan in &mut plans {
-            let Some(view_format) = lampas_multisample::sample_view_format(
-                format,
-                plan.layer.aspect,
-                format.vulkan_code(),
-            ) else {
-                return Err(Error::UnreadableSample {
-                    id,
-                    format: format.name(),
-                    aspect: plan.layer.aspect.name(),
-                });
-            };
-            let view = check("vkCreateImageView", unsafe {
-                device.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
-                        .format(vk::Format::from_raw(view_format as i32))
-                        .subresource_range(
-                            vk::ImageSubresourceRange::default()
-                                .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                    lampas_model::vulkan::layout::aspect_flag(plan.layer.aspect),
-                                ))
-                                .base_mip_level(plan.layer.mip_level)
-                                .level_count(1)
-                                .base_array_layer(plan.layer.array_layer)
-                                .layer_count(1),
-                        ),
-                    None,
-                )
-            })?;
-            plan.view = view;
-            let sets = check("vkAllocateDescriptorSets", unsafe {
-                device.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(extraction.pool)
-                        .set_layouts(&set_layouts),
-                )
-            })?;
-            plan.set = sets[0];
-            let mut image_info = vk::DescriptorImageInfo::default();
-            let mut buffer_info = vk::DescriptorBufferInfo::default();
-            let writes = lampas_multisample::extract_descriptor_writes(
-                plan.set,
-                view,
-                read_layout(plan.layer.aspect),
-                staging.buffer,
-                &mut image_info,
-                &mut buffer_info,
-            );
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
-        }
-        let mut transitions: Vec<(SubresourceRange, vk::ImageLayout, vk::ImageLayout)> = Vec::new();
-        for plan in &plans {
-            let range = SubresourceRange {
-                aspect: lampas_model::vulkan::layout::aspect_flag(plan.layer.aspect),
-                base_mip_level: plan.layer.mip_level,
-                level_count: 1,
-                base_array_layer: plan.layer.array_layer,
-                layer_count: 1,
-            };
-            let target = read_layout(plan.layer.aspect);
-            for transition in
-                lampas_model::vulkan::merge_depth_stencil(scene.transitions(id, &range, target)?)
-            {
-                let entry = (transition.range, image_layout(transition.from), target);
-                if transitions.contains(&entry) {
-                    continue;
-                }
-                transitions.push(entry);
-            }
-        }
-        let recorded = context.one_shot(queue, family, |buffer| {
-            for (range, current, target) in &transitions {
-                barrier(
-                    device,
-                    buffer,
-                    image,
-                    *current,
-                    *target,
-                    subresource_range(range),
-                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                    vk::AccessFlags::SHADER_READ,
-                );
-            }
-            for plan in &plans {
-                extraction.extractor.record(
-                    device,
-                    buffer,
-                    plan.set,
-                    plan.packing,
-                    [0, 0],
-                    plan.extent[0],
-                    plan.extent[1],
-                    plan.layer.sample,
-                    plan.offset,
-                );
-            }
-            let visible = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ);
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    buffer,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[visible],
-                    &[],
-                    &[],
-                )
-            };
-            for (range, current, target) in transitions.iter().rev() {
-                if *current == vk::ImageLayout::UNDEFINED {
-                    continue;
-                }
-                barrier(
-                    device,
-                    buffer,
-                    image,
-                    *target,
-                    *current,
-                    subresource_range(range),
-                    vk::AccessFlags::SHADER_READ,
-                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                );
-            }
-            Ok::<(), Error>(())
-        });
-        for plan in &plans {
-            unsafe { device.destroy_image_view(plan.view, None) };
-        }
-        if let Err(error) = recorded? {
-            unsafe {
-                device.destroy_buffer(staging.buffer, None);
-                device.free_memory(staging.memory, None);
-            }
-            return Err(error);
-        }
-        let data = self.copy_samples(&staging, &plans, total);
-        unsafe {
-            device.destroy_buffer(staging.buffer, None);
-            device.free_memory(staging.memory, None);
-        }
-        data
-    }
-
-    fn copy_samples(
-        &self,
-        staging: &ReadbackBuffer,
-        plans: &[SamplePlan<'_>],
-        total: u64,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        if total == 0 {
-            return Ok(plans.iter().map(|_| Vec::new()).collect());
-        }
-        let device = &self.context.device;
-        let pointer = check("vkMapMemory", unsafe {
-            device.map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
-        })?;
-        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize) };
-        let data = plans
-            .iter()
-            .map(|plan| {
-                let start = plan.offset as usize;
-                bytes[start..start + plan.size as usize].to_vec()
-            })
-            .collect();
-        unsafe { device.unmap_memory(staging.memory) };
-        Ok(data)
+    fn create_pool(device: &ash::Device, sets: u32) -> Result<vk::DescriptorPool, Error> {
+        let count = sets.max(1);
+        let sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(count),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(count),
+        ];
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(count)
+            .pool_sizes(&sizes);
+        check("vkCreateDescriptorPool", unsafe {
+            device.create_descriptor_pool(&info, None)
+        })
     }
 }
 
-impl Reader<'_> {
-    fn buffer(&self, id: ObjectId, size: u64) -> Result<Vec<u8>, Error> {
-        if size == 0 {
-            return Ok(Vec::new());
+enum CopyKind {
+    Buffer {
+        source: vk::Buffer,
+    },
+    Memory {
+        memory: ObjectId,
+        handle: vk::DeviceMemory,
+        allocation: u64,
+        offset: u64,
+    },
+    Image {
+        image: vk::Image,
+        aspect: ImageAspect,
+        mip_level: u32,
+        array_layer: u32,
+        extent: [u32; 3],
+        transitions: Vec<(SubresourceRange, vk::ImageLayout)>,
+    },
+    Extraction {
+        image: vk::Image,
+        aspect: ImageAspect,
+        mip_level: u32,
+        array_layer: u32,
+        sample: u32,
+        view_format: u32,
+        packing: lampas_multisample::SamplePacking,
+        extent: [u32; 2],
+        transitions: Vec<(SubresourceRange, vk::ImageLayout, vk::ImageLayout)>,
+    },
+}
+
+enum Expected<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl Expected<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
         }
-        let source = self.scene.buffer(id)?;
-        let staging = create_readback_buffer(self.context, size)?;
-        let device = &self.context.device;
-        unsafe {
-            self.context.one_shot(self.queue, self.family, |buffer| {
-                let region = vk::BufferCopy::default().src_offset(0).size(size);
-                device.cmd_copy_buffer(buffer, source, staging.buffer, &[region]);
-                Ok::<(), Error>(())
-            })??;
-        }
-        self.copy_out(&staging, size)
+    }
+}
+
+struct Compare<'a> {
+    base: u64,
+    expected: Expected<'a>,
+    skips: Vec<SkipSpan>,
+}
+
+struct Item<'a> {
+    read: usize,
+    copy: Option<(CopyKind, u64)>,
+    splittable: bool,
+    compare: Compare<'a>,
+}
+
+struct Read {
+    resource: ObjectId,
+    size: u64,
+    result: Vec<u8>,
+}
+
+struct Piece {
+    read: usize,
+    result_offset: u64,
+    size: u64,
+    source: PieceSource,
+}
+
+enum PieceSource {
+    Buffer {
+        source: vk::Buffer,
+        offset: u64,
+    },
+    Memory {
+        memory: ObjectId,
+        handle: vk::DeviceMemory,
+        allocation: u64,
+        offset: u64,
+    },
+}
+
+struct Pending {
+    value: u64,
+    pieces: Vec<(Piece, u64)>,
+    items: Vec<(u64, usize)>,
+}
+
+struct ResourceWork {
+    id: ObjectId,
+    totals: Totals,
+    reads: Vec<usize>,
+}
+
+struct Planner<'s, 'a> {
+    scene: &'s Scene,
+    items: Vec<Item<'a>>,
+    reads: Vec<Read>,
+}
+
+impl<'s, 'a> Planner<'s, 'a> {
+    fn push(&mut self, resource: ObjectId, copy: Option<(CopyKind, u64)>, compare: Compare<'a>) {
+        let index = self.reads.len();
+        let size = copy.as_ref().map_or(0, |(_, size)| *size);
+        self.reads.push(Read {
+            resource,
+            size,
+            result: Vec::new(),
+        });
+        let splittable = matches!(
+            copy.as_ref().map(|(kind, _)| kind),
+            Some(CopyKind::Buffer { .. } | CopyKind::Memory { .. })
+        );
+        self.items.push(Item {
+            read: index,
+            copy,
+            splittable,
+            compare,
+        });
+    }
+
+    fn buffer(
+        &mut self,
+        id: ObjectId,
+        expected: &'a [u8],
+        skips: Vec<SkipSpan>,
+    ) -> Result<(), Error> {
+        let copy = match expected.is_empty() {
+            true => None,
+            false => {
+                let source = self.scene.buffer(id)?;
+                Some((CopyKind::Buffer { source }, expected.len() as u64))
+            }
+        };
+        self.push(
+            id,
+            copy,
+            Compare {
+                base: 0,
+                expected: Expected::Borrowed(expected),
+                skips,
+            },
+        );
+        Ok(())
+    }
+
+    fn memory(
+        &mut self,
+        id: ObjectId,
+        offset: u64,
+        expected: Vec<u8>,
+        skips: Vec<SkipSpan>,
+    ) -> Result<(), Error> {
+        let size = expected.len() as u64;
+        let copy = match expected.is_empty() {
+            true => None,
+            false => {
+                let handle = self.scene.memory(id)?;
+                let allocation = self.scene.memory_size(id)?;
+                Some((
+                    CopyKind::Memory {
+                        memory: id,
+                        handle,
+                        allocation,
+                        offset,
+                    },
+                    size,
+                ))
+            }
+        };
+        self.push(
+            id,
+            copy,
+            Compare {
+                base: offset,
+                expected: Expected::Owned(expected),
+                skips,
+            },
+        );
+        Ok(())
     }
 
     fn image(
-        &self,
+        &mut self,
         id: ObjectId,
-        layer: &ContentLayer,
-        format: lampas_image::PixelFormat,
+        layer: &'a ContentLayer,
+        format: PixelFormat,
         extent: [u32; 3],
-    ) -> Result<Vec<u8>, Error> {
+        skips: Vec<SkipSpan>,
+    ) -> Result<(), Error> {
         let size = layer.data.len() as u64;
         if size == 0 {
-            return Ok(Vec::new());
+            self.push(
+                id,
+                None,
+                Compare {
+                    base: 0,
+                    expected: Expected::Borrowed(&layer.data),
+                    skips,
+                },
+            );
+            return Ok(());
         }
         let layout = format
             .aspect_layout(layer.aspect)
@@ -740,9 +656,7 @@ impl Reader<'_> {
                 aspect: layer.aspect.name(),
             });
         }
-        let aspect_extent = geometry.copy_extent;
-        let source = self.scene.image(id)?;
-        let staging = create_readback_buffer(self.context, size)?;
+        let image = self.scene.image(id)?;
         let range = SubresourceRange {
             aspect: lampas_model::vulkan::layout::aspect_flag(layer.aspect),
             base_mip_level: layer.mip_level,
@@ -760,120 +674,931 @@ impl Reader<'_> {
                 merged.push(entry);
             }
         }
-        let device = &self.context.device;
-        unsafe {
-            self.context.one_shot(self.queue, self.family, |buffer| {
-                for (range, current) in &merged {
-                    barrier(
-                        device,
-                        buffer,
-                        source,
-                        *current,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        subresource_range(range),
-                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        vk::AccessFlags::TRANSFER_READ,
-                    );
-                }
-                let copy = vk::BufferImageCopy::default()
-                    .buffer_offset(0)
-                    .buffer_row_length(0)
-                    .buffer_image_height(0)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(
-                                lampas_model::vulkan::layout::aspect_flag(layer.aspect),
-                            ))
-                            .mip_level(layer.mip_level)
-                            .base_array_layer(layer.array_layer)
-                            .layer_count(1),
-                    )
-                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                    .image_extent(vk::Extent3D {
-                        width: aspect_extent[0],
-                        height: aspect_extent[1],
-                        depth: aspect_extent[2],
-                    });
-                device.cmd_copy_image_to_buffer(
-                    buffer,
-                    source,
+        self.push(
+            id,
+            Some((
+                CopyKind::Image {
+                    image,
+                    aspect: layer.aspect,
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    extent: geometry.copy_extent,
+                    transitions: merged,
+                },
+                size,
+            )),
+            Compare {
+                base: 0,
+                expected: Expected::Borrowed(&layer.data),
+                skips,
+            },
+        );
+        Ok(())
+    }
+
+    fn extraction(
+        &mut self,
+        id: ObjectId,
+        layer: &'a ContentLayer,
+        format: PixelFormat,
+        extent: [u32; 3],
+        skips: Vec<SkipSpan>,
+    ) -> Result<(), Error> {
+        let packing = lampas_multisample::SamplePacking::of(format, layer.aspect).ok_or(
+            Error::UnreadableSample {
+                id,
+                format: format.name(),
+                aspect: layer.aspect.name(),
+            },
+        )?;
+        let mip = mip_extent(extent, layer.mip_level);
+        let size = packing.padded_plane_bytes(mip[0], mip[1]);
+        if size == 0 {
+            self.push(
+                id,
+                None,
+                Compare {
+                    base: 0,
+                    expected: Expected::Borrowed(&layer.data),
+                    skips,
+                },
+            );
+            return Ok(());
+        }
+        let view_format =
+            lampas_multisample::sample_view_format(format, layer.aspect, format.vulkan_code())
+                .ok_or(Error::UnreadableSample {
+                    id,
+                    format: format.name(),
+                    aspect: layer.aspect.name(),
+                })?;
+        let image = self.scene.image(id)?;
+        let range = SubresourceRange {
+            aspect: lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+            base_mip_level: layer.mip_level,
+            level_count: 1,
+            base_array_layer: layer.array_layer,
+            layer_count: 1,
+        };
+        let target = read_layout(layer.aspect);
+        let mut transitions: Vec<(SubresourceRange, vk::ImageLayout, vk::ImageLayout)> = Vec::new();
+        for transition in
+            lampas_model::vulkan::merge_depth_stencil(self.scene.transitions(id, &range, target)?)
+        {
+            let entry = (transition.range, image_layout(transition.from), target);
+            if !transitions.contains(&entry) {
+                transitions.push(entry);
+            }
+        }
+        self.push(
+            id,
+            Some((
+                CopyKind::Extraction {
+                    image,
+                    aspect: layer.aspect,
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    sample: layer.sample,
+                    view_format,
+                    packing,
+                    extent: [mip[0], mip[1]],
+                    transitions,
+                },
+                size,
+            )),
+            Compare {
+                base: 0,
+                expected: Expected::Borrowed(&layer.data),
+                skips,
+            },
+        );
+        Ok(())
+    }
+}
+
+fn record_piece(
+    device: &ash::Device,
+    lease: &mut Lease<'_>,
+    piece: &Piece,
+    destination: u64,
+) -> Result<(), Error> {
+    match &piece.source {
+        PieceSource::Buffer { source, offset } => {
+            let region = vk::BufferCopy::default()
+                .src_offset(*offset)
+                .dst_offset(destination)
+                .size(piece.size);
+            unsafe {
+                device.cmd_copy_buffer(lease.command(), *source, lease.buffer(), &[region]);
+            }
+        }
+        PieceSource::Memory {
+            memory,
+            handle,
+            allocation,
+            offset,
+        } => {
+            let (alias, pad) = crate::content::bind_alias(
+                device,
+                *memory,
+                *handle,
+                *offset,
+                piece.size,
+                *allocation,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?;
+            lease.defer(Garbage::Buffer(alias));
+            let region = vk::BufferCopy::default()
+                .src_offset(pad)
+                .dst_offset(destination)
+                .size(piece.size);
+            unsafe {
+                device.cmd_copy_buffer(lease.command(), alias, lease.buffer(), &[region]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_extraction(
+    device: &ash::Device,
+    lease: &mut Lease<'_>,
+    extraction: &Extraction,
+    pool: vk::DescriptorPool,
+    image: vk::Image,
+    aspect: ImageAspect,
+    mip_level: u32,
+    array_layer: u32,
+    sample: u32,
+    view_format: u32,
+    packing: lampas_multisample::SamplePacking,
+    extent: [u32; 2],
+    transitions: &[(SubresourceRange, vk::ImageLayout, vk::ImageLayout)],
+    destination: u64,
+) -> Result<(), Error> {
+    let command = lease.command();
+    for (range, current, target) in transitions {
+        barrier(
+            device,
+            command,
+            image,
+            *current,
+            *target,
+            subresource_range(range),
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        );
+    }
+    let view = check("vkCreateImageView", unsafe {
+        device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                .format(vk::Format::from_raw(view_format as i32))
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::from_raw(
+                            lampas_model::vulkan::layout::aspect_flag(aspect),
+                        ))
+                        .base_mip_level(mip_level)
+                        .level_count(1)
+                        .base_array_layer(array_layer)
+                        .layer_count(1),
+                ),
+            None,
+        )
+    })?;
+    lease.defer(Garbage::ImageView(view));
+    let set_layouts = [extraction.extractor.set_layout()];
+    let set = check("vkAllocateDescriptorSets", unsafe {
+        device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&set_layouts),
+        )
+    })?[0];
+    let mut image_info = vk::DescriptorImageInfo::default();
+    let mut buffer_info = vk::DescriptorBufferInfo::default();
+    let writes = lampas_multisample::extract_descriptor_writes(
+        set,
+        view,
+        read_layout(aspect),
+        lease.buffer(),
+        &mut image_info,
+        &mut buffer_info,
+    );
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    extraction.extractor.record(
+        device,
+        command,
+        set,
+        packing,
+        [0, 0],
+        extent[0],
+        extent[1],
+        sample,
+        destination,
+    );
+    let visible = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+        .dst_access_mask(vk::AccessFlags::HOST_READ);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[visible],
+            &[],
+            &[],
+        )
+    };
+    for (range, current, target) in transitions.iter().rev() {
+        if *current == vk::ImageLayout::UNDEFINED {
+            continue;
+        }
+        barrier(
+            device,
+            command,
+            image,
+            *target,
+            *current,
+            subresource_range(range),
+            vk::AccessFlags::SHADER_READ,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        );
+    }
+    Ok(())
+}
+
+fn record_item(
+    device: &ash::Device,
+    lease: &mut Lease<'_>,
+    extraction: Option<&Extraction>,
+    pool: Option<vk::DescriptorPool>,
+    item: &Item<'_>,
+    destination: u64,
+) -> Result<(), Error> {
+    let Some((kind, _)) = &item.copy else {
+        return Ok(());
+    };
+    match kind {
+        CopyKind::Buffer { .. } | CopyKind::Memory { .. } => Ok(()),
+        CopyKind::Image {
+            image,
+            aspect,
+            mip_level,
+            array_layer,
+            extent,
+            transitions,
+        } => {
+            let command = lease.command();
+            for (range, current) in transitions {
+                barrier(
+                    device,
+                    command,
+                    *image,
+                    *current,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    staging.buffer,
+                    subresource_range(range),
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+            }
+            let copy = vk::BufferImageCopy::default()
+                .buffer_offset(destination)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::from_raw(
+                            lampas_model::vulkan::layout::aspect_flag(*aspect),
+                        ))
+                        .mip_level(*mip_level)
+                        .base_array_layer(*array_layer)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width: extent[0],
+                    height: extent[1],
+                    depth: extent[2],
+                });
+            unsafe {
+                device.cmd_copy_image_to_buffer(
+                    command,
+                    *image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    lease.buffer(),
                     &[copy],
                 );
-                for (range, current) in merged.iter().rev() {
-                    if *current == vk::ImageLayout::UNDEFINED {
-                        continue;
-                    }
-                    barrier(
-                        device,
-                        buffer,
-                        source,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        *current,
-                        subresource_range(range),
-                        vk::AccessFlags::TRANSFER_READ,
-                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                    );
+            }
+            for (range, current) in transitions.iter().rev() {
+                if *current == vk::ImageLayout::UNDEFINED {
+                    continue;
                 }
-                Ok::<(), Error>(())
-            })??;
+                barrier(
+                    device,
+                    command,
+                    *image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    *current,
+                    subresource_range(range),
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                );
+            }
+            Ok(())
         }
-        self.copy_out(&staging, size)
+        CopyKind::Extraction {
+            image,
+            aspect,
+            mip_level,
+            array_layer,
+            sample,
+            view_format,
+            packing,
+            extent,
+            transitions,
+        } => {
+            let extraction = extraction.expect("lampas extraction exists for an extraction item");
+            let pool = pool.expect("lampas extraction pool exists for an extraction item");
+            record_extraction(
+                device,
+                lease,
+                extraction,
+                pool,
+                *image,
+                *aspect,
+                *mip_level,
+                *array_layer,
+                *sample,
+                *view_format,
+                *packing,
+                *extent,
+                transitions,
+                destination,
+            )
+        }
     }
+}
 
-    fn memory(&self, id: ObjectId, offset: u64, size: u64) -> Result<Vec<u8>, Error> {
-        if size == 0 {
-            return Ok(Vec::new());
+fn drain(transfer: &Transfer, pending: Pending, reads: &mut [Read]) -> Result<(), Error> {
+    transfer.wait_value(pending.value)?;
+    let base = transfer.mapped(pending.value);
+    for (piece, destination) in pending.pieces {
+        let read = &mut reads[piece.read];
+        if read.result.len() != read.size as usize {
+            read.result.resize(read.size as usize, 0);
         }
-        let handle = self.scene.memory(id)?;
-        let allocation = self.scene.memory_size(id)?;
-        let (alias, pad) = crate::content::bind_alias(
-            &self.context.device,
-            id,
-            handle,
-            offset,
-            size,
-            allocation,
-            vk::BufferUsageFlags::TRANSFER_SRC,
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                base.add(destination as usize),
+                read.result.as_mut_ptr().add(piece.result_offset as usize),
+                piece.size as usize,
+            );
+        }
+    }
+    for (destination, index) in pending.items {
+        let read = &mut reads[index];
+        if read.result.len() != read.size as usize {
+            read.result.resize(read.size as usize, 0);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                base.add(destination as usize),
+                read.result.as_mut_ptr(),
+                read.size as usize,
+            );
+        }
+    }
+    Ok(())
+}
+
+struct BatchDriver<'a> {
+    transfer: Transfer,
+    pending: VecDeque<Pending>,
+    extraction: Option<Extraction>,
+    items: &'a [Item<'a>],
+    cursor: u64,
+    pieces: Vec<(Piece, u64)>,
+    batch_items: Vec<(u64, usize, usize)>,
+}
+
+impl<'a> BatchDriver<'a> {
+    fn create(
+        context: &Context,
+        capture: &Capture,
+        frame: u32,
+        items: &'a [Item<'a>],
+        capacity: u64,
+    ) -> Result<Self, Error> {
+        let (queue, family) = context.upload_queue(capture, frame)?;
+        let transfer = Transfer::create(
+            context,
+            queue,
+            family,
+            capacity,
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            false,
         )?;
-        let result = self.copy_alias(alias, pad, size);
-        unsafe { self.context.device.destroy_buffer(alias, None) };
-        result
+        Ok(Self {
+            transfer,
+            pending: VecDeque::new(),
+            extraction: None,
+            items,
+            cursor: 0,
+            pieces: Vec::new(),
+            batch_items: Vec::new(),
+        })
     }
 
-    fn copy_alias(&self, alias: vk::Buffer, pad: u64, size: u64) -> Result<Vec<u8>, Error> {
-        let staging = create_readback_buffer(self.context, size)?;
-        let device = &self.context.device;
-        unsafe {
-            self.context.one_shot(self.queue, self.family, |buffer| {
-                let region = vk::BufferCopy::default().src_offset(pad).size(size);
-                device.cmd_copy_buffer(buffer, alias, staging.buffer, &[region]);
-                Ok::<(), Error>(())
-            })??;
+    fn submit_batch(&mut self, device: &ash::Device, reads: &mut [Read]) -> Result<(), Error> {
+        if self.pieces.is_empty() && self.batch_items.is_empty() {
+            return Ok(());
         }
-        self.copy_out(&staging, size)
+        while let Some(entry) = self.pending.pop_front_if(|front| {
+            self.transfer.slot_index_of(front.value) == self.transfer.next_slot_index()
+        }) {
+            drain(&self.transfer, entry, reads)?;
+        }
+        let mut lease = self.transfer.acquire()?;
+        let extraction_items = self
+            .batch_items
+            .iter()
+            .filter(|(_, _, index)| {
+                matches!(
+                    self.items[*index].copy.as_ref().map(|(kind, _)| kind),
+                    Some(CopyKind::Extraction { .. })
+                )
+            })
+            .count() as u32;
+        let mut pool: Option<vk::DescriptorPool> = None;
+        if extraction_items != 0 {
+            if self.extraction.is_none() {
+                self.extraction = Some(Extraction::create(device)?);
+            }
+            let created = Extraction::create_pool(device, extraction_items)?;
+            lease.defer(Garbage::DescriptorPool(created));
+            pool = Some(created);
+        }
+        for (piece, destination) in self.pieces.iter() {
+            record_piece(device, &mut lease, piece, *destination)?;
+        }
+        for (destination, _, item_index) in self.batch_items.iter() {
+            let item = &self.items[*item_index];
+            record_item(
+                device,
+                &mut lease,
+                self.extraction.as_ref(),
+                pool,
+                item,
+                *destination,
+            )?;
+        }
+        let value = lease.submit()?;
+        self.pending.push_back(Pending {
+            value,
+            pieces: std::mem::take(&mut self.pieces),
+            items: std::mem::take(&mut self.batch_items)
+                .into_iter()
+                .map(|(destination, read, _)| (destination, read))
+                .collect(),
+        });
+        self.cursor = 0;
+        Ok(())
     }
 
-    fn copy_out(&self, staging: &ReadbackBuffer, size: u64) -> Result<Vec<u8>, Error> {
-        let device = &self.context.device;
-        let pointer = check("vkMapMemory", unsafe {
-            device.map_memory(staging.memory, 0, size, vk::MemoryMapFlags::empty())
-        })?;
-        let data =
-            unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }.to_vec();
-        unsafe {
-            device.unmap_memory(staging.memory);
-            device.destroy_buffer(staging.buffer, None);
-            device.free_memory(staging.memory, None);
+    fn finish(mut self, device: &ash::Device, reads: &mut [Read]) -> Result<(), Error> {
+        self.transfer.wait_all()?;
+        while let Some(entry) = self.pending.pop_front() {
+            drain(&self.transfer, entry, reads)?;
         }
-        Ok(data)
+        if let Some(extraction) = self.extraction.take() {
+            extraction.extractor.destroy(device);
+        }
+        Ok(())
     }
+}
+
+fn execute_readbacks(
+    scene: &Scene,
+    federation: &crate::federation::Federation,
+    capture: &Capture,
+    frame: u32,
+    items: &[Item<'_>],
+    reads: &mut [Read],
+) -> Result<(), Error> {
+    let mut realms: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.copy.is_none() {
+            continue;
+        }
+        realms
+            .entry(scene.owner(reads[item.read].resource))
+            .or_default()
+            .push(index);
+    }
+    for (realm, indices) in realms {
+        let context = federation.realm(realm);
+        let device = &context.device;
+        let mut total = 0u64;
+        let mut largest = 0u64;
+        for index in &indices {
+            let item = &items[*index];
+            let Some((_, size)) = &item.copy else {
+                continue;
+            };
+            total = total.saturating_add(align(*size));
+            if !item.splittable {
+                largest = largest.max(align(*size));
+            }
+        }
+        if total == 0 {
+            continue;
+        }
+        let capacity = align(largest.max(total.min(RING_CHUNK_BYTES)).max(16));
+        let mut driver = BatchDriver::create(context, capture, frame, items, capacity)?;
+        let mut position = 0usize;
+        let mut consumed = 0u64;
+        while position < indices.len() {
+            let index = indices[position];
+            let item = &items[index];
+            let (kind, size) = item
+                .copy
+                .as_ref()
+                .expect("lampas batched readbacks always copy");
+            let size = *size;
+            let room = capacity - driver.cursor;
+            if item.splittable {
+                if room == 0 {
+                    driver.submit_batch(device, reads)?;
+                    continue;
+                }
+                let take = (size - consumed).min(room);
+                let piece_source = match kind {
+                    CopyKind::Buffer { source } => PieceSource::Buffer {
+                        source: *source,
+                        offset: consumed,
+                    },
+                    CopyKind::Memory {
+                        memory,
+                        handle,
+                        allocation,
+                        offset,
+                    } => PieceSource::Memory {
+                        memory: *memory,
+                        handle: *handle,
+                        allocation: *allocation,
+                        offset: offset + consumed,
+                    },
+                    CopyKind::Image { .. } | CopyKind::Extraction { .. } => {
+                        return Err(Error::UnsupportedCommand(
+                            "an image or extraction readback is never splittable",
+                        ));
+                    }
+                };
+                driver.pieces.push((
+                    Piece {
+                        read: item.read,
+                        result_offset: consumed,
+                        size: take,
+                        source: piece_source,
+                    },
+                    driver.cursor,
+                ));
+                consumed += take;
+                driver.cursor = align(driver.cursor + take).min(capacity);
+                if consumed == size {
+                    position += 1;
+                    consumed = 0;
+                }
+            } else {
+                if align(size) > room {
+                    driver.submit_batch(device, reads)?;
+                    continue;
+                }
+                driver.batch_items.push((driver.cursor, item.read, index));
+                driver.cursor = align(driver.cursor + size).min(capacity);
+                position += 1;
+            }
+        }
+        driver.submit_batch(device, reads)?;
+        driver.finish(device, reads)?;
+    }
+    Ok(())
+}
+
+struct MemorySegment {
+    offset: u64,
+    data: Vec<u8>,
+    source: usize,
+    source_end: u64,
+}
+
+fn memory_final_segments(
+    ranges: &[lampas_model::vulkan::MemoryContentRange],
+) -> Vec<MemorySegment> {
+    let mut boundaries: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for range in ranges {
+        if range.data.is_empty() {
+            continue;
+        }
+        boundaries.insert(range.offset);
+        boundaries.insert(range.offset.saturating_add(range.data.len() as u64));
+    }
+    let points: Vec<u64> = boundaries.iter().copied().collect();
+    let mut segments: Vec<MemorySegment> = Vec::new();
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let mut selected: Option<usize> = None;
+        for (index, range) in ranges.iter().enumerate() {
+            let range_end = range.offset.saturating_add(range.data.len() as u64);
+            if range.offset <= start && end <= range_end {
+                selected = Some(index);
+            }
+        }
+        let Some(index) = selected else {
+            continue;
+        };
+        let range = &ranges[index];
+        let lower = usize::try_from(start - range.offset).unwrap_or(0);
+        let upper = usize::try_from(end - range.offset).unwrap_or(0);
+        if upper <= lower || upper > range.data.len() {
+            continue;
+        }
+        let bytes = &range.data[lower..upper];
+        let adjacent = segments.last().is_some_and(|last| {
+            last.source == index
+                && last.source_end == start
+                && last.offset.saturating_add(last.data.len() as u64) == start
+        });
+        if adjacent && let Some(last) = segments.last_mut() {
+            last.data.extend_from_slice(bytes);
+            last.source_end = end;
+            continue;
+        }
+        segments.push(MemorySegment {
+            offset: start,
+            data: bytes.to_vec(),
+            source: index,
+            source_end: end,
+        });
+    }
+    segments
+}
+
+fn combine_skips(base: &[SkipSpan], extra: Vec<SkipSpan>) -> Vec<SkipSpan> {
+    let mut spans: Vec<SkipSpan> = base.to_vec();
+    spans.extend(extra);
+    spans.sort_unstable_by_key(|span| (span.offset, span.width));
+    let mut merged: Vec<SkipSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.offset < last.offset.saturating_add(last.width) => {
+                let end = last
+                    .offset
+                    .saturating_add(last.width)
+                    .max(span.offset + span.width);
+                last.width = end - last.offset;
+                if span.kind.rank() > last.kind.rank() {
+                    last.kind = span.kind;
+                }
+            }
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+fn unproven_gaps(coverage: &Coverage, size: u64) -> Vec<SkipSpan> {
+    let mut gaps = Vec::new();
+    let mut cursor = 0u64;
+    for (start, end) in coverage.bytes_covered(0, size) {
+        if start > cursor {
+            gaps.push(SkipSpan {
+                offset: cursor,
+                width: start - cursor,
+                kind: Skip::Unproven,
+            });
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < size {
+        gaps.push(SkipSpan {
+            offset: cursor,
+            width: size - cursor,
+            kind: Skip::Unproven,
+        });
+    }
+    gaps
+}
+
+fn plan_resource<'a>(
+    planner: &mut Planner<'_, 'a>,
+    id: ObjectId,
+    expected: &'a Content,
+    restored: Option<&'a Content>,
+    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
+    skips: &[SkipSpan],
+    spans: &[ResourceSpan],
+    coverage: Option<&Coverage>,
+    totals: &mut Totals,
+    reads: &mut Vec<usize>,
+) -> Result<(), Error> {
+    match (expected, restored) {
+        (Content::Buffer { data: after, .. }, restored) => {
+            if let Some(Content::Buffer { data: before, .. }) = restored
+                && before.len() != after.len()
+            {
+                totals.unreadable(after.len() as u64);
+                return Ok(());
+            }
+            let combined = match coverage {
+                Some(coverage) => combine_skips(skips, unproven_gaps(coverage, after.len() as u64)),
+                None => skips.to_vec(),
+            };
+            let base = planner.items.len();
+            planner.buffer(id, after, combined)?;
+            reads.extend(base..planner.items.len());
+        }
+        (Content::Memory { ranges: after, .. }, _) => {
+            for segment in memory_final_segments(after) {
+                let base = planner.items.len();
+                planner.memory(id, segment.offset, segment.data, skips.to_vec())?;
+                reads.extend(base..planner.items.len());
+            }
+        }
+        (
+            Content::Image {
+                format,
+                extent,
+                layers: after,
+                samples,
+                source_samples,
+                ..
+            },
+            restored,
+        ) => {
+            let before = match restored {
+                Some(Content::Image { layers, .. }) => Some(layers.as_slice()),
+                _ => None,
+            };
+            if samples.stored_samples() > 1 || *source_samples > 1 {
+                return plan_samples(
+                    planner,
+                    SamplePlan {
+                        id,
+                        format: *format,
+                        extent: *extent,
+                        before,
+                        after,
+                        samples: *samples,
+                        source_samples: *source_samples,
+                    },
+                    discarded,
+                    skips,
+                    spans,
+                    coverage,
+                    totals,
+                    reads,
+                );
+            }
+            for layer in after {
+                if unordered_layer(spans, layer) {
+                    totals.unordered_bytes = totals
+                        .unordered_bytes
+                        .saturating_add(layer.data.len() as u64);
+                    continue;
+                }
+                if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
+                    totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
+                    continue;
+                }
+                if coverage.is_some_and(|coverage| {
+                    !coverage.covers_subresource(
+                        lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+                        layer.mip_level,
+                        layer.array_layer,
+                    )
+                }) {
+                    totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
+                    continue;
+                }
+                let matching = before.is_none_or(|before| {
+                    before.iter().any(|candidate| {
+                        candidate.mip_level == layer.mip_level
+                            && candidate.array_layer == layer.array_layer
+                            && candidate.sample == layer.sample
+                            && candidate.aspect == layer.aspect
+                            && candidate.data.len() == layer.data.len()
+                    })
+                });
+                if !matching {
+                    totals.unreadable(layer.data.len() as u64);
+                    continue;
+                }
+                let base = planner.items.len();
+                planner.image(id, layer, *format, *extent, skips.to_vec())?;
+                reads.extend(base..planner.items.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+struct SamplePlan<'a> {
+    id: ObjectId,
+    format: PixelFormat,
+    extent: [u32; 3],
+    before: Option<&'a [ContentLayer]>,
+    after: &'a [ContentLayer],
+    samples: lampas_model::vulkan::ContentSamples,
+    source_samples: u32,
+}
+
+fn plan_samples<'a>(
+    planner: &mut Planner<'_, 'a>,
+    request: SamplePlan<'a>,
+    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
+    skips: &[SkipSpan],
+    spans: &[ResourceSpan],
+    coverage: Option<&Coverage>,
+    totals: &mut Totals,
+    reads: &mut Vec<usize>,
+) -> Result<(), Error> {
+    let SamplePlan {
+        id,
+        format,
+        extent,
+        before,
+        after,
+        samples,
+        source_samples,
+    } = request;
+    let mut groups: std::collections::BTreeMap<(u32, u32, lampas_image::ImageAspect), u64> =
+        std::collections::BTreeMap::new();
+    for layer in after {
+        groups
+            .entry((layer.mip_level, layer.array_layer, layer.aspect))
+            .or_insert(layer.data.len() as u64);
+    }
+    for layer in after {
+        if unordered_layer(spans, layer) {
+            totals.unordered_bytes = totals
+                .unordered_bytes
+                .saturating_add(layer.data.len() as u64);
+            continue;
+        }
+        if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
+            totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
+            continue;
+        }
+        if coverage.is_some_and(|coverage| {
+            !coverage.covers_subresource(
+                lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+                layer.mip_level,
+                layer.array_layer,
+            )
+        }) {
+            totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
+            continue;
+        }
+        let matching = before.is_none_or(|before| {
+            before.iter().any(|candidate| {
+                candidate.mip_level == layer.mip_level
+                    && candidate.array_layer == layer.array_layer
+                    && candidate.sample == layer.sample
+                    && candidate.aspect == layer.aspect
+                    && candidate.data.len() == layer.data.len()
+            })
+        });
+        if !matching {
+            totals.unreadable(layer.data.len() as u64);
+            continue;
+        }
+        let base = planner.items.len();
+        planner.extraction(id, layer, format, extent, skips.to_vec())?;
+        reads.extend(base..planner.items.len());
+    }
+    let missing = source_samples.saturating_sub(samples.stored_samples());
+    if missing != 0 {
+        for len in groups.values() {
+            totals.unverified = totals
+                .unverified
+                .saturating_add(len.saturating_mul(u64::from(missing)));
+        }
+    }
+    Ok(())
 }
 
 pub fn run(
     scene: &Scene,
-    context: &Context,
+    federation: &crate::federation::Federation,
     capture: &Capture,
     frame: u32,
     model: &lampas_frame::Frame,
@@ -883,14 +1608,7 @@ pub fn run(
     nondeterministic: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
     frame_resources: &std::collections::BTreeSet<ObjectId>,
 ) -> Result<Totals, Error> {
-    let (queue, family) = context.upload_queue(capture, frame)?;
-    let mut reader = Reader {
-        scene,
-        context,
-        queue,
-        family,
-        extraction: None,
-    };
+    let context = federation.realm(0);
     let mut totals = Totals {
         unordered: unproven.to_vec(),
         ..Totals::default()
@@ -973,6 +1691,12 @@ pub fn run(
     let none: Vec<ResourceSpan> = Vec::new();
     let mut gap_ranges: std::collections::BTreeSet<(ObjectId, u64, u64)> =
         std::collections::BTreeSet::new();
+    let mut planner = Planner {
+        scene,
+        items: Vec::new(),
+        reads: Vec::new(),
+    };
+    let mut works: Vec<ResourceWork> = Vec::new();
     for id in ids {
         let content = capture.resource_content(frame, id);
         let Some(content) = content else {
@@ -1096,8 +1820,9 @@ pub fn run(
             nondeterministic.get(&id).map_or(&empty, Vec::as_slice),
             &exclusions,
         );
-        compare(
-            &mut reader,
+        let mut read_indices = Vec::new();
+        plan_resource(
+            &mut planner,
             id,
             &expected.content,
             restored,
@@ -1106,7 +1831,35 @@ pub fn run(
             resource_spans,
             proven_coverage,
             &mut resource,
+            &mut read_indices,
         )?;
+        works.push(ResourceWork {
+            id,
+            totals: resource,
+            reads: read_indices,
+        });
+    }
+    execute_readbacks(
+        scene,
+        federation,
+        capture,
+        frame,
+        &planner.items,
+        &mut planner.reads,
+    )?;
+    for work in works {
+        let mut resource = work.totals;
+        for index in &work.reads {
+            let item = &planner.items[*index];
+            let read = &planner.reads[item.read];
+            resource.excluded_bytes(
+                item.compare.base,
+                item.compare.expected.bytes(),
+                &read.result,
+                &item.compare.skips,
+            );
+        }
+        let id = work.id;
         if resource.differing != 0 {
             resource.differences.push(Difference {
                 resource: id,
@@ -1132,9 +1885,6 @@ pub fn run(
         resource.resources = 1;
         totals.add(&resource);
     }
-    check("vkDeviceWaitIdle", unsafe {
-        context.device.device_wait_idle()
-    })?;
     Ok(totals)
 }
 
@@ -1165,302 +1915,4 @@ fn resource_bytes(capture: &Capture, id: ObjectId) -> u64 {
         }
         _ => 0,
     }
-}
-
-struct MemorySegment {
-    offset: u64,
-    data: Vec<u8>,
-    source: usize,
-    source_end: u64,
-}
-
-fn memory_final_segments(
-    ranges: &[lampas_model::vulkan::MemoryContentRange],
-) -> Vec<MemorySegment> {
-    let mut boundaries: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    for range in ranges {
-        if range.data.is_empty() {
-            continue;
-        }
-        boundaries.insert(range.offset);
-        boundaries.insert(range.offset.saturating_add(range.data.len() as u64));
-    }
-    let points: Vec<u64> = boundaries.iter().copied().collect();
-    let mut segments: Vec<MemorySegment> = Vec::new();
-    for pair in points.windows(2) {
-        let (start, end) = (pair[0], pair[1]);
-        if start >= end {
-            continue;
-        }
-        let mut selected: Option<usize> = None;
-        for (index, range) in ranges.iter().enumerate() {
-            let range_end = range.offset.saturating_add(range.data.len() as u64);
-            if range.offset <= start && end <= range_end {
-                selected = Some(index);
-            }
-        }
-        let Some(index) = selected else {
-            continue;
-        };
-        let range = &ranges[index];
-        let lower = usize::try_from(start - range.offset).unwrap_or(0);
-        let upper = usize::try_from(end - range.offset).unwrap_or(0);
-        if upper <= lower || upper > range.data.len() {
-            continue;
-        }
-        let bytes = &range.data[lower..upper];
-        let adjacent = segments.last().is_some_and(|last| {
-            last.source == index
-                && last.source_end == start
-                && last.offset.saturating_add(last.data.len() as u64) == start
-        });
-        if adjacent && let Some(last) = segments.last_mut() {
-            last.data.extend_from_slice(bytes);
-            last.source_end = end;
-            continue;
-        }
-        segments.push(MemorySegment {
-            offset: start,
-            data: bytes.to_vec(),
-            source: index,
-            source_end: end,
-        });
-    }
-    segments
-}
-
-fn combine_skips(base: &[SkipSpan], extra: Vec<SkipSpan>) -> Vec<SkipSpan> {
-    let mut spans: Vec<SkipSpan> = base.to_vec();
-    spans.extend(extra);
-    spans.sort_unstable_by_key(|span| (span.offset, span.width));
-    let mut merged: Vec<SkipSpan> = Vec::with_capacity(spans.len());
-    for span in spans {
-        match merged.last_mut() {
-            Some(last) if span.offset < last.offset.saturating_add(last.width) => {
-                let end = last
-                    .offset
-                    .saturating_add(last.width)
-                    .max(span.offset + span.width);
-                last.width = end - last.offset;
-                if span.kind.rank() > last.kind.rank() {
-                    last.kind = span.kind;
-                }
-            }
-            _ => merged.push(span),
-        }
-    }
-    merged
-}
-
-fn unproven_gaps(coverage: &Coverage, size: u64) -> Vec<SkipSpan> {
-    let mut gaps = Vec::new();
-    let mut cursor = 0u64;
-    for (start, end) in coverage.bytes_covered(0, size) {
-        if start > cursor {
-            gaps.push(SkipSpan {
-                offset: cursor,
-                width: start - cursor,
-                kind: Skip::Unproven,
-            });
-        }
-        cursor = cursor.max(end);
-    }
-    if cursor < size {
-        gaps.push(SkipSpan {
-            offset: cursor,
-            width: size - cursor,
-            kind: Skip::Unproven,
-        });
-    }
-    gaps
-}
-
-fn compare(
-    reader: &mut Reader<'_>,
-    id: ObjectId,
-    expected: &Content,
-    restored: Option<&Content>,
-    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
-    skips: &[SkipSpan],
-    spans: &[ResourceSpan],
-    coverage: Option<&Coverage>,
-    totals: &mut Totals,
-) -> Result<(), Error> {
-    match (expected, restored) {
-        (Content::Buffer { data: after, .. }, restored) => {
-            if let Some(Content::Buffer { data: before, .. }) = restored
-                && before.len() != after.len()
-            {
-                totals.unreadable(after.len() as u64);
-                return Ok(());
-            }
-            let actual = reader.buffer(id, after.len() as u64)?;
-            let skips = match coverage {
-                Some(coverage) => combine_skips(skips, unproven_gaps(coverage, after.len() as u64)),
-                None => skips.to_vec(),
-            };
-            totals.excluded_bytes(0, after, &actual, &skips);
-        }
-        (Content::Memory { ranges: after, .. }, _) => {
-            for segment in memory_final_segments(after) {
-                let actual = reader.memory(id, segment.offset, segment.data.len() as u64)?;
-                totals.excluded_bytes(segment.offset, &segment.data, &actual, skips);
-            }
-        }
-        (
-            Content::Image {
-                format,
-                extent,
-                layers: after,
-                samples,
-                source_samples,
-                ..
-            },
-            restored,
-        ) => {
-            let before = match restored {
-                Some(Content::Image { layers, .. }) => Some(layers.as_slice()),
-                _ => None,
-            };
-            if samples.stored_samples() > 1 || *source_samples > 1 {
-                compare_samples(
-                    reader,
-                    SampleRequest {
-                        id,
-                        format: *format,
-                        extent: *extent,
-                        before,
-                        after,
-                        samples: *samples,
-                        source_samples: *source_samples,
-                    },
-                    discarded,
-                    skips,
-                    spans,
-                    coverage,
-                    totals,
-                )?;
-                return Ok(());
-            }
-            for layer in after {
-                if unordered_layer(spans, layer) {
-                    totals.unordered_bytes = totals
-                        .unordered_bytes
-                        .saturating_add(layer.data.len() as u64);
-                    continue;
-                }
-                if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
-                    totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
-                    continue;
-                }
-                if coverage.is_some_and(|coverage| {
-                    !coverage.covers_subresource(
-                        lampas_model::vulkan::layout::aspect_flag(layer.aspect),
-                        layer.mip_level,
-                        layer.array_layer,
-                    )
-                }) {
-                    totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
-                    continue;
-                }
-                let matching = before.is_none_or(|before| {
-                    before.iter().any(|candidate| {
-                        candidate.mip_level == layer.mip_level
-                            && candidate.array_layer == layer.array_layer
-                            && candidate.sample == layer.sample
-                            && candidate.aspect == layer.aspect
-                            && candidate.data.len() == layer.data.len()
-                    })
-                });
-                if !matching {
-                    totals.unreadable(layer.data.len() as u64);
-                    continue;
-                }
-                let actual = reader.image(id, layer, *format, *extent)?;
-                totals.excluded_bytes(0, &layer.data, &actual, skips);
-            }
-        }
-    }
-    Ok(())
-}
-
-struct SampleRequest<'a> {
-    id: ObjectId,
-    format: PixelFormat,
-    extent: [u32; 3],
-    before: Option<&'a [ContentLayer]>,
-    after: &'a [ContentLayer],
-    samples: ContentSamples,
-    source_samples: u32,
-}
-
-fn compare_samples(
-    reader: &mut Reader<'_>,
-    request: SampleRequest<'_>,
-    discarded: &std::collections::BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
-    skips: &[SkipSpan],
-    spans: &[ResourceSpan],
-    coverage: Option<&Coverage>,
-    totals: &mut Totals,
-) -> Result<(), Error> {
-    let SampleRequest {
-        id,
-        format,
-        extent,
-        before,
-        after,
-        samples,
-        source_samples,
-    } = request;
-    let actual = reader.samples(id, format, extent, after)?;
-    let mut groups: std::collections::BTreeMap<(u32, u32, lampas_image::ImageAspect), u64> =
-        std::collections::BTreeMap::new();
-    for (layer, read) in after.iter().zip(&actual) {
-        groups
-            .entry((layer.mip_level, layer.array_layer, layer.aspect))
-            .or_insert(layer.data.len() as u64);
-        if unordered_layer(spans, layer) {
-            totals.unordered_bytes = totals
-                .unordered_bytes
-                .saturating_add(layer.data.len() as u64);
-            continue;
-        }
-        if discarded.contains(&(id, layer.aspect, layer.mip_level, layer.array_layer)) {
-            totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
-            continue;
-        }
-        if coverage.is_some_and(|coverage| {
-            !coverage.covers_subresource(
-                lampas_model::vulkan::layout::aspect_flag(layer.aspect),
-                layer.mip_level,
-                layer.array_layer,
-            )
-        }) {
-            totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
-            continue;
-        }
-        let matching = before.is_none_or(|before| {
-            before.iter().any(|candidate| {
-                candidate.mip_level == layer.mip_level
-                    && candidate.array_layer == layer.array_layer
-                    && candidate.sample == layer.sample
-                    && candidate.aspect == layer.aspect
-                    && candidate.data.len() == layer.data.len()
-            })
-        });
-        if !matching {
-            totals.unreadable(layer.data.len() as u64);
-            continue;
-        }
-        totals.excluded_bytes(0, &layer.data, read, skips);
-    }
-    let missing = source_samples.saturating_sub(samples.stored_samples());
-    if missing != 0 {
-        for len in groups.values() {
-            totals.unverified = totals
-                .unverified
-                .saturating_add(len.saturating_mul(u64::from(missing)));
-        }
-    }
-    Ok(())
 }
