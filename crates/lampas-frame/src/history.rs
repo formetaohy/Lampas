@@ -1987,6 +1987,18 @@ fn command_covers(
                 region.image_subresource.layer_count,
             ) && offset_extent_contains(point, region.image_offset, region.image_extent)
         }),
+        Command::CopyMemoryImage {
+            image,
+            to_image,
+            regions,
+        } if *image == request.image && *to_image => regions.iter().any(|region| {
+            layers_match(
+                region.image_subresource.aspect,
+                region.image_subresource.mip_level,
+                region.image_subresource.base_array_layer,
+                region.image_subresource.layer_count,
+            ) && offset_extent_contains(point, region.image_offset, region.image_extent)
+        }),
         Command::CopyImage {
             destination,
             regions,

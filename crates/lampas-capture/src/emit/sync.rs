@@ -161,6 +161,52 @@ fn dependency_two(info: &vk::DependencyInfo<'_>) -> u32 {
     info.dependency_flags.as_raw()
 }
 
+pub fn address_range_barriers(
+    info: &vk::DependencyInfo<'_>,
+) -> Vec<crate::address::MemoryRangeBarrier> {
+    let mut result = Vec::new();
+    let mut node = info.p_next;
+    while !node.is_null() {
+        #[repr(C)]
+        struct Header {
+            s_type: i32,
+            p_next: *const std::ffi::c_void,
+        }
+        let header = unsafe { &*(node.cast::<Header>()) };
+        if header.s_type == crate::address::STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO {
+            let info_node = unsafe { &*(node.cast::<crate::address::MemoryRangeBarriersInfo>()) };
+            let count = info_node.memory_range_barrier_count as usize;
+            if !info_node.p_memory_range_barriers.is_null() && count != 0 {
+                let barriers =
+                    unsafe { std::slice::from_raw_parts(info_node.p_memory_range_barriers, count) };
+                result.extend_from_slice(barriers);
+            }
+        }
+        node = header.p_next;
+    }
+    result
+}
+
+pub fn address_buffer_barrier(
+    barrier: &crate::address::MemoryRangeBarrier,
+) -> Option<BufferBarrier> {
+    let slice = crate::emit::transfer::resolve_slice(
+        barrier.address_range.address,
+        "a memory range barrier",
+    )?;
+    Some(BufferBarrier {
+        buffer: Some(slice.buffer),
+        offset: slice.offset,
+        size: barrier.address_range.size,
+        source_stage: barrier.src_stage_mask.as_raw(),
+        source_access: barrier.src_access_mask.as_raw(),
+        destination_stage: barrier.dst_stage_mask.as_raw(),
+        destination_access: barrier.dst_access_mask.as_raw(),
+        source_queue_family: barrier.src_queue_family_index,
+        destination_queue_family: barrier.dst_queue_family_index,
+    })
+}
+
 pub fn pipeline_barrier2(entry: &crate::state::RecordingEntry, info: &vk::DependencyInfo<'_>) {
     if !tables().capturing() {
         return;
@@ -192,6 +238,10 @@ pub fn pipeline_barrier2(entry: &crate::state::RecordingEntry, info: &vk::Depend
             )
         }
     };
+    let address_barriers: Vec<BufferBarrier> = address_range_barriers(info)
+        .iter()
+        .filter_map(address_buffer_barrier)
+        .collect();
     let dependency_flags = dependency_two(info);
     emit_command(entry, |state, writer| {
         writer.u8(tag::BARRIER);
@@ -204,12 +254,16 @@ pub fn pipeline_barrier2(entry: &crate::state::RecordingEntry, info: &vk::Depend
             put_memory_barrier(writer, &memory_barrier_two(barrier));
         }
         writer
-            .count(buffers.len())
+            .count(buffers.len() + address_barriers.len())
             .expect("lampas barrier count fits the capture format");
         for barrier in buffers {
             let translated = buffer_barrier_two(barrier);
             put_buffer_barrier(writer, &translated);
             note_buffer_barrier(state, &translated);
+        }
+        for translated in &address_barriers {
+            put_buffer_barrier(writer, translated);
+            note_buffer_barrier(state, translated);
         }
         writer
             .count(images.len())
@@ -435,6 +489,39 @@ pub fn copy_query_pool_results(
     });
 }
 
+pub fn copy_query_pool_results_memory(
+    entry: &crate::state::RecordingEntry,
+    query_pool: vk::QueryPool,
+    first: u32,
+    count: u32,
+    destination: lampas_model::vulkan::BufferSlice,
+    stride: u64,
+    flags: vk::QueryResultFlags,
+) {
+    if !tables().capturing() || destination.buffer.is_none() {
+        return;
+    }
+    let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
+    let buffer = destination.buffer;
+    let bytes = execute_query_transfer_writes(pool, count, stride, flags);
+    let flags = flags.as_raw();
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::COPY_QUERY_POOL_RESULTS_MEMORY);
+        put_object(writer, pool);
+        writer.u32(first);
+        writer.u32(count);
+        lampas_model::vulkan::command::put_buffer_slice(writer, &destination);
+        writer.u64(stride);
+        writer.u32(flags);
+        state.transfer_writes.push(crate::state::WriteNote::bytes(
+            buffer,
+            destination.offset,
+            destination.offset.saturating_add(bytes),
+        ));
+        state.use_resource(buffer);
+    });
+}
+
 pub fn set_event(entry: &crate::state::RecordingEntry, event: vk::Event, stage: u64) {
     if !tables().capturing() {
         return;
@@ -468,6 +555,10 @@ pub fn set_event2(
         return;
     }
     let event = state::object_id_of(ObjectKind::Event, handle_of(event));
+    let address_barriers: Vec<BufferBarrier> = address_range_barriers(info)
+        .iter()
+        .filter_map(address_buffer_barrier)
+        .collect();
     emit_command(entry, |state, writer| {
         let memories = memory_two_slice(info);
         let buffers = buffer_two_slice(info);
@@ -485,10 +576,13 @@ pub fn set_event2(
             put_memory_barrier(writer, &memory_barrier_two(barrier));
         }
         writer
-            .count(buffers.len())
+            .count(buffers.len() + address_barriers.len())
             .expect("lampas barrier count fits the capture format");
         for barrier in buffers {
             put_buffer_barrier(writer, &buffer_barrier_two(barrier));
+        }
+        for barrier in &address_barriers {
+            put_buffer_barrier(writer, barrier);
         }
         writer
             .count(images.len())
@@ -501,6 +595,9 @@ pub fn set_event2(
         }
         for barrier in buffers {
             note_buffer_barrier(state, &buffer_barrier_two(barrier));
+        }
+        for barrier in &address_barriers {
+            note_buffer_barrier(state, barrier);
         }
     });
 }
@@ -632,10 +729,20 @@ pub fn wait_events2(
         writer
             .count(dependencies.len())
             .expect("lampas dependency count fits the capture format");
-        for info in dependencies {
+        let all_address: Vec<Vec<BufferBarrier>> = dependencies
+            .iter()
+            .map(|info| {
+                address_range_barriers(info)
+                    .iter()
+                    .filter_map(address_buffer_barrier)
+                    .collect()
+            })
+            .collect();
+        for (index, info) in dependencies.iter().enumerate() {
             let memories = memory_two_slice(info);
             let buffers = buffer_two_slice(info);
             let images = image_two_slice(info);
+            let address_barriers = &all_address[index];
             writer.u32(info.dependency_flags.as_raw());
             writer.u64(0);
             writer.u64(0);
@@ -646,10 +753,13 @@ pub fn wait_events2(
                 put_memory_barrier(writer, &memory_barrier_two(barrier));
             }
             writer
-                .count(buffers.len())
+                .count(buffers.len() + address_barriers.len())
                 .expect("lampas barrier count fits the capture format");
             for barrier in buffers {
                 put_buffer_barrier(writer, &buffer_barrier_two(barrier));
+            }
+            for barrier in address_barriers {
+                put_buffer_barrier(writer, barrier);
             }
             writer
                 .count(images.len())
@@ -658,12 +768,15 @@ pub fn wait_events2(
                 put_image_barrier(writer, &image_barrier_two(barrier));
             }
         }
-        for info in dependencies {
+        for (index, info) in dependencies.iter().enumerate() {
             for barrier in image_two_slice(info) {
                 note_image_barrier(state, &image_barrier_two(barrier));
             }
             for barrier in buffer_two_slice(info) {
                 note_buffer_barrier(state, &buffer_barrier_two(barrier));
+            }
+            for barrier in &all_address[index] {
+                note_buffer_barrier(state, barrier);
             }
         }
     });

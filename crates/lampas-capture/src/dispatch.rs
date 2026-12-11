@@ -469,6 +469,40 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdWriteAccelerationStructuresPropertiesKHR" => {
             entry(crate::command::write_acceleration_structures_properties as *const ())
         }
+        b"vkCmdBindIndexBuffer3KHR" => entry(crate::command::bind_index_buffer3 as *const ()),
+        b"vkCmdBindVertexBuffers3KHR" => entry(crate::command::bind_vertex_buffers3 as *const ()),
+        b"vkCmdCopyMemoryKHR" => entry(crate::command::copy_memory as *const ()),
+        b"vkCmdCopyMemoryToImageKHR" => entry(crate::command::copy_memory_to_image as *const ()),
+        b"vkCmdCopyImageToMemoryKHR" => entry(crate::command::copy_image_to_memory as *const ()),
+        b"vkCmdCopyQueryPoolResultsToMemoryKHR" => {
+            entry(crate::command::copy_query_pool_results_to_memory as *const ())
+        }
+        b"vkCmdDispatchIndirect2KHR" => entry(crate::command::dispatch_indirect2 as *const ()),
+        b"vkCmdDrawIndirect2KHR" => entry(crate::command::draw_indirect2 as *const ()),
+        b"vkCmdDrawIndexedIndirect2KHR" => {
+            entry(crate::command::draw_indexed_indirect2 as *const ())
+        }
+        b"vkCmdDrawIndirectCount2KHR" => entry(crate::command::draw_indirect_count2 as *const ()),
+        b"vkCmdDrawIndexedIndirectCount2KHR" => {
+            entry(crate::command::draw_indexed_indirect_count2 as *const ())
+        }
+        b"vkCmdDrawMeshTasksIndirect2EXT" => {
+            entry(crate::command::draw_mesh_tasks_indirect2 as *const ())
+        }
+        b"vkCmdDrawMeshTasksIndirectCount2EXT" => {
+            entry(crate::command::draw_mesh_tasks_indirect_count2 as *const ())
+        }
+        b"vkCmdFillMemoryKHR" => entry(crate::command::fill_memory as *const ()),
+        b"vkCmdUpdateMemoryKHR" => entry(crate::command::update_memory as *const ()),
+        b"vkCmdBeginConditionalRendering2EXT" => {
+            entry(crate::command::begin_conditional_rendering2 as *const ())
+        }
+        b"vkCmdWriteMarkerToMemoryAMD" => {
+            entry(crate::command::write_marker_to_memory as *const ())
+        }
+        b"vkCreateAccelerationStructure2KHR" => {
+            entry(crate::object::create_acceleration_structure2 as *const ())
+        }
         b"vkCmdBeginConditionalRenderingEXT" => {
             entry(crate::command::begin_conditional_rendering as *const ())
         }

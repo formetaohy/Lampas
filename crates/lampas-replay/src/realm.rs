@@ -645,6 +645,10 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_ray_tracing_pipeline_stack_size: None,
         write_acceleration_structures_properties: None,
         cmd_trace_rays_indirect2: None,
+        cmd_copy_memory: None,
+        cmd_copy_memory_to_image: None,
+        cmd_copy_image_to_memory: None,
+        cmd_write_marker_to_memory: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -767,6 +771,10 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         c"vkCmdWriteAccelerationStructuresPropertiesKHR"
     );
     extended!(cmd_trace_rays_indirect2, c"vkCmdTraceRaysIndirect2KHR");
+    extended!(cmd_copy_memory, c"vkCmdCopyMemoryKHR");
+    extended!(cmd_copy_memory_to_image, c"vkCmdCopyMemoryToImageKHR");
+    extended!(cmd_copy_image_to_memory, c"vkCmdCopyImageToMemoryKHR");
+    extended!(cmd_write_marker_to_memory, c"vkCmdWriteMarkerToMemoryAMD");
     optional.set_viewport_with_count =
         command_pointer(instance, handle, c"vkCmdSetViewportWithCount")
             .or_else(|| command_pointer(instance, handle, c"vkCmdSetViewportWithCountEXT"))

@@ -1536,6 +1536,26 @@ pub struct DeviceNext {
     pub cmd_bind_index_buffer2: Option<FnCmdBindIndexBuffer2>,
     pub cmd_push_constants: FnCmdPushConstants,
     pub cmd_begin_conditional_rendering: Option<FnCmdBeginConditionalRendering>,
+    pub cmd_bind_index_buffer3: Option<crate::address::FnCmdBindIndexBuffer3>,
+    pub cmd_bind_vertex_buffers3: Option<crate::address::FnCmdBindVertexBuffers3>,
+    pub cmd_copy_memory: Option<crate::address::FnCmdCopyMemory>,
+    pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
+    pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
+    pub cmd_copy_query_pool_results_to_memory:
+        Option<crate::address::FnCmdCopyQueryPoolResultsToMemory>,
+    pub cmd_dispatch_indirect2: Option<crate::address::FnCmdDispatchIndirect2>,
+    pub cmd_draw_indirect2: Option<crate::address::FnCmdDrawIndirect2>,
+    pub cmd_draw_indexed_indirect2: Option<crate::address::FnCmdDrawIndexedIndirect2>,
+    pub cmd_draw_indirect_count2: Option<crate::address::FnCmdDrawIndirectCount2>,
+    pub cmd_draw_indexed_indirect_count2: Option<crate::address::FnCmdDrawIndexedIndirectCount2>,
+    pub cmd_draw_mesh_tasks_indirect2: Option<crate::address::FnCmdDrawMeshTasksIndirect2>,
+    pub cmd_draw_mesh_tasks_indirect_count2:
+        Option<crate::address::FnCmdDrawMeshTasksIndirectCount2>,
+    pub cmd_fill_memory: Option<crate::address::FnCmdFillMemory>,
+    pub cmd_update_memory: Option<crate::address::FnCmdUpdateMemory>,
+    pub cmd_begin_conditional_rendering2: Option<crate::address::FnCmdBeginConditionalRendering2>,
+    pub cmd_write_marker_to_memory_amd: Option<crate::address::FnCmdWriteMarkerToMemoryAmd>,
+    pub create_acceleration_structure2: Option<crate::address::FnCreateAccelerationStructure2>,
     pub cmd_end_conditional_rendering: Option<FnCmdEndConditionalRendering>,
     pub cmd_set_viewport: FnCmdSetViewport,
     pub cmd_set_scissor: FnCmdSetScissor,
@@ -1873,6 +1893,34 @@ impl DeviceNext {
                 cmd_push_constants: load!(c"vkCmdPushConstants"),
                 cmd_begin_conditional_rendering: load_optional!(
                     c"vkCmdBeginConditionalRenderingEXT"
+                ),
+                cmd_bind_index_buffer3: load_optional!(c"vkCmdBindIndexBuffer3KHR"),
+                cmd_bind_vertex_buffers3: load_optional!(c"vkCmdBindVertexBuffers3KHR"),
+                cmd_copy_memory: load_optional!(c"vkCmdCopyMemoryKHR"),
+                cmd_copy_memory_to_image: load_optional!(c"vkCmdCopyMemoryToImageKHR"),
+                cmd_copy_image_to_memory: load_optional!(c"vkCmdCopyImageToMemoryKHR"),
+                cmd_copy_query_pool_results_to_memory: load_optional!(
+                    c"vkCmdCopyQueryPoolResultsToMemoryKHR"
+                ),
+                cmd_dispatch_indirect2: load_optional!(c"vkCmdDispatchIndirect2KHR"),
+                cmd_draw_indirect2: load_optional!(c"vkCmdDrawIndirect2KHR"),
+                cmd_draw_indexed_indirect2: load_optional!(c"vkCmdDrawIndexedIndirect2KHR"),
+                cmd_draw_indirect_count2: load_optional!(c"vkCmdDrawIndirectCount2KHR"),
+                cmd_draw_indexed_indirect_count2: load_optional!(
+                    c"vkCmdDrawIndexedIndirectCount2KHR"
+                ),
+                cmd_draw_mesh_tasks_indirect2: load_optional!(c"vkCmdDrawMeshTasksIndirect2EXT"),
+                cmd_draw_mesh_tasks_indirect_count2: load_optional!(
+                    c"vkCmdDrawMeshTasksIndirectCount2EXT"
+                ),
+                cmd_fill_memory: load_optional!(c"vkCmdFillMemoryKHR"),
+                cmd_update_memory: load_optional!(c"vkCmdUpdateMemoryKHR"),
+                cmd_begin_conditional_rendering2: load_optional!(
+                    c"vkCmdBeginConditionalRendering2EXT"
+                ),
+                cmd_write_marker_to_memory_amd: load_optional!(c"vkCmdWriteMarkerToMemoryAMD"),
+                create_acceleration_structure2: load_optional!(
+                    c"vkCreateAccelerationStructure2KHR"
                 ),
                 cmd_end_conditional_rendering: load_optional!(c"vkCmdEndConditionalRenderingEXT"),
                 cmd_set_viewport: load!(c"vkCmdSetViewport"),

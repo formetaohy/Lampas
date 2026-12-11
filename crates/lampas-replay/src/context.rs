@@ -77,6 +77,10 @@ pub struct OptionalCommands {
     pub write_acceleration_structures_properties:
         Option<FnCmdWriteAccelerationStructuresProperties>,
     pub cmd_trace_rays_indirect2: Option<FnCmdTraceRaysIndirect2>,
+    pub cmd_copy_memory: Option<crate::address::FnCmdCopyMemory>,
+    pub cmd_copy_memory_to_image: Option<crate::address::FnCmdCopyMemoryToImage>,
+    pub cmd_copy_image_to_memory: Option<crate::address::FnCmdCopyImageToMemory>,
+    pub cmd_write_marker_to_memory: Option<crate::address::FnCmdWriteMarkerToMemoryAmd>,
 }
 
 pub type FnCmdTraceRaysIndirect2 = unsafe extern "system" fn(vk::CommandBuffer, vk::DeviceAddress);

@@ -3033,6 +3033,57 @@ pub unsafe extern "system" fn create_acceleration_structure(
     result
 }
 
+pub unsafe extern "system" fn create_acceleration_structure2(
+    device: vk::Device,
+    create_info: *const crate::address::AccelerationStructureCreateInfo2,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    structure: *mut vk::AccelerationStructureKHR,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_acceleration_structure2,
+        "vkCreateAccelerationStructure2KHR",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, structure) };
+    if result != vk::Result::SUCCESS || structure.is_null() || create_info.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let created = unsafe { *structure };
+    let info = unsafe { &*create_info };
+    let slice = crate::emit::transfer::resolve_slice(
+        info.address_range.address,
+        "vkCreateAccelerationStructure2KHR",
+    );
+    let (backing, backing_offset) = match slice {
+        Some(slice) if slice.buffer.is_none() => (None, 0),
+        Some(slice) => (Some(slice.buffer), slice.offset),
+        None => (None, 0),
+    };
+    let object = Object::AccelerationStructure(lampas_model::vulkan::AccelerationStructure {
+        kind: info.ty.as_raw() as u32,
+        size: info.address_range.size,
+        flags: info.create_flags.as_raw(),
+        device_address: 0,
+        backing,
+        backing_offset,
+    });
+    state::register_object_shared(
+        device,
+        ObjectKind::AccelerationStructure,
+        handle_of(created),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
 pub unsafe extern "system" fn destroy_acceleration_structure(
     device: vk::Device,
     structure: vk::AccelerationStructureKHR,

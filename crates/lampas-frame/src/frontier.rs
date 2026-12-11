@@ -398,6 +398,143 @@ fn scan_recording(
                     },
                 );
             }
+            Command::CopyMemory { regions } => {
+                for region in regions {
+                    *ordinal -= 1;
+                    let source = region.source.buffer;
+                    let destination = region.destination.buffer;
+                    let mut read_spans = buffer_intervals(
+                        capture,
+                        source,
+                        region.source.offset,
+                        Some(region.source_size),
+                    );
+                    read_spans.sort_unstable();
+                    read_spans.dedup();
+                    if !read_spans.is_empty() && !source.is_none() {
+                        accesses.push(FrontierAccess {
+                            resource: source,
+                            queue,
+                            sequence: submission,
+                            index: *ordinal,
+                            spans: read_spans,
+                            stage: access::expand_stage_mask(access::TRANSFER_READ_DETAIL.stage),
+                            reads: access::expand_access_mask(access::TRANSFER_READ_DETAIL.reads),
+                            writes: access::expand_access_mask(access::TRANSFER_READ_DETAIL.writes),
+                        });
+                    }
+                    let mut write_spans = buffer_intervals(
+                        capture,
+                        destination,
+                        region.destination.offset,
+                        Some(region.source_size.min(region.destination_size)),
+                    );
+                    write_spans.sort_unstable();
+                    write_spans.dedup();
+                    if !write_spans.is_empty() && !destination.is_none() {
+                        accesses.push(FrontierAccess {
+                            resource: destination,
+                            queue,
+                            sequence: submission,
+                            index: *ordinal,
+                            spans: write_spans,
+                            stage: access::expand_stage_mask(access::TRANSFER_WRITE_DETAIL.stage),
+                            reads: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.reads),
+                            writes: access::expand_access_mask(
+                                access::TRANSFER_WRITE_DETAIL.writes,
+                            ),
+                        });
+                    }
+                }
+            }
+            Command::FillMemory {
+                destination, size, ..
+            } => {
+                *ordinal -= 1;
+                let buffer = destination.buffer;
+                let mut spans = buffer_intervals(capture, buffer, destination.offset, Some(*size));
+                spans.sort_unstable();
+                spans.dedup();
+                if !spans.is_empty() && !buffer.is_none() {
+                    accesses.push(FrontierAccess {
+                        resource: buffer,
+                        queue,
+                        sequence: submission,
+                        index: *ordinal,
+                        spans,
+                        stage: access::expand_stage_mask(access::TRANSFER_WRITE_DETAIL.stage),
+                        reads: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.reads),
+                        writes: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.writes),
+                    });
+                }
+            }
+            Command::UpdateMemory { destination, data } => {
+                *ordinal -= 1;
+                let buffer = destination.buffer;
+                let mut spans =
+                    buffer_intervals(capture, buffer, destination.offset, Some(data.len() as u64));
+                spans.sort_unstable();
+                spans.dedup();
+                if !spans.is_empty() && !buffer.is_none() {
+                    accesses.push(FrontierAccess {
+                        resource: buffer,
+                        queue,
+                        sequence: submission,
+                        index: *ordinal,
+                        spans,
+                        stage: access::expand_stage_mask(access::TRANSFER_WRITE_DETAIL.stage),
+                        reads: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.reads),
+                        writes: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.writes),
+                    });
+                }
+            }
+            Command::CopyQueryPoolResultsMemory {
+                destination,
+                stride,
+                count,
+                ..
+            } => {
+                *ordinal -= 1;
+                let buffer = destination.buffer;
+                let size = u64::from(*count).saturating_mul(*stride);
+                let mut spans = buffer_intervals(capture, buffer, destination.offset, Some(size));
+                spans.sort_unstable();
+                spans.dedup();
+                if !spans.is_empty() && !buffer.is_none() {
+                    accesses.push(FrontierAccess {
+                        resource: buffer,
+                        queue,
+                        sequence: submission,
+                        index: *ordinal,
+                        spans,
+                        stage: access::expand_stage_mask(access::TRANSFER_WRITE_DETAIL.stage),
+                        reads: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.reads),
+                        writes: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.writes),
+                    });
+                }
+            }
+            Command::WriteMemoryMarker { destination, .. } => {
+                *ordinal -= 1;
+                let buffer = destination.buffer;
+                let mut spans = buffer_intervals(capture, buffer, destination.offset, Some(4));
+                spans.sort_unstable();
+                spans.dedup();
+                if !spans.is_empty() && !buffer.is_none() {
+                    accesses.push(FrontierAccess {
+                        resource: buffer,
+                        queue,
+                        sequence: submission,
+                        index: *ordinal,
+                        spans,
+                        stage: access::expand_stage_mask(access::TRANSFER_WRITE_DETAIL.stage),
+                        reads: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.reads),
+                        writes: access::expand_access_mask(access::TRANSFER_WRITE_DETAIL.writes),
+                    });
+                }
+            }
+            Command::CopyMemoryImage { .. } => {
+                *ordinal -= 1;
+            }
             Command::ExecuteCommands { command_buffers } => {
                 if depth >= 8 {
                     continue;

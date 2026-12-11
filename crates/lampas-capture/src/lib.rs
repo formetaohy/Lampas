@@ -1,4 +1,5 @@
 mod abi;
+mod address;
 mod blockpipe;
 mod clock;
 mod coherence;

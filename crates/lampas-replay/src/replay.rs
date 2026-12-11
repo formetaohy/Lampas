@@ -2116,6 +2116,207 @@ impl Replayer {
                     )
                 };
             }
+            Command::CopyMemory { regions } => {
+                let Some(call) = self.realm().optional.cmd_copy_memory else {
+                    return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                };
+                let mut built = Vec::with_capacity(regions.len());
+                for region in regions {
+                    let source =
+                        self.scene.buffer_address(region.source.buffer)? + region.source.offset;
+                    let destination = self.scene.buffer_address(region.destination.buffer)?
+                        + region.destination.offset;
+                    built.push(crate::address::DeviceMemoryCopy {
+                        s_type: crate::address::STRUCTURE_TYPE_DEVICE_MEMORY_COPY,
+                        p_next: std::ptr::null(),
+                        src_range: crate::address::DeviceAddressRange {
+                            address: source,
+                            size: region.source_size,
+                        },
+                        src_flags: region.source_flags,
+                        dst_range: crate::address::DeviceAddressRange {
+                            address: destination,
+                            size: region.destination_size,
+                        },
+                        dst_flags: region.destination_flags,
+                    });
+                }
+                let info = crate::address::CopyDeviceMemoryInfo {
+                    s_type: crate::address::STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO,
+                    p_next: std::ptr::null(),
+                    region_count: built.len() as u32,
+                    p_regions: built.as_ptr(),
+                };
+                unsafe { call(buffer, &info) };
+            }
+            Command::CopyMemoryImage {
+                image,
+                to_image,
+                regions,
+            } => {
+                let image_id = *image;
+                let handle = self.scene.image(image_id)?;
+                for region in regions {
+                    self.ensure_image_layout(
+                        buffer,
+                        image_id,
+                        &Self::subresource_layout_range(&region.image_subresource),
+                        image_layout(region.image_layout),
+                    )?;
+                }
+                let mut built = Vec::with_capacity(regions.len());
+                for region in regions {
+                    let address =
+                        self.scene.buffer_address(region.buffer.buffer)? + region.buffer.offset;
+                    built.push(crate::address::DeviceMemoryImageCopy {
+                        s_type: crate::address::STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::DeviceAddressRange {
+                            address,
+                            size: region.size,
+                        },
+                        address_flags: region.flags,
+                        address_row_length: region.buffer_row_length,
+                        address_image_height: region.buffer_image_height,
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::from_raw(
+                                region.image_subresource.aspect,
+                            ),
+                            mip_level: region.image_subresource.mip_level,
+                            base_array_layer: region.image_subresource.base_array_layer,
+                            layer_count: region.image_subresource.layer_count,
+                        },
+                        image_layout: image_layout(region.image_layout),
+                        image_offset: vk::Offset3D {
+                            x: region.image_offset[0],
+                            y: region.image_offset[1],
+                            z: region.image_offset[2],
+                        },
+                        image_extent: vk::Extent3D {
+                            width: region.image_extent[0],
+                            height: region.image_extent[1],
+                            depth: region.image_extent[2],
+                        },
+                    });
+                }
+                let info = crate::address::CopyDeviceMemoryImageInfo {
+                    s_type: crate::address::STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO,
+                    p_next: std::ptr::null(),
+                    image: handle,
+                    region_count: built.len() as u32,
+                    p_regions: built.as_ptr(),
+                };
+                if *to_image {
+                    let Some(call) = self.realm().optional.cmd_copy_memory_to_image else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    unsafe { call(buffer, &info) };
+                } else {
+                    let Some(call) = self.realm().optional.cmd_copy_image_to_memory else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    unsafe { call(buffer, &info) };
+                }
+            }
+            Command::FillMemory {
+                destination,
+                size,
+                data,
+            } => {
+                let handle = self.scene.buffer(destination.buffer)?;
+                unsafe {
+                    self.realm().device.cmd_fill_buffer(
+                        buffer,
+                        handle,
+                        destination.offset,
+                        *size,
+                        *data,
+                    )
+                };
+            }
+            Command::UpdateMemory { destination, data } => {
+                let handle = self.scene.buffer(destination.buffer)?;
+                let mut patched = data.clone();
+                self.patcher
+                    .patch_bytes(destination.buffer, destination.offset, &mut patched)?;
+                unsafe {
+                    self.realm().device.cmd_update_buffer(
+                        buffer,
+                        handle,
+                        destination.offset,
+                        &patched,
+                    )
+                };
+            }
+            Command::CopyQueryPoolResultsMemory {
+                pool,
+                first,
+                count,
+                destination,
+                stride,
+                flags,
+            } => {
+                self.note_query_result_spans(
+                    capture,
+                    *pool,
+                    *count,
+                    destination.buffer,
+                    destination.offset,
+                    *stride,
+                    *flags,
+                );
+                if let Some(handle) = self.scene.query_pool(*pool)? {
+                    let target = self.scene.buffer(destination.buffer)?;
+                    unsafe {
+                        self.realm().device.cmd_copy_query_pool_results(
+                            buffer,
+                            handle,
+                            *first,
+                            *count,
+                            target,
+                            destination.offset,
+                            *stride,
+                            vk::QueryResultFlags::from_raw(*flags),
+                        )
+                    };
+                } else {
+                    self.skipped_query_commands += 1;
+                }
+            }
+            Command::WriteMemoryMarker {
+                stage,
+                destination,
+                marker,
+            } => {
+                let address = self.scene.buffer_address(destination.buffer)? + destination.offset;
+                let info = crate::address::MemoryMarkerInfoAmd {
+                    s_type: crate::address::STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
+                    p_next: std::ptr::null(),
+                    stage: vk::PipelineStageFlags2::from_raw(*stage),
+                    dst_range: crate::address::DeviceAddressRange { address, size: 4 },
+                    dst_flags: 0,
+                    marker: *marker,
+                };
+                if let Some(call) = self.realm().optional.cmd_write_marker_to_memory {
+                    unsafe { call(buffer, &info) };
+                } else {
+                    let Some(call) = self.realm().optional.write_buffer_marker else {
+                        return Err(Error::UnsupportedCommand("memory marker"));
+                    };
+                    let stage = u32::try_from(*stage)
+                        .map_err(|_| Error::UnsupportedCommand("memory marker stage"))?;
+                    let handle = self.scene.buffer(destination.buffer)?;
+                    unsafe {
+                        call(
+                            buffer,
+                            vk::PipelineStageFlags::from_raw(stage),
+                            handle,
+                            destination.offset,
+                            *marker,
+                        )
+                    };
+                }
+            }
             Command::DrawIndirectCount {
                 buffer: args,
                 offset,

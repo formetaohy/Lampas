@@ -3,10 +3,13 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::ClearValue;
 use lampas_model::codec::put_clear;
 use lampas_model::vulkan::command::{
-    put_buffer_copy, put_buffer_image_copy, put_image_blit, put_image_copy, put_image_resolve,
-    put_object, put_range, tag,
+    put_buffer_copy, put_buffer_image_copy, put_buffer_slice, put_image_blit, put_image_copy,
+    put_image_resolve, put_memory_copy, put_memory_image_copy, put_object, put_range, tag,
 };
-use lampas_model::vulkan::{BufferCopy, BufferImageCopy, ImageBlit, ImageCopy, ImageResolve};
+use lampas_model::vulkan::{
+    BufferCopy, BufferImageCopy, BufferSlice, ImageBlit, ImageCopy, ImageResolve, MemoryCopy,
+    MemoryImageCopy,
+};
 
 use crate::emit::{emit_command, handle_of, subresource_layers, subresource_range};
 use crate::state::{self, RecordingState, tables};
@@ -919,6 +922,172 @@ pub fn update_buffer(
             ));
         }
         state.use_resource(buffer);
+    });
+}
+
+pub fn resolve_slice(address: u64, subject: &str) -> Option<BufferSlice> {
+    if address == 0 {
+        return None;
+    }
+    let Some((buffer, offset)) = state::buffer_at_address(address) else {
+        state::blocker_now(format!(
+            "{subject} uses device address 0x{address:x}, which does not belong to a buffer whose address the capture saw, so the command cannot be replayed"
+        ));
+        return Some(BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        });
+    };
+    Some(BufferSlice { buffer, offset })
+}
+
+pub fn copy_memory(entry: &crate::state::RecordingEntry, regions: Vec<MemoryCopy>) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::COPY_MEMORY);
+        writer
+            .count(regions.len())
+            .expect("lampas region count fits the capture format");
+        for region in &regions {
+            put_memory_copy(writer, region);
+            if !region.destination.buffer.is_none() {
+                let size = region.source_size.min(region.destination_size);
+                let end = region.destination.offset.saturating_add(size);
+                state.transfer_writes.push(crate::state::WriteNote::bytes(
+                    region.destination.buffer,
+                    region.destination.offset,
+                    end,
+                ));
+            }
+        }
+        for region in &regions {
+            state.use_resource(region.source.buffer);
+            state.use_resource(region.destination.buffer);
+        }
+    });
+}
+
+pub fn copy_memory_image(
+    entry: &crate::state::RecordingEntry,
+    image: ObjectId,
+    to_image: bool,
+    regions: Vec<MemoryImageCopy>,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::COPY_MEMORY_IMAGE);
+        put_object(writer, image);
+        writer.bool(to_image);
+        writer
+            .count(regions.len())
+            .expect("lampas region count fits the capture format");
+        for region in &regions {
+            put_memory_image_copy(writer, region);
+        }
+        if to_image {
+            if !image.is_none() {
+                for region in &regions {
+                    state.transfer_writes.push(crate::state::WriteNote::image(
+                        image,
+                        lampas_model::vulkan::SubresourceRange::of_layers(region.image_subresource),
+                    ));
+                }
+            }
+        } else {
+            for region in &regions {
+                if !region.buffer.buffer.is_none() {
+                    state.transfer_writes.push(crate::state::WriteNote::bytes(
+                        region.buffer.buffer,
+                        region.buffer.offset,
+                        region.buffer.offset.saturating_add(region.size),
+                    ));
+                }
+            }
+        }
+        for region in &regions {
+            state.use_resource(region.buffer.buffer);
+        }
+        state.use_resource(image);
+    });
+}
+
+pub fn fill_memory(
+    entry: &crate::state::RecordingEntry,
+    destination: BufferSlice,
+    size: u64,
+    data: u32,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::FILL_MEMORY);
+        put_buffer_slice(writer, &destination);
+        writer.u64(size);
+        writer.u32(data);
+        if !destination.buffer.is_none() {
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                destination.buffer,
+                destination.offset,
+                destination.offset.saturating_add(size),
+            ));
+        }
+        state.use_resource(destination.buffer);
+    });
+}
+
+pub fn update_memory(
+    entry: &crate::state::RecordingEntry,
+    destination: BufferSlice,
+    contents: &[u8],
+) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::UPDATE_MEMORY);
+        put_buffer_slice(writer, &destination);
+        writer
+            .count(contents.len())
+            .expect("lampas data size fits the capture format");
+        writer.bytes(contents);
+        if !destination.buffer.is_none() {
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                destination.buffer,
+                destination.offset,
+                destination.offset.saturating_add(contents.len() as u64),
+            ));
+        }
+        state.use_resource(destination.buffer);
+    });
+}
+
+pub fn write_memory_marker(
+    entry: &crate::state::RecordingEntry,
+    stage: u64,
+    destination: BufferSlice,
+    marker: u32,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::WRITE_MEMORY_MARKER);
+        writer.u64(stage);
+        put_buffer_slice(writer, &destination);
+        writer.u32(marker);
+        if !destination.buffer.is_none() {
+            state.transfer_writes.push(crate::state::WriteNote::bytes(
+                destination.buffer,
+                destination.offset,
+                destination.offset.saturating_add(4),
+            ));
+        }
+        state.use_resource(destination.buffer);
     });
 }
 

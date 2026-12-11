@@ -1,6 +1,11 @@
 use ash::vk::{self, Handle};
 use lampas_core::ObjectKind;
 
+use crate::address::{
+    BindIndexBuffer3Info, BindVertexBuffer3Info, ConditionalRenderingBeginInfo2,
+    CopyDeviceMemoryImageInfo, CopyDeviceMemoryInfo, DeviceAddressRange, DispatchIndirect2Info,
+    DrawIndirect2Info, DrawIndirectCount2Info, MemoryMarkerInfoAmd, StridedDeviceAddressRange,
+};
 use crate::state;
 
 fn handle_of<H: Handle>(handle: H) -> usize {
@@ -700,6 +705,118 @@ pub unsafe extern "system" fn bind_index_buffer2(
     );
 }
 
+pub unsafe extern "system" fn bind_index_buffer3(
+    command_buffer: vk::CommandBuffer,
+    info: *const BindIndexBuffer3Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) =
+                state::next_function(next.cmd_bind_index_buffer3, "vkCmdBindIndexBuffer3KHR")
+            else {
+                return;
+            };
+            unsafe { bind(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                info.address_range.address,
+                "vkCmdBindIndexBuffer3KHR",
+            ) else {
+                return;
+            };
+            crate::emit::draw::bind_index_buffer(
+                entry,
+                vk::Buffer::from_raw(
+                    crate::state::tables()
+                        .handles()
+                        .handle(slice.buffer)
+                        .unwrap_or(0) as u64,
+                ),
+                slice.offset,
+                info.index_type,
+                Some(info.address_range.size),
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn bind_vertex_buffers3(
+    command_buffer: vk::CommandBuffer,
+    first_binding: u32,
+    binding_count: u32,
+    infos: *const BindVertexBuffer3Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(bind) =
+                state::next_function(next.cmd_bind_vertex_buffers3, "vkCmdBindVertexBuffers3KHR")
+            else {
+                return;
+            };
+            unsafe { bind(command_buffer, first_binding, binding_count, infos) };
+            if infos.is_null() || binding_count == 0 {
+                return;
+            }
+            let infos = unsafe { std::slice::from_raw_parts(infos, binding_count as usize) };
+            let mut buffers = Vec::with_capacity(infos.len());
+            let mut offsets = Vec::with_capacity(infos.len());
+            let mut sizes = Vec::with_capacity(infos.len());
+            let mut strides = Vec::with_capacity(infos.len());
+            for info in infos {
+                let Some(slice) = crate::emit::transfer::resolve_slice(
+                    info.address_range.address,
+                    "vkCmdBindVertexBuffers3KHR",
+                ) else {
+                    return;
+                };
+                let handle = crate::state::tables()
+                    .handles()
+                    .handle(slice.buffer)
+                    .unwrap_or(0);
+                buffers.push(vk::Buffer::from_raw(handle as u64));
+                offsets.push(slice.offset);
+                sizes.push(info.address_range.size);
+                strides.push(if info.set_stride != 0 {
+                    Some(info.address_range.stride)
+                } else {
+                    None
+                });
+            }
+            let size_slice: Vec<u64> = sizes;
+            let stride_values: Vec<u64> =
+                strides.iter().map(|stride| stride.unwrap_or(0)).collect();
+            if strides.iter().any(Option::is_some) && strides.iter().any(Option::is_none) {
+                state::blocker_now(
+                    "vkCmdBindVertexBuffers3KHR mixed bindings with and without explicit strides, which the capture cannot express"
+                        .to_owned(),
+                );
+                return;
+            }
+            let strides_present = strides.iter().any(Option::is_some);
+            crate::emit::draw::bind_vertex_buffers2(
+                entry,
+                first_binding,
+                buffers.len() as u32,
+                buffers.as_ptr(),
+                offsets.as_ptr(),
+                size_slice.as_ptr(),
+                if strides_present {
+                    stride_values.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+            );
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn push_constants(
     command_buffer: vk::CommandBuffer,
     layout: vk::PipelineLayout,
@@ -1021,6 +1138,161 @@ pub unsafe extern "system" fn draw_indexed_indirect_count(
     );
 }
 
+pub unsafe extern "system" fn draw_indirect2(
+    command_buffer: vk::CommandBuffer,
+    info: *const DrawIndirect2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(next.cmd_draw_indirect2, "vkCmdDrawIndirect2KHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                info.address_range.address,
+                "vkCmdDrawIndirect2KHR",
+            ) else {
+                return;
+            };
+            let handle = crate::state::tables()
+                .handles()
+                .handle(slice.buffer)
+                .unwrap_or(0);
+            crate::emit::draw::draw_indirect(
+                entry,
+                vk::Buffer::from_raw(handle as u64),
+                slice.offset,
+                info.draw_count,
+                info.address_range.stride as u32,
+                false,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_indexed_indirect2(
+    command_buffer: vk::CommandBuffer,
+    info: *const DrawIndirect2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_draw_indexed_indirect2,
+                "vkCmdDrawIndexedIndirect2KHR",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                info.address_range.address,
+                "vkCmdDrawIndexedIndirect2KHR",
+            ) else {
+                return;
+            };
+            let handle = crate::state::tables()
+                .handles()
+                .handle(slice.buffer)
+                .unwrap_or(0);
+            crate::emit::draw::draw_indirect(
+                entry,
+                vk::Buffer::from_raw(handle as u64),
+                slice.offset,
+                info.draw_count,
+                info.address_range.stride as u32,
+                true,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_indirect_count2(
+    command_buffer: vk::CommandBuffer,
+    info: *const DrawIndirectCount2Info,
+) {
+    address_draw_indirect_count(command_buffer, info, false);
+}
+
+pub unsafe extern "system" fn draw_indexed_indirect_count2(
+    command_buffer: vk::CommandBuffer,
+    info: *const DrawIndirectCount2Info,
+) {
+    address_draw_indirect_count(command_buffer, info, true);
+}
+
+fn address_draw_indirect_count(
+    command_buffer: vk::CommandBuffer,
+    info: *const DrawIndirectCount2Info,
+    indexed: bool,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            if indexed {
+                let Some(call) = state::next_function(
+                    next.cmd_draw_indexed_indirect_count2,
+                    "vkCmdDrawIndexedIndirectCount2KHR",
+                ) else {
+                    return;
+                };
+                unsafe { call(command_buffer, info) };
+            } else {
+                let Some(call) = state::next_function(
+                    next.cmd_draw_indirect_count2,
+                    "vkCmdDrawIndirectCount2KHR",
+                ) else {
+                    return;
+                };
+                unsafe { call(command_buffer, info) };
+            }
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let name = if indexed {
+                "vkCmdDrawIndexedIndirectCount2KHR"
+            } else {
+                "vkCmdDrawIndirectCount2KHR"
+            };
+            let Some(args) = crate::emit::transfer::resolve_slice(info.address_range.address, name)
+            else {
+                return;
+            };
+            let Some(count) =
+                crate::emit::transfer::resolve_slice(info.count_address_range.address, name)
+            else {
+                return;
+            };
+            let tables = crate::state::tables();
+            let args_handle = tables.handles().handle(args.buffer).unwrap_or(0);
+            let count_handle = tables.handles().handle(count.buffer).unwrap_or(0);
+            crate::emit::draw::draw_indirect_count(
+                entry,
+                vk::Buffer::from_raw(args_handle as u64),
+                args.offset,
+                vk::Buffer::from_raw(count_handle as u64),
+                count.offset,
+                info.max_draw_count,
+                info.address_range.stride as u32,
+                indexed,
+            );
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn dispatch(
     command_buffer: vk::CommandBuffer,
     group_count_x: u32,
@@ -1049,6 +1321,43 @@ pub unsafe extern "system" fn dispatch_indirect(
         |next, entry| {
             unsafe { (next.cmd_dispatch_indirect)(command_buffer, buffer, offset) };
             crate::emit::draw::dispatch_indirect(entry, buffer, offset);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn dispatch_indirect2(
+    command_buffer: vk::CommandBuffer,
+    info: *const DispatchIndirect2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) =
+                state::next_function(next.cmd_dispatch_indirect2, "vkCmdDispatchIndirect2KHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                info.address_range.address,
+                "vkCmdDispatchIndirect2KHR",
+            ) else {
+                return;
+            };
+            let handle = crate::state::tables()
+                .handles()
+                .handle(slice.buffer)
+                .unwrap_or(0);
+            crate::emit::draw::dispatch_indirect(
+                entry,
+                vk::Buffer::from_raw(handle as u64),
+                slice.offset,
+            );
         },
         || {},
     );
@@ -1401,6 +1710,206 @@ pub unsafe extern "system" fn update_buffer(
         |next, entry| {
             unsafe { (next.cmd_update_buffer)(command_buffer, buffer, offset, size, data) };
             crate::emit::transfer::update_buffer(entry, buffer, offset, size, data);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_memory(
+    command_buffer: vk::CommandBuffer,
+    info: *const CopyDeviceMemoryInfo,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(next.cmd_copy_memory, "vkCmdCopyMemoryKHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            if info.p_regions.is_null() || info.region_count == 0 {
+                return;
+            }
+            let regions =
+                unsafe { std::slice::from_raw_parts(info.p_regions, info.region_count as usize) };
+            let mut translated = Vec::with_capacity(regions.len());
+            for region in regions {
+                let Some(source) = crate::emit::transfer::resolve_slice(
+                    region.src_range.address,
+                    "vkCmdCopyMemoryKHR",
+                ) else {
+                    return;
+                };
+                let Some(destination) = crate::emit::transfer::resolve_slice(
+                    region.dst_range.address,
+                    "vkCmdCopyMemoryKHR",
+                ) else {
+                    return;
+                };
+                translated.push(lampas_model::vulkan::MemoryCopy {
+                    source,
+                    source_size: region.src_range.size,
+                    source_flags: region.src_flags,
+                    destination,
+                    destination_size: region.dst_range.size,
+                    destination_flags: region.dst_flags,
+                });
+            }
+            crate::emit::transfer::copy_memory(entry, translated);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn copy_memory_to_image(
+    command_buffer: vk::CommandBuffer,
+    info: *const CopyDeviceMemoryImageInfo,
+) {
+    address_copy_memory_image(command_buffer, info, true);
+}
+
+pub unsafe extern "system" fn copy_image_to_memory(
+    command_buffer: vk::CommandBuffer,
+    info: *const CopyDeviceMemoryImageInfo,
+) {
+    address_copy_memory_image(command_buffer, info, false);
+}
+
+fn address_copy_memory_image(
+    command_buffer: vk::CommandBuffer,
+    info: *const CopyDeviceMemoryImageInfo,
+    to_image: bool,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            if to_image {
+                let Some(call) = state::next_function(
+                    next.cmd_copy_memory_to_image,
+                    "vkCmdCopyMemoryToImageKHR",
+                ) else {
+                    return;
+                };
+                unsafe { call(command_buffer, info) };
+            } else {
+                let Some(call) = state::next_function(
+                    next.cmd_copy_image_to_memory,
+                    "vkCmdCopyImageToMemoryKHR",
+                ) else {
+                    return;
+                };
+                unsafe { call(command_buffer, info) };
+            }
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let subject = if to_image {
+                "vkCmdCopyMemoryToImageKHR"
+            } else {
+                "vkCmdCopyImageToMemoryKHR"
+            };
+            if info.p_regions.is_null() || info.region_count == 0 {
+                return;
+            }
+            let regions =
+                unsafe { std::slice::from_raw_parts(info.p_regions, info.region_count as usize) };
+            let mut translated = Vec::with_capacity(regions.len());
+            for region in regions {
+                let Some(buffer) =
+                    crate::emit::transfer::resolve_slice(region.address_range.address, subject)
+                else {
+                    return;
+                };
+                translated.push(lampas_model::vulkan::MemoryImageCopy {
+                    buffer,
+                    size: region.address_range.size,
+                    flags: region.address_flags,
+                    buffer_row_length: region.address_row_length,
+                    buffer_image_height: region.address_image_height,
+                    image_subresource: crate::emit::subresource_layers(&region.image_subresource),
+                    image_layout: region.image_layout.as_raw() as u32,
+                    image_offset: [
+                        region.image_offset.x,
+                        region.image_offset.y,
+                        region.image_offset.z,
+                    ],
+                    image_extent: [
+                        region.image_extent.width,
+                        region.image_extent.height,
+                        region.image_extent.depth,
+                    ],
+                });
+            }
+            let image = state::object_id_of(lampas_core::ObjectKind::Image, handle_of(info.image));
+            crate::emit::transfer::copy_memory_image(entry, image, to_image, translated);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn fill_memory(
+    command_buffer: vk::CommandBuffer,
+    destination: *const DeviceAddressRange,
+    flags: u32,
+    data: u32,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(next.cmd_fill_memory, "vkCmdFillMemoryKHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, destination, flags, data) };
+            if destination.is_null() {
+                return;
+            }
+            let destination_range = unsafe { &*destination };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                destination_range.address,
+                "vkCmdFillMemoryKHR",
+            ) else {
+                return;
+            };
+            crate::emit::transfer::fill_memory(entry, slice, destination_range.size, data);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn update_memory(
+    command_buffer: vk::CommandBuffer,
+    destination: *const DeviceAddressRange,
+    flags: u32,
+    data_size: vk::DeviceSize,
+    data: *const std::ffi::c_void,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(next.cmd_update_memory, "vkCmdUpdateMemoryKHR")
+            else {
+                return;
+            };
+            unsafe { call(command_buffer, destination, flags, data_size, data) };
+            if destination.is_null() || data.is_null() || data_size == 0 {
+                return;
+            }
+            let destination_range = unsafe { &*destination };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                destination_range.address,
+                "vkCmdUpdateMemoryKHR",
+            ) else {
+                return;
+            };
+            let contents =
+                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size as usize) };
+            crate::emit::transfer::update_memory(entry, slice, contents);
         },
         || {},
     );
@@ -2138,6 +2647,93 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect_count(
                 count_offset,
                 max_draw_count,
                 stride,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_mesh_tasks_indirect2(
+    command_buffer: vk::CommandBuffer,
+    info: *const DrawIndirect2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_draw_mesh_tasks_indirect2,
+                "vkCmdDrawMeshTasksIndirect2EXT",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                info.address_range.address,
+                "vkCmdDrawMeshTasksIndirect2EXT",
+            ) else {
+                return;
+            };
+            let handle = crate::state::tables()
+                .handles()
+                .handle(slice.buffer)
+                .unwrap_or(0);
+            crate::emit::draw::draw_mesh_tasks_indirect(
+                entry,
+                vk::Buffer::from_raw(handle as u64),
+                slice.offset,
+                info.draw_count,
+                info.address_range.stride as u32,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn draw_mesh_tasks_indirect_count2(
+    command_buffer: vk::CommandBuffer,
+    info: *const DrawIndirectCount2Info,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_draw_mesh_tasks_indirect_count2,
+                "vkCmdDrawMeshTasksIndirectCount2EXT",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let Some(args) = crate::emit::transfer::resolve_slice(
+                info.address_range.address,
+                "vkCmdDrawMeshTasksIndirectCount2EXT",
+            ) else {
+                return;
+            };
+            let Some(count) = crate::emit::transfer::resolve_slice(
+                info.count_address_range.address,
+                "vkCmdDrawMeshTasksIndirectCount2EXT",
+            ) else {
+                return;
+            };
+            let tables = crate::state::tables();
+            let args_handle = tables.handles().handle(args.buffer).unwrap_or(0);
+            let count_handle = tables.handles().handle(count.buffer).unwrap_or(0);
+            crate::emit::draw::draw_mesh_tasks_indirect_count(
+                entry,
+                vk::Buffer::from_raw(args_handle as u64),
+                args.offset,
+                vk::Buffer::from_raw(count_handle as u64),
+                count.offset,
+                info.max_draw_count,
+                info.address_range.stride as u32,
             );
         },
         || {},
@@ -2962,6 +3558,59 @@ pub unsafe extern "system" fn copy_query_pool_results(
     );
 }
 
+pub unsafe extern "system" fn copy_query_pool_results_to_memory(
+    command_buffer: vk::CommandBuffer,
+    query_pool: vk::QueryPool,
+    first: u32,
+    count: u32,
+    destination: *const StridedDeviceAddressRange,
+    flags: u32,
+    query_flags: vk::QueryResultFlags,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_copy_query_pool_results_to_memory,
+                "vkCmdCopyQueryPoolResultsToMemoryKHR",
+            ) else {
+                return;
+            };
+            unsafe {
+                call(
+                    command_buffer,
+                    query_pool,
+                    first,
+                    count,
+                    destination,
+                    flags,
+                    query_flags,
+                )
+            };
+            if destination.is_null() {
+                return;
+            }
+            let destination_range = unsafe { &*destination };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                destination_range.address,
+                "vkCmdCopyQueryPoolResultsToMemoryKHR",
+            ) else {
+                return;
+            };
+            crate::emit::sync::copy_query_pool_results_memory(
+                entry,
+                query_pool,
+                first,
+                count,
+                slice,
+                destination_range.stride,
+                query_flags,
+            );
+        },
+        || {},
+    );
+}
+
 pub unsafe extern "system" fn set_event(
     command_buffer: vk::CommandBuffer,
     event: vk::Event,
@@ -3352,6 +4001,45 @@ pub unsafe extern "system" fn begin_conditional_rendering(
                 entry,
                 begin.buffer,
                 begin.offset,
+                begin.flags,
+            );
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn begin_conditional_rendering2(
+    command_buffer: vk::CommandBuffer,
+    begin: *const ConditionalRenderingBeginInfo2,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_begin_conditional_rendering2,
+                "vkCmdBeginConditionalRendering2EXT",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, begin) };
+            if begin.is_null() {
+                return;
+            }
+            let begin = unsafe { &*begin };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                begin.address_range.address,
+                "vkCmdBeginConditionalRendering2EXT",
+            ) else {
+                return;
+            };
+            let handle = crate::state::tables()
+                .handles()
+                .handle(slice.buffer)
+                .unwrap_or(0);
+            crate::emit::draw::conditional_rendering_begin(
+                entry,
+                vk::Buffer::from_raw(handle as u64),
+                slice.offset,
                 begin.flags,
             );
         },
@@ -3925,6 +4613,41 @@ pub unsafe extern "system" fn write_buffer_marker(
             };
             unsafe { call(command_buffer, stage, buffer, offset, marker) };
             crate::emit::transfer::write_buffer_marker(entry, stage, buffer, offset, marker);
+        },
+        || {},
+    );
+}
+
+pub unsafe extern "system" fn write_marker_to_memory(
+    command_buffer: vk::CommandBuffer,
+    info: *const MemoryMarkerInfoAmd,
+) {
+    state::with_command_buffer(
+        command_buffer,
+        |next, entry| {
+            let Some(call) = state::next_function(
+                next.cmd_write_marker_to_memory_amd,
+                "vkCmdWriteMarkerToMemoryAMD",
+            ) else {
+                return;
+            };
+            unsafe { call(command_buffer, info) };
+            if info.is_null() {
+                return;
+            }
+            let info = unsafe { &*info };
+            let Some(slice) = crate::emit::transfer::resolve_slice(
+                info.dst_range.address,
+                "vkCmdWriteMarkerToMemoryAMD",
+            ) else {
+                return;
+            };
+            crate::emit::transfer::write_memory_marker(
+                entry,
+                info.stage.as_raw(),
+                slice,
+                info.marker,
+            );
         },
         || {},
     );

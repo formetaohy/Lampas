@@ -4038,6 +4038,224 @@ impl<'a> Walker<'a> {
             Command::SetDeviceMask { mask } => {
                 self.push_leaf(EventKind::Label, format!("SetDeviceMask({mask:#x})"));
             }
+            Command::CopyMemory { regions } => {
+                let label = format!("CopyMemory({} regions)", regions.len());
+                let mut edges = Vec::new();
+                let mut flows = Vec::new();
+                for region in regions {
+                    let source = region.source.buffer;
+                    let destination = region.destination.buffer;
+                    let source_span = buffer_span(
+                        self.capture,
+                        source,
+                        region.source.offset,
+                        Some(region.source_size),
+                    );
+                    let destination_span = buffer_span(
+                        self.capture,
+                        destination,
+                        region.destination.offset,
+                        Some(region.source_size.min(region.destination_size)),
+                    );
+                    edges.push(
+                        ResourceEdge::read_span(source, source_span)
+                            .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(destination, destination_span)
+                            .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
+                    if let (
+                        ResourceSpan::Bytes {
+                            offset: source_start,
+                            ..
+                        },
+                        ResourceSpan::Bytes {
+                            offset: destination_start,
+                            size: length,
+                        },
+                    ) = (source_span, destination_span)
+                    {
+                        flows.push(DataFlow::bytes(
+                            source,
+                            source_start,
+                            destination,
+                            destination_start,
+                            length,
+                        ));
+                    } else {
+                        flows.push(DataFlow::mixing(
+                            source,
+                            source_span,
+                            destination,
+                            destination_span,
+                        ));
+                    }
+                }
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
+            }
+            Command::CopyMemoryImage {
+                image,
+                to_image,
+                regions,
+            } => {
+                let kind = if *to_image {
+                    "CopyMemoryToImage"
+                } else {
+                    "CopyImageToMemory"
+                };
+                let label = format!("{kind}({} regions)", regions.len());
+                let mut edges = Vec::new();
+                let mut flows = Vec::new();
+                for region in regions {
+                    let buffer = region.buffer.buffer;
+                    let span = image_span(
+                        self.capture,
+                        *image,
+                        Some(SubresourceRange::of_layers(region.image_subresource)),
+                    );
+                    let legacy = lampas_model::vulkan::BufferImageCopy {
+                        buffer_offset: region.buffer.offset,
+                        buffer_row_length: region.buffer_row_length,
+                        buffer_image_height: region.buffer_image_height,
+                        image_subresource: region.image_subresource,
+                        image_offset: region.image_offset,
+                        image_extent: region.image_extent,
+                    };
+                    let bytes = copy_buffer_region_span(self.capture, buffer, *image, &legacy);
+                    match *to_image {
+                        true => {
+                            edges.push(
+                                ResourceEdge::read_span(buffer, bytes)
+                                    .detailed(crate::access::TRANSFER_READ_DETAIL),
+                            );
+                            edges.push(
+                                ResourceEdge::write_span(*image, span)
+                                    .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                            );
+                            flows.push(DataFlow::mixing(buffer, bytes, *image, span));
+                        }
+                        false => {
+                            edges.push(
+                                ResourceEdge::read_span(*image, span)
+                                    .detailed(crate::access::TRANSFER_READ_DETAIL),
+                            );
+                            edges.push(
+                                ResourceEdge::write_span(buffer, bytes)
+                                    .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                            );
+                            flows.push(DataFlow::mixing(*image, span, buffer, bytes));
+                        }
+                    }
+                }
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
+            }
+            Command::FillMemory {
+                destination,
+                size,
+                data,
+            } => {
+                let buffer = destination.buffer;
+                let label = format!(
+                    "FillMemory({}, +{}, {size} bytes, {data:#x})",
+                    self.capture.object_label(buffer),
+                    destination.offset
+                );
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![
+                        ResourceEdge::write_span(
+                            buffer,
+                            buffer_span(self.capture, buffer, destination.offset, Some(*size)),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
+                );
+            }
+            Command::UpdateMemory {
+                destination, data, ..
+            } => {
+                let buffer = destination.buffer;
+                let label = format!(
+                    "UpdateMemory({}, +{}, {} bytes)",
+                    self.capture.object_label(buffer),
+                    destination.offset,
+                    data.len()
+                );
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![
+                        ResourceEdge::write_span(
+                            buffer,
+                            buffer_span(
+                                self.capture,
+                                buffer,
+                                destination.offset,
+                                Some(data.len() as u64),
+                            ),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
+                );
+            }
+            Command::CopyQueryPoolResultsMemory {
+                pool,
+                first,
+                count,
+                destination,
+                stride,
+                ..
+            } => {
+                let label = format!(
+                    "CopyQueryPoolResultsMemory({}, {count} from {first} to {})",
+                    self.capture.object_label(*pool),
+                    self.capture.object_label(destination.buffer)
+                );
+                let size = u64::from(*count).saturating_mul(*stride);
+                self.push_leaf_with(
+                    EventKind::Copy,
+                    label,
+                    vec![
+                        ResourceEdge::write_span(
+                            destination.buffer,
+                            buffer_span(
+                                self.capture,
+                                destination.buffer,
+                                destination.offset,
+                                Some(size),
+                            ),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
+                );
+            }
+            Command::WriteMemoryMarker {
+                stage,
+                destination,
+                marker,
+            } => {
+                let buffer = destination.buffer;
+                let label = format!(
+                    "WriteMemoryMarker({}, +{}, marker {marker}, stage {stage:#x})",
+                    self.capture.object_label(buffer),
+                    destination.offset
+                );
+                self.push_leaf_with(
+                    EventKind::Marker,
+                    label,
+                    vec![
+                        ResourceEdge::write_span(
+                            buffer,
+                            buffer_span(self.capture, buffer, destination.offset, Some(4)),
+                        )
+                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    ],
+                );
+            }
         }
         Ok(())
     }

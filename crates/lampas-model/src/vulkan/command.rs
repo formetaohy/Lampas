@@ -233,6 +233,12 @@ pub mod tag {
     pub const SET_RAY_TRACING_PIPELINE_STACK_SIZE: u8 = 61;
     pub const WRITE_ACCELERATION_STRUCTURES_PROPERTIES: u8 = 62;
     pub const TRACE_RAYS_INDIRECT2: u8 = 63;
+    pub const COPY_MEMORY: u8 = 64;
+    pub const COPY_MEMORY_IMAGE: u8 = 65;
+    pub const FILL_MEMORY: u8 = 66;
+    pub const UPDATE_MEMORY: u8 = 67;
+    pub const COPY_QUERY_POOL_RESULTS_MEMORY: u8 = 68;
+    pub const WRITE_MEMORY_MARKER: u8 = 69;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -799,6 +805,59 @@ pub enum Command {
         pool: ObjectId,
         first: u32,
     },
+    CopyMemory {
+        regions: Vec<MemoryCopy>,
+    },
+    CopyMemoryImage {
+        image: ObjectId,
+        to_image: bool,
+        regions: Vec<MemoryImageCopy>,
+    },
+    FillMemory {
+        destination: BufferSlice,
+        size: u64,
+        data: u32,
+    },
+    UpdateMemory {
+        destination: BufferSlice,
+        data: Vec<u8>,
+    },
+    CopyQueryPoolResultsMemory {
+        pool: ObjectId,
+        first: u32,
+        count: u32,
+        destination: BufferSlice,
+        stride: u64,
+        flags: u32,
+    },
+    WriteMemoryMarker {
+        stage: u64,
+        destination: BufferSlice,
+        marker: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryCopy {
+    pub source: BufferSlice,
+    pub source_size: u64,
+    pub source_flags: u32,
+    pub destination: BufferSlice,
+    pub destination_size: u64,
+    pub destination_flags: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryImageCopy {
+    pub buffer: BufferSlice,
+    pub size: u64,
+    pub flags: u32,
+    pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+    pub image_subresource: SubresourceLayers,
+    pub image_layout: u32,
+    pub image_offset: [i32; 3],
+    pub image_extent: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1211,6 +1270,52 @@ fn get_image_resolve(reader: &mut Reader<'_>) -> Result<ImageResolve> {
     })
 }
 
+pub fn put_memory_copy(writer: &mut Writer, region: &MemoryCopy) {
+    put_buffer_slice(writer, &region.source);
+    writer.u64(region.source_size);
+    writer.u32(region.source_flags);
+    put_buffer_slice(writer, &region.destination);
+    writer.u64(region.destination_size);
+    writer.u32(region.destination_flags);
+}
+
+fn get_memory_copy(reader: &mut Reader<'_>) -> Result<MemoryCopy> {
+    Ok(MemoryCopy {
+        source: get_buffer_slice(reader)?,
+        source_size: reader.u64()?,
+        source_flags: reader.u32()?,
+        destination: get_buffer_slice(reader)?,
+        destination_size: reader.u64()?,
+        destination_flags: reader.u32()?,
+    })
+}
+
+pub fn put_memory_image_copy(writer: &mut Writer, region: &MemoryImageCopy) {
+    put_buffer_slice(writer, &region.buffer);
+    writer.u64(region.size);
+    writer.u32(region.flags);
+    writer.u32(region.buffer_row_length);
+    writer.u32(region.buffer_image_height);
+    put_layers(writer, &region.image_subresource);
+    writer.u32(region.image_layout);
+    put_ints(writer, &region.image_offset);
+    put_uints(writer, &region.image_extent);
+}
+
+fn get_memory_image_copy(reader: &mut Reader<'_>) -> Result<MemoryImageCopy> {
+    Ok(MemoryImageCopy {
+        buffer: get_buffer_slice(reader)?,
+        size: reader.u64()?,
+        flags: reader.u32()?,
+        buffer_row_length: reader.u32()?,
+        buffer_image_height: reader.u32()?,
+        image_subresource: get_layers(reader)?,
+        image_layout: reader.u32()?,
+        image_offset: get_ints(reader)?,
+        image_extent: get_uints(reader)?,
+    })
+}
+
 pub fn put_sbt_region(writer: &mut Writer, region: &SbtRegion) {
     put_object(writer, region.buffer);
     writer.u64(region.offset);
@@ -1544,6 +1649,12 @@ impl Command {
                 | Self::BuildAccelerationStructures { .. }
                 | Self::CopyAccelerationStructure { .. }
                 | Self::WriteAccelerationStructuresProperties { .. }
+                | Self::CopyMemory { .. }
+                | Self::CopyMemoryImage { .. }
+                | Self::FillMemory { .. }
+                | Self::UpdateMemory { .. }
+                | Self::CopyQueryPoolResultsMemory { .. }
+                | Self::WriteMemoryMarker { .. }
         )
     }
 
@@ -1960,6 +2071,36 @@ impl Command {
                     first: reader.u32()?,
                 }
             }
+            tag::COPY_MEMORY => Self::CopyMemory {
+                regions: get_vec(reader, get_memory_copy)?,
+            },
+            tag::COPY_MEMORY_IMAGE => Self::CopyMemoryImage {
+                image: get_object(reader)?,
+                to_image: reader.bool()?,
+                regions: get_vec(reader, get_memory_image_copy)?,
+            },
+            tag::FILL_MEMORY => Self::FillMemory {
+                destination: get_buffer_slice(reader)?,
+                size: reader.u64()?,
+                data: reader.u32()?,
+            },
+            tag::UPDATE_MEMORY => Self::UpdateMemory {
+                destination: get_buffer_slice(reader)?,
+                data: get_bytes(reader)?,
+            },
+            tag::COPY_QUERY_POOL_RESULTS_MEMORY => Self::CopyQueryPoolResultsMemory {
+                pool: get_object(reader)?,
+                first: reader.u32()?,
+                count: reader.u32()?,
+                destination: get_buffer_slice(reader)?,
+                stride: reader.u64()?,
+                flags: reader.u32()?,
+            },
+            tag::WRITE_MEMORY_MARKER => Self::WriteMemoryMarker {
+                stage: reader.u64()?,
+                destination: get_buffer_slice(reader)?,
+                marker: reader.u32()?,
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "command",
@@ -2498,6 +2639,57 @@ impl std::fmt::Display for Command {
                 formatter,
                 "WriteAccelerationStructuresProperties({} structures, type {query_type}, #{pool} from {first})",
                 structures.len()
+            ),
+            Self::CopyMemory { regions } => {
+                write!(formatter, "CopyMemory({} regions)", regions.len())
+            }
+            Self::CopyMemoryImage {
+                image,
+                to_image,
+                regions,
+            } => write!(
+                formatter,
+                "CopyMemoryImage(#{image}, to image {to_image}, {} regions)",
+                regions.len()
+            ),
+            Self::FillMemory {
+                destination,
+                size,
+                data,
+            } => write!(
+                formatter,
+                "FillMemory(#{}, +{}, {size} bytes, {data:#x})",
+                destination.buffer, destination.offset
+            ),
+            Self::UpdateMemory {
+                destination, data, ..
+            } => write!(
+                formatter,
+                "UpdateMemory(#{}, +{}, {} bytes)",
+                destination.buffer,
+                destination.offset,
+                data.len()
+            ),
+            Self::CopyQueryPoolResultsMemory {
+                pool,
+                first,
+                count,
+                destination,
+                stride,
+                flags,
+            } => write!(
+                formatter,
+                "CopyQueryPoolResultsMemory(#{pool}, {first}, {count}, #{}, +{}, stride {stride}, {flags:#x})",
+                destination.buffer, destination.offset
+            ),
+            Self::WriteMemoryMarker {
+                stage,
+                destination,
+                marker,
+            } => write!(
+                formatter,
+                "WriteMemoryMarker({stage:#x}, #{}, +{}, {marker:#x})",
+                destination.buffer, destination.offset
             ),
         }
     }
