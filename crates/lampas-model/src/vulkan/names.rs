@@ -1,4 +1,7 @@
 pub fn combine(flags: &[(u32, &'static str)], value: u32) -> String {
+    if let Some((_, name)) = flags.iter().find(|(mask, _)| *mask == value) {
+        return (*name).to_owned();
+    }
     let mut remaining = value;
     let mut parts: Vec<&str> = Vec::new();
     for (bit, name) in flags {

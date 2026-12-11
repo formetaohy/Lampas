@@ -13,5 +13,11 @@ lampas-frame = { workspace = true }
 lampas-model = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+lampas-core = { workspace = true }
+lampas-format = { workspace = true }
+lampas-frame = { workspace = true }
+lampas-model = { workspace = true }
+
 [lints]
 workspace = true

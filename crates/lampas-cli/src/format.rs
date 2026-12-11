@@ -9,20 +9,35 @@ pub fn bytes(value: u64) -> String {
     if unit == 0 {
         return format!("{value}B");
     }
-    format!("{}{}", decimal(size, 1), UNITS[unit])
+    let text = decimal(size, 1);
+    if text == "1024" && unit + 1 < UNITS.len() {
+        return format!("{}{}", decimal(size / 1024.0, 1), UNITS[unit + 1]);
+    }
+    format!("{}{}", text, UNITS[unit])
 }
 
 pub fn duration(nanos: u64) -> String {
-    let value = nanos as f64;
-    if value < 1_000.0 {
-        format!("{nanos}ns")
-    } else if value < 1_000_000.0 {
-        format!("{}us", decimal(value / 1_000.0, 1))
-    } else if value < 1_000_000_000.0 {
-        format!("{}ms", decimal(value / 1_000_000.0, 1))
-    } else {
-        format!("{}s", decimal(value / 1_000_000_000.0, 2))
+    const UNITS: [&str; 4] = ["ns", "us", "ms", "s"];
+    let mut value = nanos as f64;
+    let mut unit = 0;
+    while value >= 1_000.0 && unit + 1 < UNITS.len() {
+        value /= 1_000.0;
+        unit += 1;
     }
+    if unit == 0 {
+        return format!("{nanos}ns");
+    }
+    let places = if unit == UNITS.len() - 1 { 2 } else { 1 };
+    let text = decimal(value, places);
+    if text == "1000" && unit + 1 < UNITS.len() {
+        let promoted_places = if unit + 1 == UNITS.len() - 1 { 2 } else { 1 };
+        return format!(
+            "{}{}",
+            decimal(value / 1_000.0, promoted_places),
+            UNITS[unit + 1]
+        );
+    }
+    format!("{text}{}", UNITS[unit])
 }
 
 pub fn decimal(value: f64, places: usize) -> String {

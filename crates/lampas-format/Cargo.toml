@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "lampas-format"
 version.workspace = true
 edition.workspace = true
@@ -9,6 +9,10 @@ repository.workspace = true
 [dependencies]
 lampas-core = { workspace = true }
 thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
 xxhash-rust = { workspace = true }
 zstd = { workspace = true }
 

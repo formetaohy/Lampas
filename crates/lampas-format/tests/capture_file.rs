@@ -1,0 +1,260 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_core::GraphicsApi;
+use lampas_format::chunk::ids;
+use lampas_format::policy::Category;
+use lampas_format::reader::Verification;
+use lampas_format::section::SectionKind;
+use lampas_format::spool::{ChunkSpool, SpoolTarget};
+use lampas_format::{CaptureReader, Error, RecordCursor, Section, write};
+
+fn unique_path(name: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "lampas-format-test-{name}-{}-{sequence}.lcap",
+        std::process::id()
+    ))
+}
+
+fn dedup_payload(data: &[u8]) -> Vec<u8> {
+    let mut payload = xxhash_rust::xxh3::xxh3_128(data).to_le_bytes().to_vec();
+    payload.extend_from_slice(data);
+    payload
+}
+
+struct Fixture {
+    path: PathBuf,
+    objects: ChunkSpool,
+    contents: ChunkSpool,
+}
+
+fn build_fixture(name: &str) -> Fixture {
+    let path = unique_path(name);
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    objects
+        .push(ids::WARNING, Category::Metadata, b"first-warning")
+        .unwrap();
+    objects
+        .push(ids::WARNING, Category::Metadata, b"second-warning")
+        .unwrap();
+    let mut contents = ChunkSpool::new(&target);
+    contents
+        .push(
+            ids::DEDUP_BLOCK,
+            Category::Texture,
+            &dedup_payload(b"shared-block"),
+        )
+        .unwrap();
+    Fixture {
+        path,
+        objects,
+        contents,
+    }
+}
+
+fn write_fixture(fixture: &Fixture) -> u64 {
+    let written = write(
+        &fixture.path,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &fixture.objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &fixture.contents,
+            },
+        ],
+    )
+    .unwrap();
+    written.stats.chunks as u64
+}
+
+#[test]
+fn write_then_read_complete_round_trip_preserves_every_chunk() {
+    let fixture = build_fixture("roundtrip");
+    let written = write_fixture(&fixture);
+    assert_eq!(written, 5);
+
+    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
+    assert_eq!(reader.api(), GraphicsApi::Vulkan);
+    let mut payloads = Vec::new();
+    while let Some(chunk) = reader.next_metadata_chunk().unwrap() {
+        assert_eq!(chunk.id, ids::WARNING);
+        payloads.push(chunk.data);
+    }
+    assert_eq!(
+        payloads,
+        [b"first-warning".to_vec(), b"second-warning".to_vec()]
+    );
+
+    let stats = reader.stats();
+    assert_eq!(stats.api, GraphicsApi::Vulkan);
+    assert_eq!(stats.chunks, 6);
+    assert_eq!(stats.category(Category::Metadata), 3);
+    assert_eq!(stats.category(Category::Texture), 1);
+
+    std::fs::remove_file(&fixture.path).unwrap();
+}
+
+#[test]
+fn write_rejects_existing_destination_and_empty_section_list() {
+    let fixture = build_fixture("exists");
+    write_fixture(&fixture);
+    let again = write(
+        &fixture.path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &fixture.objects,
+        }],
+    );
+    assert!(matches!(again, Err(Error::DestinationExists(_))));
+
+    let empty_path = unique_path("empty");
+    let empty = write(&empty_path, GraphicsApi::Vulkan, &[]);
+    assert!(matches!(empty, Err(Error::EmptyDirectory)));
+
+    std::fs::remove_file(&fixture.path).unwrap();
+}
+
+#[test]
+fn reader_rejects_bad_magic_version_and_truncation() {
+    let fixture = build_fixture("corrupt-header");
+    write_fixture(&fixture);
+    let pristine = std::fs::read(&fixture.path).unwrap();
+
+    let bad_magic = unique_path("bad-magic");
+    let mut bytes = pristine.clone();
+    bytes[0] = b'X';
+    std::fs::write(&bad_magic, &bytes).unwrap();
+    assert!(matches!(
+        CaptureReader::open(&bad_magic, Verification::Structural),
+        Err(Error::Magic(_))
+    ));
+
+    let bad_version = unique_path("bad-version");
+    let mut bytes = pristine.clone();
+    bytes[9] = 1;
+    std::fs::write(&bad_version, &bytes).unwrap();
+    assert!(matches!(
+        CaptureReader::open(&bad_version, Verification::Structural),
+        Err(Error::Version { found: 1, .. })
+    ));
+
+    let truncated = unique_path("truncated");
+    std::fs::write(&truncated, &pristine[..pristine.len() / 2]).unwrap();
+    assert!(CaptureReader::open(&truncated, Verification::Complete).is_err());
+
+    for path in [&bad_magic, &bad_version, &truncated, &fixture.path] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn reader_rejects_payload_corruption_and_trailing_data() {
+    let fixture = build_fixture("corrupt-payload");
+    write_fixture(&fixture);
+    let pristine = std::fs::read(&fixture.path).unwrap();
+
+    let corrupted = unique_path("flipped");
+    let mut bytes = pristine.clone();
+    let needle = b"first-warning";
+    let position = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("fixture payload is stored verbatim");
+    bytes[position] ^= 0xFF;
+    std::fs::write(&corrupted, &bytes).unwrap();
+    assert!(matches!(
+        collect_warnings_result(&corrupted),
+        Err(Error::Checksum { .. })
+    ));
+
+    let trailing = unique_path("trailing");
+    let mut bytes = pristine;
+    bytes.push(0);
+    std::fs::write(&trailing, &bytes).unwrap();
+    assert!(matches!(
+        collect_warnings_result(&trailing),
+        Err(Error::TrailingData)
+    ));
+
+    let _ = std::fs::remove_file(&corrupted);
+    let _ = std::fs::remove_file(&trailing);
+    let _ = std::fs::remove_file(&fixture.path);
+}
+
+fn collect_warnings_result(path: &std::path::Path) -> Result<(), Error> {
+    let mut reader = CaptureReader::open(path, Verification::Complete)?;
+    while reader.next_metadata_chunk()?.is_some() {}
+    Ok(())
+}
+
+#[test]
+fn reader_skip_section_is_rejected_under_complete_verification() {
+    let fixture = build_fixture("skip");
+    write_fixture(&fixture);
+    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
+    assert!(matches!(
+        reader.skip_section(SectionKind::Contents),
+        Err(Error::SkippedSectionVerification)
+    ));
+    let _ = std::fs::remove_file(&fixture.path);
+}
+
+#[test]
+fn record_cursor_replays_one_section_in_order() {
+    let fixture = build_fixture("cursor");
+    write_fixture(&fixture);
+
+    let reader = CaptureReader::open(&fixture.path, Verification::Structural).unwrap();
+    let section = reader.directory().find(SectionKind::Objects).unwrap();
+    let mut cursor = RecordCursor::open(&fixture.path, section.offset, section.end()).unwrap();
+    assert!(!cursor.exhausted());
+    let first = cursor.next_record().unwrap().unwrap();
+    assert_eq!(first.data, b"first-warning");
+    let second = cursor.next_record().unwrap().unwrap();
+    assert_eq!(second.data, b"second-warning");
+    assert!(cursor.exhausted());
+    assert!(cursor.next_record().unwrap().is_none());
+
+    let _ = std::fs::remove_file(&fixture.path);
+}
+
+#[test]
+fn spool_scan_reports_dedup_block_keys() {
+    let fixture = build_fixture("scan");
+    let scanned = fixture.contents.scan().unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].id, ids::DEDUP_BLOCK);
+    let expected = xxhash_rust::xxh3::xxh3_128(b"shared-block").to_le_bytes();
+    assert_eq!(scanned[0].key, Some(expected));
+}
+
+#[test]
+fn spool_push_batch_preserves_order_and_stats() {
+    let path = unique_path("batch");
+    let target = SpoolTarget::beside(&path);
+    let mut spool = ChunkSpool::new(&target);
+    let records = vec![
+        vec![lampas_format::Record::new(
+            ids::WARNING,
+            Category::Metadata,
+            b"alpha".to_vec(),
+        )],
+        vec![lampas_format::Record::new(
+            ids::CAPTURE_INFO,
+            Category::Metadata,
+            b"beta".to_vec(),
+        )],
+    ];
+    spool.push_batch(&records).unwrap();
+    assert_eq!(spool.chunk_count(), 2);
+    assert_eq!(spool.stats().metadata_chunks, 2);
+    assert!(!spool.is_empty());
+}

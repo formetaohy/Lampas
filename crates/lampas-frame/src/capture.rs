@@ -336,6 +336,53 @@ impl CommandCache {
 }
 
 impl Capture {
+    pub fn blank(api: GraphicsApi) -> Self {
+        Self {
+            api,
+            info: None,
+            instance: None,
+            physical_devices: Vec::new(),
+            devices: Vec::new(),
+            queues: BTreeMap::new(),
+            objects: ObjectTable::default(),
+            recordings: BTreeMap::new(),
+            descriptor_snapshots: BTreeMap::new(),
+            descriptor_buffer_sets: BTreeMap::new(),
+            descriptor_sequences: BTreeMap::new(),
+            command_runs: BTreeMap::new(),
+            contents: BTreeMap::new(),
+            content_summaries: BTreeMap::new(),
+            content_resources: BTreeSet::new(),
+            image_layouts: BTreeMap::new(),
+            linear_images: BTreeMap::new(),
+            sparse_images: BTreeMap::new(),
+            sparse_buffers: BTreeMap::new(),
+            query_results: Vec::new(),
+            query_clocks: Vec::new(),
+            query_index: BTreeMap::new(),
+            query_origin: BTreeMap::new(),
+            frame_ops: Vec::new(),
+            warnings: Vec::new(),
+            frames: Vec::new(),
+            path: PathBuf::new(),
+            stored_bytes: 0,
+            file_bytes: 0,
+            chunks: 0,
+            stats: lampas_format::CaptureStats {
+                api,
+                chunks: 0,
+                stream: lampas_format::StreamStats::default(),
+            },
+            overhead: None,
+            shader_group_handles: BTreeMap::new(),
+            acceleration_builds: BTreeMap::new(),
+            buffer_addresses: BTreeMap::new(),
+            indirect2_layouts: BTreeMap::new(),
+            blockers: Vec::new(),
+            command_cache: CommandCache::default(),
+        }
+    }
+
     pub fn load_metadata(path: &Path) -> Result<Self, Error> {
         Self::load_with(path, Verification::Structural, &[])
     }
@@ -440,55 +487,12 @@ impl Capture {
         }
         reader.skip_command_payloads();
         let api = reader.api();
-        let statistics = lampas_format::CaptureStats {
-            api,
-            chunks: 0,
-            stream: lampas_format::StreamStats::default(),
-        };
         let recordings_base = reader
             .directory()
             .find(lampas_format::SectionKind::Recordings)
             .map(|section| section.offset);
-        let mut capture = Self {
-            api,
-            info: None,
-            instance: None,
-            physical_devices: Vec::new(),
-            devices: Vec::new(),
-            queues: BTreeMap::new(),
-            objects: ObjectTable::default(),
-            recordings: BTreeMap::new(),
-            descriptor_snapshots: BTreeMap::new(),
-            descriptor_buffer_sets: BTreeMap::new(),
-            descriptor_sequences: BTreeMap::new(),
-            command_runs: BTreeMap::new(),
-            contents: BTreeMap::new(),
-            content_summaries: BTreeMap::new(),
-            content_resources: BTreeSet::new(),
-            image_layouts: BTreeMap::new(),
-            linear_images: BTreeMap::new(),
-            sparse_images: BTreeMap::new(),
-            sparse_buffers: BTreeMap::new(),
-            query_results: Vec::new(),
-            query_clocks: Vec::new(),
-            query_index: BTreeMap::new(),
-            query_origin: BTreeMap::new(),
-            frame_ops: Vec::new(),
-            warnings: Vec::new(),
-            frames: Vec::new(),
-            path: path.to_owned(),
-            stored_bytes: 0,
-            file_bytes: 0,
-            chunks: 0,
-            stats: statistics,
-            overhead: None,
-            shader_group_handles: BTreeMap::new(),
-            acceleration_builds: BTreeMap::new(),
-            buffer_addresses: BTreeMap::new(),
-            indirect2_layouts: BTreeMap::new(),
-            blockers: Vec::new(),
-            command_cache: CommandCache::default(),
-        };
+        let mut capture = Self::blank(api);
+        capture.path = path.to_owned();
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             let Some(record) = decode_record(&chunk)? else {

@@ -7371,175 +7371,17 @@ fn collect_builds(
     Ok(builds)
 }
 
-fn acceleration_addresses(capture: &Capture) -> std::collections::BTreeMap<u64, ObjectId> {
-    capture
-        .objects
-        .iter()
-        .filter_map(|entry| match &entry.object {
-            Object::AccelerationStructure(structure) if structure.device_address != 0 => {
-                Some((structure.device_address, entry.id))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn instance_references(build: &AccelerationStructureBuild, index: usize, data: &[u8]) -> Vec<u64> {
-    let mut references = Vec::new();
-    let Some(BuildGeometry::Instances { instances, .. }) = build.geometries.get(index) else {
-        return references;
-    };
-    let Some(range) = build.ranges.range(index) else {
-        for position in (instances.offset + 56..(data.len() as u64)).step_by(64) {
-            let Ok(position) = usize::try_from(position) else {
-                continue;
-            };
-            let Some(bytes) = data.get(position..position + 8) else {
-                continue;
-            };
-            let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-            if reference != 0 {
-                references.push(reference);
-            }
-        }
-        return references;
-    };
-    for instance in 0..u64::from(range.primitive_count) {
-        let position = instances.offset + u64::from(range.primitive_offset) + instance * 64 + 56;
-        let Ok(position) = usize::try_from(position) else {
-            continue;
-        };
-        let Some(bytes) = data.get(position..position + 8) else {
-            continue;
-        };
-        let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-        if reference != 0 {
-            references.push(reference);
-        }
-    }
-    references
-}
-
-fn instance_content(
-    capture: &Capture,
-    frame: u32,
-    buffer: ObjectId,
-    stage: lampas_model::vulkan::ContentStage,
-) -> Option<&[u8]> {
-    let snapshot = capture.resource_content(frame, buffer)?.at(stage)?;
-    let Content::Buffer { data, .. } = &snapshot.content else {
-        return None;
-    };
-    Some(data.as_slice())
-}
-
-fn frame_instance_stage(
-    scan: &crate::scan::FrameScan,
-    structure: ObjectId,
-    buffer: ObjectId,
-    position: crate::scan::BuildPosition,
-) -> Result<lampas_model::vulkan::ContentStage, Error> {
-    use lampas_model::vulkan::ContentStage;
-    let writes = scan
-        .write_positions()
-        .get(&buffer)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let before = writes.iter().any(|write| *write < position);
-    let after = writes.iter().any(|write| *write > position);
-    match (before, after) {
-        (true, true) => Err(Error::UnsupportedCapture(format!(
-            "an instance buffer of acceleration structure #{structure} is rewritten on both sides of its build in the captured frame, and the capture holds no intermediate snapshot to prove the build-time content"
-        ))),
-        (false, true) => Ok(ContentStage::Start),
-        _ => Ok(ContentStage::End),
-    }
-}
-
-fn prestate_instance_stage(
-    capture: &Capture,
-    scan: &crate::scan::FrameScan,
-    structure: ObjectId,
-    buffer: ObjectId,
-) -> Result<lampas_model::vulkan::ContentStage, Error> {
-    use lampas_model::vulkan::ContentStage;
-    if instance_content(capture, scan.frame(), buffer, ContentStage::Start).is_some() {
-        return Ok(ContentStage::Start);
-    }
-    let rewritten = scan
-        .write_positions()
-        .get(&buffer)
-        .is_some_and(|writes| !writes.is_empty());
-    if !rewritten && instance_content(capture, scan.frame(), buffer, ContentStage::End).is_some() {
-        return Ok(ContentStage::End);
-    }
-    Err(Error::UnsupportedCapture(format!(
-        "acceleration structure #{structure} was built before the captured frame from instance buffer #{buffer}, but the capture holds no start-of-frame snapshot of that buffer to prove the built content"
-    )))
-}
-
-fn acceleration_dependencies(
-    capture: &Capture,
-    scan: &crate::scan::FrameScan,
-) -> Result<BTreeMap<ObjectId, BTreeSet<ObjectId>>, Error> {
-    let addresses = acceleration_addresses(capture);
-    let mut dependencies: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
-    for (structure, chain) in &capture.acceleration_builds {
-        let needed = dependencies.entry(*structure).or_default();
-        for build in chain {
-            for (index, geometry) in build.geometries.iter().enumerate() {
-                let BuildGeometry::Instances { instances, .. } = geometry else {
-                    continue;
-                };
-                let stage = prestate_instance_stage(capture, scan, *structure, instances.buffer)?;
-                let data = instance_content(capture, scan.frame(), instances.buffer, stage)
-                    .expect("prestate stage selection must have proven a buffer snapshot");
-                for reference in instance_references(build, index, data) {
-                    let Some(id) = addresses.get(&reference).copied() else {
-                        return Err(Error::UnsupportedCapture(format!(
-                            "an instance in acceleration structure #{structure} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure"
-                        )));
-                    };
-                    if id != *structure {
-                        needed.insert(id);
-                    }
-                }
-            }
-        }
-    }
-    for (position, build) in scan.positioned_builds() {
-        let needed = dependencies.entry(build.destination).or_default();
-        for (index, geometry) in build.geometries.iter().enumerate() {
-            let BuildGeometry::Instances { instances, .. } = geometry else {
-                continue;
-            };
-            let stage = frame_instance_stage(scan, build.destination, instances.buffer, *position)?;
-            let Some(data) = instance_content(capture, scan.frame(), instances.buffer, stage)
-            else {
-                continue;
-            };
-            for reference in instance_references(build, index, data) {
-                let Some(id) = addresses.get(&reference).copied() else {
-                    return Err(Error::UnsupportedCapture(format!(
-                        "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",
-                        build.destination
-                    )));
-                };
-                if id != build.destination {
-                    needed.insert(id);
-                }
-            }
-        }
-    }
-    Ok(dependencies)
-}
-
 fn prestate_order(
     capture: &Capture,
     built: &BTreeSet<ObjectId>,
     scan: &crate::scan::FrameScan,
 ) -> Result<Vec<(ObjectId, Vec<AccelerationStructureBuild>)>, Error> {
-    let dependencies = acceleration_dependencies(capture, scan)?;
+    let dependencies = crate::scan::acceleration_dependencies(
+        capture,
+        scan.frame(),
+        scan.positioned_builds(),
+        scan.write_positions(),
+    )?;
     let mut reachable: BTreeSet<ObjectId> = BTreeSet::new();
     let mut walking: Vec<ObjectId> = Vec::new();
     for bindings in capture.descriptor_snapshots.values() {
@@ -7660,18 +7502,27 @@ fn verify_acceleration_structures(
             )));
         }
     }
-    let addresses = acceleration_addresses(capture);
+    let addresses = crate::scan::acceleration_addresses(capture);
     for (position, build) in scan.positioned_builds() {
         for (index, geometry) in build.geometries.iter().enumerate() {
             let BuildGeometry::Instances { instances, .. } = geometry else {
                 continue;
             };
-            let stage = frame_instance_stage(scan, build.destination, instances.buffer, *position)?;
-            let Some(data) = instance_content(capture, scan.frame(), instances.buffer, stage)
-            else {
-                continue;
-            };
-            for reference in instance_references(build, index, data) {
+            let writes = scan
+                .write_positions()
+                .get(&instances.buffer)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let stage = crate::scan::build_instance_stage(writes, *position, build.destination)?;
+            let data = crate::scan::require_instance_data(
+                capture,
+                scan.frame(),
+                build.destination,
+                instances.buffer,
+                stage,
+                "in the captured frame",
+            )?;
+            for reference in crate::scan::instance_references(build, index, data) {
                 let Some(id) = addresses.get(&reference).copied() else {
                     return Err(Error::UnsupportedCapture(format!(
                         "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",

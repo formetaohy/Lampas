@@ -26,6 +26,8 @@ pub enum Error {
     NoLibrary(String, &'static str),
     #[error("capture frame must be a positive integer, got {0:?}")]
     InvalidFrame(String),
+    #[error("capture path must not be empty")]
+    EmptyPath,
 }
 
 pub fn library_file_name() -> &'static str {
@@ -121,6 +123,9 @@ pub struct CaptureRequest {
 
 impl CaptureRequest {
     pub fn new(path: PathBuf, first_frame: u32, last_frame: u32) -> Result<Self, Error> {
+        if path.as_os_str().is_empty() {
+            return Err(Error::EmptyPath);
+        }
         if first_frame == 0 || last_frame < first_frame {
             return Err(Error::InvalidFrame(format!("{first_frame}..{last_frame}")));
         }
@@ -143,9 +148,14 @@ impl CaptureRequest {
         let path = std::env::var_os(CAPTURE_PATH_ENV)
             .map(PathBuf::from)
             .ok_or_else(|| Error::Io(std::io::Error::other("capture path is not configured")))?;
-        let (first_frame, last_frame) = match std::env::var(CAPTURE_FRAME_ENV) {
-            Ok(value) => parse_frame_range(&value).ok_or(Error::InvalidFrame(value))?,
-            Err(_) => (1, 1),
+        let (first_frame, last_frame) = match std::env::var_os(CAPTURE_FRAME_ENV) {
+            None => (1, 1),
+            Some(value) => {
+                let text = value
+                    .to_str()
+                    .ok_or_else(|| Error::InvalidFrame(format!("{value:?}")))?;
+                parse_frame_range(text).ok_or_else(|| Error::InvalidFrame(text.to_owned()))?
+            }
         };
         Self::new(path, first_frame, last_frame).map(Some)
     }

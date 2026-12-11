@@ -14,5 +14,9 @@ rusty_dds = { workspace = true }
 texture2ddecoder = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+exr = { workspace = true }
+png = { workspace = true }
+
 [lints]
 workspace = true

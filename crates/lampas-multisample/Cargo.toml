@@ -10,6 +10,10 @@ repository.workspace = true
 ash = { workspace = true }
 lampas-image = { workspace = true }
 
+[dev-dependencies]
+ash = { workspace = true }
+lampas-image = { workspace = true }
+
 [build-dependencies]
 naga = { version = "31", default-features = false, features = ["glsl-in", "spv-out"] }
 
