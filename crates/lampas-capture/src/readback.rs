@@ -139,7 +139,6 @@ struct Placement<T> {
     mip_level: u32,
     array_layer: u32,
     sample: u32,
-    offset: u64,
     size: u64,
     block: usize,
     block_offset: u64,
@@ -697,6 +696,7 @@ pub struct Item {
     writebacks: Vec<Writeback>,
     terminal: bool,
     image_keys: Vec<(u32, u32, u32, u32)>,
+    claims: Vec<crate::dirty::DirtyClaim>,
 }
 
 fn aspect_key(aspect: ImageAspect) -> u32 {
@@ -954,6 +954,25 @@ impl Item {
 
     pub(crate) fn needs_commit(&self) -> bool {
         !self.terminal && (!self.writebacks.is_empty() || !self.image_keys.is_empty())
+    }
+
+    pub(crate) fn commit_claims(&mut self) {
+        for claim in self.claims.drain(..) {
+            claim.commit();
+        }
+    }
+
+    pub(crate) fn strip_device_pieces(&mut self) {
+        fn strip(set: &mut PieceSet) {
+            set.pieces
+                .retain(|piece| !matches!(piece.source, PieceSource::Device { .. }));
+        }
+        if let Some(set) = &mut self.buffer_pieces {
+            strip(set);
+        }
+        for layer in self.layers.iter_mut().flatten() {
+            strip(layer);
+        }
     }
 }
 
@@ -1377,86 +1396,9 @@ impl Snapshot {
             mut buffers,
             mut images,
             mut memories,
-            total,
+            ..
         } = plan;
-        if stage == ContentStage::End {
-            for placement in &buffers {
-                if placement.segments.is_empty() {
-                    continue;
-                }
-                if placement.segments.len() == 1 && placement.segments[0] == (0, placement.size) {
-                    crate::dirty::consume_resource(placement.request.id);
-                } else {
-                    let ranges: Vec<(u64, u64)> = placement
-                        .segments
-                        .iter()
-                        .map(|&(start, length)| (start, start.saturating_add(length)))
-                        .collect();
-                    crate::dirty::consume_memory_ranges(placement.request.id, &ranges);
-                }
-            }
-            {
-                let mut copied_cells: BTreeMap<ObjectId, BTreeSet<(u32, u32, u32)>> =
-                    BTreeMap::new();
-                let mut covered_images: BTreeSet<ObjectId> = BTreeSet::new();
-                for placement in &images {
-                    if placement.route != Route::Device {
-                        continue;
-                    }
-                    covered_images.insert(placement.request.id);
-                    if placement.segments.is_empty() {
-                        continue;
-                    }
-                    copied_cells
-                        .entry(placement.request.id)
-                        .or_default()
-                        .insert((
-                            aspect_key(placement.request.aspect),
-                            placement.mip_level,
-                            placement.array_layer,
-                        ));
-                }
-                for (id, cells) in copied_cells {
-                    crate::dirty::consume_image_copy(id, &cells, covered_images.contains(&id));
-                }
-            }
-            for placement in &memories {
-                if placement.segments.is_empty() {
-                    continue;
-                }
-                let whole =
-                    placement.segments.len() == 1 && placement.segments[0] == (0, placement.size);
-                if whole {
-                    let ranges = [(
-                        placement.request.range_offset,
-                        placement
-                            .request
-                            .range_offset
-                            .saturating_add(placement.size),
-                    )];
-                    crate::dirty::consume_memory_ranges(placement.request.id, &ranges);
-                    crate::dirty::trim_memory_baseline(placement.request.id, &ranges);
-                } else {
-                    let ranges: Vec<(u64, u64)> = placement
-                        .segments
-                        .iter()
-                        .map(|&(start, length)| {
-                            (
-                                placement.request.range_offset.saturating_add(start),
-                                placement
-                                    .request
-                                    .range_offset
-                                    .saturating_add(start)
-                                    .saturating_add(length),
-                            )
-                        })
-                        .collect();
-                    crate::dirty::consume_memory_ranges(placement.request.id, &ranges);
-                    crate::dirty::trim_memory_baseline(placement.request.id, &ranges);
-                }
-            }
-        }
-        if total == 0 {
+        if buffers.is_empty() && images.is_empty() && memories.is_empty() {
             return Staged::Ready(Pending::new(stage, frame_index, &self.spool));
         }
         let mut items: Vec<Option<Item>> =
@@ -1479,6 +1421,7 @@ impl Snapshot {
                 writebacks: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
+                claims: Vec::new(),
             }));
         }
         let mut memory_items: Vec<(ObjectId, usize)> = Vec::new();
@@ -1508,6 +1451,7 @@ impl Snapshot {
                 writebacks: Vec::new(),
                 terminal,
                 image_keys: Vec::new(),
+                claims: Vec::new(),
             }));
             memory_items.push((request.id, first));
         }
@@ -1532,7 +1476,7 @@ impl Snapshot {
                 .filter(|placement| placement.route == Route::Device),
         );
         let blocks = packer.blocks.clone();
-        let sizes: Vec<u64> = blocks.iter().map(|_| tier).collect();
+        let sizes: Vec<u64> = blocks.iter().map(|block| block.capacity).collect();
         let has_device_content = !sizes.is_empty();
         let required = sizes
             .iter()
@@ -1658,6 +1602,7 @@ impl Snapshot {
                         )
                     })
                     .collect(),
+                claims: Vec::new(),
             }));
             group_items.insert(*id, (first, group));
         }
@@ -1981,6 +1926,91 @@ impl Snapshot {
                 device_resources.insert(*id);
             }
         }
+        if stage == ContentStage::End {
+            let copy_ok = recorded.is_some() || !has_device_content;
+            for (position, placement) in buffers.iter().enumerate() {
+                if placement.segments.is_empty() {
+                    continue;
+                }
+                if placement.route == Route::Device && !copy_ok {
+                    continue;
+                }
+                let Some(Some(item)) = items.get_mut(buffer_items[position]) else {
+                    continue;
+                };
+                let ranges: Vec<(u64, u64)> = placement
+                    .segments
+                    .iter()
+                    .map(|&(start, length)| (start, start.saturating_add(length)))
+                    .collect();
+                let claim = crate::dirty::claim_memory_ranges(placement.request.id, &ranges);
+                item.claims.push(claim);
+            }
+            {
+                let mut copied_cells: BTreeMap<ObjectId, BTreeSet<(u32, u32, u32)>> =
+                    BTreeMap::new();
+                let mut covered_images: BTreeSet<ObjectId> = BTreeSet::new();
+                for placement in &images {
+                    if placement.route != Route::Device {
+                        continue;
+                    }
+                    if copy_ok {
+                        covered_images.insert(placement.request.id);
+                        if placement.segments.is_empty() {
+                            continue;
+                        }
+                        copied_cells
+                            .entry(placement.request.id)
+                            .or_default()
+                            .insert((
+                                aspect_key(placement.request.aspect),
+                                placement.mip_level,
+                                placement.array_layer,
+                            ));
+                    }
+                }
+                for (id, cells) in copied_cells {
+                    let claim =
+                        crate::dirty::claim_image_copy(id, &cells, covered_images.contains(&id));
+                    if let Some((first, _)) = group_items.get(&id)
+                        && let Some(Some(item)) = items.get_mut(*first)
+                    {
+                        item.claims.push(claim);
+                    } else {
+                        claim.commit();
+                    }
+                }
+            }
+            for placement in &memories {
+                if placement.segments.is_empty() {
+                    continue;
+                }
+                if placement.route == Route::Device && !copy_ok {
+                    continue;
+                }
+                let ranges: Vec<(u64, u64)> = placement
+                    .segments
+                    .iter()
+                    .map(|&(start, length)| {
+                        let first = placement.request.range_offset.saturating_add(start);
+                        (first, first.saturating_add(length))
+                    })
+                    .collect();
+                let claim = crate::dirty::claim_memory_ranges(placement.request.id, &ranges);
+                crate::dirty::trim_memory_baseline(placement.request.id, &ranges);
+                let item_index = memory_items
+                    .iter()
+                    .find(|(id, _)| *id == placement.request.id)
+                    .map(|(_, first)| *first);
+                match item_index
+                    .and_then(|first| items.get_mut(first))
+                    .and_then(Option::as_mut)
+                {
+                    Some(item) => item.claims.push(claim),
+                    None => claim.commit(),
+                }
+            }
+        }
         Staged::Ready(Pending {
             sequence: 0,
             stage,
@@ -2148,7 +2178,7 @@ impl Snapshot {
     }
 
     fn plan(&self) -> Plan {
-        let mut offset = 0u64;
+        let mut total = 0u64;
         let mut buffers = Vec::with_capacity(self.buffers.len());
         for request in &self.buffers {
             let size = request.size;
@@ -2162,19 +2192,20 @@ impl Snapshot {
                 crate::dirty::Clip::Full => Placement::<BufferRequest>::full_segments(size),
                 crate::dirty::Clip::Partial(segments) => segments,
             };
+            if route == Route::Device {
+                total = align(total + size);
+            }
             buffers.push(Placement {
                 request: *request,
                 route,
                 mip_level: 0,
                 array_layer: 0,
                 sample: 0,
-                offset,
                 size,
                 block: 0,
                 block_offset: 0,
                 segments,
             });
-            offset = align(offset + size);
         }
         let mut memories = Vec::new();
         for request in &self.memories {
@@ -2198,6 +2229,9 @@ impl Snapshot {
                         .map(|&(start, length)| (start - range_offset, length))
                         .collect(),
                 };
+                if route == Route::Device {
+                    total = align(total + size);
+                }
                 memories.push(Placement {
                     request: MemoryChunk {
                         id: request.id,
@@ -2209,13 +2243,11 @@ impl Snapshot {
                     mip_level: 0,
                     array_layer: 0,
                     sample: 0,
-                    offset,
                     size,
                     block: 0,
                     block_offset: 0,
                     segments,
                 });
-                offset = align(offset + size);
             }
         }
         let mut images = Vec::new();
@@ -2258,19 +2290,20 @@ impl Snapshot {
                         };
                         for array_layer in layout.range.base_array_layer..layer_end {
                             for sample in 0..samples {
+                                if route == Route::Device {
+                                    total = align(total + size);
+                                }
                                 images.push(Placement {
                                     request: request.clone(),
                                     route,
                                     mip_level,
                                     array_layer,
                                     sample,
-                                    offset,
                                     size,
                                     block: 0,
                                     block_offset: 0,
                                     segments: Placement::<ImageRequest>::full_segments(size),
                                 });
-                                offset = align(offset + size);
                             }
                         }
                     }
@@ -2302,7 +2335,7 @@ impl Snapshot {
             buffers,
             images,
             memories,
-            total: offset,
+            total,
         }
     }
 
@@ -3464,8 +3497,8 @@ fn read_host_placement(
 
 #[derive(Clone, Copy, Default)]
 struct Block {
-    base: u64,
-    size: u64,
+    capacity: u64,
+    cursor: u64,
 }
 
 struct Packer {
@@ -3497,21 +3530,28 @@ impl Packer {
 
     fn assign<'a, T: 'a>(&mut self, placements: impl Iterator<Item = &'a mut Placement<T>>) {
         for placement in placements {
-            let overflow = self
-                .blocks
-                .last()
-                .is_some_and(|block| block.size + placement.size > self.capacity);
-            if self.blocks.is_empty() || overflow {
+            let size = placement.size.max(1);
+            if self.blocks.is_empty() {
                 self.blocks.push(Block {
-                    base: placement.offset,
-                    size: 0,
+                    capacity: self.capacity.max(align(size)),
+                    cursor: 0,
                 });
             }
-            let block_index = self.blocks.len() - 1;
+            let index = self.blocks.len() - 1;
+            let block = self.blocks[index];
+            let end = block.cursor.saturating_add(size);
+            if end > block.capacity {
+                let capacity = self.capacity.max(align(size));
+                self.blocks.push(Block {
+                    capacity,
+                    cursor: 0,
+                });
+            }
+            let index = self.blocks.len() - 1;
             let block = self.blocks.last_mut().expect("lampas staging block exists");
-            placement.block = block_index;
-            placement.block_offset = placement.offset - block.base;
-            block.size = placement.block_offset + placement.size;
+            placement.block = index;
+            placement.block_offset = block.cursor;
+            block.cursor = align(block.cursor.saturating_add(size));
         }
     }
 }
@@ -3734,13 +3774,42 @@ impl Snapshot {
         }
         if !failed {
             let command_buffers = [command_buffer];
-            let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-            if unsafe {
-                let _call = crate::gate::driver().enter(self.queue);
-                device.queue_submit(self.queue, &submits, fence)
-            }
-            .is_err()
-            {
+            let timeline = crate::state::queue_timeline_sync(self.queue).map(|(owner, sync)| {
+                let mut waits: Vec<(vk::Semaphore, u64)> = Vec::new();
+                for (handle, sibling) in crate::state::device_queue_syncs(owner) {
+                    if handle == self.queue.as_raw() as usize {
+                        continue;
+                    }
+                    let water = sibling.work.high_water();
+                    if water > 0 {
+                        waits.push((sibling.work.semaphore, water));
+                    }
+                }
+                (sync, waits)
+            });
+            let outcome = match &timeline {
+                Some((sync, waits)) => {
+                    let value = sync.copies.allocate();
+                    let built = crate::timelines::InjectedSubmits::build(
+                        &[vk::SubmitInfo::default().command_buffers(&command_buffers)],
+                        waits,
+                        Some((sync.copies.semaphore, value)),
+                    )
+                    .expect("lampas copy submissions carry no chained structures");
+                    unsafe {
+                        let _call = crate::gate::driver().enter(self.queue);
+                        device.queue_submit(self.queue, built.infos(), fence)
+                    }
+                }
+                None => {
+                    let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+                    unsafe {
+                        let _call = crate::gate::driver().enter(self.queue);
+                        device.queue_submit(self.queue, &submits, fence)
+                    }
+                }
+            };
+            if outcome.is_err() {
                 warnings.push("indirect readback could not be submitted".to_owned());
                 failed = true;
             }

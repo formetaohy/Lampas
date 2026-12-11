@@ -244,7 +244,7 @@ fn record_image(
             command_buffer,
             image.id,
             &crate::content::full_range(*aspect),
-            write_layout,
+            write_layout.as_raw() as u32,
         )?;
     }
     for (layer, _) in &image.layers {
@@ -321,13 +321,7 @@ fn record_image(
         }
     }
     for entry in &image.layouts {
-        scene.ensure_layout(
-            device,
-            command_buffer,
-            image.id,
-            &entry.range,
-            crate::context::image_layout(entry.layout),
-        )?;
+        scene.ensure_layout(device, command_buffer, image.id, &entry.range, entry.layout)?;
     }
     Ok(())
 }

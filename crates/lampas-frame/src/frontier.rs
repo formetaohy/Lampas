@@ -192,18 +192,73 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Frontier {
         })
         .collect();
     accesses.sort_by_key(|entry| (entry.sequence, entry.index));
-    let mut last_access: BTreeMap<ObjectId, BTreeMap<(u64, u64), FrontierAccess>> = BTreeMap::new();
-    for entry in accesses {
-        let cells = last_access.entry(entry.resource).or_default();
-        for span in &entry.spans {
-            cells.insert(*span, entry.clone());
+    frontier.accesses = fold_accesses(capture, accesses);
+    frontier
+}
+
+fn fold_accesses(capture: &Capture, accesses: Vec<FrontierAccess>) -> Vec<FrontierAccess> {
+    let mut resources: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
+    for (position, entry) in accesses.iter().enumerate() {
+        resources.entry(entry.resource).or_default().push(position);
+    }
+    let mut spans: Vec<Vec<(u64, u64)>> = vec![Vec::new(); accesses.len()];
+    for positions in resources.values() {
+        let resource = accesses[positions[0]].resource;
+        let length = space_of(capture, resource).len();
+        let mut cells: BTreeMap<u64, (u64, Option<usize>)> = BTreeMap::new();
+        cells.insert(0, (length, None));
+        for &position in positions {
+            for &(start, end) in &accesses[position].spans {
+                if start >= end || start >= length {
+                    continue;
+                }
+                let end = end.min(length);
+                for boundary in [start, end] {
+                    if cells.contains_key(&boundary) {
+                        continue;
+                    }
+                    let Some((key, (stop, owner))) = cells
+                        .range(..boundary)
+                        .next_back()
+                        .map(|(key, value)| (*key, *value))
+                    else {
+                        continue;
+                    };
+                    if boundary >= stop {
+                        continue;
+                    }
+                    cells.insert(key, (boundary, owner));
+                    cells.insert(boundary, (stop, owner));
+                }
+                for (_, entry) in cells.range_mut(start..end) {
+                    entry.1 = Some(position);
+                }
+            }
+        }
+        let mut covered: Vec<(u64, u64, usize)> = Vec::new();
+        for (&start, &(stop, owner)) in &cells {
+            if let Some(position) = owner {
+                covered.push((start, stop, position));
+            }
+        }
+        for (start, stop, position) in covered {
+            match spans[position].last_mut() {
+                Some(last) if last.1 == start => last.1 = stop,
+                _ => spans[position].push((start, stop)),
+            }
         }
     }
-    frontier.accesses = last_access
-        .into_values()
-        .flat_map(|cells| cells.into_values())
-        .collect();
-    frontier
+    accesses
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, mut entry)| {
+            if spans[position].is_empty() {
+                return None;
+            }
+            entry.spans = std::mem::take(&mut spans[position]);
+            Some(entry)
+        })
+        .collect()
 }
 fn consume(
     pending: &mut BTreeMap<ObjectId, Vec<FrontierSignal>>,

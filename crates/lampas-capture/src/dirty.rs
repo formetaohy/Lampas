@@ -291,10 +291,6 @@ impl DirtyTracker {
         }
     }
 
-    pub fn consume(&mut self, resource: ObjectId) {
-        self.resources.remove(&resource);
-    }
-
     pub fn consume_ranges(&mut self, resource: ObjectId, ranges: &[(u64, u64)]) {
         let Some(entry) = self.resources.get_mut(&resource) else {
             return;
@@ -310,6 +306,38 @@ impl DirtyTracker {
         }
     }
 
+    pub fn claim_ranges(&mut self, resource: ObjectId, ranges: &[(u64, u64)]) -> DirtyClaim {
+        self.consume_ranges(resource, ranges);
+        DirtyClaim {
+            payload: ClaimPayload::Ranges {
+                resource,
+                ranges: ranges.to_vec(),
+            },
+            committed: false,
+        }
+    }
+
+    pub fn claim_image(
+        &mut self,
+        resource: ObjectId,
+        copied: &BTreeSet<(u32, u32, u32)>,
+        covered: bool,
+    ) -> DirtyClaim {
+        let restore_whole = self
+            .images
+            .get(&resource)
+            .is_some_and(|entry| entry.whole && covered);
+        self.consume_image(resource, copied, covered);
+        DirtyClaim {
+            payload: ClaimPayload::Image {
+                resource,
+                cells: copied.iter().copied().collect(),
+                restore_whole,
+            },
+            committed: false,
+        }
+    }
+
     pub fn forget(&mut self, resource: ObjectId) {
         self.resources.remove(&resource);
         self.images.remove(&resource);
@@ -322,6 +350,60 @@ impl DirtyTracker {
 
     pub fn is_unproven(&self, resource: ObjectId) -> bool {
         self.unproven.contains(&resource)
+    }
+}
+
+enum ClaimPayload {
+    Ranges {
+        resource: ObjectId,
+        ranges: Vec<(u64, u64)>,
+    },
+    Image {
+        resource: ObjectId,
+        cells: Vec<(u32, u32, u32)>,
+        restore_whole: bool,
+    },
+}
+
+pub struct DirtyClaim {
+    payload: ClaimPayload,
+    committed: bool,
+}
+
+impl DirtyClaim {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+fn rollback_payload(tracker: &mut DirtyTracker, payload: &ClaimPayload) {
+    match payload {
+        ClaimPayload::Ranges { resource, ranges } => {
+            for &(start, end) in ranges {
+                tracker.note(*resource, start, end);
+            }
+        }
+        ClaimPayload::Image {
+            resource,
+            cells,
+            restore_whole,
+        } => {
+            if *restore_whole {
+                tracker.note_image_whole(*resource);
+            }
+            for &(aspect, mip_level, array_layer) in cells {
+                tracker.note_image_cell(*resource, aspect, mip_level, array_layer);
+            }
+        }
+    }
+}
+
+impl Drop for DirtyClaim {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        rollback_payload(&mut tracker_write(), &self.payload);
     }
 }
 
@@ -354,20 +436,20 @@ pub fn image_cell_dirty(resource: ObjectId, aspect: u32, mip_level: u32, array_l
     tracker_read().image_cell_dirty(resource, aspect, mip_level, array_layer)
 }
 
-pub fn consume_image_copy(resource: ObjectId, copied: &BTreeSet<(u32, u32, u32)>, covered: bool) {
-    tracker_write().consume_image(resource, copied, covered);
+pub fn claim_image_copy(
+    resource: ObjectId,
+    copied: &BTreeSet<(u32, u32, u32)>,
+    covered: bool,
+) -> DirtyClaim {
+    tracker_write().claim_image(resource, copied, covered)
 }
 
 pub fn break_proof(resource: ObjectId) {
     tracker_write().break_proof(resource);
 }
 
-pub fn consume_resource(resource: ObjectId) {
-    tracker_write().consume(resource);
-}
-
-pub fn consume_memory_ranges(resource: ObjectId, ranges: &[(u64, u64)]) {
-    tracker_write().consume_ranges(resource, ranges);
+pub fn claim_memory_ranges(resource: ObjectId, ranges: &[(u64, u64)]) -> DirtyClaim {
+    tracker_write().claim_ranges(resource, ranges)
 }
 
 pub fn forget_resource(resource: ObjectId) {

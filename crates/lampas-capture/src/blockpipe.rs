@@ -89,10 +89,14 @@ impl BlockSink {
                 .map(|slot| slot.next)
                 .unwrap_or(0);
             if next >= target {
-                return;
+                break;
             }
             std::thread::yield_now();
         }
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.recording);
     }
 }
 

@@ -95,57 +95,55 @@ impl DeviceSync {
 }
 
 struct BatchChain {
+    keep: Vec<vk::BaseInStructure<'static>>,
     rest: *const std::ffi::c_void,
     timeline: Option<(Vec<u64>, Vec<u64>)>,
 }
 
 fn batch_chain(p_next: *const std::ffi::c_void) -> Result<BatchChain, ()> {
-    if p_next.is_null() {
-        return Ok(BatchChain {
-            rest: std::ptr::null(),
-            timeline: None,
-        });
-    }
-    let head = unsafe { &*(p_next as *const vk::BaseInStructure) };
-    if head.s_type == vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
-        let info = unsafe { &*(p_next as *const vk::TimelineSemaphoreSubmitInfo<'_>) };
-        let waits = u64_values(
-            info.p_wait_semaphore_values,
-            info.wait_semaphore_value_count,
-        );
-        let signals = u64_values(
-            info.p_signal_semaphore_values,
-            info.signal_semaphore_value_count,
-        );
-        if chain_contains(
-            info.p_next,
-            vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO,
-        ) {
-            return Err(());
+    let mut keep: Vec<vk::BaseInStructure<'static>> = Vec::new();
+    let mut timeline = None;
+    let mut current = p_next;
+    while !current.is_null() {
+        let node = unsafe { &*(current as *const vk::BaseInStructure<'_>) };
+        if node.s_type == vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
+            if timeline.is_some() {
+                return Err(());
+            }
+            let info = unsafe { &*(current as *const vk::TimelineSemaphoreSubmitInfo<'_>) };
+            timeline = Some((
+                u64_values(
+                    info.p_wait_semaphore_values,
+                    info.wait_semaphore_value_count,
+                ),
+                u64_values(
+                    info.p_signal_semaphore_values,
+                    info.signal_semaphore_value_count,
+                ),
+            ));
+        } else {
+            let mut header: vk::BaseInStructure<'static> =
+                unsafe { std::ptr::read(current as *const vk::BaseInStructure<'static>) };
+            header.p_next = std::ptr::null_mut();
+            keep.push(header);
         }
-        return Ok(BatchChain {
-            rest: info.p_next,
-            timeline: Some((waits, signals)),
-        });
+        current = node.p_next as *const std::ffi::c_void;
     }
-    if chain_contains(p_next, vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO) {
-        return Err(());
+    for index in 0..keep.len().saturating_sub(1) {
+        let (head, tail) = keep.split_at_mut(index + 1);
+        head[index].p_next = (tail.first_mut().expect("lampas chained node")
+            as *mut vk::BaseInStructure<'static>)
+            .cast();
     }
+    let rest = match keep.first() {
+        Some(first) => std::ptr::from_ref(first).cast::<std::ffi::c_void>(),
+        None => std::ptr::null(),
+    };
     Ok(BatchChain {
-        rest: p_next,
-        timeline: None,
+        keep,
+        rest,
+        timeline,
     })
-}
-
-fn chain_contains(mut p_next: *const std::ffi::c_void, kind: vk::StructureType) -> bool {
-    while !p_next.is_null() {
-        let node = unsafe { &*(p_next as *const vk::BaseInStructure<'_>) };
-        if node.s_type == kind {
-            return true;
-        }
-        p_next = node.p_next as *const std::ffi::c_void;
-    }
-    false
 }
 
 fn u64_values(pointer: *const u64, count: u32) -> Vec<u64> {
@@ -156,6 +154,7 @@ fn u64_values(pointer: *const u64, count: u32) -> Vec<u64> {
 }
 
 struct LegacyBatch {
+    keep: Vec<vk::BaseInStructure<'static>>,
     waits: Vec<vk::Semaphore>,
     masks: Vec<vk::PipelineStageFlags>,
     signals: Vec<vk::Semaphore>,
@@ -174,6 +173,15 @@ impl InjectedSubmits {
     pub fn infos(&self) -> &[vk::SubmitInfo<'static>] {
         debug_assert_eq!(self.batches.len(), self.infos.len());
         for batch in &self.batches {
+            let head = batch
+                .keep
+                .first()
+                .map(|node| std::ptr::from_ref(node).cast::<std::ffi::c_void>())
+                .unwrap_or(std::ptr::null());
+            debug_assert_eq!(
+                batch.timeline.p_next, head,
+                "the injected timeline chain reaches every preserved structure"
+            );
             debug_assert_eq!(
                 batch.timeline.wait_semaphore_value_count as usize,
                 batch.wait_values.len(),
@@ -297,6 +305,7 @@ impl InjectedSubmits {
             info.p_next = (timeline.as_ref() as *const vk::TimelineSemaphoreSubmitInfo<'static>)
                 .cast::<std::ffi::c_void>();
             batches.push(LegacyBatch {
+                keep: chain.keep,
                 waits,
                 masks,
                 signals,

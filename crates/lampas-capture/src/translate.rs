@@ -725,15 +725,36 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
     } else {
         unsafe { std::slice::from_raw_parts(info.p_dependencies, info.dependency_count as usize) }
             .iter()
-            .map(|dependency| SubpassDependency {
-                source_subpass: dependency.src_subpass,
-                destination_subpass: dependency.dst_subpass,
-                source_stage: u64::from(dependency.src_stage_mask.as_raw()),
-                destination_stage: u64::from(dependency.dst_stage_mask.as_raw()),
-                source_access: u64::from(dependency.src_access_mask.as_raw()),
-                destination_access: u64::from(dependency.dst_access_mask.as_raw()),
-                dependency_flags: dependency.dependency_flags.as_raw(),
-                view_offset: dependency.view_offset,
+            .map(|dependency| {
+                let barrier = unsafe {
+                    crate::ffi::chain_find::<vk::MemoryBarrier2<'_>>(
+                        dependency.p_next,
+                        vk::StructureType::MEMORY_BARRIER_2.as_raw(),
+                    )
+                };
+                let barrier = barrier.map(|pointer| unsafe { &*pointer });
+                SubpassDependency {
+                    source_subpass: dependency.src_subpass,
+                    destination_subpass: dependency.dst_subpass,
+                    source_stage: barrier.map_or_else(
+                        || u64::from(dependency.src_stage_mask.as_raw()),
+                        |barrier| barrier.src_stage_mask.as_raw(),
+                    ),
+                    destination_stage: barrier.map_or_else(
+                        || u64::from(dependency.dst_stage_mask.as_raw()),
+                        |barrier| barrier.dst_stage_mask.as_raw(),
+                    ),
+                    source_access: barrier.map_or_else(
+                        || u64::from(dependency.src_access_mask.as_raw()),
+                        |barrier| barrier.src_access_mask.as_raw(),
+                    ),
+                    destination_access: barrier.map_or_else(
+                        || u64::from(dependency.dst_access_mask.as_raw()),
+                        |barrier| barrier.dst_access_mask.as_raw(),
+                    ),
+                    dependency_flags: dependency.dependency_flags.as_raw(),
+                    view_offset: dependency.view_offset,
+                }
             })
             .collect()
     };

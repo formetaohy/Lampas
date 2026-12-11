@@ -370,6 +370,21 @@ pub struct ResolvedBinding {
 }
 
 impl DrawState {
+    pub(crate) fn dynamic_gated(
+        &self,
+        pipeline: &lampas_model::vulkan::GraphicsPipeline,
+        kind: DynamicKind,
+    ) -> Option<&DynamicState> {
+        let vulkan = kind.vulkan()?;
+        if !pipeline.dynamic_states.contains(&vulkan) {
+            return None;
+        }
+        self.dynamic
+            .iter()
+            .rev()
+            .find(|candidate| candidate.kind() == kind)
+    }
+
     fn dynamic_offset(
         &self,
         slot: &DescriptorSlotState,
@@ -1010,18 +1025,19 @@ fn merge_edges(edges: Vec<ResourceEdge>) -> Vec<ResourceEdge> {
 }
 
 fn merge_edges_into(target: &mut Vec<ResourceEdge>, extra: Vec<ResourceEdge>) {
-    for edge in extra {
-        match target
-            .iter_mut()
-            .find(|existing| existing.resource == edge.resource && existing.span == edge.span)
-        {
-            Some(existing) => {
-                existing.access = existing.access.combine(edge.access);
-                existing.detail = existing.detail.combine(edge.detail);
+    target.extend(extra);
+    target.sort_unstable_by_key(|edge| (edge.resource, edge.span));
+    let mut merged: Vec<ResourceEdge> = Vec::with_capacity(target.len());
+    for edge in target.drain(..) {
+        match merged.last_mut() {
+            Some(last) if last.resource == edge.resource && last.span == edge.span => {
+                last.access = last.access.combine(edge.access);
+                last.detail = last.detail.combine(edge.detail);
             }
-            None => target.push(edge),
+            _ => merged.push(edge),
         }
     }
+    *target = merged;
 }
 
 fn merge_syncs(syncs: Vec<SyncPoint>) -> Vec<SyncPoint> {
@@ -1031,11 +1047,9 @@ fn merge_syncs(syncs: Vec<SyncPoint>) -> Vec<SyncPoint> {
 }
 
 fn merge_syncs_into(target: &mut Vec<SyncPoint>, extra: Vec<SyncPoint>) {
-    for point in extra {
-        if !target.contains(&point) {
-            target.push(point);
-        }
-    }
+    target.extend(extra);
+    target.sort_unstable();
+    target.dedup();
 }
 
 fn buffer_span(

@@ -316,19 +316,20 @@ fn prepare(task: PrepareTask, lanes: &Lanes) {
 }
 
 fn countdown(job: &JobState, sequence: u64, lanes: &Lanes, indices: Vec<usize>) {
-    let mut count = 0usize;
     {
         let mut items = lock(&job.items);
-        for index in indices {
-            if let Some(slot) = items.get_mut(index)
-                && slot.take().is_some()
-            {
-                count += 1;
+        for index in &indices {
+            if let Some(Some(item)) = items.get_mut(*index) {
+                item.strip_device_pieces();
             }
         }
     }
-    for _ in 0..count {
-        job.finish_item(sequence, lanes);
+    for index in indices {
+        lanes.encode.push(EncodeTask {
+            sequence,
+            index,
+            prepared: None,
+        });
     }
 }
 
@@ -364,6 +365,7 @@ fn encode(task: EncodeTask, lanes: &Lanes) {
         if index < encoded.len() {
             encoded[index] = Some(segment);
         }
+        content_item.commit_claims();
     }
     job.finish_item(sequence, lanes);
 }

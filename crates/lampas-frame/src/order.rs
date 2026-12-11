@@ -38,7 +38,7 @@ pub(crate) enum Space {
 }
 
 impl Space {
-    fn len(self) -> u64 {
+    pub(crate) fn len(self) -> u64 {
         match self {
             Self::Buffer { size } => size.max(1),
             Self::Image {
@@ -47,7 +47,9 @@ impl Space {
                 aspects,
             } => {
                 let slots = u64::from(aspects.count_ones()).max(1);
-                mips.max(1).saturating_mul(layers.max(1)) * slots
+                mips.max(1)
+                    .saturating_mul(layers.max(1))
+                    .saturating_mul(slots)
             }
             Self::Opaque => 1,
         }
@@ -233,11 +235,27 @@ struct TransferPair {
     acquire: TransferOp,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ReaderPair {
+    first: Access,
+    latest: Access,
+}
+
+fn record_read(readers: &mut BTreeMap<u32, ReaderPair>, access: Access) {
+    readers
+        .entry(access.pos.queue)
+        .and_modify(|pair| pair.latest = access)
+        .or_insert(ReaderPair {
+            first: access,
+            latest: access,
+        });
+}
+
 #[derive(Clone, Debug)]
 struct Cell {
     end: u64,
     writers: Vec<Access>,
-    readers: Vec<Access>,
+    readers: BTreeMap<u32, ReaderPair>,
     ambiguous: bool,
     polluted: bool,
 }
@@ -708,35 +726,71 @@ impl Barriers {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Hop {
+    first_scope: u64,
+    first_writes: u64,
+    second_scope: u64,
+    second_access: u64,
+}
+
+impl Hop {
+    fn barrier(masks: SyncMasks) -> Self {
+        Self {
+            first_scope: masks.first_scope_stages(),
+            first_writes: masks.first_scope_writes(),
+            second_scope: masks.second_scope_stages(),
+            second_access: masks.second_scope_accesses(),
+        }
+    }
+
+    fn dependency(masks: SyncMasks) -> Self {
+        let first_scope = match masks.source_stage == access::stage::NONE {
+            true => access::stage::DEVICE,
+            false => masks.first_scope_stages(),
+        };
+        let second_scope = match masks.destination_stage == access::stage::NONE {
+            true => access::stage::DEVICE,
+            false => masks.second_scope_stages(),
+        };
+        Self {
+            first_scope,
+            first_writes: masks.first_scope_writes(),
+            second_scope,
+            second_access: masks.second_scope_accesses(),
+        }
+    }
+
+    fn connects(self, later: Self) -> bool {
+        self.second_scope & later.first_scope != 0
+    }
+
+    fn covers_producer(self, stage: u64, writes: u64) -> bool {
+        self.first_scope & stage == stage && self.first_writes & writes == writes
+    }
+
+    fn covers_consumer(self, stage: u64, accesses: u64, needs_visibility: bool) -> bool {
+        self.second_scope & stage == stage
+            && (!needs_visibility || self.second_access & accesses == accesses)
+    }
+}
+
 fn chain_proves(links: &[Link], previous: Access, current: Access, needs_visibility: bool) -> bool {
-    let mut live = false;
-    let mut chain_stages = 0u64;
-    let mut final_dst_stage = 0u64;
-    let mut final_dst_access = 0u64;
-    for link in links {
-        let src_stage = link.masks.first_scope_stages();
-        let src_access = link.masks.first_scope_writes();
-        let fresh = src_stage & previous.stage == previous.stage
-            && (!needs_visibility || src_access & previous.writes == previous.writes);
-        let joins = live && src_stage & chain_stages != 0;
+    let hops: Vec<Hop> = links.iter().map(|link| Hop::barrier(link.masks)).collect();
+    let accesses = current.reads | current.writes;
+    let mut chains = vec![false; hops.len()];
+    for (position, hop) in hops.iter().copied().enumerate() {
+        let fresh = hop.covers_producer(previous.stage, previous.writes);
+        let joins = (0..position).any(|earlier| chains[earlier] && hops[earlier].connects(hop));
         if !fresh && !joins {
             continue;
         }
-        live = true;
-        chain_stages = link.masks.second_scope_stages();
-        final_dst_stage = chain_stages;
-        final_dst_access = link.masks.second_scope_accesses();
+        chains[position] = true;
+        if hop.covers_consumer(current.stage, accesses, needs_visibility) {
+            return true;
+        }
     }
-    if !live {
-        return false;
-    }
-    if final_dst_stage & current.stage != current.stage {
-        return false;
-    }
-    if !needs_visibility {
-        return true;
-    }
-    final_dst_access & (current.reads | current.writes) == (current.reads | current.writes)
+    false
 }
 
 fn logically_latest_graphics(mask: u64) -> Option<usize> {
@@ -846,23 +900,6 @@ fn pass_dependency_masks(masks: SyncMasks) -> SyncMasks {
         masks.source_access,
         normalize(masks.destination_stage),
         masks.destination_access,
-    )
-}
-
-fn dependency_scopes(masks: SyncMasks) -> (u64, u64, u64, u64) {
-    let first = match masks.source_stage == access::stage::NONE {
-        true => access::stage::DEVICE,
-        false => masks.first_scope_stages(),
-    };
-    let second = match masks.destination_stage == access::stage::NONE {
-        true => access::stage::DEVICE,
-        false => masks.second_scope_stages(),
-    };
-    (
-        first,
-        masks.first_scope_writes(),
-        second,
-        masks.second_scope_accesses(),
     )
 }
 
@@ -1101,21 +1138,22 @@ fn dependency_chain_proves(
     current: Access,
     needs_visibility: bool,
 ) -> bool {
-    let first = instance.dependencies[path[0]];
-    let last = instance.dependencies[path[path.len() - 1]];
+    let first = Hop::dependency(instance.dependencies[path[0]].masks);
+    let last = Hop::dependency(instance.dependencies[path[path.len() - 1]].masks);
     for window in path.windows(2) {
-        let (_, _, earlier_second, _) = dependency_scopes(instance.dependencies[window[0]].masks);
-        let (later_first, _, _, _) = dependency_scopes(instance.dependencies[window[1]].masks);
-        if earlier_second & later_first == 0 {
+        let earlier = Hop::dependency(instance.dependencies[window[0]].masks);
+        let later = Hop::dependency(instance.dependencies[window[1]].masks);
+        if !earlier.connects(later) {
             return false;
         }
     }
-    let (first_scope, first_access, _, _) = dependency_scopes(first.masks);
-    let (_, _, second_scope, second_access) = dependency_scopes(last.masks);
-    if producer != PassSide::Before && first_scope & previous.stage != previous.stage {
+    if producer != PassSide::Before && first.first_scope & previous.stage != previous.stage {
         return false;
     }
-    if consumer != PassSide::After && second_scope & current.stage != current.stage {
+    if consumer != PassSide::After && last.second_scope & current.stage != current.stage {
+        return false;
+    }
+    if producer != PassSide::Before && first.first_writes & previous.writes != previous.writes {
         return false;
     }
     if !needs_visibility {
@@ -1136,10 +1174,7 @@ fn dependency_chain_proves(
     if attachment_mediated {
         return true;
     }
-    if first_access & previous.writes != previous.writes {
-        return false;
-    }
-    second_access & current.reads == current.reads
+    last.second_access & current.reads == current.reads
 }
 
 fn flow_inflow(
@@ -1229,7 +1264,7 @@ impl Track {
             Cell {
                 end: space.len(),
                 writers: Vec::new(),
-                readers: Vec::new(),
+                readers: BTreeMap::new(),
                 ambiguous: false,
                 polluted: false,
             },
@@ -1345,7 +1380,13 @@ impl Track {
                 };
                 let stop = cell.end;
                 let previous_writers = cell.writers.clone();
-                let previous_readers = cell.readers.clone();
+                let mut previous_readers: Vec<Access> = Vec::new();
+                for pair in cell.readers.values() {
+                    previous_readers.push(pair.first);
+                    if pair.latest.pos.key() != pair.first.pos.key() {
+                        previous_readers.push(pair.latest);
+                    }
+                }
                 let mut cell_unresolved = false;
                 let mut racing_writers: Vec<Access> = Vec::new();
                 let mut racing_readers: Vec<Access> = Vec::new();
@@ -1414,14 +1455,18 @@ impl Track {
                     if writes {
                         cell.writers = racing_writers;
                         cell.writers.push(access);
-                        cell.readers = racing_readers;
+                        let mut survivors = BTreeMap::new();
+                        for reader in racing_readers {
+                            record_read(&mut survivors, reader);
+                        }
+                        cell.readers = survivors;
                         cell.ambiguous = cell_unresolved;
                         cell.polluted = match cell_unresolved {
                             true => true,
                             false => inflow,
                         };
                     } else {
-                        cell.readers.push(access);
+                        record_read(&mut cell.readers, access);
                         cell.ambiguous |= cell_unresolved;
                     }
                 }
@@ -1637,7 +1682,7 @@ pub fn analyze(
 ) -> Vec<UnorderedSpan> {
     validate_queue_order(events);
     let frontier = Frontier::of(capture, frame);
-    let order = SubmissionOrder::build(capture, frame, &frontier);
+    let order = SubmissionOrder::build(capture, frame, &frontier, warnings);
     let pairings = event_pairings(events, &order, &frontier);
     let barriers = Barriers::build(capture, events, &pairings);
     let instances = pass_instances(capture, events);
@@ -1670,9 +1715,9 @@ pub fn analyze(
                 if let Some(cell) = track.cells.get_mut(&key) {
                     if access.writes != 0 {
                         cell.writers = vec![previous];
-                        cell.readers = Vec::new();
+                        cell.readers = BTreeMap::new();
                     } else {
-                        cell.readers.push(previous);
+                        record_read(&mut cell.readers, previous);
                     }
                     cell.ambiguous = false;
                     cell.polluted = false;
@@ -1931,8 +1976,104 @@ struct SubmissionOrder {
     host_coverage: BTreeMap<u64, u64>,
 }
 
+struct Lattice {
+    index_of: BTreeMap<u64, usize>,
+    successors: Vec<Vec<usize>>,
+    reachable: Vec<Vec<bool>>,
+}
+
+impl Lattice {
+    fn new(index_of: BTreeMap<u64, usize>) -> Lattice {
+        let size = index_of.len();
+        Lattice {
+            index_of,
+            successors: vec![Vec::new(); size],
+            reachable: vec![vec![false; size]; size],
+        }
+    }
+
+    fn indices(&self, producer: u64, consumer: u64) -> Option<(usize, usize)> {
+        match (self.index_of.get(&producer), self.index_of.get(&consumer)) {
+            (Some(&from), Some(&to)) if from != to => Some((from, to)),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, producer: u64, consumer: u64) {
+        let Some((from, to)) = self.indices(producer, consumer) else {
+            return;
+        };
+        if self.successors[from].contains(&to) || self.reachable[to][from] {
+            return;
+        }
+        self.successors[from].push(to);
+        let sources: Vec<usize> = (0..self.reachable.len())
+            .filter(|&origin| self.reachable[origin][from] || origin == from)
+            .collect();
+        let targets: Vec<usize> = (0..self.reachable.len())
+            .filter(|&end| self.reachable[to][end] || end == to)
+            .collect();
+        for source in sources {
+            for target in &targets {
+                self.reachable[source][*target] = true;
+            }
+        }
+    }
+
+    fn has_edge(&self, producer: u64, consumer: u64) -> bool {
+        match self.indices(producer, consumer) {
+            Some((from, to)) => self.successors[from].contains(&to),
+            None => false,
+        }
+    }
+
+    fn ordered(&self, producer: u64, consumer: u64) -> bool {
+        match self.indices(producer, consumer) {
+            Some((from, to)) => self.reachable[from][to],
+            None => false,
+        }
+    }
+
+    fn consistent(&self) -> bool {
+        let mut indegree: Vec<usize> = vec![0; self.successors.len()];
+        for row in &self.successors {
+            for &successor in row {
+                indegree[successor] += 1;
+            }
+        }
+        let mut queue: std::collections::VecDeque<usize> = indegree
+            .iter()
+            .enumerate()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(node, _)| node)
+            .collect();
+        let mut visited = 0usize;
+        while let Some(node) = queue.pop_front() {
+            visited += 1;
+            for &successor in &self.successors[node] {
+                indegree[successor] -= 1;
+                if indegree[successor] == 0 {
+                    queue.push_back(successor);
+                }
+            }
+        }
+        visited == self.successors.len()
+    }
+
+    fn clear_reachable(&mut self) {
+        for row in self.reachable.iter_mut() {
+            row.fill(false);
+        }
+    }
+}
+
 impl SubmissionOrder {
-    fn build(capture: &Capture, frame: u32, frontier: &Frontier) -> Self {
+    fn build(
+        capture: &Capture,
+        frame: u32,
+        frontier: &Frontier,
+        warnings: &mut Vec<String>,
+    ) -> Self {
         let submissions: Vec<&Submission> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
@@ -1963,11 +2104,13 @@ impl SubmissionOrder {
         nodes.extend(frontier.accesses.iter().map(|access| access.sequence));
         nodes.sort_unstable();
         nodes.dedup();
-        let index_of: BTreeMap<u64, usize> = nodes
-            .iter()
-            .enumerate()
-            .map(|(index, sequence)| (*sequence, index))
-            .collect();
+        let mut lattice = Lattice::new(
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(index, sequence)| (*sequence, index))
+                .collect(),
+        );
         let mut signals: BTreeMap<ObjectId, Vec<(u64, u64)>> = BTreeMap::new();
         let mut waits: Vec<(u64, ObjectId, u64)> = Vec::new();
         for operation in capture.frame_ops_for(frame) {
@@ -2064,57 +2207,6 @@ impl SubmissionOrder {
             .collect();
         waits_with_queue.sort_unstable();
 
-        let node_edge = |nodes: &BTreeMap<u64, usize>,
-                         edges: &mut Vec<(u64, u64)>,
-                         producer: u64,
-                         consumer: u64| {
-            if producer == consumer {
-                return;
-            }
-            if !nodes.contains_key(&producer) || !nodes.contains_key(&consumer) {
-                return;
-            }
-            if !edges.contains(&(producer, consumer)) {
-                edges.push((producer, consumer));
-            }
-        };
-        let reachability = |nodes: &BTreeMap<u64, usize>, edges: &[(u64, u64)]| -> Vec<Vec<bool>> {
-            let size = nodes.len();
-            let mut successors: Vec<Vec<usize>> = vec![Vec::new(); size];
-            for &(producer, consumer) in edges {
-                if let (Some(&from), Some(&to)) = (nodes.get(&producer), nodes.get(&consumer))
-                    && !successors[from].contains(&to)
-                {
-                    successors[from].push(to);
-                }
-            }
-            let mut reachable = vec![vec![false; size]; size];
-            for (start, row) in reachable.iter_mut().enumerate() {
-                let mut pending: Vec<usize> = vec![start];
-                while let Some(node) = pending.pop() {
-                    for successor in successors[node].iter().copied() {
-                        if row[successor] {
-                            continue;
-                        }
-                        row[successor] = true;
-                        pending.push(successor);
-                    }
-                }
-            }
-            reachable
-        };
-        let ordered_in = |reachable: &[Vec<bool>],
-                          nodes: &BTreeMap<u64, usize>,
-                          producer: u64,
-                          consumer: u64|
-         -> bool {
-            match (nodes.get(&producer), nodes.get(&consumer)) {
-                (Some(&from), Some(&to)) => from != to && reachable[from][to],
-                _ => false,
-            }
-        };
-
-        let mut edges: Vec<(u64, u64)> = Vec::new();
         let frame_sequences: std::collections::BTreeSet<u64> = capture
             .frame_ops_for(frame)
             .map(FrameOp::sequence)
@@ -2130,7 +2222,7 @@ impl SubmissionOrder {
                 sequences.sort_unstable();
                 sequences.dedup();
                 for window in sequences.windows(2) {
-                    node_edge(&index_of, &mut edges, window[0], window[1]);
+                    lattice.insert(window[0], window[1]);
                 }
             }
             let frontier_sequences: Vec<u64> = submission_queue
@@ -2146,14 +2238,16 @@ impl SubmissionOrder {
                     if frontier_sequence < *frame_sequence
                         && queue_of(*frame_sequence) == Some(frontier_queue)
                     {
-                        node_edge(&index_of, &mut edges, frontier_sequence, *frame_sequence);
+                        lattice.insert(frontier_sequence, *frame_sequence);
                     }
                 }
             }
         }
         struct WaitDemand {
             consumer: u64,
+            consumer_queue: Option<u32>,
             semaphore: ObjectId,
+            value: u64,
             cross_fallback: Vec<u64>,
             satisfied: bool,
             latest_sound: bool,
@@ -2171,7 +2265,7 @@ impl SubmissionOrder {
                 if is_timeline && *signal_value < value {
                     continue;
                 }
-                if edges.contains(&(*producer, consumer)) || trivial.contains(producer) {
+                if lattice.has_edge(*producer, consumer) || trivial.contains(producer) {
                     continue;
                 }
                 if !is_timeline
@@ -2195,61 +2289,52 @@ impl SubmissionOrder {
             let had_trivial = !trivial.is_empty();
             if is_timeline {
                 for producer in trivial {
-                    node_edge(&index_of, &mut edges, producer, consumer);
+                    lattice.insert(producer, consumer);
                 }
             } else if let Some(earliest) = trivial.into_iter().min() {
-                node_edge(&index_of, &mut edges, earliest, consumer);
+                lattice.insert(earliest, consumer);
                 consumed.entry(semaphore).or_default().insert(earliest);
             }
             demands.push(WaitDemand {
                 consumer,
+                consumer_queue,
                 semaphore,
+                value,
                 cross_fallback: fallback,
                 satisfied: had_trivial,
                 latest_sound: is_timeline,
             });
         }
-        loop {
-            let reachable = reachability(&index_of, &edges);
-            let mut added = false;
-            for &(consumer, semaphore, value, consumer_queue) in &waits_with_queue {
-                let Some(candidates) = signals.get(&semaphore) else {
+        for demand in demands.iter_mut() {
+            let consumer = demand.consumer;
+            let consumer_queue = demand.consumer_queue;
+            let Some(candidates) = signals.get(&demand.semaphore) else {
+                continue;
+            };
+            let is_timeline = timeline.contains(&demand.semaphore);
+            for (producer, signal_value) in candidates {
+                if is_timeline && *signal_value < demand.value {
                     continue;
-                };
-                let is_timeline = timeline.contains(&semaphore);
-                for (producer, signal_value) in candidates {
-                    if is_timeline && *signal_value < value {
-                        continue;
-                    }
-                    if edges.contains(&(*producer, consumer)) {
-                        continue;
-                    }
-                    if *producer == consumer {
-                        continue;
-                    }
-                    let cross = match (consumer_queue, queue_of(*producer)) {
-                        (Some(consumer_queue), Some(producer_queue)) => {
-                            producer_queue != consumer_queue
-                        }
-                        _ => false,
-                    };
-                    if !cross {
-                        continue;
-                    }
-                    if ordered_in(&reachable, &index_of, *producer, consumer) {
-                        node_edge(&index_of, &mut edges, *producer, consumer);
-                        added = true;
-                        if let Some(demand) = demands
-                            .iter_mut()
-                            .find(|demand| demand.consumer == consumer)
-                        {
-                            demand.satisfied = true;
-                        }
-                    }
                 }
-            }
-            if !added {
-                break;
+                if lattice.has_edge(*producer, consumer) {
+                    continue;
+                }
+                if *producer == consumer {
+                    continue;
+                }
+                let cross = match (consumer_queue, queue_of(*producer)) {
+                    (Some(consumer_queue), Some(producer_queue)) => {
+                        producer_queue != consumer_queue
+                    }
+                    _ => false,
+                };
+                if !cross {
+                    continue;
+                }
+                if lattice.ordered(*producer, consumer) {
+                    lattice.insert(*producer, consumer);
+                    demand.satisfied = true;
+                }
             }
         }
         for demand in &demands {
@@ -2257,12 +2342,7 @@ impl SubmissionOrder {
                 continue;
             }
             if demand.cross_fallback.len() == 1 {
-                node_edge(
-                    &index_of,
-                    &mut edges,
-                    demand.cross_fallback[0],
-                    demand.consumer,
-                );
+                lattice.insert(demand.cross_fallback[0], demand.consumer);
                 continue;
             }
             if !demand.latest_sound {
@@ -2277,7 +2357,7 @@ impl SubmissionOrder {
                     })
                     .collect();
                 if remaining.len() == 1 {
-                    node_edge(&index_of, &mut edges, remaining[0], demand.consumer);
+                    lattice.insert(remaining[0], demand.consumer);
                 }
                 continue;
             }
@@ -2291,36 +2371,16 @@ impl SubmissionOrder {
                 .count()
                 == 1
             {
-                node_edge(&index_of, &mut edges, latest, demand.consumer);
+                lattice.insert(latest, demand.consumer);
             }
         }
-        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        for &(producer, consumer) in &edges {
-            if let (Some(&from), Some(&to)) = (index_of.get(&producer), index_of.get(&consumer))
-                && !successors[from].contains(&to)
-            {
-                successors[from].push(to);
-            }
+        if !lattice.consistent() {
+            warnings.push(
+                "submission ordering edges form a cycle, so the hazard analysis cannot trust any inferred ordering for this frame and reports every overlap as unproven"
+                    .to_owned(),
+            );
+            lattice.clear_reachable();
         }
-        let mut reachable = vec![vec![false; nodes.len()]; nodes.len()];
-        for (start, row) in reachable.iter_mut().enumerate() {
-            let mut pending: Vec<usize> = vec![start];
-            while let Some(node) = pending.pop() {
-                for successor in successors[node].iter().copied() {
-                    if row[successor] {
-                        continue;
-                    }
-                    row[successor] = true;
-                    pending.push(successor);
-                }
-            }
-        }
-        let lattice_ordered = |producer: u64, consumer: u64| -> bool {
-            match (index_of.get(&producer), index_of.get(&consumer)) {
-                (Some(&from), Some(&to)) => from != to && reachable[from][to],
-                _ => false,
-            }
-        };
         let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();
         {
             let mut covers = |submission: u64, wait: u64| {
@@ -2329,23 +2389,24 @@ impl SubmissionOrder {
                     .and_modify(|covered| *covered = (*covered).min(wait))
                     .or_insert(wait);
             };
+            let mut fence_signals: BTreeMap<ObjectId, Vec<u64>> = BTreeMap::new();
+            for operation in &capture.frame_ops {
+                let FrameOp::Submit(submission) = operation else {
+                    continue;
+                };
+                fence_signals
+                    .entry(submission.fence)
+                    .or_default()
+                    .push(submission.sequence);
+            }
+            for sequences in fence_signals.values_mut() {
+                sequences.sort_unstable();
+                sequences.dedup();
+            }
             let fence_armed = |fence: ObjectId, before: u64| -> Option<u64> {
-                let current = submissions
-                    .iter()
-                    .filter(|submission| submission.fence == fence && submission.sequence < before)
-                    .map(|submission| submission.sequence)
-                    .max();
-                let prior = capture
-                    .frame_ops_for(frame.saturating_sub(1))
-                    .filter_map(|operation| match operation {
-                        FrameOp::Submit(submission) if submission.fence == fence => {
-                            Some(submission.sequence)
-                        }
-                        _ => None,
-                    })
-                    .filter(|sequence| *sequence < before)
-                    .max();
-                current.max(prior)
+                let sequences = fence_signals.get(&fence)?;
+                let count = sequences.partition_point(|sequence| *sequence < before);
+                sequences.get(count.checked_sub(1)?).copied()
             };
             for operation in capture.frame_ops_for(frame) {
                 let FrameOp::HostEvent(event) = operation else {
@@ -2427,7 +2488,7 @@ impl SubmissionOrder {
                             } else {
                                 for submission in &submissions {
                                     let before_all = candidates.iter().all(|(sequence, _)| {
-                                        lattice_ordered(submission.sequence, *sequence)
+                                        lattice.ordered(submission.sequence, *sequence)
                                     });
                                     if before_all {
                                         covers(submission.sequence, event.sequence);
@@ -2459,8 +2520,8 @@ impl SubmissionOrder {
             }
         }
         Self {
-            index_of,
-            reachable,
+            index_of: lattice.index_of,
+            reachable: lattice.reachable,
             host_coverage,
         }
     }

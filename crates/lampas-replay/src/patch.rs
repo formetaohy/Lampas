@@ -21,6 +21,8 @@ pub struct Span {
     pub width: u64,
 }
 
+pub type MemorySegments = Vec<(u64, Vec<u8>)>;
+
 #[derive(Clone, Copy, Debug)]
 enum PatchKind {
     Handle,
@@ -100,6 +102,23 @@ pub struct Patcher {
     references: BTreeMap<u64, u64>,
     addresses: AddressSpace,
     spans: BTreeMap<ObjectId, Vec<Span>>,
+    bindings: BTreeMap<ObjectId, (ObjectId, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct Translated {
+    offset: u64,
+    kind: PatchKind,
+}
+
+impl Translated {
+    const fn width(self, handle_size: usize) -> u64 {
+        match self.kind {
+            PatchKind::Handle => handle_size as u64,
+            PatchKind::Reference => INSTANCE_REFERENCE_BYTES,
+            PatchKind::Address => DEVICE_ADDRESS_BYTES,
+        }
+    }
 }
 
 impl Patcher {
@@ -150,6 +169,16 @@ impl Patcher {
             }
         }
         let addresses = AddressSpace::of(capture, scene);
+        let mut bindings: BTreeMap<ObjectId, (ObjectId, u64)> = BTreeMap::new();
+        for entry in capture.objects.iter() {
+            let Object::Buffer(object) = &entry.object else {
+                continue;
+            };
+            let Some(memory) = object.memory.memory else {
+                continue;
+            };
+            bindings.insert(entry.id, (memory, object.memory.offset));
+        }
         let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::new();
         let mut memory: VirtualMemory = VirtualMemory::new(capture, frame);
         for recording in recordings {
@@ -203,7 +232,12 @@ impl Patcher {
             references,
             addresses,
             spans,
+            bindings,
         })
+    }
+
+    pub fn needs(&self, buffer: ObjectId) -> bool {
+        self.positions.contains_key(&buffer)
     }
 
     pub fn patch(&mut self, buffer: ObjectId, base: u64, data: &mut [u8]) -> Result<(), Error> {
@@ -219,6 +253,7 @@ impl Patcher {
                 &self.addresses,
                 base,
                 data,
+                buffer,
             )?;
         }
         Ok(())
@@ -231,6 +266,156 @@ impl Patcher {
         data: &mut [u8],
     ) -> Result<(), Error> {
         self.patch(buffer, offset, data)
+    }
+
+    pub fn patched_content(&mut self, buffer: ObjectId, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut image = data.to_vec();
+        if self.positions.contains_key(&buffer) {
+            self.patch(buffer, 0, &mut image)?;
+        }
+        Ok(image)
+    }
+
+    fn memory_positions(&self, memory: ObjectId) -> Vec<(ObjectId, Translated)> {
+        let mut translated: Vec<(ObjectId, Translated)> = Vec::new();
+        for (buffer, entries) in &self.positions {
+            let Some((binding_memory, binding_offset)) = self.bindings.get(buffer).copied() else {
+                continue;
+            };
+            if binding_memory != memory {
+                continue;
+            };
+            for position in entries {
+                let Some(offset) = position.offset.checked_add(binding_offset) else {
+                    continue;
+                };
+                translated.push((
+                    *buffer,
+                    Translated {
+                        offset,
+                        kind: position.kind,
+                    },
+                ));
+            }
+        }
+        translated
+    }
+
+    pub fn memory_ranges_patched(
+        &self,
+        memory: ObjectId,
+        allocation: u64,
+        ranges: &[lampas_model::vulkan::MemoryContentRange],
+    ) -> Result<Option<MemorySegments>, Error> {
+        let translated = self.memory_positions(memory);
+        if translated.is_empty() {
+            return Ok(None);
+        }
+        let mut segments: Vec<(u64, Vec<u8>)> = ranges
+            .iter()
+            .map(|range| (range.offset, range.data.clone()))
+            .collect();
+        let covered = |offset: u64, width: u64| -> bool {
+            segments.iter().any(|(start, data)| {
+                let end = start + data.len() as u64;
+                offset >= *start && offset + width <= end
+            })
+        };
+        let mut patches: Vec<(Translated, u64)> = Vec::new();
+        for (buffer, position) in &translated {
+            let width = position.width(self.handle_size);
+            if width == 0 {
+                continue;
+            }
+            let end = position.offset.saturating_add(width);
+            if end > allocation {
+                return Err(Error::UnsupportedCapture(format!(
+                    "buffer #{} needs patching at memory offset {}, which its backing memory #{memory} never allocates beyond {allocation}",
+                    buffer.raw(),
+                    position.offset
+                )));
+            }
+            if !covered(position.offset, width) {
+                continue;
+            }
+            patches.push((*position, width));
+        }
+        for (position, width) in patches {
+            self.patch_memory_position(
+                &mut segments,
+                position,
+                width,
+                &self.tokens,
+                &self.references,
+                &self.addresses,
+            )?;
+        }
+        Ok(Some(segments))
+    }
+
+    fn patch_memory_position(
+        &self,
+        segments: &mut [(u64, Vec<u8>)],
+        position: Translated,
+        width: u64,
+        tokens: &BTreeMap<Vec<u8>, Vec<u8>>,
+        references: &BTreeMap<u64, u64>,
+        addresses: &AddressSpace,
+    ) -> Result<(), Error> {
+        let mut original: Vec<u8> = Vec::with_capacity(width as usize);
+        for index in 0..width {
+            let absolute = position.offset + index;
+            let byte = segments
+                .iter()
+                .find(|(start, data)| absolute >= *start && absolute < start + data.len() as u64)
+                .map(|(start, data)| data[(absolute - start) as usize]);
+            let Some(byte) = byte else {
+                return Err(Error::UnsupportedCapture(
+                    "a patch position crossed a captured memory coverage hole".to_owned(),
+                ));
+            };
+            original.push(byte);
+        }
+        let replacement: Option<Vec<u8>> = match position.kind {
+            PatchKind::Handle => tokens.get(original.as_slice()).cloned(),
+            PatchKind::Reference => {
+                let reference =
+                    u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
+                references
+                    .get(&reference)
+                    .map(|replacement| replacement.to_le_bytes().to_vec())
+            }
+            PatchKind::Address => {
+                let captured =
+                    u64::from_le_bytes(original.as_slice().try_into().expect("eight bytes"));
+                match captured {
+                    0 => None,
+                    _ => match addresses.locate(captured) {
+                        Some((target, offset)) => Some(
+                            addresses
+                                .replay_address(target)?
+                                .saturating_add(offset)
+                                .to_le_bytes()
+                                .to_vec(),
+                        ),
+                        None => None,
+                    },
+                }
+            }
+        };
+        let Some(replacement) = replacement else {
+            return Ok(());
+        };
+        for (index, byte) in replacement.iter().enumerate() {
+            let absolute = position.offset + index as u64;
+            if let Some((start, data)) = segments
+                .iter_mut()
+                .find(|(start, data)| absolute >= *start && absolute < start + data.len() as u64)
+            {
+                data[(absolute - *start) as usize] = *byte;
+            }
+        }
+        Ok(())
     }
 
     pub fn relocate_addresses(&self, data: &mut [u8]) -> Result<(), Error> {
@@ -534,23 +719,33 @@ fn apply(
     addresses: &AddressSpace,
     base: u64,
     data: &mut [u8],
+    object: ObjectId,
 ) -> Result<(), Error> {
-    let Some(relative) = position.offset.checked_sub(base) else {
-        return Ok(());
-    };
-    let Ok(relative) = usize::try_from(relative) else {
-        return Ok(());
-    };
     let width = position.width(handle_size);
-    let Ok(width_usize) = usize::try_from(width) else {
-        return Ok(());
-    };
     if width == 0 {
         return Ok(());
     }
-    let Some(slice) = data.get_mut(relative..relative + width_usize) else {
-        return Ok(());
+    let Some(end) = position.offset.checked_add(width) else {
+        return Err(Error::UnsupportedCapture(format!(
+            "buffer #{object} needs patching at offset {}, which overflows its own byte space",
+            position.offset
+        )));
     };
+    let window_end = base.saturating_add(data.len() as u64);
+    if end <= base || position.offset >= window_end {
+        return Ok(());
+    }
+    let inside = position.offset >= base && end <= window_end;
+    if !inside {
+        return Err(Error::UnsupportedCapture(format!(
+            "buffer #{object} needs patching at offset {} with width {width}, which straddles the write window [{base}, {window_end}), so the captured device handle bytes cannot be substituted without corruption",
+            position.offset
+        )));
+    }
+    let relative = usize::try_from(position.offset - base).expect("in window");
+    let slice = data
+        .get_mut(relative..relative + width as usize)
+        .expect("in window");
     match position.kind {
         PatchKind::Handle => {
             let Some(replacement) = tokens.get(slice) else {
@@ -593,27 +788,64 @@ fn verify_contents(
         if !snapshot.is_some_and(|snapshot| snapshot.is_complete()) {
             return Err(Error::MissingContent(*buffer));
         }
-        let Content::Buffer { data, .. } = &snapshot.expect("checked content").content else {
-            continue;
+        let buffer_bytes = match snapshot.map(|snapshot| &snapshot.content) {
+            Some(Content::Buffer { data, .. }) => Some(data.len() as u64),
+            _ => None,
         };
+        let memory_ranges: Vec<(u64, u64)> = memory_coverage(capture, frame, *buffer);
         for position in &positions[buffer] {
             let width = position.width(handle_size).max(INSTANCE_REFERENCE_BYTES);
-            let Ok(offset) = usize::try_from(position.offset) else {
-                return Err(Error::UnsupportedCapture(format!(
-                    "buffer #{buffer} needs patching at offset {}, beyond any captured content",
-                    position.offset
-                )));
-            };
-            if offset + width as usize <= data.len() {
+            let end = position.offset.saturating_add(width);
+            let in_buffer = buffer_bytes.is_some_and(|bytes| end <= bytes);
+            let in_memory = memory_ranges
+                .iter()
+                .any(|(start, memory_end)| position.offset >= *start && end <= *memory_end);
+            if in_buffer || in_memory {
                 continue;
             }
             return Err(Error::UnsupportedCapture(format!(
-                "buffer #{buffer} needs patching at offset {offset}, beyond its {} captured bytes",
-                data.len()
+                "buffer #{buffer} needs patching at offset {} with width {width}, which neither its captured content nor its backing memory coverage proves, so replay cannot substitute the captured device bytes there",
+                position.offset
             )));
         }
     }
     Ok(())
+}
+
+fn memory_coverage(capture: &Capture, frame: u32, buffer: ObjectId) -> Vec<(u64, u64)> {
+    let Some(entry) = capture.objects.get(buffer) else {
+        return Vec::new();
+    };
+    let Object::Buffer(object) = &entry.object else {
+        return Vec::new();
+    };
+    let Some(memory) = object.memory.memory else {
+        return Vec::new();
+    };
+    let Some(snapshot) = capture
+        .resource_content(frame, memory)
+        .and_then(|content| content.start.as_ref())
+    else {
+        return Vec::new();
+    };
+    if !snapshot.is_complete() {
+        return Vec::new();
+    }
+    let Content::Memory { ranges, .. } = &snapshot.content else {
+        return Vec::new();
+    };
+    let base = object.memory.offset;
+    ranges
+        .iter()
+        .filter_map(|range| {
+            let start = range.offset.checked_sub(base)?;
+            let end = range
+                .offset
+                .checked_add(range.data.len() as u64)?
+                .checked_sub(base)?;
+            Some((start, end))
+        })
+        .collect()
 }
 
 fn propagate_copies(

@@ -773,6 +773,10 @@ pub unsafe extern "system" fn bind_vertex_buffers3(
                     info.address_range.address,
                     "vkCmdBindVertexBuffers3KHR",
                 ) else {
+                    state::blocker_now(
+                        "vkCmdBindVertexBuffers3KHR named a device address range the capture could not attribute, so the capture cannot reconstruct vertex bindings"
+                            .to_owned(),
+                    );
                     return;
                 };
                 let handle = crate::state::tables()

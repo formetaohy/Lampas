@@ -337,30 +337,51 @@ impl SubresourceLayouts {
         if aspects == 0 {
             return;
         }
-        let mip_end = resolve_end(
+        let Some((base_mip_level, mip_end, base_array_layer, layer_end)) = self.window(
             range.base_mip_level,
             range.level_count,
-            self.mip_levels,
-            REMAINING_MIP_LEVELS,
-        );
-        let layer_end = resolve_end(
             range.base_array_layer,
             range.layer_count,
-            self.array_layers,
-            REMAINING_ARRAY_LAYERS,
-        );
+        ) else {
+            return;
+        };
         for aspect in ASPECTS {
             if aspects & aspect == 0 {
                 continue;
             }
             let index = aspect_index(aspect).expect("layout aspect is known");
-            for mip_level in range.base_mip_level..mip_end {
-                for array_layer in range.base_array_layer..layer_end {
+            for mip_level in base_mip_level..mip_end {
+                for array_layer in base_array_layer..layer_end {
                     let slot = self.slot(index, mip_level, array_layer);
                     self.slots[slot] = layout;
                 }
             }
         }
+    }
+
+    fn window(
+        &self,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let mip_end = resolve_end(
+            base_mip_level,
+            level_count,
+            self.mip_levels,
+            REMAINING_MIP_LEVELS,
+        );
+        let layer_end = resolve_end(
+            base_array_layer,
+            layer_count,
+            self.array_layers,
+            REMAINING_ARRAY_LAYERS,
+        );
+        if base_mip_level >= mip_end || base_array_layer >= layer_end {
+            return None;
+        }
+        Some((base_mip_level, mip_end, base_array_layer, layer_end))
     }
 
     pub fn ranges(&self) -> Vec<LayoutRange> {
@@ -405,22 +426,12 @@ impl SubresourceLayouts {
         if aspects == 0 {
             return Vec::new();
         }
-        let mip_end = resolve_end(
-            base_mip_level,
-            level_count,
-            self.mip_levels,
-            REMAINING_MIP_LEVELS,
-        );
-        let layer_end = resolve_end(
-            base_array_layer,
-            layer_count,
-            self.array_layers,
-            REMAINING_ARRAY_LAYERS,
-        );
+        let Some((base_mip_level, mip_end, base_array_layer, layer_end)) =
+            self.window(base_mip_level, level_count, base_array_layer, layer_count)
+        else {
+            return Vec::new();
+        };
         let mut ranges = Vec::new();
-        if base_mip_level >= mip_end || base_array_layer >= layer_end {
-            return ranges;
-        }
         let mut uniform = None;
         let mut uniform_value = UNDEFINED_LAYOUT;
         let mut uniform_holds = true;

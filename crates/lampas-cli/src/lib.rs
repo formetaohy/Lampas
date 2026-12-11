@@ -12,6 +12,7 @@ pub mod capture;
 pub mod content;
 pub mod format;
 pub mod report;
+pub mod session;
 pub mod shader;
 
 #[derive(Debug, Error)]
@@ -595,6 +596,10 @@ enum Command {
         #[command(subcommand)]
         command: LayerCommand,
     },
+    #[command(
+        about = "Serve capture commands over stdin with a persistent cache; each line is one command whose output ends with an '@@lampas end <code>' sentinel"
+    )]
+    Session,
 }
 
 #[derive(Subcommand)]
@@ -622,7 +627,17 @@ fn select_frame(data: &Capture, path: &std::path::Path, frame: Option<u32>) -> R
 
 pub fn run() -> Result<(), Error> {
     let arguments = Arguments::parse();
-    let output = match arguments.command {
+    if matches!(arguments.command, Command::Session) {
+        session::run();
+    }
+    let mut session = session::Session::default();
+    let output = execute(arguments.command, &mut session)?;
+    print!("{output}");
+    Ok(())
+}
+
+pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
+    let output = match command {
         Command::Capture {
             out,
             frames,
@@ -640,9 +655,10 @@ pub fn run() -> Result<(), Error> {
             format!("capture {}\n", outcome.path.display())
         }
         Command::Summary { capture, frame } => {
-            let data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
-            let frame = Frame::build(&data, index)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let frame = session.frame(&capture, index)?;
+            let data = entry.borrow();
             report::issues(&frame);
             report::summary(&data, &capture, &frame)
         }
@@ -652,14 +668,16 @@ pub fn run() -> Result<(), Error> {
             limit,
             frame,
         } => {
-            let data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
-            let frame = Frame::build(&data, index)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let frame = session.frame(&capture, index)?;
+            let data = entry.borrow();
             report::issues(&frame);
             report::events(&data, &frame, draws, limit)
         }
         Command::Calls { capture, frame } => {
-            let data = Capture::load_metadata(&capture)?;
+            let entry = session.load(&capture)?;
+            let data = entry.borrow();
             let index = select_frame(&data, &capture, frame)?;
             calls::text(&data, index)?
         }
@@ -668,9 +686,10 @@ pub fn run() -> Result<(), Error> {
             event,
             frame,
         } => {
-            let data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
-            let frame = Frame::build(&data, index)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let frame = session.frame(&capture, index)?;
+            let data = entry.borrow();
             report::issues(&frame);
             report::event(&data, &frame, event).ok_or(Error::MissingEvent {
                 path: capture,
@@ -683,15 +702,11 @@ pub fn run() -> Result<(), Error> {
             used_by,
             frame,
         } => {
-            let data = if used_by.is_some() {
-                Capture::load_metadata(&capture)?
-            } else {
-                Capture::load_catalog(&capture)?
-            };
-            let index = select_frame(&data, &capture, frame)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
             let filter = match used_by {
                 Some(event) => {
-                    let frame = Frame::build(&data, index)?;
+                    let frame = session.frame(&capture, index)?;
                     report::issues(&frame);
                     let entry = frame
                         .events
@@ -712,6 +727,7 @@ pub fn run() -> Result<(), Error> {
                 }
                 None => None,
             };
+            let data = entry.borrow();
             report::resources(&data, index, kind.as_deref(), filter.as_ref())
         }
         Command::Usage {
@@ -719,9 +735,10 @@ pub fn run() -> Result<(), Error> {
             resource,
             frame,
         } => {
-            let data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
-            let frame = Frame::build(&data, index)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let frame = session.frame(&capture, index)?;
+            let data = entry.borrow();
             report::issues(&frame);
             let target = lampas_core::ObjectId::from_raw(resource);
             if data.objects.get(target).is_none() {
@@ -746,8 +763,9 @@ pub fn run() -> Result<(), Error> {
             force,
             frame,
         } => {
-            let mut data = Capture::load_catalog(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let mut data = entry.borrow_mut();
             let target = content::target(&data, &capture, index, id)?;
             data.attach_content(&capture, |frame, candidate, _stage| {
                 frame == index && candidate == target
@@ -802,8 +820,9 @@ pub fn run() -> Result<(), Error> {
             force,
             frame,
         } => {
-            let mut data = Capture::load_catalog(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let mut data = entry.borrow_mut();
             let target = data
                 .presented_image(index)
                 .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?;
@@ -828,9 +847,10 @@ pub fn run() -> Result<(), Error> {
             image,
             frame: frame_index,
         } => {
-            let mut data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame_index)?;
-            let frame = Frame::build(&data, index)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame_index)?;
+            let frame = session.frame(&capture, index)?;
+            let mut data = entry.borrow_mut();
             let boundary = match event {
                 Some(event) => {
                     let entry = frame
@@ -976,8 +996,9 @@ pub fn run() -> Result<(), Error> {
             validate,
             frame,
         } => {
-            let mut data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let mut data = entry.borrow_mut();
             data.attach_content(&capture, |frame, _, stage| {
                 frame == index && stage == ContentStage::Start
             })?;
@@ -1020,9 +1041,10 @@ pub fn run() -> Result<(), Error> {
             count,
             frame,
         } => {
-            let mut data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
-            let model = Frame::build(&data, index)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let model = session.frame(&capture, index)?;
+            let mut data = entry.borrow_mut();
             let draw = model
                 .events
                 .iter()
@@ -1131,8 +1153,9 @@ pub fn run() -> Result<(), Error> {
             validate,
             frame,
         } => {
-            let mut data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let mut data = entry.borrow_mut();
             let image = match id {
                 Some(id) => lampas_core::ObjectId::from_raw(id),
                 None => data
@@ -1172,7 +1195,8 @@ pub fn run() -> Result<(), Error> {
             disassemble,
             force,
         } => {
-            let data = Capture::load_catalog(&capture)?;
+            let entry = session.load(&capture)?;
+            let data = entry.borrow();
             let text = report::shaders(&data);
             if let Some(directory) = dump {
                 let written = report::dump_shaders(&data, &directory, force)?;
@@ -1185,11 +1209,13 @@ pub fn run() -> Result<(), Error> {
             text
         }
         Command::Pipelines { capture } => {
-            let data = Capture::load_catalog(&capture)?;
+            let entry = session.load(&capture)?;
+            let data = entry.borrow();
             report::pipelines(&data)
         }
         Command::Submissions { capture, frame } => {
-            let data = Capture::load_metadata(&capture)?;
+            let entry = session.load(&capture)?;
+            let data = entry.borrow();
             let index = select_frame(&data, &capture, frame)?;
             report::submissions(&data, index)
         }
@@ -1205,9 +1231,10 @@ pub fn run() -> Result<(), Error> {
             report::validate(&validation, &capture)
         }
         Command::Timing { capture, frame } => {
-            let data = Capture::load_metadata(&capture)?;
-            let index = select_frame(&data, &capture, frame)?;
-            let frame = Frame::build(&data, index)?;
+            let entry = session.load(&capture)?;
+            let index = select_frame(&entry.borrow(), &capture, frame)?;
+            let frame = session.frame(&capture, index)?;
+            let data = entry.borrow();
             report::issues(&frame);
             report::timing(&data, &frame)
         }
@@ -1247,29 +1274,47 @@ pub fn run() -> Result<(), Error> {
             fail_on_difference,
             frame,
         } => {
-            let mut left_data = Capture::load_metadata(&left)?;
-            let mut right_data = Capture::load_metadata(&right)?;
-            let left_index = select_frame(&left_data, &left, frame)?;
-            let right_index = select_frame(&right_data, &right, frame)?;
-            let left_frame = Frame::build(&left_data, left_index)?;
-            let right_frame = Frame::build(&right_data, right_index)?;
+            let left_entry = session.load(&left)?;
+            let left_index = select_frame(&left_entry.borrow(), &left, frame)?;
+            let left_frame = session.frame(&left, left_index)?;
             if content {
-                left_data.attach_content(&left, |candidate, _, _| candidate == left_index)?;
-                right_data.attach_content(&right, |candidate, _, _| candidate == right_index)?;
+                left_entry
+                    .borrow_mut()
+                    .attach_content(&left, |candidate, _, _| candidate == left_index)?;
+            }
+            let right_entry = session.load(&right)?;
+            let right_index = select_frame(&right_entry.borrow(), &right, frame)?;
+            let right_frame = session.frame(&right, right_index)?;
+            if content {
+                right_entry
+                    .borrow_mut()
+                    .attach_content(&right, |candidate, _, _| candidate == right_index)?;
             }
             report::issues(&left_frame);
             report::issues(&right_frame);
-            let left_digest = lampas_frame::digest::FrameDigest::build(&left_data, &left_frame);
-            let right_digest = lampas_frame::digest::FrameDigest::build(&right_data, &right_frame);
-            let difference = lampas_frame::digest::compare(
-                &left_digest,
-                &right_digest,
-                &left_data,
-                &right_data,
-                lampas_frame::digest::Limits {
-                    divergences: limit.max(1),
-                },
-            );
+            let same_file = session::Session::key(&left) == session::Session::key(&right);
+            let limits = lampas_frame::digest::Limits {
+                divergences: limit.max(1),
+            };
+            let difference = if same_file {
+                let data = left_entry.borrow();
+                let left_digest = lampas_frame::digest::FrameDigest::build(&data, &left_frame);
+                let right_digest = lampas_frame::digest::FrameDigest::build(&data, &right_frame);
+                lampas_frame::digest::compare(&left_digest, &right_digest, &data, &data, limits)
+            } else {
+                let left_data = left_entry.borrow();
+                let right_data = right_entry.borrow();
+                let left_digest = lampas_frame::digest::FrameDigest::build(&left_data, &left_frame);
+                let right_digest =
+                    lampas_frame::digest::FrameDigest::build(&right_data, &right_frame);
+                lampas_frame::digest::compare(
+                    &left_digest,
+                    &right_digest,
+                    &left_data,
+                    &right_data,
+                    limits,
+                )
+            };
             let text = report::diff(&left, &right, &difference);
             if fail_on_difference && !difference.identical {
                 print!("{text}");
@@ -1296,9 +1341,9 @@ pub fn run() -> Result<(), Error> {
                 format!("{}\n", manifest.display())
             }
         },
+        Command::Session => unreachable!("lampas session dispatches before execute"),
     };
-    print!("{output}");
-    Ok(())
+    Ok(output)
 }
 
 fn mesh_geometry_text(

@@ -49,7 +49,7 @@ pub fn apply_one(
                             command_buffer,
                             transition.image,
                             &transition.range,
-                            crate::context::image_layout(transition.new_layout),
+                            transition.new_layout,
                         )?;
                     }
                     Ok::<(), Error>(())
@@ -147,7 +147,7 @@ fn upload(
                 command_buffer,
                 write.image,
                 &model_range(&write.subresource),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32,
             )?;
             let region = vk::BufferImageCopy::default()
                 .buffer_offset(placement.offset)
@@ -184,7 +184,7 @@ fn upload(
                 command_buffer,
                 write.image,
                 &model_range(&write.subresource),
-                crate::context::image_layout(write.layout),
+                write.layout,
             )?;
         }
         Ok::<(), Error>(())
@@ -212,7 +212,7 @@ fn copy(
                 command_buffer,
                 region.destination,
                 &model_range(&region.destination_subresource),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32,
             )?;
             let source = scene.image(region.source)?;
             scene.ensure_layout(
@@ -220,7 +220,7 @@ fn copy(
                 command_buffer,
                 region.source,
                 &model_range(&region.source_subresource),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw() as u32,
             )?;
             let copy = vk::ImageCopy::default()
                 .src_subresource(
@@ -271,14 +271,14 @@ fn copy(
                 command_buffer,
                 region.destination,
                 &model_range(&region.destination_subresource),
-                crate::context::image_layout(region.destination_layout),
+                region.destination_layout,
             )?;
             scene.ensure_layout(
                 &context.device,
                 command_buffer,
                 region.source,
                 &model_range(&region.source_subresource),
-                crate::context::image_layout(region.source_layout),
+                region.source_layout,
             )?;
         }
         Ok::<(), Error>(())

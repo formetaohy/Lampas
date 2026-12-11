@@ -993,108 +993,121 @@ impl DependencyBarriers {
             .image_memory_barriers(&self.images)
     }
 
-    fn legacy(&self, dependency_flags: u32) -> Result<LegacyBarriers<'_>, Error> {
+    fn legacy(&self, dependency_flags: u32) -> Result<Vec<LegacyBarriers<'_>>, Error> {
+        let pairs = |stage: vk::PipelineStageFlags2| -> Result<vk::PipelineStageFlags, Error> {
+            let wide = stage.as_raw();
+            if wide > u64::from(u32::MAX) {
+                return Err(Error::UnsupportedCapture(
+                    "the capture orders work with a synchronization2 stage mask beyond 32 bits, which the legacy pipeline barrier interface cannot express, so replaying it needs a device with synchronization2".to_owned(),
+                ));
+            }
+            Ok(vk::PipelineStageFlags::from_raw(wide as u32))
+        };
+        let accesses = |access: vk::AccessFlags2| -> Result<vk::AccessFlags, Error> {
+            let wide = access.as_raw();
+            if wide > u64::from(u32::MAX) {
+                return Err(Error::UnsupportedCapture(
+                    "the capture orders work with a synchronization2 access mask beyond 32 bits, which the legacy pipeline barrier interface cannot express, so replaying it needs a device with synchronization2".to_owned(),
+                ));
+            }
+            Ok(vk::AccessFlags::from_raw(wide as u32))
+        };
         let memory: Vec<vk::MemoryBarrier<'_>> = self
             .memory
             .iter()
             .map(|barrier| {
-                vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::from_raw(
-                        barrier.src_access_mask.as_raw() as u32
-                    ))
-                    .dst_access_mask(vk::AccessFlags::from_raw(
-                        barrier.dst_access_mask.as_raw() as u32
-                    ))
+                Ok(vk::MemoryBarrier::default()
+                    .src_access_mask(accesses(barrier.src_access_mask)?)
+                    .dst_access_mask(accesses(barrier.dst_access_mask)?))
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let buffers: Vec<vk::BufferMemoryBarrier<'_>> = self
             .buffers
             .iter()
             .map(|barrier| {
-                vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::from_raw(
-                        barrier.src_access_mask.as_raw() as u32
-                    ))
-                    .dst_access_mask(vk::AccessFlags::from_raw(
-                        barrier.dst_access_mask.as_raw() as u32
-                    ))
+                Ok(vk::BufferMemoryBarrier::default()
+                    .src_access_mask(accesses(barrier.src_access_mask)?)
+                    .dst_access_mask(accesses(barrier.dst_access_mask)?)
                     .src_queue_family_index(barrier.src_queue_family_index)
                     .dst_queue_family_index(barrier.dst_queue_family_index)
                     .buffer(barrier.buffer)
                     .offset(barrier.offset)
-                    .size(barrier.size)
+                    .size(barrier.size))
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let images: Vec<vk::ImageMemoryBarrier<'_>> = self
             .images
             .iter()
             .map(|barrier| {
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::from_raw(
-                        barrier.src_access_mask.as_raw() as u32
-                    ))
-                    .dst_access_mask(vk::AccessFlags::from_raw(
-                        barrier.dst_access_mask.as_raw() as u32
-                    ))
+                Ok(vk::ImageMemoryBarrier::default()
+                    .src_access_mask(accesses(barrier.src_access_mask)?)
+                    .dst_access_mask(accesses(barrier.dst_access_mask)?)
                     .old_layout(barrier.old_layout)
                     .new_layout(barrier.new_layout)
                     .src_queue_family_index(barrier.src_queue_family_index)
                     .dst_queue_family_index(barrier.dst_queue_family_index)
                     .image(barrier.image)
-                    .subresource_range(barrier.subresource_range)
+                    .subresource_range(barrier.subresource_range))
             })
-            .collect();
-        let mut stages: Vec<(vk::PipelineStageFlags, vk::PipelineStageFlags)> = Vec::new();
-        for barrier in &self.memory {
-            let source = legacy_stage(barrier.src_stage_mask);
-            let destination = legacy_stage(barrier.dst_stage_mask);
-            if !stages.contains(&(source, destination)) {
-                stages.push((source, destination));
-            }
+            .collect::<Result<_, Error>>()?;
+        enum Owner {
+            Memory(usize),
+            Buffer(usize),
+            Image(usize),
         }
-        for barrier in &self.buffers {
-            let source = legacy_stage(barrier.src_stage_mask);
-            let destination = legacy_stage(barrier.dst_stage_mask);
-            if !stages.contains(&(source, destination)) {
-                stages.push((source, destination));
-            }
-        }
-        for barrier in &self.images {
-            let source = legacy_stage(barrier.src_stage_mask);
-            let destination = legacy_stage(barrier.dst_stage_mask);
-            if !stages.contains(&(source, destination)) {
-                stages.push((source, destination));
-            }
-        }
-        let Some((source, destination)) = stages.first().copied() else {
-            return Ok(LegacyBarriers {
-                source: vk::PipelineStageFlags::empty(),
-                destination: vk::PipelineStageFlags::empty(),
-                flags: vk::DependencyFlags::from_raw(dependency_flags),
-                memory,
-                buffers,
-                images,
-            });
-        };
-        if stages.iter().any(|entry| *entry != (source, destination)) {
-            return Err(Error::UnsupportedCapture(
-                "the capture records a vkCmdPipelineBarrier whose barriers use different stage masks"
-                    .to_owned(),
+        let mut owners: Vec<(Owner, vk::PipelineStageFlags, vk::PipelineStageFlags)> = Vec::new();
+        for (index, barrier) in self.memory.iter().enumerate() {
+            owners.push((
+                Owner::Memory(index),
+                pairs(barrier.src_stage_mask)?,
+                pairs(barrier.dst_stage_mask)?,
             ));
         }
-        Ok(LegacyBarriers {
-            source,
-            destination,
-            flags: vk::DependencyFlags::from_raw(dependency_flags),
-            memory,
-            buffers,
-            images,
-        })
+        for (index, barrier) in self.buffers.iter().enumerate() {
+            owners.push((
+                Owner::Buffer(index),
+                pairs(barrier.src_stage_mask)?,
+                pairs(barrier.dst_stage_mask)?,
+            ));
+        }
+        for (index, barrier) in self.images.iter().enumerate() {
+            owners.push((
+                Owner::Image(index),
+                pairs(barrier.src_stage_mask)?,
+                pairs(barrier.dst_stage_mask)?,
+            ));
+        }
+        let mut groups: Vec<LegacyBarriers<'_>> = Vec::new();
+        let mut emitted: Vec<bool> = vec![false; owners.len()];
+        for start in 0..owners.len() {
+            if emitted[start] {
+                continue;
+            }
+            let (_, source, destination) = owners[start];
+            let mut group = LegacyBarriers {
+                source,
+                destination,
+                flags: vk::DependencyFlags::from_raw(dependency_flags),
+                memory: Vec::new(),
+                buffers: Vec::new(),
+                images: Vec::new(),
+            };
+            for (member, (owner, member_source, member_destination)) in owners.iter().enumerate() {
+                if emitted[member] || (*member_source, *member_destination) != (source, destination)
+                {
+                    continue;
+                }
+                emitted[member] = true;
+                match owner {
+                    Owner::Memory(index) => group.memory.push(memory[*index]),
+                    Owner::Buffer(index) => group.buffers.push(buffers[*index]),
+                    Owner::Image(index) => group.images.push(images[*index]),
+                }
+            }
+            groups.push(group);
+        }
+        Ok(groups)
     }
-}
-
-fn legacy_stage(mask: vk::PipelineStageFlags2) -> vk::PipelineStageFlags {
-    vk::PipelineStageFlags::from_raw(mask.as_raw() as u32)
 }
 
 struct LegacyBarriers<'a> {
@@ -2161,7 +2174,7 @@ impl Replayer {
                         buffer,
                         image_id,
                         &Self::subresource_layout_range(&region.image_subresource),
-                        image_layout(region.image_layout),
+                        region.image_layout,
                     )?;
                 }
                 let mut built = Vec::with_capacity(regions.len());
@@ -2405,7 +2418,7 @@ impl Replayer {
                         buffer,
                         image_id,
                         &Self::subresource_layout_range(&region.image_subresource),
-                        image_layout(*layout),
+                        *layout,
                     )?;
                 }
                 let regions: Vec<vk::BufferImageCopy> =
@@ -2448,13 +2461,13 @@ impl Replayer {
                         buffer,
                         source_id,
                         &Self::subresource_layout_range(&region.source_subresource),
-                        image_layout(*source_layout),
+                        *source_layout,
                     )?;
                     self.ensure_image_layout(
                         buffer,
                         destination_id,
                         &Self::subresource_layout_range(&region.destination_subresource),
-                        image_layout(*destination_layout),
+                        *destination_layout,
                     )?;
                 }
                 let regions: Vec<vk::ImageCopy> = regions.iter().map(image_copy).collect();
@@ -2486,13 +2499,13 @@ impl Replayer {
                         buffer,
                         source_id,
                         &Self::subresource_layout_range(&region.source_subresource),
-                        image_layout(*source_layout),
+                        *source_layout,
                     )?;
                     self.ensure_image_layout(
                         buffer,
                         destination_id,
                         &Self::subresource_layout_range(&region.destination_subresource),
-                        image_layout(*destination_layout),
+                        *destination_layout,
                     )?;
                 }
                 let regions: Vec<vk::ImageBlit> = regions.iter().map(image_blit).collect();
@@ -2524,13 +2537,13 @@ impl Replayer {
                         buffer,
                         source_id,
                         &Self::subresource_layout_range(&region.source_subresource),
-                        image_layout(*source_layout),
+                        *source_layout,
                     )?;
                     self.ensure_image_layout(
                         buffer,
                         destination_id,
                         &Self::subresource_layout_range(&region.destination_subresource),
-                        image_layout(*destination_layout),
+                        *destination_layout,
                     )?;
                 }
                 let regions: Vec<vk::ImageResolve> = regions.iter().map(image_resolve).collect();
@@ -2553,7 +2566,7 @@ impl Replayer {
             } => {
                 let handle = self.scene.image(*image)?;
                 for range in ranges {
-                    self.ensure_image_layout(buffer, *image, range, image_layout(*layout))?;
+                    self.ensure_image_layout(buffer, *image, range, *layout)?;
                 }
                 let ranges: Vec<vk::ImageSubresourceRange> =
                     ranges.iter().map(subresource_range).collect();
@@ -2577,7 +2590,7 @@ impl Replayer {
             } => {
                 let handle = self.scene.image(*image)?;
                 for range in ranges {
-                    self.ensure_image_layout(buffer, *image, range, image_layout(*layout))?;
+                    self.ensure_image_layout(buffer, *image, range, *layout)?;
                 }
                 let ranges: Vec<vk::ImageSubresourceRange> =
                     ranges.iter().map(subresource_range).collect();
@@ -3523,7 +3536,7 @@ impl Replayer {
             .collect();
         for (view, layout) in rate_layouts {
             if let Some((image, range)) = self.view_layout(view) {
-                self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
+                self.ensure_image_layout(buffer, image, &range, layout)?;
             }
         }
         let views: Vec<ObjectId> = colors
@@ -4331,7 +4344,7 @@ impl Replayer {
             }
         }
         for (image, range, layout) in layouts {
-            self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
+            self.ensure_image_layout(buffer, image, &range, layout)?;
         }
         Ok(())
     }
@@ -4351,7 +4364,7 @@ impl Replayer {
             }
         }
         for (image, range, layout) in layouts {
-            self.ensure_image_layout(buffer, image, &range, image_layout(layout))?;
+            self.ensure_image_layout(buffer, image, &range, layout)?;
         }
         Ok(())
     }
@@ -4362,7 +4375,7 @@ impl Replayer {
         attachment: &Attachment,
     ) -> Result<(), Error> {
         if let Some((image, range)) = self.view_layout(attachment.view) {
-            self.ensure_image_layout(buffer, image, &range, image_layout(attachment.layout))?;
+            self.ensure_image_layout(buffer, image, &range, attachment.layout)?;
         }
         if let Some(resolve) = attachment.resolve_view
             && let Some((image, range)) = self.view_layout(resolve)
@@ -4372,9 +4385,9 @@ impl Replayer {
                 image,
                 &range,
                 if attachment.resolve_layout == 0 {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32
                 } else {
-                    image_layout(attachment.resolve_layout)
+                    attachment.resolve_layout
                 },
             )?;
         }
@@ -4525,7 +4538,7 @@ impl Replayer {
         buffer: vk::CommandBuffer,
         image: ObjectId,
         range: &SubresourceRange,
-        layout: vk::ImageLayout,
+        layout: u32,
     ) -> Result<(), Error> {
         if self.active_pass_attachment(image) {
             let held = self
@@ -4542,7 +4555,7 @@ impl Replayer {
                             range.layer_count,
                         )
                         .iter()
-                        .all(|entry| entry.layout == layout.as_raw() as u32)
+                        .all(|entry| entry.layout == layout)
                 })
                 .unwrap_or(false);
             if held {
@@ -4550,7 +4563,7 @@ impl Replayer {
             }
             return Err(Error::AttachmentLayout {
                 image: image.raw(),
-                layout: layout.as_raw() as u32,
+                layout,
             });
         }
         if self.in_rendering {
@@ -4568,7 +4581,7 @@ impl Replayer {
                             range.layer_count,
                         )
                         .iter()
-                        .all(|entry| entry.layout == layout.as_raw() as u32)
+                        .all(|entry| entry.layout == layout)
                 })
                 .unwrap_or(false);
             if held {
@@ -4576,7 +4589,7 @@ impl Replayer {
             }
             return Err(Error::RenderingLayout {
                 image: image.raw(),
-                layout: layout.as_raw() as u32,
+                layout,
             });
         }
         self.scene.ensure_layout(
@@ -4609,9 +4622,9 @@ impl Replayer {
             ),
             None => (*range, *range),
         };
-        self.ensure_image_layout(buffer, image, &depth_range, image_layout(color_or_depth))?;
+        self.ensure_image_layout(buffer, image, &depth_range, color_or_depth)?;
         if let Some(stencil) = stencil {
-            self.ensure_image_layout(buffer, image, &stencil_range, image_layout(stencil))?;
+            self.ensure_image_layout(buffer, image, &stencil_range, stencil)?;
         }
         Ok(())
     }
@@ -4637,6 +4650,9 @@ impl Replayer {
                 &range,
                 attachment.final_layout,
                 attachment.stencil_final_layout,
+                self.federation
+                    .realm(self.scene.owner(image))
+                    .separate_depth_stencil_layouts,
             );
         }
     }
@@ -4661,18 +4677,19 @@ impl Replayer {
             let info = barriers.info(dependency_flags);
             unsafe { self.realm().device.cmd_pipeline_barrier2(buffer, &info) };
         } else {
-            let legacy = barriers.legacy(dependency_flags)?;
-            unsafe {
-                self.realm().device.cmd_pipeline_barrier(
-                    buffer,
-                    legacy.source,
-                    legacy.destination,
-                    legacy.flags,
-                    &legacy.memory,
-                    &legacy.buffers,
-                    &legacy.images,
-                )
-            };
+            for legacy in barriers.legacy(dependency_flags)? {
+                unsafe {
+                    self.realm().device.cmd_pipeline_barrier(
+                        buffer,
+                        legacy.source,
+                        legacy.destination,
+                        legacy.flags,
+                        &legacy.memory,
+                        &legacy.buffers,
+                        &legacy.images,
+                    )
+                };
+            }
         }
         for (image, range, layout) in updates {
             self.scene.apply_layout(image, &range, layout);
@@ -6082,7 +6099,9 @@ impl Replayer {
         layout: vk::ImageLayout,
     ) -> Result<Vec<(SubresourceRange, vk::ImageLayout)>, Error> {
         let range = self.probe_range(probe);
-        let transitions = self.scene.transitions(probe.image, &range, layout)?;
+        let transitions = self
+            .scene
+            .transitions(probe.image, &range, layout.as_raw() as u32)?;
         let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
         for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
             let entry = (transition.range, image_layout(transition.from));
@@ -6398,7 +6417,7 @@ impl Replayer {
             transitions.extend(self.scene.transitions(
                 image,
                 &scope,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw() as u32,
             )?);
         }
         let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
@@ -6681,7 +6700,7 @@ impl Replayer {
             transitions.extend(self.scene.transitions(
                 image,
                 &scope,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32,
             )?);
         }
         let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();

@@ -2026,11 +2026,29 @@ impl Scene {
             }
             description.p_next = head.cast_const();
         }
-        let dependencies: Vec<vk::SubpassDependency2<'_>> = render_pass
+        let mut wide_barriers: Vec<vk::MemoryBarrier2<'static>> = render_pass
             .dependencies
             .iter()
             .map(|dependency| {
-                vk::SubpassDependency2::default()
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::from_raw(dependency.source_stage))
+                    .dst_stage_mask(vk::PipelineStageFlags2::from_raw(
+                        dependency.destination_stage,
+                    ))
+                    .src_access_mask(vk::AccessFlags2::from_raw(dependency.source_access))
+                    .dst_access_mask(vk::AccessFlags2::from_raw(dependency.destination_access))
+            })
+            .collect();
+        let dependencies: Vec<vk::SubpassDependency2<'_>> = render_pass
+            .dependencies
+            .iter()
+            .zip(wide_barriers.iter_mut())
+            .map(|(dependency, wide)| {
+                let beyond = dependency.source_stage > u64::from(u32::MAX)
+                    || dependency.destination_stage > u64::from(u32::MAX)
+                    || dependency.source_access > u64::from(u32::MAX)
+                    || dependency.destination_access > u64::from(u32::MAX);
+                let entry = vk::SubpassDependency2::default()
                     .src_subpass(dependency.source_subpass)
                     .dst_subpass(dependency.destination_subpass)
                     .src_stage_mask(vk::PipelineStageFlags::from_raw(
@@ -2044,7 +2062,8 @@ impl Scene {
                         dependency.destination_access as u32,
                     ))
                     .dependency_flags(vk::DependencyFlags::from_raw(dependency.dependency_flags))
-                    .view_offset(dependency.view_offset)
+                    .view_offset(dependency.view_offset);
+                if beyond { entry.push_next(wide) } else { entry }
             })
             .collect();
         let mut density_map = render_pass.density_map.map(|reference| {
@@ -2094,6 +2113,17 @@ impl Scene {
                 return Err(Error::UnsupportedCapture(
                     "the captured render pass reads a fragment shading rate attachment, which needs a Vulkan 1.2 device"
                         .to_owned(),
+                ));
+            }
+        }
+        for dependency in &render_pass.dependencies {
+            let wide = dependency.source_stage > u64::from(u32::MAX)
+                || dependency.destination_stage > u64::from(u32::MAX)
+                || dependency.source_access > u64::from(u32::MAX)
+                || dependency.destination_access > u64::from(u32::MAX);
+            if wide {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass orders subpasses with synchronization2 masks beyond 32 bits, which needs a Vulkan 1.2 device".to_owned(),
                 ));
             }
         }
@@ -2310,26 +2340,29 @@ impl Scene {
         command_buffer: vk::CommandBuffer,
         image: ObjectId,
         range: &SubresourceRange,
-        layout: vk::ImageLayout,
+        layout: u32,
     ) -> Result<(), Error> {
-        if layout == vk::ImageLayout::UNDEFINED || layout == vk::ImageLayout::PREINITIALIZED {
+        if layout == vk::ImageLayout::UNDEFINED.as_raw() as u32
+            || layout == vk::ImageLayout::PREINITIALIZED.as_raw() as u32
+        {
             return Ok(());
         }
         let handle = self.image(image)?;
         let transitions = self.transitions(image, range, layout)?;
+        let target = image_layout(layout);
         for transition in &transitions {
             barrier(
                 device,
                 command_buffer,
                 handle,
                 image_layout(transition.from),
-                layout,
+                target,
                 &transition.range,
             );
         }
         if let Some(layouts) = self.layouts.get_mut(&image) {
             for transition in transitions {
-                layouts.set(&transition.range, layout.as_raw() as u32);
+                layouts.set(&transition.range, layout);
             }
         }
         Ok(())
@@ -2339,13 +2372,13 @@ impl Scene {
         &self,
         image: ObjectId,
         range: &SubresourceRange,
-        layout: vk::ImageLayout,
+        layout: u32,
     ) -> Result<Vec<LayoutTransition>, Error> {
         let layouts = self
             .layouts
             .get(&image)
             .ok_or(Error::MissingObject(image.raw()))?;
-        Ok(layouts.transitions(range, layout.as_raw() as u32)?)
+        Ok(layouts.transitions(range, layout)?)
     }
 
     pub fn layout_of(&self, image: ObjectId, range: &SubresourceRange) -> u32 {
@@ -2389,11 +2422,22 @@ impl Scene {
         range: &SubresourceRange,
         final_layout: u32,
         stencil_final_layout: Option<u32>,
+        separate_depth_stencil: bool,
     ) {
-        self.set_layout(image, range, final_layout);
-        if let Some(layout) = stencil_final_layout {
-            self.set_layout(image, range, layout);
+        if let (Some(stencil), true) = (stencil_final_layout, separate_depth_stencil) {
+            let mut depth = *range;
+            depth.aspect &= !lampas_model::vulkan::layout::ASPECT_STENCIL;
+            if depth.aspect != 0 {
+                self.set_layout(image, &depth, final_layout);
+            }
+            let mut stencil_range = *range;
+            stencil_range.aspect &= lampas_model::vulkan::layout::ASPECT_STENCIL;
+            if stencil_range.aspect != 0 {
+                self.set_layout(image, &stencil_range, stencil);
+            }
+            return;
         }
+        self.set_layout(image, range, final_layout);
     }
 
     pub fn view_range(&self, view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {

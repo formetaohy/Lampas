@@ -664,9 +664,11 @@ impl<'s, 'a> Planner<'s, 'a> {
             base_array_layer: layer.array_layer,
             layer_count: 1,
         };
-        let transitions =
-            self.scene
-                .transitions(id, &range, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        let transitions = self.scene.transitions(
+            id,
+            &range,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw() as u32,
+        )?;
         let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
         for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {
             let entry = (transition.range, image_layout(transition.from));
@@ -742,9 +744,11 @@ impl<'s, 'a> Planner<'s, 'a> {
         };
         let target = read_layout(layer.aspect);
         let mut transitions: Vec<(SubresourceRange, vk::ImageLayout, vk::ImageLayout)> = Vec::new();
-        for transition in
-            lampas_model::vulkan::merge_depth_stencil(self.scene.transitions(id, &range, target)?)
-        {
+        for transition in lampas_model::vulkan::merge_depth_stencil(self.scene.transitions(
+            id,
+            &range,
+            target.as_raw() as u32,
+        )?) {
             let entry = (transition.range, image_layout(transition.from), target);
             if !transitions.contains(&entry) {
                 transitions.push(entry);

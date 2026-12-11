@@ -1607,22 +1607,6 @@ fn latest(state: &DrawState, wants: fn(&DynamicState) -> bool) -> Option<&Dynami
         .find(|candidate| wants(candidate))
 }
 
-fn dynamic_gated<'a>(
-    state: &'a DrawState,
-    pipeline: &lampas_model::vulkan::GraphicsPipeline,
-    kind: lampas_model::vulkan::DynamicKind,
-) -> Option<&'a DynamicState> {
-    let vulkan = kind.vulkan()?;
-    if !pipeline.dynamic_states.contains(&vulkan) {
-        return None;
-    }
-    state
-        .dynamic
-        .iter()
-        .rev()
-        .find(|candidate| candidate.kind() == kind)
-}
-
 fn tests(
     capture: &Capture,
     id: Option<ObjectId>,
@@ -1639,7 +1623,7 @@ fn tests(
     let color = attachment
         .and_then(|attachment| attachment.color_index)
         .unwrap_or(0) as usize;
-    let dynamic = |kind: DynamicKind| dynamic_gated(state, pipeline, kind);
+    let dynamic = |kind: DynamicKind| state.dynamic_gated(pipeline, kind);
     let flag = |kind: DynamicKind| match dynamic(kind) {
         Some(
             DynamicState::DepthTestEnable(value)

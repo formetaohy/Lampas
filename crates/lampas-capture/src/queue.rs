@@ -212,7 +212,10 @@ fn drain_indirect_devices(scans: &[crate::indirect::IndirectScan], trigger: vk::
         .flat_map(|device| crate::indirect::queues_of_device(*device))
         .map(|handle| handle.as_raw() as usize)
         .collect();
-    let waits = state::take_drain_waits(&triggers);
+    let waits: Vec<(vk::Queue, crate::ffi::FnQueueWaitIdle)> = state::take_drain_waits(&triggers)
+        .into_iter()
+        .filter(|(queue, _)| !state::queue_timeline_active(*queue))
+        .collect();
     for message in drain_queues(waits) {
         state::warning_now(message);
     }

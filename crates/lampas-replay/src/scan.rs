@@ -149,7 +149,7 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
         Command::CopyBuffer { destination, .. } => vec![*destination],
         Command::CopyBufferImage {
             buffer,
-            to_image: true,
+            to_image: false,
             ..
         } => vec![*buffer],
         Command::CopyImage { destination, .. } => vec![*destination],
@@ -159,6 +159,23 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
         Command::ClearDepthStencilImage { image, .. } => vec![*image],
         Command::FillBuffer { buffer, .. } => vec![*buffer],
         Command::UpdateBuffer { buffer, .. } => vec![*buffer],
+        Command::CopyQueryPoolResults { destination, .. } => vec![*destination],
+        Command::WriteBufferMarker { buffer, .. } => vec![*buffer],
+        Command::CopyAccelerationStructure { destination, .. } => vec![*destination],
+        Command::WriteAccelerationStructuresProperties { pool, .. } => vec![*pool],
+        Command::CopyMemory { regions } => regions
+            .iter()
+            .map(|region| region.destination.buffer)
+            .collect(),
+        Command::CopyMemoryImage {
+            to_image: false,
+            regions,
+            ..
+        } => regions.iter().map(|region| region.buffer.buffer).collect(),
+        Command::FillMemory { destination, .. } => vec![destination.buffer],
+        Command::UpdateMemory { destination, .. } => vec![destination.buffer],
+        Command::CopyQueryPoolResultsMemory { destination, .. } => vec![destination.buffer],
+        Command::WriteMemoryMarker { destination, .. } => vec![destination.buffer],
         _ => Vec::new(),
     }
 }

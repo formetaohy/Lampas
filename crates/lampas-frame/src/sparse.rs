@@ -37,35 +37,6 @@ pub struct SparsePlacements {
 }
 
 #[derive(Clone, Copy)]
-struct TexelBox {
-    x0: u32,
-    y0: u32,
-    z0: u32,
-    x1: u32,
-    y1: u32,
-    z1: u32,
-}
-
-impl TexelBox {
-    fn empty(self) -> bool {
-        self.x1 <= self.x0 || self.y1 <= self.y0 || self.z1 <= self.z0
-    }
-
-    fn extent(self) -> [u32; 3] {
-        [self.x1 - self.x0, self.y1 - self.y0, self.z1 - self.z0]
-    }
-
-    fn contains(self, other: Self) -> bool {
-        other.x0 >= self.x0
-            && other.y0 >= self.y0
-            && other.z0 >= self.z0
-            && other.x1 <= self.x1
-            && other.y1 <= self.y1
-            && other.z1 <= self.z1
-    }
-}
-
-#[derive(Clone, Copy)]
 struct OpaqueBind {
     start: u64,
     end: u64,
@@ -143,30 +114,58 @@ fn merge_memory_ranges(ranges: &mut Vec<(ObjectId, u64, u64)>) {
     *ranges = merged;
 }
 
-#[derive(Clone, Copy)]
-struct PlacedBox {
-    region: TexelBox,
-    memory: Option<ObjectId>,
-    memory_offset: u64,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockKey {
     aspect: u32,
     mip_level: u32,
     array_layer: u32,
+    z: u32,
+    y: u32,
+    x: u32,
 }
 
-impl PlacedBox {
-    fn key(&self) -> u32 {
-        self.aspect | (self.mip_level << 8) | (self.array_layer << 20)
+struct TexelBlocks {
+    blocks: BTreeMap<BlockKey, (ObjectId, u64)>,
+}
+
+impl TexelBlocks {
+    fn granularity_of(
+        geometry: Option<&lampas_model::vulkan::SparseImageMemory>,
+        aspect: u32,
+    ) -> [u32; 3] {
+        geometry
+            .and_then(|memory| memory.aspect(aspect))
+            .map(|properties| {
+                [
+                    properties.granularity[0].max(1),
+                    properties.granularity[1].max(1),
+                    properties.granularity[2].max(1),
+                ]
+            })
+            .unwrap_or([1, 1, 1])
+    }
+
+    fn overlay(&mut self, key: BlockKey, placement: Option<(ObjectId, u64)>) {
+        match placement {
+            Some(placement) => {
+                self.blocks.insert(key, placement);
+            }
+            None => {
+                self.blocks.remove(&key);
+            }
+        }
     }
 }
 
 struct FoldedResource {
     opaque: Vec<OpaqueBind>,
-    texel: Vec<PlacedBox>,
+    texel: BTreeMap<(u32, u32, u32), TexelBlocks>,
 }
 
 fn fold_resource(resource: ObjectId, capture: &Capture, frame: u32) -> FoldedResource {
     let mut opaque: Vec<OpaqueBind> = Vec::new();
-    let mut texel: Vec<PlacedBox> = Vec::new();
+    let mut texel: BTreeMap<(u32, u32, u32), TexelBlocks> = BTreeMap::new();
+    let geometry = capture.sparse_images.get(&resource);
     let mut ops: Vec<&lampas_model::vulkan::SparseBind> = capture
         .frame_ops
         .iter()
@@ -202,36 +201,46 @@ fn fold_resource(resource: ObjectId, capture: &Capture, frame: u32) -> FoldedRes
                 if entry.metadata {
                     continue;
                 }
+                let subresource = (entry.aspect, entry.mip_level, entry.array_layer);
+                let granularity = TexelBlocks::granularity_of(geometry, entry.aspect);
                 let x0 = entry.offset[0].max(0) as u32;
                 let y0 = entry.offset[1].max(0) as u32;
                 let z0 = entry.offset[2].max(0) as u32;
-                let region = TexelBox {
-                    x0,
-                    y0,
-                    z0,
-                    x1: x0.saturating_add(entry.extent[0]),
-                    y1: y0.saturating_add(entry.extent[1]),
-                    z1: z0.saturating_add(entry.extent[2]),
-                };
-                if region.empty() {
+                let x1 = x0.saturating_add(entry.extent[0]);
+                let y1 = y0.saturating_add(entry.extent[1]);
+                let z1 = z0.saturating_add(entry.extent[2]);
+                if x1 <= x0 || y1 <= y0 || z1 <= z0 {
                     continue;
                 }
-                let incoming = PlacedBox {
-                    region,
-                    memory: entry.memory,
-                    memory_offset: entry.memory_offset,
-                    aspect: entry.aspect,
-                    mip_level: entry.mip_level,
-                    array_layer: entry.array_layer,
-                };
-                let mut kept: Vec<PlacedBox> = Vec::with_capacity(texel.len() + 1);
-                for existing in texel.drain(..) {
-                    if existing.key() != incoming.key() || !region.contains(existing.region) {
-                        kept.push(existing);
+                let blocks = texel.entry(subresource).or_insert_with(|| TexelBlocks {
+                    blocks: BTreeMap::new(),
+                });
+                let block_bytes = geometry.map(|memory| memory.block_bytes).unwrap_or(0);
+                let mut ordinal = 0u64;
+                for z in z0 / granularity[2]..z1.div_ceil(granularity[2]) {
+                    for y in y0 / granularity[1]..y1.div_ceil(granularity[1]) {
+                        for x in x0 / granularity[0]..x1.div_ceil(granularity[0]) {
+                            let key = BlockKey {
+                                aspect: entry.aspect,
+                                mip_level: entry.mip_level,
+                                array_layer: entry.array_layer,
+                                z,
+                                y,
+                                x,
+                            };
+                            let placement = entry.memory.map(|memory| {
+                                (
+                                    memory,
+                                    entry
+                                        .memory_offset
+                                        .saturating_add(ordinal.saturating_mul(block_bytes)),
+                                )
+                            });
+                            blocks.overlay(key, placement);
+                            ordinal = ordinal.saturating_add(1);
+                        }
                     }
                 }
-                kept.push(incoming);
-                texel = kept;
             }
         }
     }
@@ -240,23 +249,43 @@ fn fold_resource(resource: ObjectId, capture: &Capture, frame: u32) -> FoldedRes
 
 fn texel_placements(
     geometry: &lampas_model::vulkan::SparseImageMemory,
-    boxes: &[PlacedBox],
+    subresources: &BTreeMap<(u32, u32, u32), TexelBlocks>,
 ) -> Vec<TexelPlacement> {
-    boxes
-        .iter()
-        .filter_map(|placed| {
-            let memory = placed.memory?;
-            let memory_size = geometry.span(placed.aspect, placed.region.extent())?;
-            Some(TexelPlacement {
-                aspect: placed.aspect,
-                mip_level: placed.mip_level,
-                array_layer: placed.array_layer,
+    let mut placements = Vec::new();
+    for (&(aspect, mip_level, array_layer), blocks) in subresources {
+        let mut merged: Option<TexelPlacement> = None;
+        for &(memory, offset) in blocks.blocks.values() {
+            let contiguous = merged.as_mut().is_some_and(|placement| {
+                placement.memory == memory
+                    && placement
+                        .memory_offset
+                        .saturating_add(placement.memory_size)
+                        == offset
+            });
+            if contiguous {
+                if let Some(placement) = merged.as_mut() {
+                    placement.memory_size =
+                        placement.memory_size.saturating_add(geometry.block_bytes);
+                }
+                continue;
+            }
+            if let Some(placement) = merged.take() {
+                placements.push(placement);
+            }
+            merged = Some(TexelPlacement {
+                aspect,
+                mip_level,
+                array_layer,
                 memory,
-                memory_offset: placed.memory_offset,
-                memory_size,
-            })
-        })
-        .collect()
+                memory_offset: offset,
+                memory_size: geometry.block_bytes,
+            });
+        }
+        if let Some(placement) = merged.take() {
+            placements.push(placement);
+        }
+    }
+    placements
 }
 
 fn opaque_placements(folded: &[OpaqueBind]) -> Vec<OpaquePlacement> {

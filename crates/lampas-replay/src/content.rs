@@ -6,7 +6,7 @@ use lampas_image::ImageAspect;
 use lampas_model::vulkan::layout::{REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, aspect_flag};
 use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, LayoutRange, SubresourceRange};
 
-use crate::context::{Context, image_layout};
+use crate::context::Context;
 use crate::error::{Error, check};
 use crate::object::Scene;
 use crate::patch::Patcher;
@@ -101,11 +101,19 @@ pub fn upload(
         scene.start_contents = contents;
         return Ok(transfers);
     }
+    let mut patched = Patched::default();
     for mut chunk in std::mem::take(&mut plan.chunks) {
         let realm = chunk.realm;
         let transfer = transfer_for(&mut transfers, federation, capture, frame, realm)?;
         let mut lease = transfer.acquire()?;
-        write_chunk(lease.memory().cast(), &chunk, &contents, patcher)?;
+        write_chunk(
+            lease.memory().cast(),
+            &chunk,
+            &contents,
+            scene,
+            patcher,
+            &mut patched,
+        )?;
         let device = &federation.realm(realm).device;
         record_chunk(
             device,
@@ -121,6 +129,51 @@ pub fn upload(
     }
     scene.start_contents = contents;
     Ok(transfers)
+}
+
+#[derive(Default)]
+struct Patched {
+    buffers: BTreeMap<ObjectId, Vec<u8>>,
+    memories: BTreeMap<ObjectId, crate::patch::MemorySegments>,
+}
+
+impl Patched {
+    fn buffer_image(
+        &mut self,
+        patcher: &mut Patcher,
+        buffer: ObjectId,
+        data: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.buffers.entry(buffer) {
+            entry.insert(patcher.patched_content(buffer, data)?);
+        }
+        Ok(self.buffers.get(&buffer).expect("patched image").clone())
+    }
+
+    fn memory(
+        &mut self,
+        patcher: &mut Patcher,
+        memory: ObjectId,
+        allocation: u64,
+        ranges: &[lampas_model::vulkan::MemoryContentRange],
+    ) -> Result<(), Error> {
+        if self.memories.contains_key(&memory) {
+            return Ok(());
+        }
+        let segments = patcher
+            .memory_ranges_patched(memory, allocation, ranges)?
+            .unwrap_or_default();
+        self.memories.insert(memory, segments);
+        Ok(())
+    }
+
+    fn memory_segment(&self, memory: ObjectId, index: usize) -> Option<&(u64, Vec<u8>)> {
+        let segments = self.memories.get(&memory)?;
+        if segments.is_empty() {
+            return None;
+        }
+        segments.get(index)
+    }
 }
 
 pub(crate) fn transfer_for<'a>(
@@ -358,10 +411,24 @@ fn write_chunk(
     pointer: *mut std::ffi::c_void,
     chunk: &Chunk,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
+    scene: &Scene,
     patcher: &mut Patcher,
+    patched: &mut Patched,
 ) -> Result<(), Error> {
     let base = pointer.cast::<u8>();
     for (job, offset) in &chunk.jobs {
+        enum Bytes<'a> {
+            Borrowed(&'a [u8]),
+            Owned(Vec<u8>),
+        }
+        impl Bytes<'_> {
+            fn slice(&self) -> &[u8] {
+                match self {
+                    Self::Borrowed(data) => data,
+                    Self::Owned(data) => data,
+                }
+            }
+        }
         let (source, length) = match job {
             Job::Buffer {
                 buffer,
@@ -377,9 +444,15 @@ fn write_chunk(
                 let start = *offset as usize;
                 let left = data.len().saturating_sub(start);
                 let length = left.min(*size as usize);
-                (&data[start..start + length], length)
+                let bytes = if patcher.needs(*buffer) {
+                    let image = patched.buffer_image(patcher, *buffer, data)?;
+                    Bytes::Owned(image[start..start + length].to_vec())
+                } else {
+                    Bytes::Borrowed(&data[start..start + length])
+                };
+                (bytes, length)
             }
-            Job::Image { layer, .. } => (layer.data.as_slice(), layer.data.len()),
+            Job::Image { layer, .. } => (Bytes::Borrowed(layer.data.as_slice()), layer.data.len()),
             Job::Memory {
                 memory,
                 range,
@@ -392,29 +465,35 @@ fn write_chunk(
                 let Content::Memory { ranges, .. } = &snapshot.content else {
                     return Err(Error::MissingContent(*memory));
                 };
-                let range = ranges.get(*range).ok_or(Error::MissingContent(*memory))?;
+                let allocation = scene.memory_size(*memory)?;
+                patched.memory(patcher, *memory, allocation, ranges)?;
+                let index = *range;
+                let range = ranges.get(index).ok_or(Error::MissingContent(*memory))?;
                 let start = memory_offset
                     .checked_sub(range.offset)
                     .ok_or(Error::MissingContent(*memory))? as usize;
                 let left = range.data.len().saturating_sub(start);
                 let length = left.min(*size as usize);
-                (&range.data[start..start + length], length)
+                let segment = patched
+                    .memory_segment(*memory, index)
+                    .filter(|(offset, data)| {
+                        *offset == range.offset && data.len() == range.data.len()
+                    });
+                let bytes = match segment {
+                    Some((_, data)) => Bytes::Borrowed(&data[start..start + length]),
+                    None => Bytes::Borrowed(&range.data[start..start + length]),
+                };
+                (bytes, length)
             }
         };
         if length != 0 {
             unsafe {
-                std::ptr::copy_nonoverlapping(source.as_ptr(), base.add(*offset as usize), length);
+                std::ptr::copy_nonoverlapping(
+                    source.slice().as_ptr(),
+                    base.add(*offset as usize),
+                    length,
+                );
             }
-        }
-        if let Job::Buffer {
-            buffer,
-            offset: source_offset,
-            ..
-        } = job
-        {
-            let target =
-                unsafe { std::slice::from_raw_parts_mut(base.add(*offset as usize), length) };
-            patcher.patch(*buffer, *source_offset, target)?;
         }
     }
     Ok(())
@@ -457,7 +536,7 @@ fn record_chunk(
                 command_buffer,
                 *image,
                 &full_range(aspect),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32,
             )?;
         }
     }
@@ -561,13 +640,7 @@ fn record_chunk(
     }
     for (image, records) in finished {
         for entry in &records {
-            scene.ensure_layout(
-                device,
-                command_buffer,
-                image,
-                &entry.range,
-                image_layout(entry.layout),
-            )?;
+            scene.ensure_layout(device, command_buffer, image, &entry.range, entry.layout)?;
         }
     }
     Ok(())

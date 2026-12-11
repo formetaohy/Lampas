@@ -1911,9 +1911,9 @@ fn safe_swapchain_usage(
     info: &vk::SwapchainCreateInfoKHR<'_>,
 ) -> vk::ImageUsageFlags {
     let supported = state::surface_supported_usage_shared(physical, info.surface);
-    let wanted = info.image_usage | IMAGE_TRANSFER_USAGE;
+    let wanted = info.image_usage | vk::ImageUsageFlags::TRANSFER_SRC;
     match supported {
-        Some(supported) if supported.contains(IMAGE_TRANSFER_USAGE) => wanted,
+        Some(supported) if supported.contains(vk::ImageUsageFlags::TRANSFER_SRC) => wanted,
         Some(_) => info.image_usage,
         None => info.image_usage,
     }

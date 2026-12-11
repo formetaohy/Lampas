@@ -436,21 +436,24 @@ fn collect_diff(
     let length = shadow.len().min(baseline.len());
     let mut index = 0usize;
     while index < length {
-        if index + 8 <= length {
-            let left = u64::from_ne_bytes(shadow[index..index + 8].try_into().expect("lane"));
-            let right = u64::from_ne_bytes(baseline[index..index + 8].try_into().expect("lane"));
-            if left == right {
+        let mismatch = if index + 8 <= length {
+            let left = u64::from_le_bytes(shadow[index..index + 8].try_into().expect("lane"));
+            let right = u64::from_le_bytes(baseline[index..index + 8].try_into().expect("lane"));
+            let xor = left ^ right;
+            if xor == 0 {
                 index += 8;
                 continue;
             }
-        }
-        if shadow[index] == baseline[index] {
+            (xor.trailing_zeros() / 8) as usize
+        } else if shadow[index] != baseline[index] {
+            0
+        } else {
             index += 1;
             continue;
-        }
-        let first = index;
-        let mut last_diff = index;
-        index += 1;
+        };
+        let first = index + mismatch;
+        let mut last_diff = first;
+        index = first + 1;
         while index < length {
             if shadow[index] != baseline[index] {
                 last_diff = index;

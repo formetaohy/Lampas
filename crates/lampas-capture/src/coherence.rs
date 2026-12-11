@@ -91,9 +91,11 @@ impl MemoryDomain {
     }
 
     fn clamped(&self, start: u64, end: u64, window: (u64, u64)) -> Option<(u64, u64)> {
+        let (start, end) = (start.max(window.0), end.min(window.1));
+        if end <= start {
+            return None;
+        }
         let (lower, upper) = self.rounded(start, end);
-        let lower = lower.max(window.0);
-        let upper = upper.min(window.1).min(self.allocation_size);
         (upper > lower).then_some((lower, upper))
     }
 

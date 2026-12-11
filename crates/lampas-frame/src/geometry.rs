@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
 use lampas_image::{Channel, ImageAspect, PixelFormat};
-use lampas_model::vulkan::{DynamicState, Object, VertexAttribute};
+use lampas_model::vulkan::{DynamicKind, DynamicState, Object, VertexAttribute};
 use thiserror::Error;
 
 use crate::capture::Capture;
@@ -71,6 +71,15 @@ pub enum Error {
         "event {event} binds an index buffer but its {size} bytes cannot hold the drawn indices"
     )]
     IndexOverrun { event: u32, size: u64 },
+    #[error(
+        "event {event} addresses indirect draw {draw} at offset {offset} stride {stride}, which wraps past the indirect buffer address space"
+    )]
+    IndirectAddress {
+        event: u32,
+        draw: u32,
+        offset: u64,
+        stride: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,7 +168,7 @@ struct IndexPlan {
     buffer: ObjectId,
     offset: u64,
     size: u32,
-    restart: u32,
+    restart: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +345,11 @@ impl Plan {
         for binding in &plans {
             note(binding.buffer)?;
         }
+        let restart_enable =
+            match state.dynamic_gated(pipeline, DynamicKind::PrimitiveRestartEnable) {
+                Some(DynamicState::PrimitiveRestartEnable(enable)) => *enable,
+                _ => pipeline.primitive_restart,
+            };
         let index = match (&call, &state.index_buffer) {
             (
                 DrawCall::Indexed { .. }
@@ -357,7 +371,7 @@ impl Plan {
                     buffer: binding.buffer,
                     offset: binding.offset,
                     size,
-                    restart,
+                    restart: restart_enable.then_some(restart),
                 })
             }
             _ => None,
@@ -543,7 +557,10 @@ impl Plan {
         match indirect.count_buffer {
             Some((count_buffer, offset)) => {
                 let data = buffer(count_buffer)?;
-                let end = offset + 4;
+                let end = offset.checked_add(4).ok_or(Error::IndirectCount {
+                    event: self.event,
+                    count: indirect.count,
+                })?;
                 if end > data.len() as u64 {
                     return Err(Error::IndirectCount {
                         event: self.event,
@@ -581,9 +598,15 @@ impl Plan {
         }
         let indices = match self.index {
             Some(index) if self.indexed => {
-                let start = index.offset + u64::from(draw.first_index) * u64::from(index.size);
-                let size = u64::from(draw.index_count) * u64::from(index.size);
                 let data = buffer(index.buffer)?;
+                let start = index
+                    .offset
+                    .checked_add(u64::from(draw.first_index) * u64::from(index.size))
+                    .ok_or(Error::IndexOverrun {
+                        event: self.event,
+                        size: data.len() as u64,
+                    })?;
+                let size = u64::from(draw.index_count) * u64::from(index.size);
                 let end = start.checked_add(size).ok_or(Error::IndexOverrun {
                     event: self.event,
                     size: data.len() as u64,
@@ -642,7 +665,10 @@ impl Plan {
         for position in first..first + count {
             let (index, vertex, restart) = if let Some(indices) = &indices {
                 let index = indices[position as usize];
-                let restart = self.index.is_some_and(|plan| index == plan.restart);
+                let restart = self
+                    .index
+                    .and_then(|plan| plan.restart)
+                    .is_some_and(|sentinel| index == sentinel);
                 (
                     Some(index),
                     i64::from(index) + i64::from(draw.vertex_offset),
@@ -783,9 +809,22 @@ impl Plan {
         sub: u32,
         count: u32,
     ) -> Result<Draw, Error> {
-        let base = indirect.offset + u64::from(sub) * indirect.stride;
+        let base = u64::from(sub)
+            .checked_mul(indirect.stride)
+            .and_then(|stride| indirect.offset.checked_add(stride))
+            .ok_or(Error::IndirectAddress {
+                event: self.event,
+                draw: sub,
+                offset: indirect.offset,
+                stride: indirect.stride,
+            })?;
         let fields = if indirect.indexed { 5 } else { 4 };
-        let end = base + fields * 4;
+        let end = base.checked_add(fields * 4).ok_or(Error::IndirectAddress {
+            event: self.event,
+            draw: sub,
+            offset: indirect.offset,
+            stride: indirect.stride,
+        })?;
         if end > data.len() as u64 {
             return Err(Error::SubDrawOutOfRange {
                 event: self.event,

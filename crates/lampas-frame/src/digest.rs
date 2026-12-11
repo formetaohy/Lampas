@@ -108,8 +108,9 @@ fn rewrite_hashes(text: &str, replace: impl Fn(u32) -> Option<String>) -> String
             while end < bytes.len() && bytes[end].is_ascii_digit() {
                 end += 1;
             }
-            let raw = text[start..end].parse::<u32>().unwrap_or(0);
-            if let Some(replacement) = replace(raw) {
+            if let Ok(raw) = text[start..end].parse::<u32>()
+                && let Some(replacement) = replace(raw)
+            {
                 out.push_str(&replacement);
                 index = end;
                 continue;
@@ -137,8 +138,11 @@ fn rewrite_ids(text: &str, mut replace: impl FnMut(u32) -> String) -> String {
             while end < bytes.len() && bytes[end].is_ascii_digit() {
                 end += 1;
             }
-            if end > start && end < bytes.len() && bytes[end] == b')' {
-                let raw = text[start..end].parse::<u32>().unwrap_or(0);
+            if end > start
+                && end < bytes.len()
+                && bytes[end] == b')'
+                && let Ok(raw) = text[start..end].parse::<u32>()
+            {
                 out.push_str(&replace(raw));
                 index = end + 1;
                 continue;

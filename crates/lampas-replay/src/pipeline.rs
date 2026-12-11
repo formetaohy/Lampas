@@ -223,22 +223,43 @@ struct CompileOutcome {
 }
 
 fn depths(ids: &[ObjectId], libraries: &[Vec<ObjectId>]) -> Vec<u32> {
+    fn visit(
+        position: usize,
+        libraries: &[Vec<ObjectId>],
+        positions: &std::collections::HashMap<ObjectId, usize>,
+        states: &mut [u8],
+        depths: &mut [Option<u32>],
+    ) -> u32 {
+        match states[position] {
+            2 => return depths[position].expect("resolved depth"),
+            1 => return 0,
+            _ => {}
+        }
+        states[position] = 1;
+        let mut depth = 0u32;
+        for library in &libraries[position] {
+            let Some(dependency) = positions.get(library).copied() else {
+                continue;
+            };
+            if dependency == position {
+                continue;
+            }
+            depth = depth.max(visit(dependency, libraries, positions, states, depths) + 1);
+        }
+        states[position] = 2;
+        depths[position] = Some(depth);
+        depth
+    }
     let positions: std::collections::HashMap<ObjectId, usize> = ids
         .iter()
         .enumerate()
         .map(|(position, id)| (*id, position))
         .collect();
+    let mut states = vec![0u8; ids.len()];
+    let mut resolved: Vec<Option<u32>> = vec![None; ids.len()];
     let mut depths = vec![0u32; ids.len()];
-    for (position, libraries) in libraries.iter().enumerate() {
-        let mut depth = 0u32;
-        for library in libraries {
-            if let Some(library) = positions.get(library).copied()
-                && library < position
-            {
-                depth = depth.max(depths[library] + 1);
-            }
-        }
-        depths[position] = depth;
+    for (position, depth) in depths.iter_mut().enumerate() {
+        *depth = visit(position, libraries, &positions, &mut states, &mut resolved);
     }
     depths
 }
@@ -292,8 +313,6 @@ type Linked = std::collections::BTreeMap<ObjectId, vk::Pipeline>;
 struct CompileShares<'a> {
     inputs: &'a PipelineInputs,
     target: &'a CompileTarget,
-    graphics_positions: std::collections::HashMap<ObjectId, usize>,
-    ray_tracing_positions: std::collections::HashMap<ObjectId, usize>,
     graphics_linked: std::sync::RwLock<Linked>,
     ray_tracing_linked: std::sync::RwLock<Linked>,
 }
@@ -303,18 +322,11 @@ impl CompileShares<'_> {
         match task {
             CompileTask::Graphics(position) => {
                 let (id, pipeline) = &self.inputs.graphics[position];
-                let linked: Linked = self
+                let linked = self
                     .graphics_linked
                     .read()
                     .expect("lampas pipeline compilation graphics links lock")
-                    .iter()
-                    .filter(|(id, _)| {
-                        self.graphics_positions
-                            .get(id)
-                            .is_some_and(|earlier| *earlier < position)
-                    })
-                    .map(|(id, handle)| (*id, *handle))
-                    .collect();
+                    .clone();
                 compile_graphics(
                     &self.inputs.tables,
                     &linked,
@@ -330,18 +342,11 @@ impl CompileShares<'_> {
             }
             CompileTask::RayTracing(position) => {
                 let (id, pipeline) = &self.inputs.ray_tracing[position];
-                let linked: Linked = self
+                let linked = self
                     .ray_tracing_linked
                     .read()
                     .expect("lampas pipeline compilation ray tracing links lock")
-                    .iter()
-                    .filter(|(id, _)| {
-                        self.ray_tracing_positions
-                            .get(id)
-                            .is_some_and(|earlier| *earlier < position)
-                    })
-                    .map(|(id, handle)| (*id, *handle))
-                    .collect();
+                    .clone();
                 compile_ray_tracing(&self.inputs.tables, &linked, self.target, *id, pipeline)
             }
         }
@@ -402,18 +407,6 @@ pub fn compile_pipelines(
     let shares = CompileShares {
         inputs,
         target,
-        graphics_positions: inputs
-            .graphics
-            .iter()
-            .enumerate()
-            .map(|(position, (id, _))| (*id, position))
-            .collect(),
-        ray_tracing_positions: inputs
-            .ray_tracing
-            .iter()
-            .enumerate()
-            .map(|(position, (id, _))| (*id, position))
-            .collect(),
         graphics_linked: std::sync::RwLock::new(Linked::new()),
         ray_tracing_linked: std::sync::RwLock::new(Linked::new()),
     };
