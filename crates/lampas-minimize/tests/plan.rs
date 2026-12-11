@@ -52,7 +52,6 @@ fn plan_with_units() -> CapturePlan {
         structural: BTreeSet::from([id(100)]),
         op_resources: BTreeSet::from([id(101)]),
         frame_sequences: BTreeSet::new(),
-        fallback: false,
     }
 }
 
@@ -145,16 +144,5 @@ fn plan_live_resources_with_unknown_access_keeps_structural_set() {
     assert_eq!(
         plan.live_resources(&selection),
         BTreeSet::from([id(10), id(100), id(101)])
-    );
-}
-
-#[test]
-fn plan_live_resources_fallback_keeps_structural_set() {
-    let mut plan = plan_with_units();
-    plan.fallback = true;
-    let selection = plan.full();
-    assert_eq!(
-        plan.live_resources(&selection),
-        BTreeSet::from([id(100), id(101)])
     );
 }

@@ -93,28 +93,24 @@ fn tokenize(line: &str) -> Result<Vec<String>, String> {
 
 pub const END_SENTINEL: &str = "@@lampas end";
 
-fn report(out: &mut impl Write, text: &str, code: i32) {
+fn report(out: &mut impl Write, text: &str, code: i32) -> std::io::Result<()> {
     if !text.is_empty() {
-        let _ = out.write_all(text.as_bytes());
+        out.write_all(text.as_bytes())?;
         if !text.ends_with('\n') {
-            let _ = out.write_all(b"\n");
+            out.write_all(b"\n")?;
         }
     }
-    let _ = out.write_all(format!("{END_SENTINEL} {code}\n").as_bytes());
-    let _ = out.flush();
+    out.write_all(format!("{END_SENTINEL} {code}\n").as_bytes())?;
+    out.flush()
 }
 
-pub fn run() -> ! {
-    let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
-    let mut stdout = std::io::stdout();
+pub fn run_session<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    interactive: bool,
+) -> std::io::Result<()> {
     let mut session = Session::default();
-    if interactive {
-        eprintln!(
-            "lampas session; one command per line, empty arguments like \"a b\" quote, exit quits"
-        );
-    }
-    let mut lines = stdin.lock().lines();
+    let mut lines = reader.lines();
     loop {
         if interactive {
             eprint!("lampas> ");
@@ -122,9 +118,7 @@ pub fn run() -> ! {
         let Some(line) = lines.next() else {
             break;
         };
-        let Ok(line) = line else {
-            break;
-        };
+        let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -135,14 +129,14 @@ pub fn run() -> ! {
         if let Some(rest) = trimmed.strip_prefix("unload ") {
             let removed = session.unload(Path::new(rest.trim()));
             report(
-                &mut stdout,
+                &mut writer,
                 &format!(
                     "unload {} {}\n",
                     rest.trim(),
                     if removed { "dropped" } else { "absent" }
                 ),
                 0,
-            );
+            )?;
             continue;
         }
         if trimmed == "loaded" {
@@ -150,13 +144,13 @@ pub fn run() -> ! {
             for path in session.loaded() {
                 text.push_str(&format!("{}\n", path.display()));
             }
-            report(&mut stdout, &text, 0);
+            report(&mut writer, &text, 0)?;
             continue;
         }
         let tokens = match tokenize(trimmed) {
             Ok(tokens) => tokens,
             Err(message) => {
-                report(&mut stdout, &format!("session: {message}\n"), 2);
+                report(&mut writer, &format!("session: {message}\n"), 2)?;
                 continue;
             }
         };
@@ -172,17 +166,34 @@ pub fn run() -> ! {
                     crate::execute(arguments.command, &mut session)
                 }));
                 match result {
-                    Ok(Ok(output)) => report(&mut stdout, &output, 0),
+                    Ok(Ok(output)) => report(&mut writer, &output, 0)?,
                     Ok(Err(error)) => {
-                        report(&mut stdout, &format!("error: {error}\n"), error.exit_code())
+                        report(&mut writer, &format!("error: {error}\n"), error.exit_code())?
                     }
-                    Err(_) => report(&mut stdout, "error: command panicked\n", 1),
+                    Err(_) => report(&mut writer, "error: command panicked\n", 1)?,
                 }
             }
             Err(error) => {
-                report(&mut stdout, &format!("error: {error}\n"), 2);
+                report(&mut writer, &format!("error: {error}\n"), 2)?;
             }
         }
     }
-    std::process::exit(0)
+    Ok(())
+}
+
+pub fn run() -> ! {
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    if interactive {
+        eprintln!(
+            "lampas session; one command per line, empty arguments like \"a b\" quote, exit quits"
+        );
+    }
+    match run_session(stdin.lock(), std::io::stdout(), interactive) {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("lampas session: {error}");
+            std::process::exit(1);
+        }
+    }
 }

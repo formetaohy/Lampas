@@ -2189,7 +2189,7 @@ pub struct Validation {
     pub resources: usize,
     pub content_bytes: u64,
     pub content_resources: usize,
-    pub events: Option<usize>,
+    pub events: usize,
     pub submissions: usize,
     pub presents: usize,
     pub warnings: usize,
@@ -2201,7 +2201,7 @@ pub struct Validation {
 }
 
 impl Validation {
-    pub fn of(capture: &Capture, frame: Option<&Frame>) -> Self {
+    pub fn of(capture: &Capture, frame: &Frame) -> Self {
         let stats = capture.stats;
         Self {
             api: stats.api.name(),
@@ -2213,7 +2213,7 @@ impl Validation {
             resources: capture.objects.len(),
             content_bytes: capture.content_bytes(),
             content_resources: capture.content_count(),
-            events: frame.map(|frame| frame.events.len()),
+            events: frame.events.len(),
             submissions: capture
                 .frame_ops
                 .iter()
@@ -2225,7 +2225,7 @@ impl Validation {
                 .filter(|operation| matches!(operation, FrameOp::Present(_)))
                 .count(),
             warnings: capture.warnings.len(),
-            frame_warnings: frame.map(|frame| frame.warnings.len()).unwrap_or(0),
+            frame_warnings: frame.warnings.len(),
             categories: lampas_format::Category::ALL
                 .into_iter()
                 .map(|category| (category.name(), stats.category(category)))
@@ -2255,13 +2255,7 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
         validation.content_resources,
         bytes(validation.content_bytes)
     ));
-    out.push_str(&format!(
-        "events {}\n",
-        validation
-            .events
-            .map(|events| events.to_string())
-            .unwrap_or_else(|| "-".to_owned())
-    ));
+    out.push_str(&format!("events {}\n", validation.events));
     out.push_str(&format!(
         "submits {} presents {}\n",
         validation.submissions, validation.presents

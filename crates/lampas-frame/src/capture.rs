@@ -7,8 +7,8 @@ use lampas_model::Record;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, Content, ContentSnapshot, ContentStage,
     DescriptorBinding, DescriptorBindingContent, DescriptorContent, DescriptorSetContent,
-    DescriptorSetLayout, DeviceInfo, HostEvent, InstanceInfo, LayoutRange, MemoryBinding, Object,
-    PhysicalDeviceInfo, Present, QueueInfo, Recording, RecordingBegin, Submission,
+    DeviceInfo, HostEvent, InstanceInfo, LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo,
+    Present, QueueInfo, Recording, RecordingBegin, Submission,
 };
 use thiserror::Error;
 
@@ -52,6 +52,42 @@ pub enum Error {
     StreamCount { recording: u32 },
     #[error("recording {recording} has no command index entry")]
     MissingRun { recording: u32 },
+    #[error(
+        "buffer {buffer} span at offset {offset} plus {size} bytes exceeds its {capacity} captured bytes"
+    )]
+    BufferSpanOutOfRange {
+        buffer: ObjectId,
+        offset: u64,
+        size: u64,
+        capacity: u64,
+    },
+    #[error("recording {recording} was executed but the capture holds no command stream for it")]
+    MissingRecording { recording: u32 },
+    #[error("recording {recording} executes itself recursively")]
+    RecursiveRecording { recording: u32 },
+    #[error("execution nesting reached {depth} recordings, past the supported depth")]
+    ExecutionDepth { depth: u32 },
+    #[error("descriptor set {set} layout is missing from the capture")]
+    MissingDescriptorLayout { set: ObjectId },
+    #[error("descriptor set {set} binding {binding} is not a declared dynamic binding")]
+    UndeclaredDynamicBinding { set: ObjectId, binding: u32 },
+    #[error(
+        "descriptor set {set} binding {binding} array index {array_index} exceeds its declared count {count}"
+    )]
+    DynamicOffsetOutOfRange {
+        set: ObjectId,
+        binding: u32,
+        array_index: u32,
+        count: u32,
+    },
+    #[error(
+        "descriptor binding carries {actual} dynamic offsets for {expected} declared dynamic descriptors"
+    )]
+    DynamicCountMismatch { expected: usize, actual: usize },
+    #[error("descriptor offset {offset} plus dynamic offset {addition} overflows")]
+    OffsetOverflow { offset: u64, addition: u64 },
+    #[error("descriptor set slot {first_set} plus position {position} overflows")]
+    DescriptorSlotOutOfRange { first_set: u32, position: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -290,6 +326,7 @@ pub struct Capture {
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
     pub blockers: Vec<String>,
     command_cache: CommandCache,
+    dynamic_layouts: DynamicLayoutCache,
     frame_op_index: FrameOpIndexCache,
     frontier_cache: FrontierCache,
 }
@@ -313,46 +350,187 @@ impl std::fmt::Debug for FrontierCache {
     }
 }
 
+pub const COMMAND_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct CommandCacheEntry {
+    commands: std::sync::Arc<Vec<lampas_model::vulkan::Command>>,
+    weighted_bytes: u64,
+    last_use: u64,
+}
+
+#[derive(Default)]
+struct CommandCacheInner {
+    entries: BTreeMap<u32, CommandCacheEntry>,
+    total_weighted_bytes: u64,
+    tick: u64,
+}
+
 #[derive(Clone)]
 pub struct CommandCache {
-    entries: std::sync::Arc<
-        std::sync::RwLock<BTreeMap<u32, std::sync::Arc<Vec<lampas_model::vulkan::Command>>>>,
-    >,
+    inner: std::sync::Arc<std::sync::RwLock<CommandCacheInner>>,
+    budget: u64,
 }
 
 impl Default for CommandCache {
     fn default() -> Self {
-        Self {
-            entries: std::sync::Arc::new(std::sync::RwLock::new(BTreeMap::new())),
-        }
+        Self::with_budget(COMMAND_CACHE_BYTES)
     }
 }
 
 impl std::fmt::Debug for CommandCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let count = self
-            .entries
+            .inner
             .read()
-            .map(|entries| entries.len())
+            .map(|inner| inner.entries.len())
             .unwrap_or(0);
         write!(formatter, "CommandCache({count})")
     }
 }
 
 impl CommandCache {
+    fn with_budget(budget: u64) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::RwLock::new(CommandCacheInner::default())),
+            budget,
+        }
+    }
+
     fn get(&self, recording: u32) -> Option<std::sync::Arc<Vec<lampas_model::vulkan::Command>>> {
-        self.entries
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&recording)
-            .cloned()
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.tick = inner.tick.saturating_add(1);
+        let tick = inner.tick;
+        let entry = inner.entries.get_mut(&recording)?;
+        entry.last_use = tick;
+        Some(std::sync::Arc::clone(&entry.commands))
     }
 
     fn insert(&self, recording: u32, commands: std::sync::Arc<Vec<lampas_model::vulkan::Command>>) {
-        self.entries
+        let weighted_bytes = commands.iter().fold(0u64, |total, command| {
+            total.saturating_add(command.deep_bytes())
+        });
+        if weighted_bytes > self.budget {
+            return;
+        }
+        let mut inner = self
+            .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(recording, commands);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = inner.entries.remove(&recording) {
+            inner.total_weighted_bytes = inner
+                .total_weighted_bytes
+                .saturating_sub(previous.weighted_bytes);
+        }
+        while inner.total_weighted_bytes.saturating_add(weighted_bytes) > self.budget {
+            let Some(oldest) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            if let Some(evicted) = inner.entries.remove(&oldest) {
+                inner.total_weighted_bytes = inner
+                    .total_weighted_bytes
+                    .saturating_sub(evicted.weighted_bytes);
+            }
+        }
+        inner.tick = inner.tick.saturating_add(1);
+        let tick = inner.tick;
+        inner.total_weighted_bytes = inner.total_weighted_bytes.saturating_add(weighted_bytes);
+        inner.entries.insert(
+            recording,
+            CommandCacheEntry {
+                commands,
+                weighted_bytes,
+                last_use: tick,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DynamicLayout {
+    pub by_binding: BTreeMap<u32, (u32, u32)>,
+    pub total: u32,
+}
+
+type DynamicLayoutEntry = Option<(
+    usize,
+    std::sync::Arc<BTreeMap<ObjectId, std::sync::Arc<DynamicLayout>>>,
+)>;
+
+#[derive(Clone, Default)]
+struct DynamicLayoutCache {
+    entries: std::sync::Arc<std::sync::RwLock<DynamicLayoutEntry>>,
+}
+
+impl std::fmt::Debug for DynamicLayoutCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let built = self
+            .entries
+            .read()
+            .map(|entries| entries.is_some())
+            .unwrap_or(false);
+        write!(formatter, "DynamicLayoutCache({built})")
+    }
+}
+
+impl DynamicLayoutCache {
+    fn layout(
+        &self,
+        objects: &ObjectTable,
+        layout: ObjectId,
+    ) -> Option<std::sync::Arc<DynamicLayout>> {
+        let stamp = objects.len();
+        {
+            let entries = self
+                .entries
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_stamp, layouts)) = entries.as_ref()
+                && *cached_stamp == stamp
+            {
+                return layouts.get(&layout).cloned();
+            }
+        }
+        let mut layouts: BTreeMap<ObjectId, std::sync::Arc<DynamicLayout>> = BTreeMap::new();
+        for entry in objects.iter() {
+            let Object::DescriptorSetLayout(descriptor_layout) = &entry.object else {
+                continue;
+            };
+            let mut dynamic: Vec<&DescriptorBinding> = descriptor_layout
+                .bindings
+                .iter()
+                .filter(|candidate| is_dynamic(candidate.descriptor_type))
+                .collect();
+            dynamic.sort_by_key(|candidate| candidate.binding);
+            let mut by_binding: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+            let mut ordinal = 0u32;
+            for candidate in dynamic {
+                by_binding.insert(candidate.binding, (ordinal, candidate.count));
+                ordinal = ordinal.saturating_add(candidate.count);
+            }
+            layouts.insert(
+                entry.id,
+                std::sync::Arc::new(DynamicLayout {
+                    by_binding,
+                    total: ordinal,
+                }),
+            );
+        }
+        let layouts = std::sync::Arc::new(layouts);
+        let found = layouts.get(&layout).cloned();
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *entries = Some((stamp, layouts));
+        found
     }
 }
 
@@ -482,6 +660,7 @@ impl Capture {
             indirect2_layouts: BTreeMap::new(),
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
+            dynamic_layouts: DynamicLayoutCache::default(),
             frame_op_index: FrameOpIndexCache::default(),
             frontier_cache: FrontierCache::default(),
         }
@@ -1259,50 +1438,60 @@ impl Capture {
             .map(|entry| &entry.content)
     }
 
-    pub fn dynamic_index(&self, set: ObjectId, binding: u32, array_index: u32) -> Option<u32> {
-        let layout = self.descriptor_set_layout(set)?;
-        let mut dynamic: Vec<&DescriptorBinding> = layout
-            .bindings
-            .iter()
-            .filter(|candidate| is_dynamic(candidate.descriptor_type))
-            .collect();
-        dynamic.sort_by_key(|candidate| candidate.binding);
-        let mut ordinal = 0u32;
-        for candidate in dynamic {
-            if candidate.binding == binding {
-                return Some(ordinal + array_index.min(candidate.count.saturating_sub(1)));
-            }
-            ordinal += candidate.count;
-        }
-        None
+    fn dynamic_layout_of(&self, set: ObjectId) -> Option<std::sync::Arc<DynamicLayout>> {
+        let layout = self.descriptor_layout_of(set)?;
+        self.dynamic_layouts.layout(&self.objects, layout)
     }
 
-    pub fn dynamic_count(&self, set: ObjectId) -> Option<u32> {
-        let layout = self.descriptor_set_layout(set)?;
-        Some(
-            layout
-                .bindings
-                .iter()
-                .filter(|binding| is_dynamic(binding.descriptor_type))
-                .map(|binding| binding.count)
-                .sum(),
-        )
-    }
-
-    fn descriptor_set_layout(&self, set: ObjectId) -> Option<&DescriptorSetLayout> {
+    fn descriptor_layout_of(&self, set: ObjectId) -> Option<ObjectId> {
         let Some(Object::DescriptorSet(descriptor_set)) =
             self.objects.get(set).map(|entry| &entry.object)
         else {
             return None;
         };
-        match self
-            .objects
-            .get(descriptor_set.layout)
-            .map(|entry| &entry.object)
-        {
-            Some(Object::DescriptorSetLayout(layout)) => Some(layout),
-            _ => None,
+        Some(descriptor_set.layout)
+    }
+
+    pub fn dynamic_index(&self, set: ObjectId, binding: u32, array_index: u32) -> Option<u32> {
+        let layout = self.dynamic_layout_of(set)?;
+        let (ordinal, count) = layout.by_binding.get(&binding).copied()?;
+        if array_index >= count {
+            return None;
         }
+        Some(ordinal + array_index)
+    }
+
+    pub fn dynamic_count(&self, set: ObjectId) -> Option<u32> {
+        self.dynamic_layout_of(set).map(|layout| layout.total)
+    }
+
+    pub fn dynamic_ordinal(
+        &self,
+        set: ObjectId,
+        binding: u32,
+        array_index: u32,
+    ) -> Result<u32, Error> {
+        let Some(layout) = self.dynamic_layout_of(set) else {
+            return Err(Error::MissingDescriptorLayout { set });
+        };
+        let Some(&(ordinal, count)) = layout.by_binding.get(&binding) else {
+            return Err(Error::UndeclaredDynamicBinding { set, binding });
+        };
+        if array_index >= count {
+            return Err(Error::DynamicOffsetOutOfRange {
+                set,
+                binding,
+                array_index,
+                count,
+            });
+        }
+        Ok(ordinal + array_index)
+    }
+
+    pub fn dynamic_total(&self, set: ObjectId) -> Result<u32, Error> {
+        self.dynamic_layout_of(set)
+            .map(|layout| layout.total)
+            .ok_or(Error::MissingDescriptorLayout { set })
     }
 
     pub fn descriptor_content_label(
@@ -1533,5 +1722,54 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     }
     if incoming.driver_uuid != [0; 16] {
         target.driver_uuid = incoming.driver_uuid;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commands(data_len: usize) -> std::sync::Arc<Vec<lampas_model::vulkan::Command>> {
+        std::sync::Arc::new(vec![lampas_model::vulkan::Command::PushConstants {
+            layout: ObjectId::NONE,
+            stages: 0,
+            offset: 0,
+            data: vec![0; data_len],
+        }])
+    }
+
+    fn weight(data_len: usize) -> u64 {
+        commands(data_len)
+            .iter()
+            .map(|command| command.deep_bytes())
+            .sum()
+    }
+
+    #[test]
+    fn cache_evicts_oldest_entry_over_budget() {
+        let cache = CommandCache::with_budget(weight(100));
+        cache.insert(1, commands(100));
+        cache.insert(2, commands(100));
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(2).is_some());
+    }
+
+    #[test]
+    fn cache_touch_protects_entry_from_eviction() {
+        let cache = CommandCache::with_budget(weight(100) * 2);
+        cache.insert(1, commands(100));
+        cache.insert(2, commands(100));
+        assert!(cache.get(1).is_some());
+        cache.insert(3, commands(100));
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some());
+    }
+
+    #[test]
+    fn cache_bypasses_entry_larger_than_budget() {
+        let cache = CommandCache::with_budget(weight(100) - 1);
+        cache.insert(1, commands(100));
+        assert!(cache.get(1).is_none());
     }
 }

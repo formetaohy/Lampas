@@ -7393,6 +7393,7 @@ fn prestate_order(
         scan.frame(),
         scan.positioned_builds(),
         scan.write_positions(),
+        scan.unpositioned_writers(),
     )?;
     let mut reachable: BTreeSet<ObjectId> = BTreeSet::new();
     let mut walking: Vec<ObjectId> = Vec::new();
@@ -7516,25 +7517,34 @@ fn verify_acceleration_structures(
     }
     let addresses = crate::scan::acceleration_addresses(capture);
     for (position, build) in scan.positioned_builds() {
-        for (index, geometry) in build.geometries.iter().enumerate() {
-            let BuildGeometry::Instances { instances, .. } = geometry else {
-                continue;
-            };
+        let stage_for = |buffer: ObjectId| {
             let writes = scan
                 .write_positions()
-                .get(&instances.buffer)
+                .get(&buffer)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let stage = crate::scan::build_instance_stage(writes, *position, build.destination)?;
-            let data = crate::scan::require_instance_data(
+            crate::scan::build_instance_stage(
+                writes,
+                *position,
+                build.destination,
+                buffer,
+                scan.unpositioned_writers().contains(&buffer),
+            )
+        };
+        for (index, geometry) in build.geometries.iter().enumerate() {
+            let BuildGeometry::Instances { .. } = geometry else {
+                continue;
+            };
+            let references = crate::scan::proven_instance_references(
                 capture,
                 scan.frame(),
                 build.destination,
-                instances.buffer,
-                stage,
+                build,
+                index,
                 "in the captured frame",
+                &stage_for,
             )?;
-            for reference in crate::scan::instance_references(build, index, data)? {
+            for reference in references {
                 let Some(id) = addresses.get(&reference).copied() else {
                     return Err(Error::UnsupportedCapture(format!(
                         "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",

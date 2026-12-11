@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use lampas_frame::{Capture, FrameOp};
+use lampas_frame::{Capture, CommandStream, FrameOp};
 
 pub struct Call<'a> {
     pub sequence: u64,
@@ -9,6 +9,14 @@ pub struct Call<'a> {
     pub recording: u32,
     pub depth: u32,
     pub command: Cow<'a, lampas_model::vulkan::Command>,
+}
+
+struct WalkFrame {
+    recording: u32,
+    depth: u32,
+    stream: CommandStream,
+    pending: Vec<lampas_model::vulkan::Recording>,
+    next_child: usize,
 }
 
 pub fn visit(
@@ -21,14 +29,11 @@ pub fn visit(
             continue;
         };
         for recording in &submission.command_buffers {
-            let mut visited = BTreeSet::new();
             walk(
                 capture,
                 submission.sequence,
                 submission.queue,
                 recording.recording,
-                0,
-                &mut visited,
                 sink,
             )?;
         }
@@ -40,43 +45,81 @@ fn walk(
     capture: &Capture,
     sequence: u64,
     queue: u32,
-    recording: u32,
-    depth: u32,
-    visited: &mut BTreeSet<u32>,
+    root: u32,
     sink: &mut impl FnMut(&Call),
 ) -> Result<(), lampas_frame::Error> {
-    if !visited.insert(recording) || !capture.recordings.contains_key(&recording) {
+    if !capture.recordings.contains_key(&root) {
         return Ok(());
     }
-    let mut stream = capture.command_stream(recording)?;
-    while let Some(command) = stream.next_command() {
-        let command = command?;
-        let children = match &*command {
-            lampas_model::vulkan::Command::ExecuteCommands { command_buffers } => {
-                command_buffers.clone()
+    let mut visited = BTreeSet::new();
+    visited.insert(root);
+    let mut stack = vec![WalkFrame {
+        recording: root,
+        depth: 0,
+        stream: capture.command_stream(root)?,
+        pending: Vec::new(),
+        next_child: 0,
+    }];
+    while !stack.is_empty() {
+        let child = {
+            let frame = stack
+                .last_mut()
+                .expect("lampas call walk stack is non-empty");
+            if frame.next_child < frame.pending.len() {
+                let child = frame.pending[frame.next_child].recording;
+                let depth = frame.depth.saturating_add(1);
+                frame.next_child += 1;
+                Some((child, depth))
+            } else {
+                None
             }
-            _ => Vec::new(),
         };
-        sink(&Call {
-            sequence,
-            queue,
-            recording,
-            depth,
-            command,
-        });
-        for child in children {
-            walk(
-                capture,
-                sequence,
-                queue,
-                child.recording,
-                depth + 1,
-                visited,
-                sink,
-            )?;
+        if let Some((child, depth)) = child {
+            if visited.contains(&child) || !capture.recordings.contains_key(&child) {
+                continue;
+            }
+            visited.insert(child);
+            stack.push(WalkFrame {
+                recording: child,
+                depth,
+                stream: capture.command_stream(child)?,
+                pending: Vec::new(),
+                next_child: 0,
+            });
+            continue;
+        }
+        let exited = {
+            let frame = stack
+                .last_mut()
+                .expect("lampas call walk stack is non-empty");
+            match frame.stream.next_command() {
+                None => true,
+                Some(command) => {
+                    let command = command?;
+                    let pending = match &*command {
+                        lampas_model::vulkan::Command::ExecuteCommands { command_buffers } => {
+                            command_buffers.clone()
+                        }
+                        _ => Vec::new(),
+                    };
+                    sink(&Call {
+                        sequence,
+                        queue,
+                        recording: frame.recording,
+                        depth: frame.depth,
+                        command,
+                    });
+                    frame.pending = pending;
+                    frame.next_child = 0;
+                    false
+                }
+            }
+        };
+        if exited {
+            let frame = stack.pop().expect("lampas call walk stack is non-empty");
+            visited.remove(&frame.recording);
         }
     }
-    visited.remove(&recording);
     Ok(())
 }
 

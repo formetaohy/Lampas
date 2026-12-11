@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, FrameOp};
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, BufferBarrier, BuildGeometry, Command, Content, ContentSnapshot,
-    ContentStage, ImageBarrier, MemoryBarrier, Object,
+    AccelerationStructureBuild, BufferBarrier, BuildGeometry, BuildRange, Command, Content,
+    ContentSnapshot, ContentStage, ImageBarrier, IndirectBuild, MemoryBarrier, Object,
 };
 
 use crate::error::Error;
@@ -25,6 +25,7 @@ pub struct FrameScan {
     events: BTreeMap<u32, Vec<BuildEvent>>,
     write_positions: std::collections::BTreeMap<ObjectId, Vec<BuildPosition>>,
     positioned_builds: Vec<(BuildPosition, AccelerationStructureBuild)>,
+    unpositioned_writers: BTreeSet<ObjectId>,
 }
 
 impl FrameScan {
@@ -98,6 +99,20 @@ impl FrameScan {
                 }
             }
             scan.events.insert(recording, events);
+        }
+        let frame_model = lampas_frame::Frame::build(capture, frame)?;
+        for event in &frame_model.events {
+            if !matches!(
+                event.kind,
+                lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+            ) {
+                continue;
+            }
+            for edge in &event.edges {
+                if edge.access.writes() && !edge.resource.is_none() {
+                    scan.unpositioned_writers.insert(edge.resource);
+                }
+            }
         }
         Ok(scan)
     }
@@ -192,6 +207,10 @@ impl FrameScan {
     pub fn positioned_builds(&self) -> &[(BuildPosition, AccelerationStructureBuild)] {
         &self.positioned_builds
     }
+
+    pub fn unpositioned_writers(&self) -> &BTreeSet<ObjectId> {
+        &self.unpositioned_writers
+    }
 }
 
 pub fn orders_builds(
@@ -225,9 +244,51 @@ pub fn acceleration_addresses(capture: &Capture) -> BTreeMap<u64, ObjectId> {
         .collect()
 }
 
+pub fn indirect_build_range(
+    indirect: &IndirectBuild,
+    index: usize,
+    data: &[u8],
+) -> Result<BuildRange, Error> {
+    let base = (index as u64)
+        .checked_mul(u64::from(indirect.stride))
+        .and_then(|shift| indirect.address.offset.checked_add(shift))
+        .ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "buffer #{} holds indirect build ranges whose geometry {index} offset overflows its own byte space",
+                indirect.address.buffer.raw()
+            ))
+        })?;
+    let start = usize::try_from(base).map_err(|_| {
+        Error::UnsupportedCapture(format!(
+            "buffer #{} holds indirect build ranges whose geometry {index} offset {base} exceeds this address space",
+            indirect.address.buffer.raw()
+        ))
+    })?;
+    if start.saturating_add(16) > data.len() {
+        return Err(Error::UnsupportedCapture(format!(
+            "buffer #{} holds indirect build ranges shorter than geometry {index} of a ray tracing build, so acceleration structure instances cannot be rebuilt",
+            indirect.address.buffer.raw()
+        )));
+    }
+    let word = |offset: usize| {
+        u32::from_le_bytes(
+            data[start + offset..start + offset + 4]
+                .try_into()
+                .expect("four bytes"),
+        )
+    };
+    Ok(BuildRange {
+        primitive_count: word(0),
+        primitive_offset: word(4),
+        first_vertex: word(8),
+        transform_offset: word(12),
+    })
+}
+
 pub fn instance_references(
     build: &AccelerationStructureBuild,
     index: usize,
+    range: BuildRange,
     data: &[u8],
 ) -> Result<Vec<u64>, Error> {
     let mut references = Vec::new();
@@ -240,52 +301,25 @@ pub fn instance_references(
             build.destination.raw()
         ))
     };
-    if build.ranges.direct().is_some() {
-        let range = build.ranges.range(index).ok_or_else(|| {
+    let base = instances
+        .offset
+        .checked_add(u64::from(range.primitive_offset))
+        .ok_or_else(overflow)?;
+    for instance in 0..u64::from(range.primitive_count) {
+        let position = instance
+            .checked_mul(64)
+            .and_then(|shift| base.checked_add(shift))
+            .and_then(|start| start.checked_add(56))
+            .ok_or_else(overflow)?;
+        let position = usize::try_from(position).map_err(|_| overflow())?;
+        let end = position.checked_add(8).ok_or_else(overflow)?;
+        let bytes = data.get(position..end).ok_or_else(|| {
             Error::UnsupportedCapture(format!(
-                "acceleration structure #{} geometry {index} carries no build range, so replay cannot prove which instances it refers to",
-                build.destination.raw()
+                "acceleration structure #{} geometry {index} instance {instance} reads at offset {position}, beyond the {} captured instance bytes, so replay cannot prove its instance references",
+                build.destination.raw(),
+                data.len()
             ))
         })?;
-        let base = instances
-            .offset
-            .checked_add(u64::from(range.primitive_offset))
-            .ok_or_else(overflow)?;
-        for instance in 0..u64::from(range.primitive_count) {
-            let position = instance
-                .checked_mul(64)
-                .and_then(|shift| base.checked_add(shift))
-                .and_then(|start| start.checked_add(56))
-                .ok_or_else(overflow)?;
-            let position = usize::try_from(position).map_err(|_| overflow())?;
-            let end = position.checked_add(8).ok_or_else(overflow)?;
-            let bytes = data.get(position..end).ok_or_else(|| {
-                Error::UnsupportedCapture(format!(
-                    "acceleration structure #{} geometry {index} instance {instance} reads at offset {position}, beyond the {} captured instance bytes, so replay cannot prove its instance references",
-                    build.destination.raw(),
-                    data.len()
-                ))
-            })?;
-            let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-            if reference != 0 {
-                references.push(reference);
-            }
-        }
-        return Ok(references);
-    }
-    let start = instances.offset.checked_add(56).ok_or_else(overflow)?;
-    let start = usize::try_from(start).map_err(|_| overflow())?;
-    if start > data.len() {
-        return Err(Error::UnsupportedCapture(format!(
-            "acceleration structure #{} geometry {index} instances start at offset {start}, beyond the {} captured instance bytes, so replay cannot prove its instance references",
-            build.destination.raw(),
-            data.len()
-        )));
-    }
-    for position in (start..data.len()).step_by(64) {
-        let Some(bytes) = data.get(position..position + 8) else {
-            continue;
-        };
         let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
         if reference != 0 {
             references.push(reference);
@@ -359,11 +393,55 @@ pub fn require_instance_data<'a>(
     Ok(data.as_slice())
 }
 
+pub fn proven_instance_references(
+    capture: &Capture,
+    frame: u32,
+    structure: ObjectId,
+    build: &AccelerationStructureBuild,
+    index: usize,
+    built: &str,
+    stage_for: &dyn Fn(ObjectId) -> Result<ContentStage, Error>,
+) -> Result<Vec<u64>, Error> {
+    let Some(BuildGeometry::Instances { instances, .. }) = build.geometries.get(index) else {
+        return Ok(Vec::new());
+    };
+    let instances = *instances;
+    let stage = stage_for(instances.buffer)?;
+    let data = require_instance_data(capture, frame, structure, instances.buffer, stage, built)?;
+    let range = if let Some((indirect, _)) = build.ranges.indirect() {
+        let range_stage = stage_for(indirect.address.buffer)?;
+        let range_data = require_instance_data(
+            capture,
+            frame,
+            structure,
+            indirect.address.buffer,
+            range_stage,
+            built,
+        )?;
+        indirect_build_range(&indirect, index, range_data)?
+    } else {
+        build.ranges.range(index).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "acceleration structure #{} geometry {index} carries no build range, so replay cannot prove which instances it refers to",
+                build.destination.raw()
+            ))
+        })?
+    };
+    instance_references(build, index, range, data)
+}
+
 pub fn build_instance_stage(
     writes: &[BuildPosition],
     position: BuildPosition,
     structure: ObjectId,
+    buffer: ObjectId,
+    unpositioned_writer: bool,
 ) -> Result<ContentStage, Error> {
+    if unpositioned_writer {
+        return Err(Error::UnsupportedCapture(format!(
+            "acceleration structure #{structure} instance buffer #{buffer} is written by a shader command whose position relative to its build the capture does not prove, so replay cannot prove the build-time content of that buffer"
+        )));
+    }
     let before = writes.iter().any(|write| *write < position);
     let after = writes.iter().any(|write| *write > position);
     match (before, after) {
@@ -381,9 +459,15 @@ fn prestate_instance_stage(
     rewritten: bool,
     structure: ObjectId,
     buffer: ObjectId,
+    unpositioned_writer: bool,
 ) -> Result<ContentStage, Error> {
     if instance_data(capture, frame, buffer, ContentStage::Start).is_some() {
         return Ok(ContentStage::Start);
+    }
+    if unpositioned_writer {
+        return Err(Error::UnsupportedCapture(format!(
+            "acceleration structure #{structure} was built before the captured frame from instance buffer #{buffer}, but the capture holds no start-of-frame snapshot of that buffer and a shader command writes that buffer inside the captured frame without a proven position, so no snapshot proves the built content"
+        )));
     }
     if !rewritten && instance_data(capture, frame, buffer, ContentStage::End).is_some() {
         return Ok(ContentStage::End);
@@ -396,13 +480,11 @@ fn prestate_instance_stage(
 fn collect_references(
     needed: &mut BTreeSet<ObjectId>,
     structure: ObjectId,
-    build: &AccelerationStructureBuild,
-    index: usize,
-    data: &[u8],
+    references: &[u64],
     addresses: &BTreeMap<u64, ObjectId>,
 ) -> Result<(), Error> {
-    for reference in instance_references(build, index, data)? {
-        let Some(id) = addresses.get(&reference).copied() else {
+    for reference in references {
+        let Some(id) = addresses.get(reference).copied() else {
             return Err(Error::UnsupportedCapture(format!(
                 "an instance in acceleration structure #{structure} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure"
             )));
@@ -419,58 +501,72 @@ pub fn acceleration_dependencies(
     frame: u32,
     positioned: &[(BuildPosition, AccelerationStructureBuild)],
     write_positions: &BTreeMap<ObjectId, Vec<BuildPosition>>,
+    unpositioned_writers: &BTreeSet<ObjectId>,
 ) -> Result<BTreeMap<ObjectId, BTreeSet<ObjectId>>, Error> {
     let addresses = acceleration_addresses(capture);
     let mut dependencies: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
     for (structure, chain) in &capture.acceleration_builds {
         let needed = dependencies.entry(*structure).or_default();
         for build in chain {
-            for (index, geometry) in build.geometries.iter().enumerate() {
-                let BuildGeometry::Instances { instances, .. } = geometry else {
-                    continue;
-                };
+            let stage_for = |buffer: ObjectId| {
                 let rewritten = write_positions
-                    .get(&instances.buffer)
+                    .get(&buffer)
                     .is_some_and(|writes| !writes.is_empty());
-                let stage = prestate_instance_stage(
+                prestate_instance_stage(
                     capture,
                     frame,
                     rewritten,
                     *structure,
-                    instances.buffer,
-                )?;
-                let data = require_instance_data(
+                    buffer,
+                    unpositioned_writers.contains(&buffer),
+                )
+            };
+            for (index, geometry) in build.geometries.iter().enumerate() {
+                let BuildGeometry::Instances { .. } = geometry else {
+                    continue;
+                };
+                let references = proven_instance_references(
                     capture,
                     frame,
                     *structure,
-                    instances.buffer,
-                    stage,
+                    build,
+                    index,
                     "before the captured frame",
+                    &stage_for,
                 )?;
-                collect_references(needed, *structure, build, index, data, &addresses)?;
+                collect_references(needed, *structure, &references, &addresses)?;
             }
         }
     }
     for (position, build) in positioned {
         let needed = dependencies.entry(build.destination).or_default();
-        for (index, geometry) in build.geometries.iter().enumerate() {
-            let BuildGeometry::Instances { instances, .. } = geometry else {
-                continue;
-            };
+        let stage_for = |buffer: ObjectId| {
             let writes = write_positions
-                .get(&instances.buffer)
+                .get(&buffer)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let stage = build_instance_stage(writes, *position, build.destination)?;
-            let data = require_instance_data(
+            build_instance_stage(
+                writes,
+                *position,
+                build.destination,
+                buffer,
+                unpositioned_writers.contains(&buffer),
+            )
+        };
+        for (index, geometry) in build.geometries.iter().enumerate() {
+            let BuildGeometry::Instances { .. } = geometry else {
+                continue;
+            };
+            let references = proven_instance_references(
                 capture,
                 frame,
                 build.destination,
-                instances.buffer,
-                stage,
+                build,
+                index,
                 "in the captured frame",
+                &stage_for,
             )?;
-            collect_references(needed, build.destination, build, index, data, &addresses)?;
+            collect_references(needed, build.destination, &references, &addresses)?;
         }
     }
     Ok(dependencies)

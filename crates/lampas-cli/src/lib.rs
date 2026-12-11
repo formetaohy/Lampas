@@ -1221,13 +1221,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         }
         Command::Validate { capture } => {
             let data = Capture::load_verified(&capture)?;
-            let frame = data
-                .frame_index()
-                .and_then(|index| Frame::build(&data, index).ok());
-            if let Some(frame) = &frame {
-                report::issues(frame);
-            }
-            let validation = report::Validation::of(&data, frame.as_ref());
+            let index = data.frame_index().ok_or_else(|| Error::NoFrames {
+                path: capture.clone(),
+            })?;
+            let frame = Frame::build(&data, index)?;
+            report::issues(&frame);
+            let validation = report::Validation::of(&data, &frame);
             report::validate(&validation, &capture)
         }
         Command::Timing { capture, frame } => {

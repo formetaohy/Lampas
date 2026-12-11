@@ -7,6 +7,7 @@ pub mod reader;
 pub mod section;
 pub mod spool;
 pub mod stream;
+pub mod tail;
 pub mod validate;
 pub mod writer;
 
@@ -21,5 +22,6 @@ pub use spool::{ChunkSpool, Encoded, RecordStream, SpoolTarget};
 pub use stream::{
     CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_RECORD_BYTES, Record, StreamStats,
 };
+pub use tail::{TailCursor, TailStatus};
 pub use validate::CaptureStats;
 pub use writer::{FORMAT_VERSION, MAGIC, Section, Written, write};

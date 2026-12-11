@@ -33,7 +33,6 @@ fn plan(roots: Vec<u32>) -> CapturePlan {
         structural: BTreeSet::new(),
         op_resources: BTreeSet::new(),
         frame_sequences: BTreeSet::new(),
-        fallback: false,
     }
 }
 

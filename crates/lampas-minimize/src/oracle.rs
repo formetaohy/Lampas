@@ -8,6 +8,11 @@ pub enum Error {
     Format(#[from] lampas_format::Error),
     #[error("frame: {0}")]
     Frame(#[from] lampas_frame::Error),
+    #[error("recording {recording} command stream: {source}")]
+    Recording {
+        recording: u32,
+        source: lampas_frame::Error,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("model: {0}")]

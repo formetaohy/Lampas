@@ -80,10 +80,24 @@ impl RawFile {
                 file: self.file_len,
             });
         }
+        let declared = section.chunks;
+        let capacity = (section.length / CHUNK_HEADER_LEN as u64).max(1);
+        if declared > capacity {
+            return Err(Error::SectionChunks {
+                section: section.kind.name(),
+                declared,
+                actual: 0,
+            });
+        }
+        let reserve = usize::try_from(declared).map_err(|_| Error::SectionChunks {
+            section: section.kind.name(),
+            declared,
+            actual: 0,
+        })?;
         self.file
             .seek(SeekFrom::Start(section.offset))
             .map_err(Error::Io)?;
-        let mut chunks = Vec::new();
+        let mut chunks = Vec::with_capacity(reserve);
         let mut position = section.offset;
         while position < section.end() {
             let mut raw = [0u8; CHUNK_HEADER_LEN];
@@ -120,6 +134,14 @@ impl RawFile {
         }
         if position != section.end() {
             return Err(Error::SectionUndersized(section.kind.name()));
+        }
+        let actual = chunks.len() as u64;
+        if actual != declared {
+            return Err(Error::SectionChunks {
+                section: section.kind.name(),
+                declared,
+                actual,
+            });
         }
         Ok(chunks)
     }

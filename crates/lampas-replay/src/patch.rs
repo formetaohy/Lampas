@@ -6,6 +6,7 @@ use lampas_model::vulkan::{BuildGeometry, BuildRanges, Command, Content, Object,
 
 use crate::error::Error;
 use crate::object::Scene;
+use crate::scan::indirect_build_range;
 
 const INSTANCE_BYTES: u64 = 64;
 const INSTANCE_REFERENCE_OFFSET: u64 = 56;
@@ -13,7 +14,6 @@ const INSTANCE_REFERENCE_BYTES: u64 = 8;
 const DEVICE_ADDRESS_BYTES: u64 = 8;
 
 const INDIRECT2_REGION_ADDRESSES: [u64; 4] = [0, 16, 40, 64];
-const BUILD_RANGE_BYTES: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -743,40 +743,13 @@ fn indirect_instance_positions(
     };
     let content = content.to_vec();
     for (index, instance) in instances {
-        let base = (index as u64)
-            .checked_mul(u64::from(indirect.stride))
-            .and_then(|shift| indirect.address.offset.checked_add(shift))
-            .ok_or_else(|| {
-                Error::UnsupportedCapture(format!(
-                    "buffer #{} holds indirect build ranges whose geometry {index} offset overflows its own byte space",
-                    indirect.address.buffer.raw()
-                ))
-            })?;
-        let Ok(start) = usize::try_from(base) else {
-            return Err(Error::UnsupportedCapture(format!(
-                "buffer #{} holds indirect build ranges whose geometry {index} offset {base} exceeds this address space",
-                indirect.address.buffer.raw()
-            )));
-        };
-        if start.saturating_add(BUILD_RANGE_BYTES as usize) > content.len() {
-            return Err(Error::UnsupportedCapture(format!(
-                "buffer #{} holds indirect build ranges shorter than geometry {index} of a ray tracing build, so acceleration structure instances cannot be rebuilt",
-                indirect.address.buffer
-            )));
-        }
-        let primitive_count =
-            u32::from_le_bytes(content[start..start + 4].try_into().expect("four bytes"));
-        let primitive_offset = u32::from_le_bytes(
-            content[start + 4..start + 8]
-                .try_into()
-                .expect("four bytes"),
-        );
+        let range = indirect_build_range(indirect, index, &content)?;
         instance_span(
             memory.capture,
             instance.buffer,
             instance.offset,
-            u64::from(primitive_offset),
-            u64::from(primitive_count),
+            u64::from(range.primitive_offset),
+            u64::from(range.primitive_count),
             positions,
         )?;
     }

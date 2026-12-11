@@ -321,6 +321,57 @@ fn raw_file_scan_rejects_chunk_lengths_beyond_limits() {
     }
 }
 
+fn mutate_directory_chunks(pristine: &[u8], declared: u64, name: &str) -> PathBuf {
+    let path = unique_path(name);
+    let mut bytes = pristine.to_vec();
+    let directory_offset =
+        u64::from_le_bytes(bytes[12..20].try_into().expect("header offset")) as usize;
+    let directory_len =
+        u32::from_le_bytes(bytes[20..24].try_into().expect("header length")) as usize;
+    let payload_start = directory_offset + 24;
+    let chunks_at = payload_start + 4 + 4 + 8 + 8;
+    bytes[chunks_at..chunks_at + 8].copy_from_slice(&declared.to_le_bytes());
+    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload_start..payload_start + directory_len]);
+    bytes[directory_offset + 16..directory_offset + 24].copy_from_slice(&checksum.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    path
+}
+
+#[test]
+fn raw_file_scan_rejects_declared_chunk_count_mismatch() {
+    let fixture = build_fixture("raw-declared-chunks");
+    write_fixture(&fixture);
+    let pristine = std::fs::read(&fixture.path).unwrap();
+
+    let mismatch = mutate_directory_chunks(&pristine, 3, "raw-declared-three");
+    let mut file = RawFile::open(&mismatch).unwrap();
+    let entry = file.directory.find(SectionKind::Objects).unwrap();
+    assert!(matches!(
+        file.scan(entry),
+        Err(Error::SectionChunks {
+            section: "objects",
+            declared: 3,
+            actual: 2
+        })
+    ));
+
+    let huge = mutate_directory_chunks(&pristine, u64::MAX, "raw-declared-huge");
+    let mut file = RawFile::open(&huge).unwrap();
+    let entry = file.directory.find(SectionKind::Objects).unwrap();
+    assert!(matches!(
+        file.scan(entry),
+        Err(Error::SectionChunks {
+            section: "objects",
+            declared: u64::MAX,
+            ..
+        })
+    ));
+
+    let _ = std::fs::remove_file(&mismatch);
+    let _ = std::fs::remove_file(&huge);
+    let _ = std::fs::remove_file(&fixture.path);
+}
+
 #[test]
 fn record_cursor_rejects_chunk_stored_length_beyond_limit() {
     let fixture = build_fixture("cursor-claim");

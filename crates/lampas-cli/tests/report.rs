@@ -1,6 +1,8 @@
 use std::path::Path;
 
 use lampas_cli::report::{Validation, api_version, validate};
+use lampas_core::GraphicsApi;
+use lampas_frame::{Capture, Frame};
 
 fn validation() -> Validation {
     Validation {
@@ -13,7 +15,7 @@ fn validation() -> Validation {
         resources: 0,
         content_bytes: 0,
         content_resources: 0,
-        events: None,
+        events: 0,
         submissions: 0,
         presents: 0,
         warnings: 0,
@@ -76,16 +78,9 @@ fn validate_reports_fractional_ratio_percent() {
 }
 
 #[test]
-fn validate_reports_dash_for_absent_event_count() {
-    let item = validation();
-    let text = validate(&item, Path::new("capture.lcap"));
-    assert!(text.contains("events -\n"));
-}
-
-#[test]
 fn validate_reports_present_event_count() {
     let mut item = validation();
-    item.events = Some(7);
+    item.events = 7;
     let text = validate(&item, Path::new("capture.lcap"));
     assert!(text.contains("events 7\n"));
 }
@@ -150,6 +145,15 @@ fn validate_quotes_blocker_and_warning_text() {
     let text = validate(&item, Path::new("capture.lcap"));
     assert!(text.contains("blocker \"bad thing\"\n"));
     assert!(text.contains("warning plain\n"));
+}
+
+#[test]
+fn validation_of_built_frame_reports_its_event_count() {
+    let capture = Capture::blank(GraphicsApi::Vulkan);
+    let frame = Frame::build(&capture, 0).unwrap();
+    let item = Validation::of(&capture, &frame);
+    assert_eq!(item.events, frame.events.len());
+    assert_eq!(item.frame_warnings, frame.warnings.len());
 }
 
 #[test]

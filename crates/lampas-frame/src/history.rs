@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::capture::{Capture, FrameOp};
 use crate::frame::{
-    AttachmentUsage, DrawState, Event, EventAttachment, EventKind, Frame, StateSource,
+    AttachmentUsage, DrawState, Event, EventAttachment, EventKind, Frame, MAX_EXECUTION_DEPTH,
+    StateSource,
 };
 
 #[derive(Debug, Error)]
@@ -1920,9 +1921,19 @@ fn walk(
     wanted: &BTreeSet<u32>,
     commands: &mut BTreeMap<u32, Command>,
 ) -> Result<(), Error> {
-    if !visited.insert(recording) || !capture.recordings.contains_key(&recording) {
+    if visited.contains(&recording) {
         return Ok(());
     }
+    if !capture.recordings.contains_key(&recording) {
+        return Err(crate::Error::MissingRecording { recording }.into());
+    }
+    if visited.len() >= MAX_EXECUTION_DEPTH {
+        return Err(crate::Error::ExecutionDepth {
+            depth: visited.len() as u32,
+        }
+        .into());
+    }
+    visited.insert(recording);
     let mut stream = capture.command_stream(recording)?;
     while let Some(command) = stream.next_command() {
         let command = command?;

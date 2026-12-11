@@ -8,7 +8,8 @@ use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids
 use lampas_frame::Capture;
 use lampas_minimize::scan::{CapturePlan, Unit};
 use lampas_minimize::{Oracle, Selection, Verdict, minimize, rewrite};
-use lampas_model::vulkan::{Recording, Submission, SubmissionKind};
+use lampas_model::vulkan::command::tag;
+use lampas_model::vulkan::{Recording, RecordingBegin, Submission, SubmissionKind};
 use lampas_model::{CommandBlockEncoder, CommandBlockScanner, CommandRun, Record};
 
 fn unique_path(name: &str) -> PathBuf {
@@ -206,6 +207,121 @@ fn build_input_with(path: &Path, run_offset: u64, keep_index: bool) {
     .unwrap();
 }
 
+fn build_stream_input(path: &Path, corrupt_second: bool) {
+    let target = SpoolTarget::beside(path);
+    let objects = ChunkSpool::new(&target);
+    let contents = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    frames
+        .push(
+            ids::FRAME_BEGIN,
+            Category::Metadata,
+            &Record::FrameBegin(0).encode().unwrap(),
+        )
+        .unwrap();
+    let submission = Submission {
+        sequence: 7,
+        queue: 0,
+        frame_index: 0,
+        descriptor_sequence: 0,
+        kind: SubmissionKind::Submit,
+        command_buffers: vec![Recording {
+            buffer: ObjectId::from_raw(2),
+            recording: 2,
+        }],
+        waits: vec![],
+        signals: vec![],
+        fence: ObjectId::NONE,
+    };
+    frames
+        .push(
+            ids::SUBMIT,
+            Category::Metadata,
+            &Record::Submit(submission).encode().unwrap(),
+        )
+        .unwrap();
+    frames
+        .push(
+            ids::FRAME_END,
+            Category::Metadata,
+            &Record::FrameEnd(0).encode().unwrap(),
+        )
+        .unwrap();
+    let mut recordings = ChunkSpool::new(&target);
+    recordings
+        .push(
+            ids::COMMAND_BUFFER,
+            Category::Command,
+            &Record::CommandBuffer {
+                id: ObjectId::from_raw(2),
+                recording: 2,
+                level: 0,
+                begin: RecordingBegin::default(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let mut encoder = CommandBlockEncoder::new(2);
+    encoder.emit(|writer| {
+        writer.u8(tag::DISPATCH);
+        writer.u32(1);
+        writer.u32(1);
+        writer.u32(1);
+    });
+    encoder.emit(|writer| {
+        if corrupt_second {
+            writer.u8(250);
+        } else {
+            writer.u8(tag::DISPATCH);
+            writer.u32(2);
+        }
+        writer.u32(2);
+        writer.u32(2);
+    });
+    recordings
+        .push(ids::COMMAND, Category::Command, &encoder.finish())
+        .unwrap();
+    recordings
+        .push(
+            ids::COMMAND_INDEX,
+            Category::Command,
+            &Record::CommandIndex {
+                runs: vec![CommandRun {
+                    recording: 2,
+                    offset: 0,
+                    commands: 2,
+                }],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    lampas_format::write(
+        path,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+}
+
 fn build_plan() -> CapturePlan {
     let units = [(1, 0), (2, 0), (2, 1), (2, 2), (2, 3), (3, 0)]
         .into_iter()
@@ -227,7 +343,6 @@ fn build_plan() -> CapturePlan {
         structural: BTreeSet::new(),
         op_resources: BTreeSet::new(),
         frame_sequences: BTreeSet::from([7]),
-        fallback: false,
     }
 }
 
@@ -407,6 +522,22 @@ fn rewrite_rejects_recordings_without_command_index() {
     ));
     assert!(!output.exists());
     let _ = std::fs::remove_file(&input);
+}
+
+#[test]
+fn plan_load_rejects_corrupted_command_stream() {
+    let input = unique_path("corrupt-stream");
+    build_stream_input(&input, false);
+    assert!(CapturePlan::load(&input, None).is_ok());
+    let corrupt = unique_path("corrupt-stream-second");
+    build_stream_input(&corrupt, true);
+    let result = CapturePlan::load(&corrupt, None);
+    assert!(matches!(
+        result,
+        Err(lampas_minimize::oracle::Error::Recording { recording: 2, .. })
+    ));
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&corrupt);
 }
 
 #[test]

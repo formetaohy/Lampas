@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lampas_capture::CaptureRequest;
-use lampas_format::{CaptureReader, Verification};
+use lampas_format::{CaptureReader, TailCursor, TailStatus, Verification};
 
 use crate::Error;
 
@@ -53,11 +53,20 @@ pub fn run(args: CaptureArgs) -> Result<CaptureOutcome, Error> {
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
     let mut killed = false;
     let mut timed_out = false;
+    let mut tail: Option<TailCursor> = None;
     let status = loop {
-        if args.exit_after_capture && complete_capture(&output) {
-            child.kill()?;
-            killed = true;
-            break child.wait()?;
+        if args.exit_after_capture {
+            if tail.is_none() {
+                tail = TailCursor::open(&output).ok();
+            }
+            if let Some(cursor) = tail.as_mut()
+                && cursor.poll()? == TailStatus::Complete
+            {
+                confirm_capture(&output)?;
+                child.kill()?;
+                killed = true;
+                break child.wait()?;
+            }
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -118,15 +127,12 @@ fn remove_spool_files(output: &Path) {
     }
 }
 
-fn complete_capture(path: &Path) -> bool {
-    let Ok(mut reader) = CaptureReader::open(path, Verification::Structural) else {
-        return false;
-    };
+fn confirm_capture(path: &Path) -> Result<(), Error> {
+    let mut reader = CaptureReader::open(path, Verification::Structural)?;
     loop {
-        match reader.next_metadata_chunk() {
-            Ok(Some(_)) => continue,
-            Ok(None) => return true,
-            Err(_) => return false,
+        match reader.next_metadata_chunk()? {
+            Some(_) => continue,
+            None => return Ok(()),
         }
     }
 }

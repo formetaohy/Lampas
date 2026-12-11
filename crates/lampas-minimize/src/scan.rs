@@ -30,7 +30,6 @@ pub struct CapturePlan {
     pub structural: BTreeSet<ObjectId>,
     pub op_resources: BTreeSet<ObjectId>,
     pub frame_sequences: BTreeSet<u64>,
-    pub fallback: bool,
 }
 
 impl CapturePlan {
@@ -106,19 +105,24 @@ impl CapturePlan {
             }
         }
         let mut children: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut stream_actions = BTreeSet::new();
         for recording in capture.recordings.keys().copied().collect::<Vec<_>>() {
+            let mut stream = capture
+                .command_stream(recording)
+                .map_err(|source| Error::Recording { recording, source })?;
             let mut set = BTreeSet::new();
-            if let Ok(mut stream) = capture.command_stream(recording) {
-                while let Some(command) = stream.next_command() {
-                    let Ok(command) = command else {
-                        break;
-                    };
-                    if let Command::ExecuteCommands { command_buffers } = &*command {
-                        for child in command_buffers {
-                            set.insert(child.recording);
-                        }
+            let mut ordinal = 0usize;
+            while let Some(command) = stream.next_command() {
+                let command = command.map_err(|source| Error::Recording { recording, source })?;
+                if let Command::ExecuteCommands { command_buffers } = &*command {
+                    for child in command_buffers {
+                        set.insert(child.recording);
                     }
                 }
+                if command.is_action() {
+                    stream_actions.insert((recording, ordinal as u32));
+                }
+                ordinal += 1;
             }
             children.insert(recording, set);
         }
@@ -147,85 +151,50 @@ impl CapturePlan {
         for id in capture.buffer_addresses.keys() {
             op_resources.insert(*id);
         }
-        let mut stream_actions = BTreeSet::new();
-        for recording in live.iter().copied() {
-            let Ok(mut stream) = capture.command_stream(recording) else {
-                continue;
-            };
-            let mut ordinal = 0usize;
-            while let Some(command) = stream.next_command() {
-                let Ok(command) = command else {
-                    break;
-                };
-                if command.is_action() {
-                    stream_actions.insert((recording, ordinal as u32));
-                }
-                ordinal += 1;
-            }
-        }
+        stream_actions.retain(|(recording, _)| live.contains(recording));
         let mut units: BTreeMap<(u32, u32), Unit> = BTreeMap::new();
         let mut structural = BTreeSet::new();
-        let mut fallback = false;
-        match Frame::build(&capture, frame) {
-            Ok(model) => {
-                let mut order = 0u32;
-                for event in &model.events {
-                    let Some(key) = event.command else {
-                        absorb(&mut structural, event);
-                        continue;
-                    };
-                    if !stream_actions.contains(&key) {
-                        absorb(&mut structural, event);
-                        continue;
-                    }
-                    let unit = units.entry(key).or_insert_with(|| Unit {
-                        key,
-                        execution: 0,
-                        reads: Some(BTreeSet::new()),
-                        writes: Some(BTreeSet::new()),
-                    });
-                    unit.execution = order;
-                    order = order.saturating_add(1);
-                    let reads = unit.reads.get_or_insert_with(BTreeSet::new);
-                    let writes = unit.writes.get_or_insert_with(BTreeSet::new);
-                    for edge in &event.edges {
-                        if edge.access.writes() {
-                            insert_resource(writes, edge.resource);
-                        }
-                        if edge.access.reads() {
-                            insert_resource(reads, edge.resource);
-                        }
-                    }
+        let model = Frame::build(&capture, frame)?;
+        let mut order = 0u32;
+        for event in &model.events {
+            let Some(key) = event.command else {
+                absorb(&mut structural, event);
+                continue;
+            };
+            if !stream_actions.contains(&key) {
+                absorb(&mut structural, event);
+                continue;
+            }
+            let unit = units.entry(key).or_insert_with(|| Unit {
+                key,
+                execution: 0,
+                reads: Some(BTreeSet::new()),
+                writes: Some(BTreeSet::new()),
+            });
+            unit.execution = order;
+            order = order.saturating_add(1);
+            let reads = unit.reads.get_or_insert_with(BTreeSet::new);
+            let writes = unit.writes.get_or_insert_with(BTreeSet::new);
+            for edge in &event.edges {
+                if edge.access.writes() {
+                    insert_resource(writes, edge.resource);
                 }
-                for key in &stream_actions {
-                    if !units.contains_key(key) {
-                        fallback = true;
-                        units.insert(
-                            *key,
-                            Unit {
-                                key: *key,
-                                execution: u32::MAX,
-                                reads: None,
-                                writes: None,
-                            },
-                        );
-                    }
+                if edge.access.reads() {
+                    insert_resource(reads, edge.resource);
                 }
             }
-            Err(_) => {
-                fallback = true;
-                for key in stream_actions.iter().copied() {
-                    units.insert(
-                        key,
-                        Unit {
-                            key,
-                            execution: u32::MAX,
-                            reads: None,
-                            writes: None,
-                        },
-                    );
-                }
-                structural = capture.objects.iter().map(|entry| entry.id).collect();
+        }
+        for key in &stream_actions {
+            if !units.contains_key(key) {
+                units.insert(
+                    *key,
+                    Unit {
+                        key: *key,
+                        execution: u32::MAX,
+                        reads: None,
+                        writes: None,
+                    },
+                );
             }
         }
         let mut ordered: Vec<Unit> = units.into_values().collect();
@@ -243,7 +212,6 @@ impl CapturePlan {
             structural,
             op_resources,
             frame_sequences,
-            fallback,
         })
     }
 
@@ -285,12 +253,6 @@ impl CapturePlan {
     pub fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
         let mut live = self.structural.clone();
         live.extend(self.op_resources.iter().copied());
-        if self.fallback {
-            for entry in self.capture.objects.iter() {
-                live.insert(entry.id);
-            }
-            return self.expand_memory(live);
-        }
         for unit in &self.units {
             if !selection.actions.contains(&unit.key) {
                 continue;

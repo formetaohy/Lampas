@@ -1614,7 +1614,250 @@ fn get_dependency(reader: &mut Reader<'_>) -> Result<EventDependency> {
     })
 }
 
+fn heap_vec<T>(items: &Vec<T>) -> u64 {
+    (items.capacity() as u64).saturating_mul(std::mem::size_of::<T>() as u64)
+}
+
+impl EventDependency {
+    pub fn deep_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(heap_vec(&self.memory_barriers))
+            .saturating_add(heap_vec(&self.buffer_barriers))
+            .saturating_add(heap_vec(&self.image_barriers))
+    }
+}
+
+impl PassSampleLocations {
+    pub fn deep_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64).saturating_add(heap_vec(&self.locations))
+    }
+}
+
+impl BuildRanges {
+    pub fn deep_bytes(&self) -> u64 {
+        match self {
+            Self::Direct(ranges) => heap_vec(ranges),
+            Self::Indirect {
+                max_primitive_counts,
+                ..
+            } => heap_vec(max_primitive_counts),
+        }
+    }
+}
+
+impl AccelerationStructureBuild {
+    pub fn deep_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(heap_vec(&self.geometries))
+            .saturating_add(self.ranges.deep_bytes())
+    }
+}
+
+impl crate::vulkan::object::DescriptorBindingContent {
+    pub fn deep_bytes(&self) -> u64 {
+        let heap = match &self.content {
+            crate::vulkan::object::DescriptorContent::InlineUniform { bytes } => heap_vec(bytes),
+            _ => 0,
+        };
+        (std::mem::size_of::<Self>() as u64).saturating_add(heap)
+    }
+}
+
+impl DynamicState {
+    pub fn deep_bytes(&self) -> u64 {
+        let heap = match self {
+            Self::ColorWriteEnable { enables } => heap_vec(enables),
+            Self::ColorBlendEnable { masks, .. } => heap_vec(masks),
+            Self::ColorBlendEquation { equations, .. } => heap_vec(equations),
+            Self::SampleLocations { locations, .. } => heap_vec(locations),
+            Self::RenderingAttachmentLocations(locations) => heap_vec(locations),
+            Self::SampleMask { masks, .. } => heap_vec(masks),
+            Self::ColorWriteMask { masks, .. } => heap_vec(masks),
+            Self::VertexInput {
+                bindings,
+                attributes,
+            } => heap_vec(bindings).saturating_add(heap_vec(attributes)),
+            Self::RenderingInputAttachmentIndices { color, .. } => heap_vec(color),
+            Self::ColorBlendAdvanced { states, .. } => heap_vec(states),
+            Self::DiscardRectangle { rectangles, .. } => heap_vec(rectangles),
+            Self::ExclusiveScissor { rectangles, .. } => heap_vec(rectangles),
+            Self::ExclusiveScissorEnable { enables, .. } => heap_vec(enables),
+            Self::ViewportWScaling { scalings, .. } => heap_vec(scalings),
+            Self::CoarseSampleOrder { customs, .. } => {
+                customs.iter().fold(heap_vec(customs), |total, custom| {
+                    total.saturating_add(heap_vec(&custom.locations))
+                })
+            }
+            Self::CoverageModulationTable(values) => heap_vec(values),
+            Self::CullMode(_)
+            | Self::FrontFace(_)
+            | Self::PrimitiveTopology(_)
+            | Self::PrimitiveRestartEnable(_)
+            | Self::DepthTestEnable(_)
+            | Self::DepthWriteEnable(_)
+            | Self::DepthCompareOp(_)
+            | Self::DepthBoundsTestEnable(_)
+            | Self::DepthBias { .. }
+            | Self::DepthBiasEnable(_)
+            | Self::StencilTestEnable(_)
+            | Self::StencilOp { .. }
+            | Self::StencilCompareMask { .. }
+            | Self::StencilWriteMask { .. }
+            | Self::StencilReference { .. }
+            | Self::RasterizerDiscardEnable(_)
+            | Self::BlendConstants(_)
+            | Self::LogicOp(_)
+            | Self::LineWidth(_)
+            | Self::DepthBounds { .. }
+            | Self::DepthBias2 { .. }
+            | Self::AlphaToCoverageEnable(_)
+            | Self::LogicOpEnable(_)
+            | Self::PatchControlPoints(_)
+            | Self::TessellationDomainOrigin(_)
+            | Self::DepthClipEnable(_)
+            | Self::DepthClipNegativeOneToOne(_)
+            | Self::LineStipple { .. }
+            | Self::SampleLocationsEnable(_)
+            | Self::FragmentShadingRate { .. }
+            | Self::DiscardRectangleEnable(_)
+            | Self::DiscardRectangleMode(_)
+            | Self::ViewportWScalingEnable(_)
+            | Self::CoverageModulationMode(_)
+            | Self::CoverageModulationTableEnable(_)
+            | Self::CoverageReductionMode(_)
+            | Self::PolygonMode(_)
+            | Self::RasterizationSamples(_)
+            | Self::AlphaToOneEnable(_)
+            | Self::ProvokingVertexMode(_)
+            | Self::LineRasterizationMode(_)
+            | Self::LineStippleEnable(_)
+            | Self::DepthClampEnable(_)
+            | Self::RasterizationStream(_)
+            | Self::ConservativeRasterizationMode(_)
+            | Self::ExtraPrimitiveOverestimationSize(_) => 0,
+        };
+        (std::mem::size_of::<Self>() as u64).saturating_add(heap)
+    }
+}
+
 impl Command {
+    pub fn deep_bytes(&self) -> u64 {
+        let heap = match self {
+            Self::BeginRenderPass {
+                clear_values,
+                attachments,
+                sample_locations,
+                ..
+            } => sample_locations.iter().fold(
+                heap_vec(clear_values)
+                    .saturating_add(heap_vec(attachments))
+                    .saturating_add(heap_vec(sample_locations)),
+                |total, sample| total.saturating_add(heap_vec(&sample.locations)),
+            ),
+            Self::BeginRendering { colors, .. } => heap_vec(colors),
+            Self::BindDescriptorSets {
+                sets,
+                dynamic_offsets,
+                ..
+            } => heap_vec(sets).saturating_add(heap_vec(dynamic_offsets)),
+            Self::BindVertexBuffers { buffers, .. } => heap_vec(buffers),
+            Self::PushConstants { data, .. } => heap_vec(data),
+            Self::SetViewport { viewports, .. } => heap_vec(viewports),
+            Self::SetScissor { scissors, .. } => heap_vec(scissors),
+            Self::CopyBuffer { regions, .. } => heap_vec(regions),
+            Self::CopyBufferImage { regions, .. } => heap_vec(regions),
+            Self::CopyImage { regions, .. } => heap_vec(regions),
+            Self::BlitImage { regions, .. } => heap_vec(regions),
+            Self::ResolveImage { regions, .. } => heap_vec(regions),
+            Self::ClearColorImage { ranges, .. } => heap_vec(ranges),
+            Self::ClearDepthStencilImage { ranges, .. } => heap_vec(ranges),
+            Self::UpdateBuffer { data, .. } => heap_vec(data),
+            Self::Barrier {
+                memory_barriers,
+                buffer_barriers,
+                image_barriers,
+                ..
+            } => heap_vec(memory_barriers)
+                .saturating_add(heap_vec(buffer_barriers))
+                .saturating_add(heap_vec(image_barriers)),
+            Self::MarkerBegin { name, .. } => name.capacity() as u64,
+            Self::InsertLabel { name } => name.capacity() as u64,
+            Self::ExecuteCommands { command_buffers } => heap_vec(command_buffers),
+            Self::SetDynamic(state) => state.deep_bytes(),
+            Self::ClearAttachments {
+                attachments, rects, ..
+            } => heap_vec(attachments).saturating_add(heap_vec(rects)),
+            Self::BuildAccelerationStructures { builds } => {
+                builds.iter().fold(0u64, |total, build| {
+                    total.saturating_add(build.deep_bytes())
+                })
+            }
+            Self::PushDescriptorSet { bindings, .. } => {
+                bindings.iter().fold(0u64, |total, binding| {
+                    total.saturating_add(binding.deep_bytes())
+                })
+            }
+            Self::SetEvent { dependency, .. } => dependency.deep_bytes(),
+            Self::WaitEvents {
+                events,
+                dependencies,
+                ..
+            } => dependencies
+                .iter()
+                .fold(heap_vec(events), |total, dependency| {
+                    total.saturating_add(dependency.deep_bytes())
+                }),
+            Self::DrawMulti { draws, .. } => heap_vec(draws),
+            Self::DrawMultiIndexed { draws, .. } => heap_vec(draws),
+            Self::BindDescriptorBuffers { buffers } => heap_vec(buffers),
+            Self::SetDescriptorBufferOffsets { sets, .. } => heap_vec(sets),
+            Self::BindShaders { stages, shaders } => {
+                heap_vec(stages).saturating_add(heap_vec(shaders))
+            }
+            Self::WriteAccelerationStructuresProperties { structures, .. } => heap_vec(structures),
+            Self::CopyMemory { regions } => heap_vec(regions),
+            Self::CopyMemoryImage { regions, .. } => heap_vec(regions),
+            Self::UpdateMemory { data, .. } => heap_vec(data),
+            Self::NextSubpass { .. }
+            | Self::EndRenderPass
+            | Self::EndRendering
+            | Self::BindPipeline { .. }
+            | Self::BindIndexBuffer { .. }
+            | Self::Draw { .. }
+            | Self::DrawIndexed { .. }
+            | Self::DrawIndirect { .. }
+            | Self::DrawIndirectCount { .. }
+            | Self::Dispatch { .. }
+            | Self::DispatchIndirect { .. }
+            | Self::FillBuffer { .. }
+            | Self::MarkerEnd
+            | Self::DrawMeshTasks { .. }
+            | Self::DrawMeshTasksNv { .. }
+            | Self::DrawMeshTasksIndirect { .. }
+            | Self::DrawMeshTasksIndirectCount { .. }
+            | Self::DispatchBase { .. }
+            | Self::TraceRays { .. }
+            | Self::TraceRaysIndirect { .. }
+            | Self::TraceRaysIndirect2 { .. }
+            | Self::CopyAccelerationStructure { .. }
+            | Self::ResetQueryPool { .. }
+            | Self::BeginQuery { .. }
+            | Self::EndQuery { .. }
+            | Self::WriteTimestamp { .. }
+            | Self::CopyQueryPoolResults { .. }
+            | Self::ResetEvent { .. }
+            | Self::ConditionalRenderingBegin { .. }
+            | Self::ConditionalRenderingEnd
+            | Self::WriteBufferMarker { .. }
+            | Self::SetDeviceMask { .. }
+            | Self::SetRayTracingPipelineStackSize { .. }
+            | Self::FillMemory { .. }
+            | Self::CopyQueryPoolResultsMemory { .. }
+            | Self::WriteMemoryMarker { .. } => 0,
+        };
+        (std::mem::size_of::<Self>() as u64).saturating_add(heap)
+    }
+
     pub fn is_action(&self) -> bool {
         matches!(
             self,

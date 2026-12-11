@@ -59,7 +59,7 @@ fn capture() -> Capture {
             Some(0),
             format!("buffer-{raw}"),
             Object::Buffer(Buffer {
-                size: 64,
+                size: 2048,
                 usage: 0,
                 flags: 0,
                 sharing_mode: 0,
