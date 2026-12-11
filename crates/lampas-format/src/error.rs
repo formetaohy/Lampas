@@ -58,6 +58,14 @@ pub enum Error {
         length: u64,
         file: u64,
     },
+    #[error("read of {length} bytes at offset {offset} runs past the {file} byte file")]
+    RangeBeyondFile { offset: u64, length: u64, file: u64 },
+    #[error("capture offset {offset} runs past the end {end} of section {section}")]
+    OffsetBeyondSection {
+        section: &'static str,
+        offset: u64,
+        end: u64,
+    },
     #[error("capture ends without an end marker")]
     MissingEnd,
     #[error("capture ends inside record {id}")]

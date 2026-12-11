@@ -124,6 +124,42 @@ fn decode_payload_rejects_length_disagreement() {
 }
 
 #[test]
+fn decode_payload_rejects_raw_length_beyond_chunk_limit_before_decompress() {
+    let header = RawHeader {
+        id: ids::CONTENT,
+        flags: FLAG_COMPRESSED,
+        category: Category::Texture,
+        part: 0,
+        last: false,
+        stored_len: 3,
+        raw_len: (256 * 1024 * 1024) + 1,
+        checksum: 0,
+    };
+    assert!(matches!(
+        decode_payload(&header, vec![1, 2, 3]),
+        Err(Error::ChunkRawTooLarge { .. })
+    ));
+}
+
+#[test]
+fn decode_payload_rejects_stored_buffer_shorter_than_declared_stored_length() {
+    let header = RawHeader {
+        id: ids::WARNING,
+        flags: 0,
+        category: Category::Metadata,
+        part: 0,
+        last: false,
+        stored_len: 4,
+        raw_len: 4,
+        checksum: 0,
+    };
+    assert!(matches!(
+        decode_payload(&header, vec![1, 2, 3]),
+        Err(Error::PayloadOverflow { .. })
+    ));
+}
+
+#[test]
 fn decode_payload_decompresses_zstd_payload() {
     let payload = vec![3_u8; 4096];
     let stored = zstd::bulk::compress(&payload, 3).unwrap();

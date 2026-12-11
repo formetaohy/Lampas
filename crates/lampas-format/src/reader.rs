@@ -112,7 +112,44 @@ pub fn parse_raw_header(raw_header: &[u8; CHUNK_HEADER_LEN]) -> Result<RawHeader
     })
 }
 
+pub(crate) fn validate_chunk_sizes(header: &RawHeader) -> Result<(), Error> {
+    if u64::from(header.raw_len) > MAX_CHUNK_RAW_BYTES {
+        return Err(Error::ChunkRawTooLarge {
+            id: header.id,
+            size: u64::from(header.raw_len),
+            limit: MAX_CHUNK_RAW_BYTES,
+        });
+    }
+    if u64::from(header.stored_len) > MAX_CHUNK_BYTES {
+        return Err(Error::ChunkTooLarge {
+            id: header.id,
+            size: u64::from(header.stored_len),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_chunk_span(
+    header: &RawHeader,
+    payload_offset: u64,
+    file_len: u64,
+) -> Result<(), Error> {
+    if payload_offset.saturating_add(u64::from(header.stored_len)) > file_len {
+        return Err(Error::PayloadBeyondFile {
+            id: header.id,
+            offset: payload_offset,
+            length: u64::from(header.stored_len),
+            file: file_len,
+        });
+    }
+    Ok(())
+}
+
 pub fn decode_payload(header: &RawHeader, stored: Vec<u8>) -> Result<Vec<u8>, Error> {
+    validate_chunk_sizes(header)?;
+    if stored.len() as u64 != u64::from(header.stored_len) {
+        return Err(Error::PayloadOverflow { id: header.id });
+    }
     let data = if header.flags & FLAG_COMPRESSED != 0 {
         zstd::bulk::decompress(&stored, header.raw_len as usize)
             .map_err(|_| Error::Decompress { id: header.id })?
@@ -188,36 +225,12 @@ impl CaptureReader {
     ) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let mut header = [0u8; HEADER_LEN];
-        read_exact(&mut reader, &mut header)?;
-        if header[..8] != MAGIC {
-            return Err(Error::Magic(header[..8].try_into().expect("magic")));
-        }
-        if header[9] != crate::writer::FORMAT_VERSION {
-            return Err(Error::Version {
-                expected: crate::writer::FORMAT_VERSION,
-                found: header[9],
-            });
-        }
-        let api = GraphicsApi::from_code(header[8]).ok_or(Error::Api(header[8]))?;
         let mut hasher = Xxh3::new();
         let hashing = verification == Verification::Complete;
-        if hashing {
-            hasher.update(&header);
-        }
-        let (directory, cursor) = read_directory(&mut reader, &mut hasher, hashing, &header)?;
-        directory.require_layout(cursor)?;
+        let (header, api) = read_file_header(&mut reader, hashing.then_some(&mut hasher))?;
+        let (directory, cursor, file_len) =
+            read_directory_checked(&mut reader, &mut hasher, hashing, &header)?;
         let end = directory.end();
-        let file_len = reader.get_ref().metadata()?.len();
-        if let Some(section) = directory.entries().last()
-            && end > file_len
-        {
-            return Err(Error::SectionBeyondFile {
-                section: section.kind.name(),
-                end,
-                file: file_len,
-            });
-        }
         Ok(Self {
             file: reader,
             api,
@@ -788,35 +801,17 @@ impl CaptureReader {
         {
             hasher.update(&raw_header);
         }
-        let stored_len = header.stored_len;
-        let raw_len = header.raw_len;
         if id == ids::END {
-            if header.flags != 0 || stored_len != END_PAYLOAD_LEN || raw_len != END_PAYLOAD_LEN {
+            if header.flags != 0
+                || header.stored_len != END_PAYLOAD_LEN
+                || header.raw_len != END_PAYLOAD_LEN
+            {
                 return Err(Error::PayloadOverflow { id });
             }
         } else {
-            if u64::from(raw_len) > MAX_CHUNK_RAW_BYTES {
-                return Err(Error::ChunkRawTooLarge {
-                    id,
-                    size: u64::from(raw_len),
-                    limit: MAX_CHUNK_RAW_BYTES,
-                });
-            }
-            if u64::from(stored_len) > MAX_CHUNK_BYTES {
-                return Err(Error::ChunkTooLarge {
-                    id,
-                    size: u64::from(stored_len),
-                });
-            }
+            validate_chunk_sizes(&header)?;
         }
-        if self.position.saturating_add(u64::from(stored_len)) > self.file_len {
-            return Err(Error::PayloadBeyondFile {
-                id,
-                offset: self.position,
-                length: u64::from(stored_len),
-                file: self.file_len,
-            });
-        }
+        validate_chunk_span(&header, self.position, self.file_len)?;
         Ok(Some(header))
     }
 
@@ -892,6 +887,50 @@ impl CaptureReader {
         self.pending = None;
         Ok(())
     }
+}
+
+pub(crate) fn read_file_header(
+    reader: &mut BufReader<File>,
+    hasher: Option<&mut Xxh3>,
+) -> Result<([u8; HEADER_LEN], GraphicsApi), Error> {
+    let mut header = [0u8; HEADER_LEN];
+    read_exact(reader, &mut header)?;
+    if header[..8] != MAGIC {
+        return Err(Error::Magic(header[..8].try_into().expect("magic")));
+    }
+    if header[9] != crate::writer::FORMAT_VERSION {
+        return Err(Error::Version {
+            expected: crate::writer::FORMAT_VERSION,
+            found: header[9],
+        });
+    }
+    let api = GraphicsApi::from_code(header[8]).ok_or(Error::Api(header[8]))?;
+    if let Some(hasher) = hasher {
+        hasher.update(&header);
+    }
+    Ok((header, api))
+}
+
+pub(crate) fn read_directory_checked(
+    reader: &mut BufReader<File>,
+    hasher: &mut Xxh3,
+    hashing: bool,
+    header: &[u8; HEADER_LEN],
+) -> Result<(SectionDirectory, u64, u64), Error> {
+    let (directory, cursor) = read_directory(reader, hasher, hashing, header)?;
+    directory.require_layout(cursor)?;
+    let end = directory.end();
+    let file_len = reader.get_ref().metadata()?.len();
+    if let Some(section) = directory.entries().last()
+        && end > file_len
+    {
+        return Err(Error::SectionBeyondFile {
+            section: section.kind.name(),
+            end,
+            file: file_len,
+        });
+    }
+    Ok((directory, cursor, file_len))
 }
 
 fn read_directory(

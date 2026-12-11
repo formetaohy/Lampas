@@ -359,6 +359,12 @@ impl ChunkSpool {
             let mut raw = [0u8; CHUNK_HEADER_LEN];
             reader.read_exact(&mut raw)?;
             let header = crate::reader::parse_raw_header(&raw)?;
+            crate::reader::validate_chunk_sizes(&header)?;
+            crate::reader::validate_chunk_span(
+                &header,
+                position.saturating_add(CHUNK_HEADER_LEN as u64),
+                total,
+            )?;
             let key = if header.id == crate::chunk::ids::DEDUP_BLOCK {
                 let mut stored = vec![0u8; header.stored_len as usize];
                 reader.read_exact(&mut stored)?;
@@ -683,6 +689,7 @@ struct ScanReader<'a> {
     parts: &'a [Part],
     open: &'a [u8],
     cursor: u64,
+    part: usize,
     bases: Vec<u64>,
     file: Option<(usize, File, u64)>,
 }
@@ -700,6 +707,7 @@ impl<'a> ScanReader<'a> {
             parts,
             open,
             cursor: 0,
+            part: 0,
             bases,
             file: None,
         }
@@ -712,13 +720,12 @@ impl<'a> ScanReader<'a> {
 
     fn read_exact(&mut self, mut target: &mut [u8]) -> Result<(), Error> {
         while !target.is_empty() {
-            let mut base_index = 0usize;
-            while base_index + 1 < self.bases.len()
-                && self.cursor
-                    >= self.bases[base_index].saturating_add(self.parts[base_index].len())
+            while self.part < self.parts.len()
+                && self.cursor >= self.bases[self.part].saturating_add(self.parts[self.part].len())
             {
-                base_index += 1;
+                self.part += 1;
             }
+            let base_index = self.part;
             if base_index < self.parts.len() {
                 let within = self.cursor - self.bases[base_index];
                 let available = self.parts[base_index].len() - within;

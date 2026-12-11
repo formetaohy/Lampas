@@ -487,10 +487,11 @@ impl Capture {
         }
         reader.skip_command_payloads();
         let api = reader.api();
-        let recordings_base = reader
+        let recordings_section = reader
             .directory()
-            .find(lampas_format::SectionKind::Recordings)
-            .map(|section| section.offset);
+            .find(lampas_format::SectionKind::Recordings);
+        let recordings_base = recordings_section.map(|section| section.offset);
+        let recordings_end = recordings_section.map(|section| section.end());
         let mut capture = Self::blank(api);
         capture.path = path.to_owned();
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
@@ -598,11 +599,27 @@ impl Capture {
                 }
                 Record::CommandIndex { runs } => {
                     let base = recordings_base.unwrap_or(0);
+                    let end = recordings_end.unwrap_or(0);
                     for run in runs {
+                        let offset = base.checked_add(run.offset).ok_or(
+                            lampas_format::Error::OffsetBeyondSection {
+                                section: "recordings",
+                                offset: run.offset,
+                                end,
+                            },
+                        )?;
+                        if offset >= end {
+                            return Err(lampas_format::Error::OffsetBeyondSection {
+                                section: "recordings",
+                                offset,
+                                end,
+                            }
+                            .into());
+                        }
                         capture.command_runs.insert(
                             run.recording,
                             CommandRunEntry {
-                                offset: base.saturating_add(run.offset),
+                                offset,
                                 commands: run.commands,
                             },
                         );
@@ -832,6 +849,32 @@ impl Capture {
             expected = expected.checked_add(*groups)?;
         }
         Some(data)
+    }
+
+    pub fn seed_commands(
+        &mut self,
+        recording: u32,
+        buffer: ObjectId,
+        commands: Vec<lampas_model::vulkan::Command>,
+    ) {
+        let count = u32::try_from(commands.len()).unwrap_or(u32::MAX);
+        self.recordings.insert(
+            recording,
+            RecordingInfo {
+                buffer,
+                level: 0,
+                begin: RecordingBegin::default(),
+            },
+        );
+        self.command_runs.insert(
+            recording,
+            CommandRunEntry {
+                offset: 0,
+                commands: count,
+            },
+        );
+        self.command_cache
+            .insert(recording, std::sync::Arc::new(commands));
     }
 
     pub fn command_stream(&self, recording: u32) -> Result<crate::stream::CommandStream, Error> {

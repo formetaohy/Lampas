@@ -1656,215 +1656,7 @@ impl Frame {
     pub fn build(capture: &Capture, frame: u32) -> Result<Self, crate::Error> {
         let mut walker = Walker::new(capture);
         walker.capture_frame = frame;
-        let mut snapshots_injected = false;
-        for operation in capture.frame_ops_for(frame) {
-            if !snapshots_injected && matches!(operation, FrameOp::Present(_)) {
-                walker.inject_snapshot_reads(capture, frame);
-                snapshots_injected = true;
-            }
-            if walker.budget.is_some() {
-                break;
-            }
-            let (queue, submission) = match operation {
-                FrameOp::Submit(submission) => (submission.queue, submission.sequence),
-                FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
-                FrameOp::Present(present) => (present.queue, present.sequence),
-                FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
-                FrameOp::EventStates(states) => (HOST_QUEUE, states.sequence),
-                FrameOp::HostImage(event) => (HOST_QUEUE, event.sequence),
-                FrameOp::HostWrite(write) => (HOST_QUEUE, write.sequence),
-                FrameOp::QueryPoolReset(reset) => (HOST_QUEUE, reset.sequence),
-                FrameOp::SparseBind(bind) => (bind.queue, bind.sequence),
-            };
-            walker.command_ordinal = None;
-            walker.enter_queue(queue, submission);
-            match operation {
-                FrameOp::Submit(submission) => {
-                    for recording in &submission.command_buffers {
-                        walker.begin_command_buffer();
-                        walker.walk_recording(recording.recording)?;
-                    }
-                }
-                FrameOp::Acquire(acquire) => {
-                    walker.begin_command_buffer();
-                    let label = format!(
-                        "Acquire {} image {}",
-                        capture.object_label(acquire.swapchain),
-                        acquire.image_index
-                    );
-                    let edges = if acquire.image.is_none() {
-                        Vec::new()
-                    } else {
-                        vec![ResourceEdge::write(acquire.image)]
-                    };
-                    walker.push_leaf_with(EventKind::Acquire, label, edges);
-                }
-                FrameOp::Present(present) => {
-                    walker.begin_command_buffer();
-                    let label = if present.swapchains.len() == 1 {
-                        let entry = present.swapchains[0];
-                        format!(
-                            "Present {} image {}",
-                            capture.object_label(entry.swapchain),
-                            entry.image_index
-                        )
-                    } else {
-                        format!("Present {} swapchains", present.swapchains.len())
-                    };
-                    let edges: Vec<ResourceEdge> = present
-                        .swapchains
-                        .iter()
-                        .filter(|entry| !entry.image.is_none())
-                        .map(|entry| ResourceEdge::read(entry.image))
-                        .collect();
-                    walker.push_leaf_with(EventKind::Present, label, edges);
-                }
-                FrameOp::HostEvent(event) => {
-                    walker.begin_command_buffer();
-                    let (kind, label) = match &event.kind {
-                        lampas_model::vulkan::HostEventKind::Event { event: target, set } => {
-                            let action = if *set { "SetEvent" } else { "ResetEvent" };
-                            (
-                                EventKind::Event,
-                                format!("{action} {} on the host", capture.object_label(*target)),
-                            )
-                        }
-                        lampas_model::vulkan::HostEventKind::FenceWait { fences, all } => {
-                            let names = fences
-                                .iter()
-                                .filter(|fence| !fence.is_none())
-                                .map(|fence| capture.object_label(*fence))
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            (
-                                EventKind::Event,
-                                format!(
-                                    "Wait for {} fence(s) {names} on the host",
-                                    if *all { "all" } else { "any" }
-                                ),
-                            )
-                        }
-                        lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
-                            let names = semaphores
-                                .iter()
-                                .map(|(semaphore, value)| {
-                                    format!("{} to {}", capture.object_label(*semaphore), value)
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            (
-                                EventKind::Event,
-                                format!("Wait for semaphore(s) {names} on the host"),
-                            )
-                        }
-                        lampas_model::vulkan::HostEventKind::QueueIdle { queue } => (
-                            EventKind::Event,
-                            format!("Wait for queue {queue} idle on the host"),
-                        ),
-                        lampas_model::vulkan::HostEventKind::SemaphoreSignal {
-                            semaphore,
-                            value,
-                        } => (
-                            EventKind::Event,
-                            format!(
-                                "Signal semaphore {} to {value} on the host",
-                                capture.object_label(*semaphore)
-                            ),
-                        ),
-                        lampas_model::vulkan::HostEventKind::FenceReset { fences } => {
-                            let names = fences
-                                .iter()
-                                .filter(|fence| !fence.is_none())
-                                .map(|fence| capture.object_label(*fence))
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            (
-                                EventKind::Event,
-                                format!("Reset fence(s) {names} on the host"),
-                            )
-                        }
-                        lampas_model::vulkan::HostEventKind::EventWait { event: target } => (
-                            EventKind::Event,
-                            format!(
-                                "Wait for event {} on the host",
-                                capture.object_label(*target)
-                            ),
-                        ),
-                    };
-                    let index = walker.push_leaf_with(kind, label, Vec::new());
-                    if let lampas_model::vulkan::HostEventKind::Event { event: target, set } =
-                        &event.kind
-                    {
-                        walker.events[index].device_event = match set {
-                            true => Some(DeviceEvent::HostSet { event: *target }),
-                            false => Some(DeviceEvent::HostReset { event: *target }),
-                        };
-                    }
-                    if let lampas_model::vulkan::HostEventKind::EventWait { event: target } =
-                        &event.kind
-                    {
-                        walker.events[index].device_event =
-                            Some(DeviceEvent::HostWait { event: *target });
-                    }
-                }
-                FrameOp::EventStates(states) => {
-                    walker.begin_command_buffer();
-                    let signaled = states.states.iter().filter(|(_, set)| *set).count();
-                    let label = format!(
-                        "Event states at frame start ({signaled} of {} signaled)",
-                        states.states.len()
-                    );
-                    walker.push_leaf_with(EventKind::Marker, label, Vec::new());
-                }
-                FrameOp::HostImage(event) => {
-                    walker.begin_command_buffer();
-                    let (label, edges, syncs, flows) = host_image_event(capture, event);
-                    let index = walker.push_leaf_syncs(EventKind::HostImage, label, edges, syncs);
-                    walker.events[index].flows = flows;
-                }
-                FrameOp::HostWrite(write) => {
-                    walker.begin_command_buffer();
-                    let label = format!(
-                        "write {} byte(s) at {} of {} on the host",
-                        write.data.len(),
-                        write.offset,
-                        capture.object_label(write.resource)
-                    );
-                    walker.push_leaf_with(
-                        EventKind::HostWrite,
-                        label,
-                        vec![
-                            ResourceEdge::write_span(
-                                write.resource,
-                                ResourceSpan::bytes(write.offset, write.data.len() as u64),
-                            )
-                            .detailed(crate::access::HOST_WRITE_DETAIL),
-                        ],
-                    );
-                }
-                FrameOp::QueryPoolReset(reset) => {
-                    walker.begin_command_buffer();
-                    let label = format!(
-                        "Reset {} queries of {} on the host",
-                        reset.count,
-                        capture.object_label(reset.pool)
-                    );
-                    walker.push_leaf_with(EventKind::Query, label, Vec::new());
-                }
-                FrameOp::SparseBind(bind) => {
-                    if bind.frame_index != frame {
-                        continue;
-                    }
-                    walker.begin_command_buffer();
-                    let count = bind.buffers.len() + bind.opaque_images.len() + bind.images.len();
-                    let label = format!("Bind sparse memory for {count} resources");
-                    walker.push_leaf_with(EventKind::SparseBind, label, Vec::new());
-                }
-            }
-        }
-        if !snapshots_injected {
-            walker.inject_snapshot_reads(capture, frame);
-        }
+        walker.walk_operations(frame, true)?;
         dedup_bda_writes(&mut walker.events);
         let mut queues = walker.queues;
         link_dependencies(capture, frame, &mut queues);
@@ -1876,7 +1668,7 @@ impl Frame {
             });
         }
         let mut warnings = walker.warnings;
-        let unordered = crate::order::analyze(capture, frame, &walker.events, &mut warnings);
+        let unordered = crate::order::analyze(capture, frame, &walker.events, &mut warnings)?;
         Ok(Self {
             frame,
             events: walker.events,
@@ -1886,6 +1678,20 @@ impl Frame {
             warnings,
             unordered,
         })
+    }
+
+    pub(crate) fn walk_events(capture: &Capture, frame: u32) -> Result<Vec<Event>, crate::Error> {
+        let mut walker = Walker::new(capture);
+        walker.capture_frame = frame;
+        walker.walk_operations(frame, false)?;
+        if let Some(budget) = walker.budget {
+            return Err(crate::Error::CommandBudget {
+                recording: budget.recording,
+                ordinal: budget.ordinal,
+                limit: MAX_EXECUTED_COMMANDS,
+            });
+        }
+        Ok(walker.events)
     }
 
     pub fn queue_of(&self, event: usize) -> Option<&QueueTree> {
@@ -1993,6 +1799,7 @@ struct Walker<'a> {
     command_key: Option<(u32, u32)>,
     budget: Option<CommandBudget>,
     capture_frame: u32,
+    snapshots_injected: bool,
     warnings: Vec<String>,
     bda: crate::bda::BdaModel,
 }
@@ -2035,9 +1842,226 @@ impl<'a> Walker<'a> {
             command_key: None,
             budget: None,
             capture_frame: 0,
+            snapshots_injected: false,
             warnings: Vec::new(),
             bda: crate::bda::BdaModel::build(capture),
         }
+    }
+
+    fn walk_operations(&mut self, frame: u32, inject_snapshots: bool) -> Result<(), crate::Error> {
+        let capture = self.capture;
+        for operation in capture.frame_ops_for(frame) {
+            if inject_snapshots
+                && !self.snapshots_injected
+                && matches!(operation, FrameOp::Present(_))
+            {
+                self.inject_snapshot_reads(capture, frame);
+                self.snapshots_injected = true;
+            }
+            if self.budget.is_some() {
+                break;
+            }
+            let (queue, submission) = match operation {
+                FrameOp::Submit(submission) => (submission.queue, submission.sequence),
+                FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
+                FrameOp::Present(present) => (present.queue, present.sequence),
+                FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
+                FrameOp::EventStates(states) => (HOST_QUEUE, states.sequence),
+                FrameOp::HostImage(event) => (HOST_QUEUE, event.sequence),
+                FrameOp::HostWrite(write) => (HOST_QUEUE, write.sequence),
+                FrameOp::QueryPoolReset(reset) => (HOST_QUEUE, reset.sequence),
+                FrameOp::SparseBind(bind) => (bind.queue, bind.sequence),
+            };
+            self.command_ordinal = None;
+            self.enter_queue(queue, submission);
+            match operation {
+                FrameOp::Submit(submission) => {
+                    for recording in &submission.command_buffers {
+                        self.begin_command_buffer();
+                        self.walk_recording(recording.recording)?;
+                    }
+                }
+                FrameOp::Acquire(acquire) => {
+                    self.begin_command_buffer();
+                    let label = format!(
+                        "Acquire {} image {}",
+                        capture.object_label(acquire.swapchain),
+                        acquire.image_index
+                    );
+                    let edges = if acquire.image.is_none() {
+                        Vec::new()
+                    } else {
+                        vec![ResourceEdge::write(acquire.image)]
+                    };
+                    self.push_leaf_with(EventKind::Acquire, label, edges);
+                }
+                FrameOp::Present(present) => {
+                    self.begin_command_buffer();
+                    let label = if present.swapchains.len() == 1 {
+                        let entry = present.swapchains[0];
+                        format!(
+                            "Present {} image {}",
+                            capture.object_label(entry.swapchain),
+                            entry.image_index
+                        )
+                    } else {
+                        format!("Present {} swapchains", present.swapchains.len())
+                    };
+                    let edges: Vec<ResourceEdge> = present
+                        .swapchains
+                        .iter()
+                        .filter(|entry| !entry.image.is_none())
+                        .map(|entry| ResourceEdge::read(entry.image))
+                        .collect();
+                    self.push_leaf_with(EventKind::Present, label, edges);
+                }
+                FrameOp::HostEvent(event) => {
+                    self.begin_command_buffer();
+                    let (kind, label) = match &event.kind {
+                        lampas_model::vulkan::HostEventKind::Event { event: target, set } => {
+                            let action = if *set { "SetEvent" } else { "ResetEvent" };
+                            (
+                                EventKind::Event,
+                                format!("{action} {} on the host", capture.object_label(*target)),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::FenceWait { fences, all } => {
+                            let names = fences
+                                .iter()
+                                .filter(|fence| !fence.is_none())
+                                .map(|fence| capture.object_label(*fence))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (
+                                EventKind::Event,
+                                format!(
+                                    "Wait for {} fence(s) {names} on the host",
+                                    if *all { "all" } else { "any" }
+                                ),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
+                            let names = semaphores
+                                .iter()
+                                .map(|(semaphore, value)| {
+                                    format!("{} to {}", capture.object_label(*semaphore), value)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (
+                                EventKind::Event,
+                                format!("Wait for semaphore(s) {names} on the host"),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::QueueIdle { queue } => (
+                            EventKind::Event,
+                            format!("Wait for queue {queue} idle on the host"),
+                        ),
+                        lampas_model::vulkan::HostEventKind::SemaphoreSignal {
+                            semaphore,
+                            value,
+                        } => (
+                            EventKind::Event,
+                            format!(
+                                "Signal semaphore {} to {value} on the host",
+                                capture.object_label(*semaphore)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::FenceReset { fences } => {
+                            let names = fences
+                                .iter()
+                                .filter(|fence| !fence.is_none())
+                                .map(|fence| capture.object_label(*fence))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (
+                                EventKind::Event,
+                                format!("Reset fence(s) {names} on the host"),
+                            )
+                        }
+                        lampas_model::vulkan::HostEventKind::EventWait { event: target } => (
+                            EventKind::Event,
+                            format!(
+                                "Wait for event {} on the host",
+                                capture.object_label(*target)
+                            ),
+                        ),
+                    };
+                    let index = self.push_leaf_with(kind, label, Vec::new());
+                    if let lampas_model::vulkan::HostEventKind::Event { event: target, set } =
+                        &event.kind
+                    {
+                        self.events[index].device_event = match set {
+                            true => Some(DeviceEvent::HostSet { event: *target }),
+                            false => Some(DeviceEvent::HostReset { event: *target }),
+                        };
+                    }
+                    if let lampas_model::vulkan::HostEventKind::EventWait { event: target } =
+                        &event.kind
+                    {
+                        self.events[index].device_event =
+                            Some(DeviceEvent::HostWait { event: *target });
+                    }
+                }
+                FrameOp::EventStates(states) => {
+                    self.begin_command_buffer();
+                    let signaled = states.states.iter().filter(|(_, set)| *set).count();
+                    let label = format!(
+                        "Event states at frame start ({signaled} of {} signaled)",
+                        states.states.len()
+                    );
+                    self.push_leaf_with(EventKind::Marker, label, Vec::new());
+                }
+                FrameOp::HostImage(event) => {
+                    self.begin_command_buffer();
+                    let (label, edges, syncs, flows) = host_image_event(capture, event);
+                    let index = self.push_leaf_syncs(EventKind::HostImage, label, edges, syncs);
+                    self.events[index].flows = flows;
+                }
+                FrameOp::HostWrite(write) => {
+                    self.begin_command_buffer();
+                    let label = format!(
+                        "write {} byte(s) at {} of {} on the host",
+                        write.data.len(),
+                        write.offset,
+                        capture.object_label(write.resource)
+                    );
+                    self.push_leaf_with(
+                        EventKind::HostWrite,
+                        label,
+                        vec![
+                            ResourceEdge::write_span(
+                                write.resource,
+                                ResourceSpan::bytes(write.offset, write.data.len() as u64),
+                            )
+                            .detailed(crate::access::HOST_WRITE_DETAIL),
+                        ],
+                    );
+                }
+                FrameOp::QueryPoolReset(reset) => {
+                    self.begin_command_buffer();
+                    let label = format!(
+                        "Reset {} queries of {} on the host",
+                        reset.count,
+                        capture.object_label(reset.pool)
+                    );
+                    self.push_leaf_with(EventKind::Query, label, Vec::new());
+                }
+                FrameOp::SparseBind(bind) => {
+                    if bind.frame_index != frame {
+                        continue;
+                    }
+                    self.begin_command_buffer();
+                    let count = bind.buffers.len() + bind.opaque_images.len() + bind.images.len();
+                    let label = format!("Bind sparse memory for {count} resources");
+                    self.push_leaf_with(EventKind::SparseBind, label, Vec::new());
+                }
+            }
+        }
+        if inject_snapshots && !self.snapshots_injected {
+            self.inject_snapshot_reads(capture, frame);
+        }
+        Ok(())
     }
 
     fn begin_command_buffer(&mut self) {

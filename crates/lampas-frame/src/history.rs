@@ -592,6 +592,12 @@ impl Snapshot {
                     written |= 1u64 << (index.min(63) as u32);
                 }
             }
+        } else if after.len() == 1 {
+            for (index, candidate) in before.iter().enumerate() {
+                if differs(candidate.bytes(), after[0].bytes()) {
+                    written |= 1u64 << (index.min(63) as u32);
+                }
+            }
         } else {
             for (index, pair) in before.iter().zip(after.iter()).enumerate() {
                 if differs(pair.0.bytes(), pair.1.bytes()) {

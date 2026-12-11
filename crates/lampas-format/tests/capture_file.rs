@@ -7,7 +7,7 @@ use lampas_format::policy::Category;
 use lampas_format::reader::Verification;
 use lampas_format::section::SectionKind;
 use lampas_format::spool::{ChunkSpool, SpoolTarget};
-use lampas_format::{CaptureReader, Error, RecordCursor, Section, write};
+use lampas_format::{CaptureReader, Error, RawFile, RecordCursor, Section, write};
 
 fn unique_path(name: &str) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -223,6 +223,140 @@ fn record_cursor_replays_one_section_in_order() {
     assert!(cursor.exhausted());
     assert!(cursor.next_record().unwrap().is_none());
 
+    let _ = std::fs::remove_file(&fixture.path);
+}
+
+fn mutate_chunk_lengths(
+    pristine: &[u8],
+    offset: u64,
+    stored_len: Option<u32>,
+    raw_len: Option<u32>,
+    name: &str,
+) -> PathBuf {
+    let path = unique_path(name);
+    let mut bytes = pristine.to_vec();
+    let at = offset as usize;
+    if let Some(stored) = stored_len {
+        bytes[at + 8..at + 12].copy_from_slice(&stored.to_le_bytes());
+    }
+    if let Some(raw) = raw_len {
+        bytes[at + 12..at + 16].copy_from_slice(&raw.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    path
+}
+
+#[test]
+fn raw_file_open_rejects_section_directory_length_claim_beyond_format_limit() {
+    let path = unique_path("raw-sd-claim");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"LAMPACAP");
+    bytes.push(0);
+    bytes.push(34);
+    bytes.extend_from_slice(&[0, 0]);
+    bytes.extend_from_slice(&28u64.to_le_bytes());
+    bytes.extend_from_slice(&(1u32 << 28).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&999u32.to_le_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(&(1u32 << 28).to_le_bytes());
+    bytes.extend_from_slice(&(1u32 << 28).to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(RawFile::open(&path), Err(Error::SectionCount(_))));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn raw_file_scan_rejects_chunk_lengths_beyond_limits() {
+    let fixture = build_fixture("raw-scan-claims");
+    write_fixture(&fixture);
+    let pristine = std::fs::read(&fixture.path).unwrap();
+    let reader = CaptureReader::open(&fixture.path, Verification::Structural).unwrap();
+    let section = reader.directory().find(SectionKind::Contents).unwrap();
+
+    let huge_stored = mutate_chunk_lengths(
+        &pristine,
+        section.offset,
+        Some(u32::MAX),
+        None,
+        "raw-huge-stored",
+    );
+    let mut file = RawFile::open(&huge_stored).unwrap();
+    let entry = file.directory.find(SectionKind::Contents).unwrap();
+    assert!(matches!(file.scan(entry), Err(Error::ChunkTooLarge { .. })));
+
+    let huge_raw = mutate_chunk_lengths(
+        &pristine,
+        section.offset,
+        None,
+        Some((256 * 1024 * 1024) + 1),
+        "raw-huge-raw",
+    );
+    let mut file = RawFile::open(&huge_raw).unwrap();
+    let entry = file.directory.find(SectionKind::Contents).unwrap();
+    assert!(matches!(
+        file.scan(entry),
+        Err(Error::ChunkRawTooLarge { .. })
+    ));
+
+    let beyond_section = mutate_chunk_lengths(
+        &pristine,
+        section.offset,
+        Some(1 << 20),
+        None,
+        "raw-cross-section",
+    );
+    let mut file = RawFile::open(&beyond_section).unwrap();
+    let entry = file.directory.find(SectionKind::Contents).unwrap();
+    assert!(matches!(
+        file.scan(entry),
+        Err(Error::PayloadBeyondFile { .. })
+    ));
+
+    for path in [&huge_stored, &huge_raw, &beyond_section, &fixture.path] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn record_cursor_rejects_chunk_stored_length_beyond_limit() {
+    let fixture = build_fixture("cursor-claim");
+    write_fixture(&fixture);
+    let pristine = std::fs::read(&fixture.path).unwrap();
+    let reader = CaptureReader::open(&fixture.path, Verification::Structural).unwrap();
+    let section = reader.directory().find(SectionKind::Objects).unwrap();
+    let mutated = mutate_chunk_lengths(
+        &pristine,
+        section.offset,
+        Some(u32::MAX),
+        None,
+        "cursor-huge",
+    );
+    let mut cursor = RecordCursor::open(&mutated, section.offset, section.end()).unwrap();
+    assert!(matches!(
+        cursor.next_record(),
+        Err(Error::ChunkTooLarge { .. })
+    ));
+    let _ = std::fs::remove_file(&mutated);
+    let _ = std::fs::remove_file(&fixture.path);
+}
+
+#[test]
+fn raw_file_read_range_rejects_reads_past_the_file() {
+    let fixture = build_fixture("raw-range");
+    write_fixture(&fixture);
+    let mut file = RawFile::open(&fixture.path).unwrap();
+    assert!(matches!(
+        file.read_range(file.file_len - 4, 1024),
+        Err(Error::RangeBeyondFile { .. })
+    ));
+    assert!(matches!(
+        file.read_range(u64::MAX - 1, 1024),
+        Err(Error::RangeBeyondFile { .. })
+    ));
     let _ = std::fs::remove_file(&fixture.path);
 }
 

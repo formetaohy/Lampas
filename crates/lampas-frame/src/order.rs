@@ -1326,14 +1326,15 @@ impl Track {
                 })
                 .collect::<Vec<_>>();
             releases.sort_by_key(|release| release.pos.key());
-            let Some(release) = releases.last() else {
+            let Some(release) = releases
+                .iter()
+                .rev()
+                .find(|release| dependency(release, acquire))
+            else {
                 continue;
             };
-            if !dependency(release, acquire) {
-                continue;
-            }
             pairs.push(TransferPair {
-                release: (*release).clone(),
+                release: (**release).clone(),
                 acquire: acquire.clone(),
             });
         }
@@ -1658,6 +1659,7 @@ pub(crate) struct FrontierAccess {
     pub(crate) stage: u64,
     pub(crate) reads: u64,
     pub(crate) writes: u64,
+    pub(crate) write: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1669,7 +1671,7 @@ pub(crate) struct Frontier {
 }
 
 impl Frontier {
-    fn of(capture: &Capture, frame: u32) -> Self {
+    fn of(capture: &Capture, frame: u32) -> Result<Self, crate::Error> {
         crate::frontier::collect(capture, frame)
     }
 }
@@ -1679,10 +1681,10 @@ pub fn analyze(
     frame: u32,
     events: &[Event],
     warnings: &mut Vec<String>,
-) -> Vec<UnorderedSpan> {
+) -> Result<Vec<UnorderedSpan>, crate::Error> {
     validate_queue_order(events);
-    let frontier = Frontier::of(capture, frame);
-    let order = SubmissionOrder::build(capture, frame, &frontier, warnings);
+    let frontier = Frontier::of(capture, frame)?;
+    let order = SubmissionOrder::build(capture, frame, events, &frontier, warnings);
     let pairings = event_pairings(events, &order, &frontier);
     let barriers = Barriers::build(capture, events, &pairings);
     let instances = pass_instances(capture, events);
@@ -1713,7 +1715,7 @@ pub fn analyze(
             let covered: Vec<u64> = track.cells.range(start..end).map(|(key, _)| *key).collect();
             for key in covered {
                 if let Some(cell) = track.cells.get_mut(&key) {
-                    if access.writes != 0 {
+                    if access.write {
                         cell.writers = vec![previous];
                         cell.readers = BTreeMap::new();
                     } else {
@@ -1869,7 +1871,7 @@ pub fn analyze(
     }
     spans.sort_unstable();
     spans.dedup();
-    spans
+    Ok(spans)
 }
 
 fn describe(conflict: &Conflict, resource: ObjectId, place: &str) -> String {
@@ -2071,6 +2073,7 @@ impl SubmissionOrder {
     fn build(
         capture: &Capture,
         frame: u32,
+        events: &[Event],
         frontier: &Frontier,
         warnings: &mut Vec<String>,
     ) -> Self {
@@ -2151,11 +2154,21 @@ impl SubmissionOrder {
                             .push((event.sequence, *value));
                     }
                 }
+                FrameOp::SparseBind(bind) => {
+                    for signal in &bind.signals {
+                        signals
+                            .entry(signal.semaphore)
+                            .or_default()
+                            .push((bind.sequence, signal.value));
+                    }
+                    for wait in &bind.waits {
+                        waits.push((bind.sequence, wait.semaphore, wait.value));
+                    }
+                }
                 FrameOp::HostWrite(_)
                 | FrameOp::EventStates(_)
                 | FrameOp::HostImage(_)
-                | FrameOp::QueryPoolReset(_)
-                | FrameOp::SparseBind(_) => {}
+                | FrameOp::QueryPoolReset(_) => {}
             }
         }
         for signal in &frontier.signals {
@@ -2167,6 +2180,11 @@ impl SubmissionOrder {
         let mut submission_queue: BTreeMap<u64, u32> = BTreeMap::new();
         for submission in &submissions {
             submission_queue.insert(submission.sequence, submission.queue);
+        }
+        for operation in capture.frame_ops_for(frame) {
+            if let FrameOp::SparseBind(bind) = operation {
+                submission_queue.insert(bind.sequence, bind.queue);
+            }
         }
         for signal in &frontier.signals {
             submission_queue
@@ -2414,9 +2432,9 @@ impl SubmissionOrder {
                 };
                 match &event.kind {
                     lampas_model::vulkan::HostEventKind::QueueIdle { queue } => {
-                        for submission in &submissions {
-                            if submission.queue == *queue && submission.sequence < event.sequence {
-                                covers(submission.sequence, event.sequence);
+                        for (&sequence, &submission_queue_id) in &submission_queue {
+                            if submission_queue_id == *queue && sequence < event.sequence {
+                                covers(sequence, event.sequence);
                             }
                         }
                     }
@@ -2436,11 +2454,7 @@ impl SubmissionOrder {
                     }
                     lampas_model::vulkan::HostEventKind::SemaphoreWait { semaphores } => {
                         for (semaphore, value) in semaphores {
-                            let timeline_semaphore = capture.objects.iter().any(|entry| {
-                                entry.id == *semaphore
-                                    && matches!(&entry.object, Object::Semaphore(object) if object.timeline)
-                            });
-                            if !timeline_semaphore {
+                            if !timeline.contains(semaphore) {
                                 if let Some(candidates) = signals.get(semaphore)
                                     && let Some(earliest) = candidates
                                         .iter()
@@ -2454,19 +2468,32 @@ impl SubmissionOrder {
                                         .min()
                                 {
                                     consumed.entry(*semaphore).or_default().insert(earliest);
+                                    covers(earliest, event.sequence);
+                                    if let Some(producer_queue) = queue_of(earliest) {
+                                        for (&sequence, &submission_queue_id) in &submission_queue {
+                                            if submission_queue_id == producer_queue
+                                                && sequence <= earliest
+                                            {
+                                                covers(sequence, event.sequence);
+                                            }
+                                        }
+                                    }
                                 }
                                 continue;
                             }
-                            let candidates: Vec<(u64, u32)> = submissions
-                                .iter()
-                                .filter(|submission| {
-                                    submission.sequence < event.sequence
-                                        && submission.signals.iter().any(|signal| {
-                                            signal.semaphore == *semaphore && signal.value >= *value
+                            let candidates: Vec<(u64, u32)> = signals
+                                .get(semaphore)
+                                .map(|list| {
+                                    list.iter()
+                                        .filter(|(producer, signal_value)| {
+                                            *signal_value >= *value && *producer < event.sequence
                                         })
+                                        .filter_map(|(producer, _)| {
+                                            queue_of(*producer).map(|queue| (*producer, queue))
+                                        })
+                                        .collect()
                                 })
-                                .map(|submission| (submission.sequence, submission.queue))
-                                .collect();
+                                .unwrap_or_default();
                             if candidates.is_empty() {
                                 continue;
                             }
@@ -2479,38 +2506,100 @@ impl SubmissionOrder {
                                     .map(|(sequence, _)| *sequence)
                                     .min()
                                     .unwrap_or(0);
-                                for submission in &submissions {
-                                    if submission.queue == queue && submission.sequence <= satisfier
-                                    {
-                                        covers(submission.sequence, event.sequence);
+                                for (&sequence, &submission_queue_id) in &submission_queue {
+                                    if submission_queue_id == queue && sequence <= satisfier {
+                                        covers(sequence, event.sequence);
                                     }
                                 }
                             } else {
-                                for submission in &submissions {
-                                    let before_all = candidates.iter().all(|(sequence, _)| {
-                                        lattice.ordered(submission.sequence, *sequence)
+                                for (&sequence, &submission_queue_id) in &submission_queue {
+                                    if queue_of(sequence) != Some(submission_queue_id) {
+                                        continue;
+                                    }
+                                    let before_all = candidates.iter().all(|(candidate, _)| {
+                                        lattice.ordered(sequence, *candidate)
                                     });
                                     if before_all {
-                                        covers(submission.sequence, event.sequence);
+                                        covers(sequence, event.sequence);
                                     }
                                 }
                             }
                         }
                     }
                     lampas_model::vulkan::HostEventKind::EventWait { event: target } => {
-                        for operation in capture.frame_ops_for(frame) {
-                            let FrameOp::HostEvent(producer_event) = operation else {
-                                continue;
-                            };
-                            let lampas_model::vulkan::HostEventKind::Event {
-                                event: produced,
-                                set: true,
-                            } = &producer_event.kind
-                            else {
-                                continue;
-                            };
-                            if *produced == *target && producer_event.sequence < event.sequence {
-                                covers(producer_event.sequence, event.sequence);
+                        let mut latest: Option<(u64, bool, Option<u32>)> = None;
+                        let mut consider = |sequence: u64, set: bool, queue: Option<u32>| {
+                            if sequence < event.sequence
+                                && latest.is_none_or(|(current, _, _)| sequence > current)
+                            {
+                                latest = Some((sequence, set, queue));
+                            }
+                        };
+                        for state in &frontier.events {
+                            match state {
+                                FrontierEvent::DeviceSet {
+                                    event: produced,
+                                    queue,
+                                    submission,
+                                    ..
+                                } if produced == target => {
+                                    consider(*submission, true, Some(*queue));
+                                }
+                                FrontierEvent::DeviceReset {
+                                    event: produced,
+                                    queue,
+                                    submission,
+                                } if produced == target => {
+                                    consider(*submission, false, Some(*queue));
+                                }
+                                FrontierEvent::HostSet {
+                                    event: produced,
+                                    submission,
+                                } if produced == target => {
+                                    consider(*submission, true, None);
+                                }
+                                FrontierEvent::HostReset {
+                                    event: produced,
+                                    submission,
+                                } if produced == target => {
+                                    consider(*submission, false, None);
+                                }
+                                _ => {}
+                            }
+                        }
+                        for item in events {
+                            match &item.device_event {
+                                Some(DeviceEvent::Set {
+                                    event: produced, ..
+                                }) if produced == target => {
+                                    consider(item.submission, true, Some(item.queue));
+                                }
+                                Some(DeviceEvent::Reset {
+                                    event: produced, ..
+                                }) if produced == target => {
+                                    consider(item.submission, false, Some(item.queue));
+                                }
+                                Some(DeviceEvent::HostSet { event: produced })
+                                    if produced == target =>
+                                {
+                                    consider(item.submission, true, None);
+                                }
+                                Some(DeviceEvent::HostReset { event: produced })
+                                    if produced == target =>
+                                {
+                                    consider(item.submission, false, None);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some((sequence, true, queue)) = latest {
+                            covers(sequence, event.sequence);
+                            if let Some(queue_id) = queue {
+                                for (&covered, &submission_queue_id) in &submission_queue {
+                                    if submission_queue_id == queue_id && covered <= sequence {
+                                        covers(covered, event.sequence);
+                                    }
+                                }
                             }
                         }
                     }

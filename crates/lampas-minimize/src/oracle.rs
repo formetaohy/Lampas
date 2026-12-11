@@ -26,6 +26,8 @@ pub enum Error {
     OracleOutput,
     #[error("the capture holds no submitted command buffers to minimize")]
     EmptyUniverse,
+    #[error("the recordings section carries no command index")]
+    MissingCommandIndex,
     #[error("frame level pruning broke the oracle on the untouched capture, so pruning is unsound")]
     PruneUnsound,
     #[error("the final minimized capture no longer satisfies the oracle")]

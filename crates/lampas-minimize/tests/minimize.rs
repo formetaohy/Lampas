@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::raw::{RawChunk, RawFile};
-use lampas_format::{
-    CHUNK_HEADER_LEN, Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids,
-};
+use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
 use lampas_frame::Capture;
 use lampas_minimize::scan::{CapturePlan, Unit};
 use lampas_minimize::{Oracle, Selection, Verdict, minimize, rewrite};
@@ -28,30 +26,11 @@ fn scratch_path(output: &Path) -> PathBuf {
     PathBuf::from(base)
 }
 
-fn header_of(chunk: &RawChunk) -> lampas_format::reader::RawHeader {
-    lampas_format::reader::RawHeader {
-        id: chunk.id,
-        flags: chunk.flags,
-        category: chunk.category,
-        part: chunk.part,
-        last: chunk.last,
-        stored_len: chunk.stored_len,
-        raw_len: chunk.raw_len,
-        checksum: chunk.checksum,
-    }
-}
-
 fn payload_of(file: &mut RawFile, chunk: &RawChunk) -> Option<Vec<u8>> {
     if chunk.fragmented {
         return None;
     }
-    let stored = file
-        .read_range(
-            chunk.offset + CHUNK_HEADER_LEN as u64,
-            u64::from(chunk.stored_len),
-        )
-        .ok()?;
-    lampas_format::reader::decode_payload(&header_of(chunk), stored).ok()
+    file.chunk_payload(chunk).ok()
 }
 
 #[derive(Default)]
@@ -125,10 +104,17 @@ impl Oracle for AlwaysOracle {
 }
 
 fn build_input(path: &Path) {
+    build_input_with(path, 0, true);
+}
+
+fn build_input_with(path: &Path, run_offset: u64, keep_index: bool) {
     let target = SpoolTarget::beside(path);
     let mut objects = ChunkSpool::new(&target);
+    let payload = Record::Warning("minimize-fixture".to_owned())
+        .encode()
+        .unwrap();
     objects
-        .push(ids::WARNING, Category::Metadata, b"minimize-fixture")
+        .push(ids::WARNING, Category::Metadata, &payload)
         .unwrap();
     let contents = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
@@ -181,18 +167,20 @@ fn build_input(path: &Path) {
     recordings
         .push(ids::COMMAND, Category::Command, &encoder.finish())
         .unwrap();
-    let payload = Record::CommandIndex {
-        runs: vec![CommandRun {
-            recording: 2,
-            offset: 0,
-            commands: 4,
-        }],
-    }
-    .encode()
-    .unwrap();
-    recordings
-        .push(ids::COMMAND_INDEX, Category::Command, &payload)
+    if keep_index {
+        let payload = Record::CommandIndex {
+            runs: vec![CommandRun {
+                recording: 2,
+                offset: run_offset,
+                commands: 4,
+            }],
+        }
+        .encode()
         .unwrap();
+        recordings
+            .push(ids::COMMAND_INDEX, Category::Command, &payload)
+            .unwrap();
+    }
     lampas_format::write(
         path,
         GraphicsApi::Vulkan,
@@ -373,6 +361,52 @@ fn minimize_with_always_holding_oracle_keeps_one_of_each() {
     for path in [&input, &output] {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[test]
+fn rewrite_rejects_command_run_offset_beyond_the_recordings_section() {
+    let input = unique_path("bogus-run-offset");
+    let output = unique_path("bogus-run-offset-output");
+    build_input_with(&input, 1 << 40, true);
+    let plan = build_plan();
+    let result = rewrite(&input, &output, &plan, &plan.full(), false);
+    assert!(matches!(
+        result,
+        Err(lampas_minimize::oracle::Error::Format(
+            lampas_format::Error::OffsetBeyondSection { .. }
+        ))
+    ));
+    assert!(!output.exists());
+    let _ = std::fs::remove_file(&input);
+}
+
+#[test]
+fn frame_load_rejects_command_run_offset_beyond_the_recordings_section() {
+    let input = unique_path("bogus-run-offset-load");
+    build_input_with(&input, 1 << 40, true);
+    let result = Capture::load_metadata(&input);
+    assert!(matches!(
+        result,
+        Err(lampas_frame::Error::Capture(
+            lampas_format::Error::OffsetBeyondSection { .. }
+        ))
+    ));
+    let _ = std::fs::remove_file(&input);
+}
+
+#[test]
+fn rewrite_rejects_recordings_without_command_index() {
+    let input = unique_path("missing-index");
+    let output = unique_path("missing-index-output");
+    build_input_with(&input, 0, false);
+    let plan = build_plan();
+    let result = rewrite(&input, &output, &plan, &plan.full(), false);
+    assert!(matches!(
+        result,
+        Err(lampas_minimize::oracle::Error::MissingCommandIndex)
+    ));
+    assert!(!output.exists());
+    let _ = std::fs::remove_file(&input);
 }
 
 #[test]

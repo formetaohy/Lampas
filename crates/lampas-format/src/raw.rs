@@ -3,14 +3,16 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use lampas_core::GraphicsApi;
-use lampas_core::binary::Reader as PayloadReader;
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::error::Error;
 use crate::policy::Category;
-use crate::reader::parse_raw_header;
+use crate::reader::{
+    RawHeader, decode_payload, parse_raw_header, read_directory_checked, read_file_header,
+    validate_chunk_sizes, validate_chunk_span,
+};
 use crate::section::{SectionDirectory, SectionEntry};
-use crate::stream::{CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT};
-use crate::writer::{HEADER_LEN, MAGIC};
+use crate::stream::{CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_RECORD_BYTES};
 
 pub struct RawChunk {
     pub id: crate::ChunkId,
@@ -32,6 +34,19 @@ impl RawChunk {
             .saturating_add(CHUNK_HEADER_LEN as u64)
             .saturating_add(u64::from(self.stored_len))
     }
+
+    pub fn header(&self) -> RawHeader {
+        RawHeader {
+            id: self.id,
+            flags: self.flags,
+            category: self.category,
+            part: self.part,
+            last: self.last,
+            stored_len: self.stored_len,
+            raw_len: self.raw_len,
+            checksum: self.checksum,
+        }
+    }
 }
 
 pub struct RawFile {
@@ -45,27 +60,10 @@ impl RawFile {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let mut header = [0u8; HEADER_LEN];
-        reader.read_exact(&mut header).map_err(Error::Io)?;
-        if header[..8] != MAGIC {
-            return Err(Error::Magic(header[..8].try_into().expect("magic")));
-        }
-        if header[9] != crate::writer::FORMAT_VERSION {
-            return Err(Error::Version {
-                expected: crate::writer::FORMAT_VERSION,
-                found: header[9],
-            });
-        }
-        let api = GraphicsApi::from_code(header[8]).ok_or(Error::Api(header[8]))?;
-        let mut raw = [0u8; CHUNK_HEADER_LEN];
-        reader.read_exact(&mut raw).map_err(Error::Io)?;
-        let length = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        let mut payload = vec![0u8; length as usize];
-        reader.read_exact(&mut payload).map_err(Error::Io)?;
-        let mut body = PayloadReader::new(&payload);
-        let directory = SectionDirectory::decode(&mut body)?;
-        body.finish()?;
-        let file_len = reader.get_ref().metadata()?.len();
+        let (header, api) = read_file_header(&mut reader, None)?;
+        let mut hasher = Xxh3::new();
+        let (directory, _, file_len) =
+            read_directory_checked(&mut reader, &mut hasher, false, &header)?;
         Ok(Self {
             file: reader,
             api,
@@ -75,6 +73,13 @@ impl RawFile {
     }
 
     pub fn scan(&mut self, section: SectionEntry) -> Result<Vec<RawChunk>, Error> {
+        if section.end() > self.file_len {
+            return Err(Error::SectionBeyondFile {
+                section: section.kind.name(),
+                end: section.end(),
+                file: self.file_len,
+            });
+        }
         self.file
             .seek(SeekFrom::Start(section.offset))
             .map_err(Error::Io)?;
@@ -84,10 +89,17 @@ impl RawFile {
             let mut raw = [0u8; CHUNK_HEADER_LEN];
             read_exact(&mut self.file, &mut raw)?;
             let header = parse_raw_header(&raw)?;
-            let stored = u64::from(header.stored_len);
-            self.file
-                .seek(SeekFrom::Current(stored as i64))
-                .map_err(Error::Io)?;
+            validate_chunk_sizes(&header)?;
+            let payload_offset = position.saturating_add(CHUNK_HEADER_LEN as u64);
+            validate_chunk_span(&header, payload_offset, self.file_len)?;
+            let end = payload_offset.saturating_add(u64::from(header.stored_len));
+            if end > section.end() {
+                return Err(Error::ChunkCrossesSection {
+                    id: header.id,
+                    section: section.kind.name(),
+                    offset: position,
+                });
+            }
             chunks.push(RawChunk {
                 id: header.id,
                 category: header.category,
@@ -101,9 +113,10 @@ impl RawFile {
                 checksum: header.checksum,
                 compressed: header.flags & FLAG_COMPRESSED != 0,
             });
-            position = position
-                .saturating_add(CHUNK_HEADER_LEN as u64)
-                .saturating_add(stored);
+            position = end;
+            self.file
+                .seek(SeekFrom::Start(position))
+                .map_err(Error::Io)?;
         }
         if position != section.end() {
             return Err(Error::SectionUndersized(section.kind.name()));
@@ -112,10 +125,77 @@ impl RawFile {
     }
 
     pub fn read_range(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        let end = offset.checked_add(len).ok_or(Error::RangeBeyondFile {
+            offset,
+            length: len,
+            file: self.file_len,
+        })?;
+        if end > self.file_len {
+            return Err(Error::RangeBeyondFile {
+                offset,
+                length: len,
+                file: self.file_len,
+            });
+        }
+        let len = usize::try_from(len).map_err(|_| Error::RangeBeyondFile {
+            offset,
+            length: len,
+            file: self.file_len,
+        })?;
         self.file.seek(SeekFrom::Start(offset)).map_err(Error::Io)?;
-        let mut bytes = vec![0u8; len as usize];
+        let mut bytes = vec![0u8; len];
         read_exact(&mut self.file, &mut bytes)?;
         Ok(bytes)
+    }
+
+    pub fn chunk_payload(&mut self, chunk: &RawChunk) -> Result<Vec<u8>, Error> {
+        let stored = self.read_range(
+            chunk.offset.saturating_add(CHUNK_HEADER_LEN as u64),
+            u64::from(chunk.stored_len),
+        )?;
+        decode_payload(&chunk.header(), stored)
+    }
+
+    pub fn assembled_payload(
+        &mut self,
+        chunks: &[RawChunk],
+        start: usize,
+    ) -> Result<(Vec<u8>, usize), Error> {
+        let first = chunks.get(start).ok_or(Error::MissingEnd)?;
+        if first.part != 0 {
+            return Err(Error::ChunkFlags { id: first.id });
+        }
+        let mut payload = self.chunk_payload(first)?;
+        let mut consumed = 1usize;
+        if first.fragmented && !first.last {
+            loop {
+                let chunk = chunks
+                    .get(start + consumed)
+                    .ok_or(Error::TruncatedFragment { id: first.id })?;
+                let expected = u16::try_from(consumed).map_err(|_| Error::FragmentOverflow {
+                    id: first.id,
+                    part: u16::MAX,
+                })?;
+                if chunk.id != first.id || !chunk.fragmented || chunk.part != expected {
+                    return Err(Error::ChunkFlags { id: chunk.id });
+                }
+                let part_payload = self.chunk_payload(chunk)?;
+                let total = (payload.len() as u64).saturating_add(part_payload.len() as u64);
+                if total > MAX_RECORD_BYTES {
+                    return Err(Error::RecordTooLarge {
+                        id: first.id,
+                        size: total,
+                        limit: MAX_RECORD_BYTES,
+                    });
+                }
+                payload.extend_from_slice(&part_payload);
+                consumed += 1;
+                if chunk.last {
+                    break;
+                }
+            }
+        }
+        Ok((payload, consumed))
     }
 }
 
