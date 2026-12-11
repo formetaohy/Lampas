@@ -22,7 +22,6 @@ pub struct FrameScan {
     frame: u32,
     recordings: BTreeSet<u32>,
     events: BTreeMap<u32, Vec<BuildEvent>>,
-    build_positions: std::collections::BTreeMap<u32, Vec<BuildPosition>>,
     write_positions: std::collections::BTreeMap<ObjectId, Vec<BuildPosition>>,
     positioned_builds: Vec<(BuildPosition, AccelerationStructureBuild)>,
 }
@@ -68,10 +67,6 @@ impl FrameScan {
                     }
                     Command::BuildAccelerationStructures { builds } => {
                         for build in builds {
-                            scan.build_positions
-                                .entry(build.destination.raw())
-                                .or_default()
-                                .push(position);
                             scan.positioned_builds.push((position, build.clone()));
                         }
                         events.push(BuildEvent::Build(builds.clone()));
@@ -181,10 +176,6 @@ fn write_targets(command: &Command) -> Vec<ObjectId> {
 }
 
 impl FrameScan {
-    pub fn build_positions(&self) -> &std::collections::BTreeMap<u32, Vec<BuildPosition>> {
-        &self.build_positions
-    }
-
     pub fn write_positions(&self) -> &std::collections::BTreeMap<ObjectId, Vec<BuildPosition>> {
         &self.write_positions
     }

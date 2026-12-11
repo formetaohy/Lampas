@@ -36,21 +36,41 @@ struct Attributed {
     data: Vec<u8>,
 }
 
-fn attribute_segment(memory: ObjectId, start: u64, bytes: &[u8], into: &mut Vec<Attributed>) {
+fn resolve_owner_spans(
+    memory: ObjectId,
+    cache: &mut std::collections::BTreeMap<ObjectId, Vec<(ObjectId, ResourceSpan)>>,
+) -> Vec<(ObjectId, ResourceSpan)> {
+    cache
+        .entry(memory)
+        .or_insert_with(|| {
+            let owners: Vec<state::MemoryOwner> = tables()
+                .memory_owners_read()
+                .get(&memory)
+                .cloned()
+                .unwrap_or_default();
+            owners
+                .into_iter()
+                .filter_map(|owner| {
+                    resource_span(owner.resource)
+                        .filter(|span| span.memory == memory)
+                        .map(|span| (owner.resource, span))
+                })
+                .collect()
+        })
+        .clone()
+}
+
+fn attribute_segment(
+    memory: ObjectId,
+    start: u64,
+    bytes: &[u8],
+    cache: &mut std::collections::BTreeMap<ObjectId, Vec<(ObjectId, ResourceSpan)>>,
+    into: &mut Vec<Attributed>,
+) {
     let end = start.saturating_add(bytes.len() as u64);
-    let owners: Vec<state::MemoryOwner> = tables()
-        .memory_owners_read()
-        .get(&memory)
-        .cloned()
-        .unwrap_or_default();
+    let owners = resolve_owner_spans(memory, cache);
     let mut covered: Vec<(u64, u64)> = Vec::new();
-    for owner in owners {
-        let Some(span) = resource_span(owner.resource) else {
-            continue;
-        };
-        if span.memory != memory {
-            continue;
-        }
+    for (resource, span) in owners {
         let first = start.max(span.bind);
         let last = end.min(span.bind.saturating_add(span.size));
         if last <= first {
@@ -63,7 +83,7 @@ fn attribute_segment(memory: ObjectId, start: u64, bytes: &[u8], into: &mut Vec<
             continue;
         }
         into.push(Attributed {
-            resource: owner.resource,
+            resource,
             offset: first - span.bind,
             memory,
             memory_offset: first,
@@ -123,33 +143,55 @@ impl Layer {
             state::sweep_descriptor_writes_shared(memory, &segments);
         }
         let mut attributed = Vec::new();
+        let mut owner_cache: std::collections::BTreeMap<ObjectId, Vec<(ObjectId, ResourceSpan)>> =
+            std::collections::BTreeMap::new();
         for (memory, start, bytes) in sweep.writes() {
-            attribute_segment(*memory, *start, bytes, &mut attributed);
+            attribute_segment(*memory, *start, bytes, &mut owner_cache, &mut attributed);
         }
         {
             let mut ranges = tables().host_write_ranges_write();
             for write in &attributed {
                 let end = write.memory_offset.saturating_add(write.data.len() as u64);
                 ranges.insert(write.memory, write.memory_offset, end);
-                crate::dirty::note_memory_write(write.memory, write.memory_offset, end);
-                if write.resource != write.memory {
-                    crate::dirty::note_write(
-                        write.resource,
-                        write.offset,
-                        write.offset.saturating_add(write.data.len() as u64),
-                    );
-                }
             }
         }
-        for write in attributed {
-            self.record_host_write(
-                write.resource,
-                write.offset,
-                write.memory,
-                write.memory_offset,
-                write.data,
-            );
+        let mut notes = Vec::with_capacity(attributed.len().saturating_mul(2));
+        for write in &attributed {
+            let end = write.memory_offset.saturating_add(write.data.len() as u64);
+            notes.push((write.memory, write.memory_offset, end));
+            if write.resource != write.memory {
+                notes.push((
+                    write.resource,
+                    write.offset,
+                    write.offset.saturating_add(write.data.len() as u64),
+                ));
+            }
         }
+        crate::dirty::note_writes_batch(&notes);
+        let mut records = Vec::new();
+        for write in attributed {
+            if write.data.is_empty()
+                || !self.capturing()
+                || self.boundary_taken
+                || !self.frame_open
+                || !self.captures_frame()
+            {
+                continue;
+            }
+            self.frame.insert_host(write.resource);
+            self.frame.insert_host(write.memory);
+            let sequence = self.next_sequence();
+            records.push(lampas_model::Record::HostWrite(HostWrite {
+                sequence,
+                frame_index: self.frame_index,
+                resource: write.resource,
+                offset: write.offset,
+                memory: write.memory,
+                memory_offset: write.memory_offset,
+                data: write.data,
+            }));
+        }
+        self.extend_frame_stream_batch(records);
         if !sweep.uncovered.is_empty() {
             self.warning(
                 "host writes could not reach the driver mapping because no live mapping covers them, so the device reads stale content there"
@@ -162,34 +204,6 @@ impl Layer {
                     .to_owned(),
             );
         }
-    }
-
-    fn record_host_write(
-        &mut self,
-        resource: ObjectId,
-        offset: u64,
-        memory: ObjectId,
-        memory_offset: u64,
-        data: Vec<u8>,
-    ) {
-        if data.is_empty() || !self.capturing() || self.boundary_taken || !self.frame_open {
-            return;
-        }
-        if !self.captures_frame() {
-            return;
-        }
-        self.frame.insert_host(resource);
-        self.frame.insert_host(memory);
-        let sequence = self.next_sequence();
-        self.extend_frame_stream(lampas_model::Record::HostWrite(HostWrite {
-            sequence,
-            frame_index: self.frame_index,
-            resource,
-            offset,
-            memory,
-            memory_offset,
-            data,
-        }));
     }
 }
 

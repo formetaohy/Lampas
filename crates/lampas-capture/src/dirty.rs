@@ -424,12 +424,11 @@ fn tracker_read() -> std::sync::RwLockReadGuard<'static, DirtyTracker> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub fn note_write(resource: ObjectId, start: u64, end: u64) {
-    tracker_write().note(resource, start, end);
-}
-
-pub fn note_memory_write(memory: ObjectId, start: u64, end: u64) {
-    note_write(memory, start, end);
+pub fn note_writes_batch(writes: &[(ObjectId, u64, u64)]) {
+    let mut tracker = tracker_write();
+    for (resource, start, end) in writes {
+        tracker.note(*resource, *start, *end);
+    }
 }
 
 pub fn image_cell_dirty(resource: ObjectId, aspect: u32, mip_level: u32, array_layer: u32) -> bool {

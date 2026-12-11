@@ -1711,6 +1711,24 @@ impl Layer {
         );
     }
 
+    pub(crate) fn extend_frame_stream_batch(&mut self, records: Vec<Record>) {
+        if records.is_empty() {
+            return;
+        }
+        let batch: Vec<lampas_format::Record> = records
+            .into_iter()
+            .map(|record| {
+                let payload = record
+                    .encode()
+                    .expect("lampas frame record encoding must succeed");
+                lampas_format::Record::new(record.chunk_id(), record.category(), payload)
+            })
+            .collect();
+        self.frames
+            .push_batch(&[batch])
+            .expect("lampas capture stream append must succeed");
+    }
+
     fn finish(&mut self, counters: (u64, u64, u64), contents: lampas_format::ChunkSpool) {
         if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
@@ -1764,7 +1782,7 @@ impl Layer {
         self.record(Record::CaptureOverhead(overhead));
         tables().finish_capture();
         match crate::state::detach_capture(self, contents) {
-            Ok(Some(payload)) => crate::io::write_reported(payload),
+            Ok(Some(payload)) => crate::finalize::submit(payload),
             Ok(None) => {}
             Err(error) => eprintln!("w capture failed: {error}"),
         }
