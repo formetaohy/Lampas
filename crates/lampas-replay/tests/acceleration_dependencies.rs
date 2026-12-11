@@ -9,7 +9,9 @@ use lampas_model::vulkan::{
     Object,
 };
 use lampas_replay::Error;
-use lampas_replay::scan::{BuildPosition, acceleration_dependencies, build_instance_stage};
+use lampas_replay::scan::{
+    BuildPosition, acceleration_dependencies, build_instance_stage, instance_references,
+};
 
 const FRAME: u32 = 7;
 const PARENT_ADDRESS: u64 = 0x1000;
@@ -400,5 +402,65 @@ fn build_instance_stage_decision_table() {
             assert!(message.contains("both sides"), "message: {message}");
         }
         other => panic!("expected both-sides rejection, got {other:?}"),
+    }
+}
+
+fn instances_mut(build: &mut AccelerationStructureBuild) -> &mut BufferSlice {
+    match &mut build.geometries[0] {
+        BuildGeometry::Instances { instances, .. } => instances,
+        other => panic!("expected instances geometry, got {other:?}"),
+    }
+}
+
+#[test]
+fn direct_instance_beyond_captured_bytes_is_rejected() {
+    let capture = capture_with(None, Some(instance_data(&[CHILD_ADDRESS])));
+    let build = direct_build(parent(), 2);
+    let result = dependencies(&capture, &[(BuildPosition(10, 3), build)], &BTreeMap::new());
+    rejected(result, "beyond");
+}
+
+#[test]
+fn direct_instance_offset_overflow_is_rejected() {
+    let mut build = direct_build(parent(), 1);
+    instances_mut(&mut build).offset = u64::MAX - 8;
+    let result = instance_references(&build, 0, &instance_data(&[CHILD_ADDRESS]));
+    match result {
+        Err(Error::UnsupportedCapture(message)) => assert!(message.contains("overflows")),
+        other => panic!("expected overflow rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn direct_build_without_range_for_geometry_is_rejected() {
+    let build = instance_build(parent(), BuildRanges::Direct(Vec::new()));
+    let result = instance_references(&build, 0, &instance_data(&[CHILD_ADDRESS]));
+    match result {
+        Err(Error::UnsupportedCapture(message)) => assert!(message.contains("no build range")),
+        other => panic!("expected missing-range rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn indirect_instance_offset_overflow_is_rejected() {
+    let mut build = instance_build(
+        parent(),
+        BuildRanges::Indirect {
+            indirect: IndirectBuild {
+                address: BufferSlice {
+                    buffer: instance_buffer(),
+                    offset: 0,
+                },
+                stride: 8,
+                geometry_count: 1,
+            },
+            max_primitive_counts: vec![2],
+        },
+    );
+    instances_mut(&mut build).offset = u64::MAX - 8;
+    let result = instance_references(&build, 0, &instance_data(&[CHILD_ADDRESS]));
+    match result {
+        Err(Error::UnsupportedCapture(message)) => assert!(message.contains("overflows")),
+        other => panic!("expected overflow rejection, got {other:?}"),
     }
 }

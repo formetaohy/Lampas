@@ -33,71 +33,72 @@ pub fn split_by_realm(
     inputs: PipelineInputs,
     scene: &Scene,
     realms: usize,
-) -> Vec<(usize, PipelineInputs)> {
+) -> Result<Vec<(usize, PipelineInputs)>, Error> {
+    fn attributed(scene: &Scene, id: ObjectId, realms: usize) -> Result<usize, Error> {
+        let owner = scene.owner(id)?;
+        if owner >= realms {
+            return Err(Error::DeviceOutOfRange {
+                object: id,
+                device: owner as u32,
+                realms,
+            });
+        }
+        Ok(owner)
+    }
+    fn group(
+        grouped: &mut std::collections::BTreeMap<usize, PipelineInputs>,
+        realm: usize,
+    ) -> &mut PipelineInputs {
+        grouped.entry(realm).or_insert_with(|| PipelineInputs {
+            tables: PipelineTables::default(),
+            graphics: Vec::new(),
+            compute: Vec::new(),
+            ray_tracing: Vec::new(),
+        })
+    }
     let mut grouped: std::collections::BTreeMap<usize, PipelineInputs> =
         std::collections::BTreeMap::new();
     let tables = inputs.tables;
     for (id, pipeline) in inputs.graphics {
-        grouped
-            .entry(scene.owner(id).min(realms - 1))
-            .or_insert_with(|| PipelineInputs {
-                tables: PipelineTables::default(),
-                graphics: Vec::new(),
-                compute: Vec::new(),
-                ray_tracing: Vec::new(),
-            })
-            .graphics
-            .push((id, pipeline));
+        let realm = attributed(scene, id, realms)?;
+        group(&mut grouped, realm).graphics.push((id, pipeline));
     }
     for (id, pipeline) in inputs.compute {
-        grouped
-            .entry(scene.owner(id).min(realms - 1))
-            .or_insert_with(|| PipelineInputs {
-                tables: PipelineTables::default(),
-                graphics: Vec::new(),
-                compute: Vec::new(),
-                ray_tracing: Vec::new(),
-            })
-            .compute
-            .push((id, pipeline));
+        let realm = attributed(scene, id, realms)?;
+        group(&mut grouped, realm).compute.push((id, pipeline));
     }
     for (id, pipeline) in inputs.ray_tracing {
-        grouped
-            .entry(scene.owner(id).min(realms - 1))
-            .or_insert_with(|| PipelineInputs {
-                tables: PipelineTables::default(),
-                graphics: Vec::new(),
-                compute: Vec::new(),
-                ray_tracing: Vec::new(),
-            })
-            .ray_tracing
-            .push((id, pipeline));
+        let realm = attributed(scene, id, realms)?;
+        group(&mut grouped, realm).ray_tracing.push((id, pipeline));
     }
     let mut result = Vec::new();
     for (realm, mut inputs) in grouped {
+        let mut shaders = std::collections::BTreeMap::new();
+        for (id, handle) in &tables.shaders {
+            if scene.owner(*id)? == realm {
+                shaders.insert(*id, *handle);
+            }
+        }
+        let mut pipeline_layouts = std::collections::BTreeMap::new();
+        for (id, handle) in &tables.pipeline_layouts {
+            if scene.owner(*id)? == realm {
+                pipeline_layouts.insert(*id, *handle);
+            }
+        }
+        let mut render_passes = std::collections::BTreeMap::new();
+        for (id, handle) in &tables.render_passes {
+            if scene.owner(*id)? == realm {
+                render_passes.insert(*id, *handle);
+            }
+        }
         inputs.tables = PipelineTables {
-            shaders: tables
-                .shaders
-                .iter()
-                .filter(|(id, _)| scene.owner(**id) == realm)
-                .map(|(id, handle)| (*id, *handle))
-                .collect(),
-            pipeline_layouts: tables
-                .pipeline_layouts
-                .iter()
-                .filter(|(id, _)| scene.owner(**id) == realm)
-                .map(|(id, handle)| (*id, *handle))
-                .collect(),
-            render_passes: tables
-                .render_passes
-                .iter()
-                .filter(|(id, _)| scene.owner(**id) == realm)
-                .map(|(id, handle)| (*id, *handle))
-                .collect(),
+            shaders,
+            pipeline_layouts,
+            render_passes,
         };
         result.push((realm, inputs));
     }
-    result
+    Ok(result)
 }
 
 #[derive(Clone, Default)]
@@ -538,7 +539,7 @@ impl Scene {
             }
             let handle_size = captured.len() / group_count;
             let replay = unsafe {
-                self.ray_tracing_loader(self.owner(*id))
+                self.ray_tracing_loader(self.owner(*id)?)
                     .get_ray_tracing_shader_group_handles(
                         *handle,
                         0,

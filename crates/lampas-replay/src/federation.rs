@@ -310,27 +310,37 @@ impl Federation {
         &self.realms[index]
     }
 
-    pub fn realm_of(&self, capture: &Capture, id: ObjectId) -> usize {
-        capture
+    pub fn realm_of(&self, capture: &Capture, id: ObjectId) -> Result<usize, Error> {
+        let entry = capture
             .objects
             .get(id)
-            .and_then(|entry| entry.device)
-            .map(|device| device as usize)
-            .filter(|index| *index < self.realms.len())
-            .unwrap_or(0)
+            .ok_or(Error::MissingObject(id.raw()))?;
+        validated_owner(id, entry.device, self.realms.len())
     }
 
-    pub fn object_realm<'a>(&'a self, capture: &Capture, id: ObjectId) -> &'a Realm {
-        self.realm(self.realm_of(capture, id))
+    pub fn object_realm<'a>(&'a self, capture: &Capture, id: ObjectId) -> Result<&'a Realm, Error> {
+        Ok(self.realm(self.realm_of(capture, id)?))
     }
 
-    pub fn queue_realm<'a>(&'a self, capture: &Capture, queue: u32) -> Result<&'a Realm, Error> {
+    pub fn queue_device(&self, capture: &Capture, queue: u32) -> Result<usize, Error> {
         let device = capture
             .queues
             .get(&queue)
-            .map(|info| info.device as usize)
+            .map(|info| info.device)
             .ok_or(Error::MissingQueue(queue))?;
-        self.realms.get(device).ok_or(Error::MissingQueue(queue))
+        let index = device as usize;
+        if index >= self.realms.len() {
+            return Err(Error::QueueDeviceOutOfRange {
+                queue,
+                device,
+                realms: self.realms.len(),
+            });
+        }
+        Ok(index)
+    }
+
+    pub fn queue_realm<'a>(&'a self, capture: &Capture, queue: u32) -> Result<&'a Realm, Error> {
+        Ok(self.realm(self.queue_device(capture, queue)?))
     }
 
     pub fn wait_idle(&self) -> Result<(), Error> {
@@ -368,6 +378,89 @@ impl Drop for Federation {
     }
 }
 
+pub fn validated_owner(id: ObjectId, device: Option<u32>, realms: usize) -> Result<usize, Error> {
+    let device = device.ok_or(Error::UnattributedObject(id))?;
+    let index = device as usize;
+    if index >= realms {
+        return Err(Error::DeviceOutOfRange {
+            object: id,
+            device,
+            realms,
+        });
+    }
+    Ok(index)
+}
+
 fn trace(message: &str) {
     crate::context::trace(message);
+}
+
+#[cfg(test)]
+mod tests {
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_frame::Capture;
+    use lampas_model::vulkan::{AccelerationStructure, Object};
+
+    use super::validated_owner;
+    use crate::error::Error;
+
+    fn structure() -> ObjectId {
+        ObjectId::from_raw(41)
+    }
+
+    fn capture_with(device: Option<u32>) -> Capture {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.objects.insert(
+            structure(),
+            device,
+            "structure".to_owned(),
+            Object::AccelerationStructure(AccelerationStructure::default()),
+        );
+        capture
+    }
+
+    #[test]
+    fn validated_owner_accepts_attributed_in_range_device() {
+        assert_eq!(validated_owner(structure(), Some(1), 2).unwrap(), 1);
+    }
+
+    #[test]
+    fn validated_owner_rejects_missing_attribution() {
+        assert!(matches!(
+            validated_owner(structure(), None, 2),
+            Err(Error::UnattributedObject(_))
+        ));
+    }
+
+    #[test]
+    fn validated_owner_rejects_out_of_range_device() {
+        assert!(matches!(
+            validated_owner(structure(), Some(2), 2),
+            Err(Error::DeviceOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn realm_of_reads_the_captured_attribution() {
+        let capture = capture_with(Some(0));
+        let owner = validated_owner(
+            structure(),
+            capture
+                .objects
+                .get(structure())
+                .and_then(|entry| entry.device),
+            1,
+        );
+        assert_eq!(owner.unwrap(), 0);
+        let capture = capture_with(None);
+        let owner = validated_owner(
+            structure(),
+            capture
+                .objects
+                .get(structure())
+                .and_then(|entry| entry.device),
+            1,
+        );
+        assert!(matches!(owner, Err(Error::UnattributedObject(_))));
+    }
 }

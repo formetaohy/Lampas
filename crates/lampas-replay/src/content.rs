@@ -256,7 +256,7 @@ impl Plan {
                                 size,
                             },
                             size,
-                        );
+                        )?;
                         offset += size;
                     }
                 }
@@ -289,7 +289,7 @@ impl Plan {
                                 layer: layer.clone(),
                             },
                             layer.data.len() as u64,
-                        );
+                        )?;
                     }
                 }
                 Content::Memory { ranges, .. } => {
@@ -326,7 +326,7 @@ impl Plan {
                                     size,
                                 },
                                 size,
-                            );
+                            )?;
                             written += size;
                         }
                     }
@@ -347,8 +347,14 @@ impl Plan {
     }
 }
 
-fn push(plan: &mut Plan, chunk: &mut Chunk, scene: &Scene, job: Job, size: u64) {
-    let realm = scene.owner(job.object());
+fn push(
+    plan: &mut Plan,
+    chunk: &mut Chunk,
+    scene: &Scene,
+    job: Job,
+    size: u64,
+) -> Result<(), Error> {
+    let realm = scene.owner(job.object())?;
     if chunk.bytes != 0 && chunk.realm != realm {
         plan.seal(chunk);
     }
@@ -360,6 +366,7 @@ fn push(plan: &mut Plan, chunk: &mut Chunk, scene: &Scene, job: Job, size: u64) 
     if chunk.bytes >= STAGING_CHUNK_BYTES {
         plan.seal(chunk);
     }
+    Ok(())
 }
 
 pub(crate) struct Staging {

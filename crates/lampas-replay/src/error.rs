@@ -56,6 +56,28 @@ pub enum Error {
     MissingQueueFamily(u32),
     #[error("the captured queue {0} is not available")]
     MissingQueue(u32),
+    #[error(
+        "capture object {0} carries no device attribution, so replay cannot place it on the device that owns it"
+    )]
+    UnattributedObject(ObjectId),
+    #[error(
+        "capture object {object} belongs to captured device {device}, but replay created only {realms} device realm(s), so no realm can own it"
+    )]
+    DeviceOutOfRange {
+        object: ObjectId,
+        device: u32,
+        realms: usize,
+    },
+    #[error(
+        "capture queue {queue} belongs to captured device {device}, but replay created only {realms} device realm(s), so no realm can own it"
+    )]
+    QueueDeviceOutOfRange {
+        queue: u32,
+        device: u32,
+        realms: usize,
+    },
+    #[error("replay holds no device owner for capture object {0}")]
+    MissingOwner(ObjectId),
     #[error("no replay queue")]
     NoQueue,
     #[error("the capture contains no descriptor set snapshot for set {0}")]

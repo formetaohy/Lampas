@@ -462,11 +462,18 @@ impl Domain {
         if discarded || bytes == 0 {
             return;
         }
-        self.content_snapshots = self.content_snapshots.saturating_add(1);
-        self.readback_bytes = self.readback_bytes.saturating_add(bytes);
-        self.contents
-            .merge(stream)
-            .expect("lampas content stream append must succeed");
+        match self.contents.merge(stream) {
+            Ok(()) => {
+                self.content_snapshots = self.content_snapshots.saturating_add(1);
+                self.readback_bytes = self.readback_bytes.saturating_add(bytes);
+            }
+            Err(error) => {
+                crate::state::warning_now(format!(
+                    "content snapshot {sequence} could not be appended to the capture stream: {error}; the content captured so far was discarded with it, so the capture holds no partial content stream"
+                ));
+                self.contents = ChunkSpool::new(&tables().spool);
+            }
+        }
     }
 
     pub fn take_contents(&mut self) -> ChunkSpool {
@@ -1311,32 +1318,30 @@ impl DeviceRead {
     pub fn prepare(self, warnings: &mut Vec<String>) -> Result<PreparedRead, Failure> {
         slot_transition(&self.slot_state, SLOT_READING);
         let device = &*self.ash;
-        let mut reported = false;
-        loop {
-            match unsafe { device.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NANOSECONDS) }
-            {
-                Ok(()) => break,
-                Err(vk::Result::TIMEOUT) => {
-                    if !reported {
-                        reported = true;
-                        warnings.push(format!(
-                            "content snapshot on vk device 0x{:x} is still executing after {} seconds; the capture waits rather than reading or releasing memory the device still uses",
-                            self.slot.device,
-                            FENCE_TIMEOUT_NANOSECONDS / 1_000_000_000
-                        ));
-                    }
-                }
-                Err(_) => {
-                    return Err(Failure {
-                        message: format!(
-                            "content snapshot on vk device 0x{:x} lost its device and was abandoned",
-                            self.slot.device
-                        ),
-                        abandoned: true,
-                        slot: self.slot,
-                        items: self.items,
-                    });
-                }
+        match unsafe { device.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NANOSECONDS) } {
+            Ok(()) => {}
+            Err(vk::Result::TIMEOUT) => {
+                return Err(Failure {
+                    message: format!(
+                        "content snapshot on vk device 0x{:x} is still executing after {} seconds and was abandoned, so its staging memory stays allocated instead of racing the driver",
+                        self.slot.device,
+                        FENCE_TIMEOUT_NANOSECONDS / 1_000_000_000
+                    ),
+                    abandoned: true,
+                    slot: self.slot,
+                    items: self.items,
+                });
+            }
+            Err(_) => {
+                return Err(Failure {
+                    message: format!(
+                        "content snapshot on vk device 0x{:x} lost its device and was abandoned",
+                        self.slot.device
+                    ),
+                    abandoned: true,
+                    slot: self.slot,
+                    items: self.items,
+                });
             }
         }
         let mut blocks: Vec<MappedBlock> = Vec::with_capacity(self.blocks.len());
@@ -3658,6 +3663,11 @@ impl Staging {
     }
 }
 
+enum Collect {
+    Finished(Option<Vec<Vec<u8>>>),
+    Running,
+}
+
 impl Snapshot {
     fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
         let mut properties = vk::PhysicalDeviceMemoryProperties::default();
@@ -3687,11 +3697,20 @@ impl Snapshot {
         }
         let staging = Staging::create(device, self, total, warnings)?;
         let outcome = self.record_ranges(device, &staging, ranges, &spans, warnings);
-        let result = outcome.and_then(|(pool, fence)| {
-            let collected = self.collect_ranges(device, &staging, fence, ranges, &spans, warnings);
-            unsafe { device.destroy_command_pool(pool, None) };
-            collected
-        });
+        let result = match outcome {
+            None => None,
+            Some((pool, fence)) => {
+                match self.collect_ranges(device, &staging, fence, ranges, &spans, warnings) {
+                    Collect::Finished(collected) => {
+                        unsafe { device.destroy_command_pool(pool, None) };
+                        collected
+                    }
+                    Collect::Running => {
+                        return None;
+                    }
+                }
+            }
+        };
         unsafe {
             device.destroy_buffer(staging.buffer, None);
             device.free_memory(staging.memory, None);
@@ -3847,23 +3866,22 @@ impl Snapshot {
         ranges: &[(vk::Buffer, u64, u64)],
         spans: &[u64],
         warnings: &mut Vec<String>,
-    ) -> Option<Vec<Vec<u8>>> {
+    ) -> Collect {
         let status = unsafe { device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NANOSECONDS) };
-        unsafe { device.destroy_fence(fence, None) };
         if status.is_err() {
-            warnings.push(
-                "indirect readback is still executing after its timeout and was abandoned"
-                    .to_owned(),
-            );
-            return None;
+            warnings.push(format!(
+                "indirect readback did not finish ({status:?}) and was abandoned with its fence, command pool and staging memory kept allocated instead of racing the driver"
+            ));
+            return Collect::Running;
         }
+        unsafe { device.destroy_fence(fence, None) };
         let pointer = match unsafe {
             device.map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
         } {
             Ok(pointer) => pointer.cast::<u8>(),
             Err(error) => {
                 warnings.push(format!("indirect readback staging map failed: {error}"));
-                return None;
+                return Collect::Finished(None);
             }
         };
         if !staging.host_coherent {
@@ -3884,7 +3902,7 @@ impl Snapshot {
             if start.saturating_add(size) > staging.size as usize {
                 unsafe { device.unmap_memory(staging.memory) };
                 warnings.push("indirect readback staging overflowed its mapping".to_owned());
-                return None;
+                return Collect::Finished(None);
             }
             let mut bytes = vec![0u8; size];
             unsafe {
@@ -3893,7 +3911,7 @@ impl Snapshot {
             output.push(bytes);
         }
         unsafe { device.unmap_memory(staging.memory) };
-        Some(output)
+        Collect::Finished(Some(output))
     }
 }
 

@@ -157,31 +157,59 @@ impl JobState {
     }
 
     fn finish_item(&self, sequence: u64, lanes: &Lanes) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.assemble(sequence, lanes);
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.assemble(sequence, lanes)
+            }))
+            .is_err()
+        {
+            self.warn(format!(
+                "content snapshot {sequence} assembly panicked and its content was dropped"
+            ));
+            lanes.shared.deposit(self.failure_resolved(sequence));
+        }
+    }
+
+    fn failure_resolved(&self, sequence: u64) -> Resolved {
+        Resolved {
+            sequence,
+            stream: ChunkSpool::new(&self.spool),
+            warnings: std::mem::take(&mut *lock(&self.warnings)),
+            slots: std::mem::take(&mut *lock(&self.slots)),
+            poisoned: std::mem::take(&mut *lock(&self.poisoned)),
+            bytes: 0,
         }
     }
 
     fn assemble(&self, sequence: u64, lanes: &Lanes) {
         lanes.jobs.remove(sequence);
         let mut stream = ChunkSpool::new(&self.spool);
+        let mut assembly = Ok(());
         {
             let mut encoded = lock(&self.encoded);
             for slot in encoded.iter_mut() {
-                if let Some(segment) = slot.take() {
-                    stream
-                        .merge(segment)
-                        .expect("lampas content stream merge must succeed");
+                if let Some(segment) = slot.take()
+                    && assembly.is_ok()
+                {
+                    assembly = stream.merge(segment);
                 }
             }
         }
-        let resolved = Resolved {
-            sequence,
-            stream,
-            warnings: std::mem::take(&mut *lock(&self.warnings)),
-            slots: std::mem::take(&mut *lock(&self.slots)),
-            poisoned: std::mem::take(&mut *lock(&self.poisoned)),
-            bytes: self.bytes.load(Ordering::Acquire),
+        let resolved = match assembly {
+            Ok(()) => Resolved {
+                sequence,
+                stream,
+                warnings: std::mem::take(&mut *lock(&self.warnings)),
+                slots: std::mem::take(&mut *lock(&self.slots)),
+                poisoned: std::mem::take(&mut *lock(&self.poisoned)),
+                bytes: self.bytes.load(Ordering::Acquire),
+            },
+            Err(error) => {
+                self.warn(format!(
+                    "content snapshot {sequence} could not be assembled because its spool merge failed: {error}"
+                ));
+                self.failure_resolved(sequence)
+            }
         };
         lanes.shared.deposit(resolved);
     }
@@ -397,13 +425,32 @@ impl Jobs {
 
 fn serve_prepare(lanes: Arc<Lanes>) {
     while let Some(task) = lanes.prepare.pop() {
-        prepare(task, &lanes);
+        let (sequence, indices) = match &task {
+            PrepareTask::Read { sequence, read } => (*sequence, read.items.clone()),
+            PrepareTask::Stitch { sequence, indices } => (*sequence, indices.clone()),
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(task, &lanes))).is_err()
+            && let Some(job) = lanes.jobs.get(&sequence)
+        {
+            job.warn(format!(
+                "content snapshot {sequence} preparation panicked and the worker survived it"
+            ));
+            countdown(&job, sequence, &lanes, indices);
+        }
     }
 }
 
 fn serve_encode(lanes: Arc<Lanes>) {
     while let Some(task) = lanes.encode.pop() {
-        encode(task, &lanes);
+        let sequence = task.sequence;
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(task, &lanes))).is_err()
+            && let Some(job) = lanes.jobs.get(&sequence)
+        {
+            job.warn(format!(
+                "content snapshot {sequence} encoding panicked and the worker survived it"
+            ));
+            job.finish_item(sequence, &lanes);
+        }
     }
 }
 
@@ -584,5 +631,111 @@ impl Drop for Executor {
         for worker in std::mem::take(&mut self.encode_workers) {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_format::{Category, chunk::ids};
+
+    fn lanes() -> Arc<Lanes> {
+        Arc::new(Lanes {
+            shared: Arc::new(Shared {
+                progress: Mutex::new(BTreeMap::new()),
+                ready: Condvar::new(),
+            }),
+            prepare: Arc::new(TaskQueue::default()),
+            encode: Arc::new(TaskQueue::default()),
+            jobs: Jobs {
+                map: Mutex::new(BTreeMap::new()),
+            },
+        })
+    }
+
+    fn job(
+        spool: &SpoolTarget,
+        encoded: Vec<Option<ChunkSpool>>,
+        items: Vec<Option<crate::readback::Item>>,
+        remaining: usize,
+    ) -> Arc<JobState> {
+        Arc::new(JobState {
+            stage: ContentStage::Start,
+            frame_index: 0,
+            spool: spool.clone(),
+            warnings: Mutex::new(vec!["earlier".to_owned()]),
+            slots: Mutex::new(vec![SlotId {
+                device: 0,
+                family: 0,
+                index: 0,
+            }]),
+            poisoned: Mutex::new(Vec::new()),
+            items: Mutex::new(items),
+            encoded: Mutex::new(encoded),
+            remaining: AtomicUsize::new(remaining),
+            bytes: AtomicU64::new(5),
+        })
+    }
+
+    fn segment(spool: &SpoolTarget, payload: &[u8]) -> ChunkSpool {
+        let mut segment = ChunkSpool::new(spool);
+        segment
+            .push(ids::CONTENT, Category::Texture, payload)
+            .unwrap();
+        segment
+    }
+
+    fn finished(lanes: &Lanes, sequence: u64) -> Option<Resolved> {
+        let mut progress = lanes.shared.progress.lock().unwrap();
+        match progress.remove(&sequence) {
+            Some(Progress::Finished(resolved)) => Some(*resolved),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn assemble_merges_segments_and_deposits() {
+        let spool = SpoolTarget::temporary();
+        let first = segment(&spool, b"alpha");
+        let second = segment(&spool, b"beta");
+        let state = job(&spool, vec![Some(first), Some(second)], Vec::new(), 0);
+        let lanes = lanes();
+        lanes.jobs.insert(3, Arc::clone(&state));
+        state.assemble(3, &lanes);
+        let resolved = finished(&lanes, 3).expect("assembly deposits a finished result");
+        assert_eq!(resolved.stream.chunk_count(), 2);
+        assert_eq!(resolved.bytes, 5);
+        assert_eq!(resolved.slots.len(), 1);
+        assert_eq!(resolved.warnings, vec!["earlier".to_owned()]);
+    }
+
+    #[test]
+    fn failure_resolved_drops_stream_and_bytes_but_keeps_slots() {
+        let spool = SpoolTarget::temporary();
+        let state = job(&spool, Vec::new(), Vec::new(), 0);
+        let resolved = state.failure_resolved(9);
+        assert_eq!(resolved.stream.chunk_count(), 0);
+        assert_eq!(resolved.bytes, 0);
+        assert_eq!(resolved.slots.len(), 1);
+        assert_eq!(resolved.warnings, vec!["earlier".to_owned()]);
+    }
+
+    #[test]
+    fn encode_missing_item_still_assembles() {
+        let spool = SpoolTarget::temporary();
+        let state = job(&spool, vec![None], vec![None], 1);
+        let lanes = lanes();
+        lanes.jobs.insert(4, Arc::clone(&state));
+        encode(
+            EncodeTask {
+                sequence: 4,
+                index: 0,
+                prepared: None,
+            },
+            &lanes,
+        );
+        let resolved = finished(&lanes, 4).expect("missing item still deposits a finished result");
+        assert_eq!(resolved.stream.chunk_count(), 0);
+        assert_eq!(resolved.bytes, 5);
     }
 }

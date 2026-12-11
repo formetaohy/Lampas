@@ -83,7 +83,7 @@ pub fn restore_multisampled(
     }
     let mut grouped: BTreeMap<usize, Vec<ImageRestore>> = BTreeMap::new();
     for (id, image) in images {
-        grouped.entry(scene.owner(id)).or_default().push(image);
+        grouped.entry(scene.owner(id)?).or_default().push(image);
     }
     for (realm, group) in grouped {
         let transfer = crate::content::transfer_for(transfers, federation, capture, frame, realm)?;

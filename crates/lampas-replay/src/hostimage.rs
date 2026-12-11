@@ -34,7 +34,7 @@ pub fn apply_one(
             > = std::collections::BTreeMap::new();
             for transition in transitions {
                 grouped
-                    .entry(scene.owner(transition.image))
+                    .entry(scene.owner(transition.image)?)
                     .or_default()
                     .push(transition);
             }
@@ -63,7 +63,7 @@ pub fn apply_one(
                 std::collections::BTreeMap::new();
             for write in uploads {
                 grouped
-                    .entry(scene.owner(write.image))
+                    .entry(scene.owner(write.image)?)
                     .or_default()
                     .push(write);
             }
@@ -80,7 +80,7 @@ pub fn apply_one(
                 std::collections::BTreeMap::new();
             for region in regions {
                 grouped
-                    .entry(scene.owner(region.destination))
+                    .entry(scene.owner(region.destination)?)
                     .or_default()
                     .push(region);
             }

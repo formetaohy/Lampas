@@ -422,20 +422,14 @@ impl Scene {
             reallocated_captured_memory: false,
         };
         for entry in capture.objects.iter() {
-            scene.owners.insert(
-                entry.id,
-                entry
-                    .device
-                    .map(|device| device as usize)
-                    .filter(|index| *index < realm_count)
-                    .unwrap_or(0),
-            );
+            let owner = crate::federation::validated_owner(entry.id, entry.device, realm_count)?;
+            scene.owners.insert(entry.id, owner);
         }
         for (index, realm) in federation.realms.iter().enumerate() {
             scene.create_dummies(realm, index)?;
         }
         for entry in capture.objects.iter() {
-            let context = federation.object_realm(capture, entry.id);
+            let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::Buffer(buffer) => {
                     scene.create_buffer(context, entry.id, buffer)?;
@@ -478,7 +472,7 @@ impl Scene {
             };
             let device_address = device_address_memories.contains(&entry.id) || dedicated_address;
             scene.create_memory(
-                federation.object_realm(capture, entry.id),
+                federation.object_realm(capture, entry.id)?,
                 entry.id,
                 memory,
                 device_address,
@@ -486,7 +480,7 @@ impl Scene {
             )?;
         }
         for entry in capture.objects.iter() {
-            let context = federation.object_realm(capture, entry.id);
+            let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::Buffer(buffer) => {
                     scene.bind_buffer(context, entry.id, buffer, warnings)?;
@@ -500,7 +494,7 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::Buffer(buffer) = &entry.object {
                 scene.register_buffer_address(
-                    federation.object_realm(capture, entry.id),
+                    federation.object_realm(capture, entry.id)?,
                     entry.id,
                     buffer,
                 )?;
@@ -509,7 +503,7 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::AccelerationStructure(structure) = &entry.object {
                 scene.create_acceleration_structure(
-                    federation.object_realm(capture, entry.id),
+                    federation.object_realm(capture, entry.id)?,
                     capture,
                     entry.id,
                     structure,
@@ -517,7 +511,7 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
-            let context = federation.object_realm(capture, entry.id);
+            let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::Semaphore(semaphore) => {
                     scene.create_semaphore(context, entry.id, semaphore)?;
@@ -534,14 +528,14 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::SamplerYcbcrConversion(conversion) = &entry.object {
                 scene.create_ycbcr_conversion(
-                    federation.object_realm(capture, entry.id),
+                    federation.object_realm(capture, entry.id)?,
                     entry.id,
                     conversion,
                 )?;
             }
         }
         for entry in capture.objects.iter() {
-            let context = federation.object_realm(capture, entry.id);
+            let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::BufferView(view) => {
                     scene.create_buffer_view(context, entry.id, view)?;
@@ -561,14 +555,14 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::RenderPass(render_pass) = &entry.object {
                 let handle = scene
-                    .create_render_pass(federation.object_realm(capture, entry.id), render_pass)?;
+                    .create_render_pass(federation.object_realm(capture, entry.id)?, render_pass)?;
                 scene.render_passes.insert(entry.id, handle);
             }
         }
         for entry in capture.objects.iter() {
             if let Object::Framebuffer(framebuffer) = &entry.object {
                 scene.create_framebuffer(
-                    federation.object_realm(capture, entry.id),
+                    federation.object_realm(capture, entry.id)?,
                     entry.id,
                     framebuffer,
                 )?;
@@ -577,7 +571,7 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::DescriptorSetLayout(layout) = &entry.object {
                 scene.create_set_layout(
-                    federation.object_realm(capture, entry.id),
+                    federation.object_realm(capture, entry.id)?,
                     entry.id,
                     layout,
                 )?;
@@ -586,7 +580,7 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::PipelineLayout(layout) = &entry.object {
                 scene.create_pipeline_layout(
-                    federation.object_realm(capture, entry.id),
+                    federation.object_realm(capture, entry.id)?,
                     entry.id,
                     layout,
                 )?;
@@ -595,7 +589,7 @@ impl Scene {
         for entry in capture.objects.iter() {
             if let Object::ShaderObject(shader) = &entry.object {
                 scene.create_shader_object(
-                    federation.object_realm(capture, entry.id),
+                    federation.object_realm(capture, entry.id)?,
                     entry.id,
                     shader,
                 )?;
@@ -619,7 +613,7 @@ impl Scene {
         capture: &Capture,
     ) -> Result<(), Error> {
         for entry in capture.objects.iter() {
-            let context = federation.object_realm(capture, entry.id);
+            let context = federation.object_realm(capture, entry.id)?;
             let (id, binding, requirement) = match &entry.object {
                 Object::Buffer(buffer) => {
                     let handle = self.buffer(entry.id)?;
@@ -656,7 +650,7 @@ impl Scene {
             let Object::Image(image) = &entry.object else {
                 continue;
             };
-            let context = federation.object_realm(capture, entry.id);
+            let context = federation.object_realm(capture, entry.id)?;
             if !image.sparse() {
                 continue;
             }
@@ -747,7 +741,7 @@ impl Scene {
         };
         let resources = self.allocate_acceleration_structure(
             context,
-            self.owner(id),
+            self.owner(id)?,
             vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32),
             vk::AccelerationStructureCreateFlagsKHR::from_raw(structure.flags),
             size,
@@ -845,7 +839,7 @@ impl Scene {
                     .geometries(&geometries);
                 let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
                 unsafe {
-                    self.accelerations[self.owner(id)].get_acceleration_structure_build_sizes(
+                    self.accelerations[self.owner(id)?].get_acceleration_structure_build_sizes(
                         vk::AccelerationStructureBuildTypeKHR::DEVICE,
                         &info,
                         &counts,
@@ -1217,7 +1211,7 @@ impl Scene {
         index: u32,
         warnings: &mut Vec<String>,
     ) -> Result<CapturedMemoryType, Error> {
-        let device = self.capture_devices[self.owner(id)]
+        let device = self.capture_devices[self.owner(id)?]
             .as_ref()
             .ok_or(Error::NoDevice)?;
         let Some(recorded) = device.memory_types.get(index as usize) else {
@@ -1250,8 +1244,8 @@ impl Scene {
         })
     }
 
-    pub fn owner(&self, id: ObjectId) -> usize {
-        self.owners.get(&id).copied().unwrap_or(0)
+    pub fn owner(&self, id: ObjectId) -> Result<usize, Error> {
+        self.owners.get(&id).copied().ok_or(Error::MissingOwner(id))
     }
 
     pub fn acceleration_loader(&self, realm: usize) -> &ash::khr::acceleration_structure::Device {
@@ -1326,7 +1320,7 @@ impl Scene {
             self.owned.insert(id, memory);
             return Ok((memory, offset));
         }
-        let realm = self.owner(id);
+        let realm = self.owner(id)?;
         self.arenas[realm].allocate(
             context,
             requirements.memory_type_bits,

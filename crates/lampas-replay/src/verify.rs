@@ -1203,7 +1203,7 @@ fn execute_readbacks(
             continue;
         }
         realms
-            .entry(scene.owner(reads[item.read].resource))
+            .entry(scene.owner(reads[item.read].resource)?)
             .or_default()
             .push(index);
     }

@@ -58,10 +58,15 @@ impl FrameScan {
             let base = BuildPosition(sequence, clock);
             let mut events = Vec::new();
             let mut stream = capture.command_stream(recording)?;
-            let mut step = 0usize;
+            let mut step = 0u32;
             while let Some(command) = stream.next_command() {
                 let command = command?;
-                let position = BuildPosition(base.0, base.1.wrapping_add(step as u32));
+                let offset = base.1.checked_add(step).ok_or_else(|| {
+                    Error::UnsupportedCapture(format!(
+                        "acceleration structure build positions in recording {recording} overflow their own addressing"
+                    ))
+                })?;
+                let position = BuildPosition(base.0, offset);
                 step += 1;
                 match &*command {
                     Command::ExecuteCommands { command_buffers } => {
@@ -224,31 +229,60 @@ pub fn instance_references(
     build: &AccelerationStructureBuild,
     index: usize,
     data: &[u8],
-) -> Vec<u64> {
+) -> Result<Vec<u64>, Error> {
     let mut references = Vec::new();
     let Some(BuildGeometry::Instances { instances, .. }) = build.geometries.get(index) else {
-        return references;
+        return Ok(references);
     };
-    let Some(range) = build.ranges.range(index) else {
-        for position in (instances.offset + 56..(data.len() as u64)).step_by(64) {
-            let Ok(position) = usize::try_from(position) else {
-                continue;
-            };
-            let Some(bytes) = data.get(position..position + 8) else {
-                continue;
-            };
+    let overflow = || {
+        Error::UnsupportedCapture(format!(
+            "acceleration structure #{} geometry {index} instance addressing overflows its own byte space, so replay cannot prove its instance references",
+            build.destination.raw()
+        ))
+    };
+    if build.ranges.direct().is_some() {
+        let range = build.ranges.range(index).ok_or_else(|| {
+            Error::UnsupportedCapture(format!(
+                "acceleration structure #{} geometry {index} carries no build range, so replay cannot prove which instances it refers to",
+                build.destination.raw()
+            ))
+        })?;
+        let base = instances
+            .offset
+            .checked_add(u64::from(range.primitive_offset))
+            .ok_or_else(overflow)?;
+        for instance in 0..u64::from(range.primitive_count) {
+            let position = instance
+                .checked_mul(64)
+                .and_then(|shift| base.checked_add(shift))
+                .and_then(|start| start.checked_add(56))
+                .ok_or_else(overflow)?;
+            let position = usize::try_from(position).map_err(|_| overflow())?;
+            let end = position.checked_add(8).ok_or_else(overflow)?;
+            let bytes = data.get(position..end).ok_or_else(|| {
+                Error::UnsupportedCapture(format!(
+                    "acceleration structure #{} geometry {index} instance {instance} reads at offset {position}, beyond the {} captured instance bytes, so replay cannot prove its instance references",
+                    build.destination.raw(),
+                    data.len()
+                ))
+            })?;
             let reference = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
             if reference != 0 {
                 references.push(reference);
             }
         }
-        return references;
-    };
-    for instance in 0..u64::from(range.primitive_count) {
-        let position = instances.offset + u64::from(range.primitive_offset) + instance * 64 + 56;
-        let Ok(position) = usize::try_from(position) else {
-            continue;
-        };
+        return Ok(references);
+    }
+    let start = instances.offset.checked_add(56).ok_or_else(overflow)?;
+    let start = usize::try_from(start).map_err(|_| overflow())?;
+    if start > data.len() {
+        return Err(Error::UnsupportedCapture(format!(
+            "acceleration structure #{} geometry {index} instances start at offset {start}, beyond the {} captured instance bytes, so replay cannot prove its instance references",
+            build.destination.raw(),
+            data.len()
+        )));
+    }
+    for position in (start..data.len()).step_by(64) {
         let Some(bytes) = data.get(position..position + 8) else {
             continue;
         };
@@ -257,7 +291,7 @@ pub fn instance_references(
             references.push(reference);
         }
     }
-    references
+    Ok(references)
 }
 
 fn instance_snapshot(
@@ -367,7 +401,7 @@ fn collect_references(
     data: &[u8],
     addresses: &BTreeMap<u64, ObjectId>,
 ) -> Result<(), Error> {
-    for reference in instance_references(build, index, data) {
+    for reference in instance_references(build, index, data)? {
         let Some(id) = addresses.get(&reference).copied() else {
             return Err(Error::UnsupportedCapture(format!(
                 "an instance in acceleration structure #{structure} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure"

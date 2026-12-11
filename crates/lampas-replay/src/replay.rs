@@ -430,7 +430,7 @@ fn execute_core_with(
         std::thread::JoinHandle<Result<crate::pipeline::CompiledPipelines, Error>>,
     )> = Vec::new();
     if let Some(inputs) = pipeline_inputs {
-        let grouped = crate::pipeline::split_by_realm(inputs, &scene, federation.realms.len());
+        let grouped = crate::pipeline::split_by_realm(inputs, &scene, federation.realms.len())?;
         for (realm, inputs) in grouped {
             let compile_target = crate::pipeline::CompileTarget::of(federation.realm(realm));
             compiling.push((
@@ -539,15 +539,13 @@ fn execute_core_with(
         frame_resources: frame_resources(&model),
         neutralized_events: BTreeSet::new(),
     };
-    let instrumentation_realm = instrumentation
-        .map(|(instrumentation, _)| {
-            instrumentation
-                .modules
-                .first()
-                .map(|module| replayer.federation.realm_of(capture, module.pipeline))
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+    let instrumentation_realm = match &instrumentation {
+        Some((instrumentation, _)) => match instrumentation.modules.first() {
+            Some(module) => replayer.federation.realm_of(capture, module.pipeline)?,
+            None => 0,
+        },
+        None => 0,
+    };
     let extraction = match instrumentation {
         Some((instrumentation, _)) => Some(crate::mesh::apply_instrumentation(
             &mut replayer.scene,
@@ -611,7 +609,7 @@ fn write_mesh_patch(
             });
         }
         let target = scene.buffer(write.buffer)?;
-        let context = federation.object_realm(capture, write.buffer);
+        let context = federation.object_realm(capture, write.buffer)?;
         let (queue, family) = context.upload_queue(capture, frame)?;
         let staging = crate::content::create_staging(context, write.bytes.len() as u64)?;
         let pointer = check("vkMapMemory", unsafe {
@@ -1324,7 +1322,7 @@ impl Replayer {
                     ..
                 } => {
                     unsafe { self.realm().device.cmd_end_render_pass(*buffer) };
-                    self.finish_render_pass_layouts(capture, render_pass_id, &views);
+                    self.finish_render_pass_layouts(capture, render_pass_id, &views)?;
                 }
                 PassState::DynamicRendering { flags, .. } => {
                     if flags.contains(vk::RenderingFlags::SUSPENDING) {
@@ -1670,7 +1668,7 @@ impl Replayer {
                         ..
                     } = state
                     {
-                        self.finish_render_pass_layouts(capture, render_pass_id, &views);
+                        self.finish_render_pass_layouts(capture, render_pass_id, &views)?;
                     }
                     self.end_profile(buffer, mark);
                 }
@@ -4653,9 +4651,9 @@ impl Replayer {
         capture: &Capture,
         render_pass: ObjectId,
         views: &[ObjectId],
-    ) {
+    ) -> Result<(), Error> {
         let Some(render_pass_object) = capture.render_pass(render_pass) else {
-            return;
+            return Ok(());
         };
         for (index, view) in views.iter().enumerate() {
             let Some(attachment) = render_pass_object.attachments.get(index) else {
@@ -4670,10 +4668,11 @@ impl Replayer {
                 attachment.final_layout,
                 attachment.stencil_final_layout,
                 self.federation
-                    .realm(self.scene.owner(image))
+                    .realm(self.scene.owner(image)?)
                     .separate_depth_stencil_layouts,
             );
         }
+        Ok(())
     }
 
     fn record_barrier(
@@ -4889,7 +4888,7 @@ impl Replayer {
                 let Some(handle) = self.scene.semaphores.get(semaphore).copied() else {
                     return Ok(());
                 };
-                let device = &self.federation.realm(self.scene.owner(*semaphore)).device;
+                let device = &self.federation.realm(self.scene.owner(*semaphore)?).device;
                 let info = ash::vk::SemaphoreSignalInfo::default()
                     .semaphore(handle)
                     .value(*value);
@@ -4929,7 +4928,10 @@ impl Replayer {
             let Ok(handle) = self.scene.event(target) else {
                 continue;
             };
-            let device = &self.federation.realm(self.scene.owner(target)).device;
+            let Ok(owner) = self.scene.owner(target) else {
+                continue;
+            };
+            let device = &self.federation.realm(owner).device;
             if unsafe { device.set_event(handle) }.is_ok() {
                 self.neutralized_events.insert(target);
             }
@@ -4962,7 +4964,7 @@ impl Replayer {
         };
         unsafe {
             self.federation
-                .realm(self.scene.owner(reset.pool))
+                .realm(self.scene.owner(reset.pool)?)
                 .device
                 .reset_query_pool(handle, reset.first, reset.count)
         };
@@ -4980,10 +4982,10 @@ impl Replayer {
         }
         let mut grouped: BTreeMap<usize, Vec<&Vec<AccelerationStructureBuild>>> = BTreeMap::new();
         for (_, chain) in prestate {
-            let realm = chain
-                .first()
-                .map(|build| self.federation.realm_of(capture, build.destination))
-                .unwrap_or(0);
+            let Some(build) = chain.first() else {
+                continue;
+            };
+            let realm = self.federation.realm_of(capture, build.destination)?;
             grouped.entry(realm).or_default().push(chain);
         }
         for (realm, chains) in grouped {
@@ -5103,12 +5105,7 @@ impl Replayer {
             };
             let count = submission.command_buffers.len() as u32;
             let family = self.family_of(capture, submission.queue)?;
-            self.recording_realm = capture
-                .queues
-                .get(&submission.queue)
-                .map(|info| info.device as usize)
-                .unwrap_or(0)
-                .min(self.federation.realms.len() - 1);
+            self.recording_realm = self.federation.queue_device(capture, submission.queue)?;
             let pool = self.realm().pool(family)?;
             self.descriptor_sequence = submission.descriptor_sequence;
             let pending =
@@ -5336,7 +5333,7 @@ impl Replayer {
         let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, write) in writes.iter().enumerate() {
             grouped
-                .entry(self.scene.owner(write.memory))
+                .entry(self.scene.owner(write.memory)?)
                 .or_default()
                 .push(index);
         }
@@ -5444,14 +5441,9 @@ impl Replayer {
         bind: &lampas_model::vulkan::SparseBind,
         waits: &[SemaphoreSignal],
     ) -> Result<(), Error> {
-        let realm_index = capture
-            .queues
-            .get(&bind.queue)
-            .map(|info| info.device as usize)
-            .unwrap_or(0)
-            .min(self.federation.realms.len().saturating_sub(1));
+        let realm_index = self.federation.queue_device(capture, bind.queue)?;
         let injected = self.upload_wait(realm_index);
-        let context = self.federation.queue_realm(capture, bind.queue)?;
+        let context = self.federation.realm(realm_index);
         let queue = context.queue(bind.queue)?;
         let buffer_binds: Vec<Vec<vk::SparseMemoryBind>> = bind
             .buffers
@@ -5674,7 +5666,7 @@ impl Replayer {
             let slot = counters + 1;
             let stride = slot * 8;
             let mut data = vec![0u64; result.count as usize * slot];
-            let device = &self.federation.realm(self.scene.owner(result.pool)).device;
+            let device = &self.federation.realm(self.scene.owner(result.pool)?).device;
             let read = device.fp_v1_0().get_query_pool_results;
             let status = unsafe {
                 read(
@@ -5993,7 +5985,7 @@ impl Replayer {
         let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (position, range) in ranges.iter().enumerate() {
             grouped
-                .entry(self.scene.owner(range.buffer))
+                .entry(self.scene.owner(range.buffer)?)
                 .or_default()
                 .push(position);
         }
@@ -6139,7 +6131,7 @@ impl Replayer {
         probe: &PixelProbe,
         window: lampas_image::TexelWindow,
     ) -> Result<Vec<u8>, Error> {
-        let realm = self.scene.owner(probe.image);
+        let realm = self.scene.owner(probe.image)?;
         let total = window.bytes();
         let staging = create_readback_buffer(self.federation.realm(realm), total)?;
         let handle = self.scene.image(probe.image)?;
@@ -6232,7 +6224,7 @@ impl Replayer {
         let samples = image.samples.max(1);
         let stride = packing.padded_plane_bytes(1, 1).max(4);
         let total = u64::from(samples) * stride;
-        let realm = self.scene.owner(probe.image);
+        let realm = self.scene.owner(probe.image)?;
         let probing = self.federation.realm(realm);
         let staging = create_extraction_buffer(probing, total)?;
         let handle = self.scene.image(probe.image)?;
@@ -6377,17 +6369,14 @@ impl Replayer {
         frame: u32,
         target: Option<ObjectId>,
     ) -> Result<Readback, Error> {
-        let readback_realm = match target {
-            Some(image) => self.scene.owner(image),
-            None => 0,
-        };
-        let readback = self.federation.realm(readback_realm);
         let image = match target {
             Some(image) => image,
             None => capture
                 .presented_image(frame)
                 .ok_or(Error::NoPresentedImage)?,
         };
+        let readback_realm = self.scene.owner(image)?;
+        let readback = self.federation.realm(readback_realm);
         let snapshot = capture
             .content_at(frame, image, lampas_model::vulkan::ContentStage::End)
             .ok_or(Error::MissingContent(image))?;
@@ -6625,7 +6614,7 @@ impl Replayer {
         extent: &[u32; 3],
         layers: &[lampas_model::vulkan::ContentLayer],
     ) -> Result<Readback, Error> {
-        let extraction = self.federation.realm(self.scene.owner(image));
+        let extraction = self.federation.realm(self.scene.owner(image)?);
         let width = extent[0].max(1);
         let height = extent[1].max(1);
         let mut offsets = Vec::with_capacity(layers.len());
@@ -7193,7 +7182,7 @@ fn record_acceleration_build(
     build: &AccelerationStructureBuild,
     destination: vk::AccelerationStructureKHR,
 ) -> Result<(), Error> {
-    let realm = scene.owner(build.destination);
+    let realm = scene.owner(build.destination)?;
     let kind = match capture
         .objects
         .get(build.destination)
@@ -7331,7 +7320,7 @@ fn scratch_requirement(
         let mut largest = 0u64;
         let mut realm = 0usize;
         for build in chain {
-            realm = scene.owner(build.destination);
+            realm = scene.owner(build.destination)?;
             let context = federation.realm(realm);
             largest = largest.max(build_scratch_size(scene, context, capture, build)?);
             seen.insert(realm, true);
@@ -7352,7 +7341,7 @@ fn scratch_requirement(
             match event {
                 crate::scan::BuildEvent::Build(builds) => {
                     for build in builds {
-                        realm = scene.owner(build.destination);
+                        realm = scene.owner(build.destination)?;
                         let context = federation.realm(realm);
                         let size = build_scratch_size(scene, context, capture, build)?;
                         used = crate::object::scratch_align(used).saturating_add(size);
@@ -7545,7 +7534,7 @@ fn verify_acceleration_structures(
                 stage,
                 "in the captured frame",
             )?;
-            for reference in crate::scan::instance_references(build, index, data) {
+            for reference in crate::scan::instance_references(build, index, data)? {
                 let Some(id) = addresses.get(&reference).copied() else {
                     return Err(Error::UnsupportedCapture(format!(
                         "an instance in acceleration structure #{} refers to device address {reference:#x}, which the capture never recorded for an acceleration structure",

@@ -113,7 +113,7 @@ pub fn create_descriptors(
             SnapshotSource::Set(set, _) => scene.owner(set),
             SnapshotSource::Buffer(buffer, _, _, _) => scene.owner(buffer),
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let realm_count = federation.realms.len();
     let mut realm_pools: Vec<[Option<vk::DescriptorPool>; 2]> = Vec::new();
     for realm in 0..realm_count {
@@ -264,7 +264,7 @@ fn create_descriptor_views(
             .format(vk::Format::from_raw(format as i32))
             .offset(offset)
             .range(range);
-        let context = federation.object_realm(capture, buffer);
+        let context = federation.object_realm(capture, buffer)?;
         let view = check("vkCreateBufferView", unsafe {
             context.device.create_buffer_view(&info, None)
         })?;

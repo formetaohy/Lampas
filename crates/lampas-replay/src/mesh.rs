@@ -256,7 +256,7 @@ pub(crate) fn apply_instrumentation(
             context.device.create_shader_module(&create, None)
         })?;
         scene.shaders.insert(module.module, handle);
-        scene.register_owner(module.module, scene.owner(module.pipeline));
+        scene.register_owner(module.module, scene.owner(module.pipeline)?);
     }
     let mut by_pipeline: std::collections::BTreeMap<ObjectId, Vec<&InstrumentedModule>> =
         std::collections::BTreeMap::new();
