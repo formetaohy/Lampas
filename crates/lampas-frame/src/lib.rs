@@ -3,6 +3,7 @@ pub mod bda;
 pub mod capture;
 pub mod digest;
 pub mod frame;
+pub mod frontier;
 pub mod geometry;
 pub mod history;
 pub mod meshgeom;

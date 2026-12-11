@@ -1580,7 +1580,7 @@ pub struct DeviceNext {
     pub wait_semaphores: Option<FnWaitSemaphores>,
     pub get_fence_status: FnGetFenceStatus,
     pub get_event_status: FnGetEventStatus,
-    pub wait_for_events: FnWaitForEvents,
+    pub wait_for_events: Option<FnWaitForEvents>,
     pub get_semaphore_counter_value: Option<FnGetSemaphoreCounterValue>,
     pub signal_semaphore: Option<FnSignalSemaphore>,
     pub queue_present: Option<FnQueuePresent>,
@@ -1935,7 +1935,7 @@ impl DeviceNext {
                 wait_semaphores: load_alias!(c"vkWaitSemaphores", c"vkWaitSemaphoresKHR"),
                 get_fence_status: load!(c"vkGetFenceStatus"),
                 get_event_status: load!(c"vkGetEventStatus"),
-                wait_for_events: load!(c"vkWaitForEvents"),
+                wait_for_events: load_optional!(c"vkWaitForEvents"),
                 get_semaphore_counter_value: load_alias!(
                     c"vkGetSemaphoreCounterValue",
                     c"vkGetSemaphoreCounterValueKHR"

@@ -105,7 +105,7 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
                                 .get(&wait.semaphore)
                                 .is_some_and(|used| used.contains(&candidate.operation))
                         })
-                        .max_by_key(|candidate| candidate.operation)
+                        .min_by_key(|candidate| candidate.operation)
                 }
             });
             match producer {

@@ -25,7 +25,7 @@ impl UnorderedSpan {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Space {
+pub(crate) enum Space {
     Buffer {
         size: u64,
     },
@@ -62,7 +62,7 @@ impl Space {
             .collect()
     }
 
-    fn intervals(self, span: ResourceSpan) -> Vec<(u64, u64)> {
+    pub(crate) fn intervals(self, span: ResourceSpan) -> Vec<(u64, u64)> {
         match (self, span) {
             (
                 Self::Buffer { size },
@@ -163,11 +163,11 @@ impl Space {
 struct QueuePos {
     queue: u32,
     sequence: u64,
-    index: usize,
+    index: i64,
 }
 
 impl QueuePos {
-    fn key(self) -> (u64, usize) {
+    fn key(self) -> (u64, i64) {
         (self.sequence, self.index)
     }
 
@@ -268,7 +268,7 @@ enum ConflictKind {
 
 #[derive(Clone, Copy, Debug)]
 struct EventSignal {
-    set_index: usize,
+    set_index: i64,
     set_sequence: u64,
     set_scope: u64,
 }
@@ -317,43 +317,81 @@ fn pass_attribution(events: &[Event], index: usize) -> Option<(usize, u32)> {
 #[derive(Clone, Copy, Debug)]
 enum EventProducer {
     Device {
-        index: usize,
+        index: i64,
         queue: u32,
         submission: u64,
         stage: u64,
     },
     Host {
-        index: usize,
+        index: i64,
         submission: u64,
     },
-}
-
-impl EventProducer {
-    fn index(self) -> usize {
-        match self {
-            Self::Device { index, .. } | Self::Host { index, .. } => index,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum EventReset {
     Device {
-        index: usize,
+        index: i64,
         queue: u32,
         submission: u64,
     },
     Host {
-        index: usize,
+        index: i64,
         submission: u64,
     },
 }
 
-fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, Vec<EventSignal>> {
+fn event_pairings(
+    events: &[Event],
+    order: &SubmissionOrder,
+    frontier: &Frontier,
+) -> BTreeMap<usize, Vec<EventSignal>> {
     let mut sets: BTreeMap<ObjectId, Vec<EventProducer>> = BTreeMap::new();
     let mut resets: BTreeMap<ObjectId, Vec<EventReset>> = BTreeMap::new();
     let mut waits: Vec<(usize, u32, u64, Vec<ObjectId>)> = Vec::new();
+    for (slot, state) in frontier.events.iter().enumerate() {
+        let index = -(slot as i64) - 1;
+        match state {
+            FrontierEvent::DeviceSet {
+                event,
+                queue,
+                submission,
+                stage,
+            } => {
+                sets.entry(*event).or_default().push(EventProducer::Device {
+                    index,
+                    queue: *queue,
+                    submission: *submission,
+                    stage: *stage,
+                });
+            }
+            FrontierEvent::HostSet { event, submission } => {
+                sets.entry(*event).or_default().push(EventProducer::Host {
+                    index,
+                    submission: *submission,
+                });
+            }
+            FrontierEvent::DeviceReset {
+                event,
+                queue,
+                submission,
+            } => {
+                resets.entry(*event).or_default().push(EventReset::Device {
+                    index,
+                    queue: *queue,
+                    submission: *submission,
+                });
+            }
+            FrontierEvent::HostReset { event, submission } => {
+                resets.entry(*event).or_default().push(EventReset::Host {
+                    index,
+                    submission: *submission,
+                });
+            }
+        }
+    }
     for (index, event) in events.iter().enumerate() {
+        let position = index as i64;
         match &event.device_event {
             Some(DeviceEvent::Set {
                 event: object,
@@ -362,7 +400,7 @@ fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, 
                 sets.entry(*object)
                     .or_default()
                     .push(EventProducer::Device {
-                        index,
+                        index: position,
                         queue: event.queue,
                         submission: event.submission,
                         stage: *stage,
@@ -376,20 +414,20 @@ fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, 
             }
             Some(DeviceEvent::Reset { event: object, .. }) => {
                 resets.entry(*object).or_default().push(EventReset::Device {
-                    index,
+                    index: position,
                     queue: event.queue,
                     submission: event.submission,
                 });
             }
             Some(DeviceEvent::HostSet { event: object }) => {
                 sets.entry(*object).or_default().push(EventProducer::Host {
-                    index,
+                    index: position,
                     submission: event.submission,
                 });
             }
             Some(DeviceEvent::HostReset { event: object }) => {
                 resets.entry(*object).or_default().push(EventReset::Host {
-                    index,
+                    index: position,
                     submission: event.submission,
                 });
             }
@@ -398,13 +436,13 @@ fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, 
     }
     let reset_kills = |reset: &EventReset,
                        producer: &EventProducer,
-                       wait_index: usize,
+                       wait_index: i64,
                        order: &SubmissionOrder|
      -> bool {
         if reset_index(reset) >= wait_index {
             return false;
         }
-        if reset_index(reset) < producer.index() {
+        if reset_key(reset) <= producer_key(producer) {
             return false;
         }
         match (reset, producer) {
@@ -468,11 +506,11 @@ fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, 
             let surviving: Vec<EventProducer> = candidates
                 .iter()
                 .copied()
-                .filter(|producer| producer.index() < wait_index)
+                .filter(|producer| producer_key(producer) < (wait_submission, wait_index as i64))
                 .filter(|producer| {
                     !invalidations.is_some_and(|list| {
                         list.iter()
-                            .any(|reset| reset_kills(reset, producer, wait_index, order))
+                            .any(|reset| reset_kills(reset, producer, wait_index as i64, order))
                     })
                 })
                 .collect();
@@ -531,9 +569,27 @@ fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, 
     pairings
 }
 
-fn reset_index(reset: &EventReset) -> usize {
+fn reset_index(reset: &EventReset) -> i64 {
     match reset {
         EventReset::Device { index, .. } | EventReset::Host { index, .. } => *index,
+    }
+}
+
+fn producer_key(producer: &EventProducer) -> (u64, i64) {
+    match producer {
+        EventProducer::Device {
+            index, submission, ..
+        }
+        | EventProducer::Host { index, submission } => (*submission, *index),
+    }
+}
+
+fn reset_key(reset: &EventReset) -> (u64, i64) {
+    match reset {
+        EventReset::Device {
+            index, submission, ..
+        }
+        | EventReset::Host { index, submission } => (*submission, *index),
     }
 }
 
@@ -556,7 +612,7 @@ impl Barriers {
             let pos = QueuePos {
                 queue: event.queue,
                 sequence: event.submission,
-                index,
+                index: index as i64,
             };
             let mut signals: Vec<Option<EventSignal>> = pairings
                 .get(&index)
@@ -928,10 +984,10 @@ fn pass_side(access: Access, pass: usize, end: usize) -> PassSide {
             false => PassSide::Foreign,
         };
     }
-    if access.pos.index < pass {
+    if access.pos.index < pass as i64 {
         return PassSide::Before;
     }
-    if access.pos.index >= end {
+    if access.pos.index >= end as i64 {
         return PassSide::After;
     }
     PassSide::Foreign
@@ -953,8 +1009,8 @@ fn subpass_dependency_proves(
         .collect();
     if candidates.is_empty() {
         for (&pass, instance) in instances {
-            let inside = (pass..instance.end).contains(&previous.pos.index)
-                || (pass..instance.end).contains(&current.pos.index);
+            let inside = (pass as i64..instance.end as i64).contains(&previous.pos.index)
+                || (pass as i64..instance.end as i64).contains(&current.pos.index);
             if inside {
                 candidates.push(pass);
             }
@@ -1201,7 +1257,7 @@ impl Track {
                 pos: QueuePos {
                     queue: event.queue,
                     sequence: event.submission,
-                    index,
+                    index: index as i64,
                 },
                 spans,
                 source_family: ownership.source_family,
@@ -1227,14 +1283,14 @@ impl Track {
                 .transfers
                 .iter()
                 .filter(|release| {
-                    release.pos.index < acquire.pos.index
+                    release.pos.key() < acquire.pos.key()
                         && release.source_family == acquire.source_family
                         && release.destination_family == acquire.destination_family
                         && release.spans == acquire.spans
                         && families.get(&release.pos.queue).copied() == Some(release.source_family)
                 })
                 .collect::<Vec<_>>();
-            releases.sort_by_key(|release| release.pos.index);
+            releases.sort_by_key(|release| release.pos.key());
             let Some(release) = releases.last() else {
                 continue;
             };
@@ -1269,7 +1325,7 @@ impl Track {
             pos: QueuePos {
                 queue: event.queue,
                 sequence: event.submission,
-                index,
+                index: index as i64,
             },
             stage: access::expand_stage_mask(edge.detail.stage),
             reads: access::expand_access_mask(edge.detail.reads),
@@ -1431,7 +1487,7 @@ impl Track {
                 && pair.acquire.destination_family == current_family
                 && pair.release.pos.queue == previous.pos.queue
                 && previous.pos.precedes(pair.release.pos)
-                && pair.release.pos.index < pair.acquire.pos.index
+                && pair.release.pos.key() < pair.acquire.pos.key()
                 && pair.acquire.pos.precedes(current.pos)
                 && spans_cover(&pair.release.spans, start, end)
         })
@@ -1459,7 +1515,7 @@ impl Track {
         instances: &BTreeMap<usize, PassInstance>,
         resource: ObjectId,
     ) -> bool {
-        if previous.pos.index == current.pos.index {
+        if previous.pos.key() == current.pos.key() {
             return false;
         }
         if Self::attachment_ordered(previous, current) {
@@ -1506,6 +1562,73 @@ impl Track {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum FrontierEvent {
+    DeviceSet {
+        event: ObjectId,
+        queue: u32,
+        submission: u64,
+        stage: u64,
+    },
+    HostSet {
+        event: ObjectId,
+        submission: u64,
+    },
+    DeviceReset {
+        event: ObjectId,
+        queue: u32,
+        submission: u64,
+    },
+    HostReset {
+        event: ObjectId,
+        submission: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FrontierSignal {
+    pub(crate) semaphore: ObjectId,
+    pub(crate) sequence: u64,
+    pub(crate) value: u64,
+    pub(crate) queue: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FrontierRelease {
+    pub(crate) resource: ObjectId,
+    pub(crate) queue: u32,
+    pub(crate) submission: u64,
+    pub(crate) spans: Vec<(u64, u64)>,
+    pub(crate) source_family: u32,
+    pub(crate) destination_family: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FrontierAccess {
+    pub(crate) resource: ObjectId,
+    pub(crate) queue: u32,
+    pub(crate) sequence: u64,
+    pub(crate) index: i64,
+    pub(crate) spans: Vec<(u64, u64)>,
+    pub(crate) stage: u64,
+    pub(crate) reads: u64,
+    pub(crate) writes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Frontier {
+    pub(crate) signals: Vec<FrontierSignal>,
+    pub(crate) events: Vec<FrontierEvent>,
+    pub(crate) releases: Vec<FrontierRelease>,
+    pub(crate) accesses: Vec<FrontierAccess>,
+}
+
+impl Frontier {
+    fn of(capture: &Capture, frame: u32) -> Self {
+        crate::frontier::collect(capture, frame)
+    }
+}
+
 pub fn analyze(
     capture: &Capture,
     frame: u32,
@@ -1513,8 +1636,9 @@ pub fn analyze(
     warnings: &mut Vec<String>,
 ) -> Vec<UnorderedSpan> {
     validate_queue_order(events);
-    let order = SubmissionOrder::build(capture, frame);
-    let pairings = event_pairings(events, &order);
+    let frontier = Frontier::of(capture, frame);
+    let order = SubmissionOrder::build(capture, frame, &frontier);
+    let pairings = event_pairings(events, &order, &frontier);
     let barriers = Barriers::build(capture, events, &pairings);
     let instances = pass_instances(capture, events);
     let families: BTreeMap<u32, u32> = capture
@@ -1523,6 +1647,55 @@ pub fn analyze(
         .map(|info| (info.id, info.family))
         .collect();
     let mut tracks: BTreeMap<ObjectId, Track> = BTreeMap::new();
+    for access in &frontier.accesses {
+        let track = tracks
+            .entry(access.resource)
+            .or_insert_with(|| Track::new(space_of(capture, access.resource)));
+        let previous = Access {
+            event: 0,
+            pos: QueuePos {
+                queue: access.queue,
+                sequence: access.sequence,
+                index: access.index,
+            },
+            stage: access.stage,
+            reads: access.reads,
+            writes: access.writes,
+            pass: None,
+        };
+        for &(start, end) in &access.spans {
+            track.align(start, end);
+            let covered: Vec<u64> = track.cells.range(start..end).map(|(key, _)| *key).collect();
+            for key in covered {
+                if let Some(cell) = track.cells.get_mut(&key) {
+                    if access.writes != 0 {
+                        cell.writers = vec![previous];
+                        cell.readers = Vec::new();
+                    } else {
+                        cell.readers.push(previous);
+                    }
+                    cell.ambiguous = false;
+                    cell.polluted = false;
+                }
+            }
+        }
+    }
+    for release in &frontier.releases {
+        tracks
+            .entry(release.resource)
+            .or_insert_with(|| Track::new(space_of(capture, release.resource)))
+            .transfers
+            .push(TransferOp {
+                pos: QueuePos {
+                    queue: release.queue,
+                    sequence: release.submission,
+                    index: -1,
+                },
+                spans: release.spans.clone(),
+                source_family: release.source_family,
+                destination_family: release.destination_family,
+            });
+    }
     for (index, event) in events.iter().enumerate() {
         for point in &event.syncs {
             if point.resource.is_none() {
@@ -1536,10 +1709,13 @@ pub fn analyze(
     }
     let dependency = |release: &TransferOp, acquire: &TransferOp| -> bool {
         match release.pos.queue == acquire.pos.queue {
-            true => barriers.execution_proves(
-                Access::execution(release.pos),
-                Access::execution(acquire.pos),
-            ),
+            true => {
+                release.pos.key() < acquire.pos.key()
+                    && (barriers.execution_proves(
+                        Access::execution(release.pos),
+                        Access::execution(acquire.pos),
+                    ) || release.pos.index < 0)
+            }
             false => order.ordered(release.pos.sequence, acquire.pos.sequence),
         }
     };
@@ -1684,7 +1860,7 @@ fn describe(conflict: &Conflict, resource: ObjectId, place: &str) -> String {
     }
 }
 
-fn space_of(capture: &Capture, resource: ObjectId) -> Space {
+pub(crate) fn space_of(capture: &Capture, resource: ObjectId) -> Space {
     match capture.objects.get(resource).map(|entry| &entry.object) {
         Some(Object::Buffer(buffer)) => Space::Buffer { size: buffer.size },
         Some(Object::Image(image)) => {
@@ -1756,7 +1932,7 @@ struct SubmissionOrder {
 }
 
 impl SubmissionOrder {
-    fn build(capture: &Capture, frame: u32) -> Self {
+    fn build(capture: &Capture, frame: u32, frontier: &Frontier) -> Self {
         let submissions: Vec<&Submission> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
@@ -1776,6 +1952,15 @@ impl SubmissionOrder {
             .frame_ops_for(frame)
             .map(FrameOp::sequence)
             .collect();
+        nodes.extend(frontier.signals.iter().map(|signal| signal.sequence));
+        nodes.extend(frontier.events.iter().map(|state| match state {
+            FrontierEvent::DeviceSet { submission, .. }
+            | FrontierEvent::HostSet { submission, .. }
+            | FrontierEvent::DeviceReset { submission, .. }
+            | FrontierEvent::HostReset { submission, .. } => *submission,
+        }));
+        nodes.extend(frontier.releases.iter().map(|release| release.submission));
+        nodes.extend(frontier.accesses.iter().map(|access| access.sequence));
         nodes.sort_unstable();
         nodes.dedup();
         let index_of: BTreeMap<u64, usize> = nodes
@@ -1830,11 +2015,47 @@ impl SubmissionOrder {
                 | FrameOp::SparseBind(_) => {}
             }
         }
+        for signal in &frontier.signals {
+            signals
+                .entry(signal.semaphore)
+                .or_default()
+                .push((signal.sequence, signal.value));
+        }
         let mut submission_queue: BTreeMap<u64, u32> = BTreeMap::new();
         for submission in &submissions {
             submission_queue.insert(submission.sequence, submission.queue);
         }
-        let queue_of = |sequence: u64| -> Option<u32> { submission_queue.get(&sequence).copied() };
+        for signal in &frontier.signals {
+            submission_queue
+                .entry(signal.sequence)
+                .or_insert_with(|| signal.queue.unwrap_or(u32::MAX));
+        }
+        for access in &frontier.accesses {
+            submission_queue
+                .entry(access.sequence)
+                .or_insert(access.queue);
+        }
+        for state in &frontier.events {
+            let (sequence, queue) = match state {
+                FrontierEvent::DeviceSet {
+                    submission, queue, ..
+                }
+                | FrontierEvent::DeviceReset {
+                    submission, queue, ..
+                } => (*submission, Some(*queue)),
+                FrontierEvent::HostSet { submission, .. }
+                | FrontierEvent::HostReset { submission, .. } => (*submission, None),
+            };
+            submission_queue
+                .entry(sequence)
+                .or_insert_with(|| queue.unwrap_or(u32::MAX));
+        }
+        let queue_of = |sequence: u64| -> Option<u32> {
+            submission_queue
+                .get(&sequence)
+                .copied()
+                .filter(|queue| *queue != u32::MAX)
+        };
         let mut waits_with_queue: Vec<(u64, ObjectId, u64, Option<u32>)> = waits
             .iter()
             .map(|(consumer, semaphore, value)| {
@@ -1894,13 +2115,55 @@ impl SubmissionOrder {
         };
 
         let mut edges: Vec<(u64, u64)> = Vec::new();
+        let frame_sequences: std::collections::BTreeSet<u64> = capture
+            .frame_ops_for(frame)
+            .map(FrameOp::sequence)
+            .collect();
+        {
+            let mut by_queue: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+            for (sequence, queue) in &submission_queue {
+                if *queue != u32::MAX {
+                    by_queue.entry(*queue).or_default().push(*sequence);
+                }
+            }
+            for sequences in by_queue.values_mut() {
+                sequences.sort_unstable();
+                sequences.dedup();
+                for window in sequences.windows(2) {
+                    let crosses = frame_sequences.contains(&window[0])
+                        != frame_sequences.contains(&window[1]);
+                    if crosses {
+                        node_edge(&index_of, &mut edges, window[0], window[1]);
+                    }
+                }
+            }
+            let frontier_sequences: Vec<u64> = submission_queue
+                .keys()
+                .copied()
+                .filter(|sequence| !frame_sequences.contains(sequence))
+                .collect();
+            for frontier_sequence in frontier_sequences {
+                let Some(frontier_queue) = queue_of(frontier_sequence) else {
+                    continue;
+                };
+                for frame_sequence in &frame_sequences {
+                    if frontier_sequence < *frame_sequence
+                        && queue_of(*frame_sequence) == Some(frontier_queue)
+                    {
+                        node_edge(&index_of, &mut edges, frontier_sequence, *frame_sequence);
+                    }
+                }
+            }
+        }
         struct WaitDemand {
             consumer: u64,
+            semaphore: ObjectId,
             cross_fallback: Vec<u64>,
             satisfied: bool,
             latest_sound: bool,
         }
         let mut demands: Vec<WaitDemand> = Vec::new();
+        let mut consumed: BTreeMap<ObjectId, std::collections::BTreeSet<u64>> = BTreeMap::new();
         for &(consumer, semaphore, value, consumer_queue) in &waits_with_queue {
             let Some(candidates) = signals.get(&semaphore) else {
                 continue;
@@ -1915,6 +2178,13 @@ impl SubmissionOrder {
                 if edges.contains(&(*producer, consumer)) || trivial.contains(producer) {
                     continue;
                 }
+                if !is_timeline
+                    && consumed
+                        .get(&semaphore)
+                        .is_some_and(|used| used.contains(producer))
+                {
+                    continue;
+                }
                 let producer_queue = queue_of(*producer);
                 let host_producer = producer_queue.is_none();
                 let same_queue = consumer_queue.is_some() && producer_queue == consumer_queue;
@@ -1924,12 +2194,20 @@ impl SubmissionOrder {
                     fallback.push(*producer);
                 }
             }
+            trivial.sort_unstable();
+            trivial.dedup();
             let had_trivial = !trivial.is_empty();
-            for producer in trivial {
-                node_edge(&index_of, &mut edges, producer, consumer);
+            if is_timeline {
+                for producer in trivial {
+                    node_edge(&index_of, &mut edges, producer, consumer);
+                }
+            } else if let Some(earliest) = trivial.into_iter().min() {
+                node_edge(&index_of, &mut edges, earliest, consumer);
+                consumed.entry(semaphore).or_default().insert(earliest);
             }
             demands.push(WaitDemand {
                 consumer,
+                semaphore,
                 cross_fallback: fallback,
                 satisfied: had_trivial,
                 latest_sound: is_timeline,
@@ -1992,6 +2270,19 @@ impl SubmissionOrder {
                 continue;
             }
             if !demand.latest_sound {
+                let remaining: Vec<u64> = demand
+                    .cross_fallback
+                    .iter()
+                    .copied()
+                    .filter(|producer| {
+                        !consumed
+                            .get(&demand.semaphore)
+                            .is_some_and(|used| used.contains(producer))
+                    })
+                    .collect();
+                if remaining.len() == 1 {
+                    node_edge(&index_of, &mut edges, remaining[0], demand.consumer);
+                }
                 continue;
             }
             let Some(&latest) = demand.cross_fallback.iter().max() else {
@@ -2043,11 +2334,22 @@ impl SubmissionOrder {
                     .or_insert(wait);
             };
             let fence_armed = |fence: ObjectId, before: u64| -> Option<u64> {
-                submissions
+                let current = submissions
                     .iter()
                     .filter(|submission| submission.fence == fence && submission.sequence < before)
                     .map(|submission| submission.sequence)
-                    .max()
+                    .max();
+                let prior = capture
+                    .frame_ops_for(frame.saturating_sub(1))
+                    .filter_map(|operation| match operation {
+                        FrameOp::Submit(submission) if submission.fence == fence => {
+                            Some(submission.sequence)
+                        }
+                        _ => None,
+                    })
+                    .filter(|sequence| *sequence < before)
+                    .max();
+                current.max(prior)
             };
             for operation in capture.frame_ops_for(frame) {
                 let FrameOp::HostEvent(event) = operation else {
@@ -2082,6 +2384,20 @@ impl SubmissionOrder {
                                     && matches!(&entry.object, Object::Semaphore(object) if object.timeline)
                             });
                             if !timeline_semaphore {
+                                if let Some(candidates) = signals.get(semaphore)
+                                    && let Some(earliest) = candidates
+                                        .iter()
+                                        .map(|(producer, _)| *producer)
+                                        .filter(|producer| {
+                                            *producer < event.sequence
+                                                && !consumed
+                                                    .get(semaphore)
+                                                    .is_some_and(|used| used.contains(producer))
+                                        })
+                                        .min()
+                                {
+                                    consumed.entry(*semaphore).or_default().insert(earliest);
+                                }
                                 continue;
                             }
                             let candidates: Vec<(u64, u32)> = submissions

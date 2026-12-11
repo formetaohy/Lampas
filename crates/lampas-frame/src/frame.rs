@@ -1453,6 +1453,15 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
         }
     }
     consumers.sort_by_key(|(sequence, _, _)| *sequence);
+    let timeline: std::collections::BTreeSet<ObjectId> = capture
+        .objects
+        .iter()
+        .filter_map(|entry| match &entry.object {
+            Object::Semaphore(semaphore) if semaphore.timeline => Some(entry.id),
+            _ => None,
+        })
+        .collect();
+    let mut consumed: BTreeMap<ObjectId, std::collections::BTreeSet<u64>> = BTreeMap::new();
     for (sequence, queue, wait) in consumers {
         let Some(tree) = queues.iter_mut().find(|tree| tree.queue == queue) else {
             continue;
@@ -1460,20 +1469,40 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
         let Some(candidates) = producers.get(&wait.semaphore) else {
             continue;
         };
-        let producer = if wait.value > 0 {
+        let is_timeline = timeline.contains(&wait.semaphore);
+        let producer = if is_timeline {
             candidates
                 .iter()
                 .filter(|(candidate_sequence, _, value)| {
                     *candidate_sequence < sequence && *value >= wait.value
                 })
                 .min_by_key(|(candidate_sequence, _, value)| (*value, *candidate_sequence))
+                .map(|(candidate_sequence, _, _)| *candidate_sequence)
         } else {
-            candidates
+            let picked = candidates
                 .iter()
                 .filter(|(candidate_sequence, _, _)| *candidate_sequence < sequence)
-                .max_by_key(|(candidate_sequence, _, _)| *candidate_sequence)
-        }
-        .map(|(_, queue, _)| *queue);
+                .filter(|(candidate_sequence, _, _)| {
+                    !consumed
+                        .get(&wait.semaphore)
+                        .is_some_and(|used| used.contains(candidate_sequence))
+                })
+                .min_by_key(|(candidate_sequence, _, _)| *candidate_sequence)
+                .map(|(candidate_sequence, queue, _)| (*candidate_sequence, *queue));
+            if let Some((candidate_sequence, _)) = picked {
+                consumed
+                    .entry(wait.semaphore)
+                    .or_default()
+                    .insert(candidate_sequence);
+            }
+            picked.map(|(candidate_sequence, _)| candidate_sequence)
+        };
+        let producer = producer.and_then(|candidate_sequence| {
+            candidates
+                .iter()
+                .find(|(sequence, _, _)| *sequence == candidate_sequence)
+                .map(|(_, queue, _)| *queue)
+        });
         let Some(producer) = producer else {
             continue;
         };

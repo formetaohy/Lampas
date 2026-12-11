@@ -13,6 +13,48 @@ fn record_host_event(event: vk::Event, set: bool) {
     layer.record_host_event(event, set);
 }
 
+pub unsafe fn poll_events(
+    next: &crate::ffi::DeviceNext,
+    device: vk::Device,
+    event_count: u32,
+    events: *const vk::Event,
+    wait_all: vk::Bool32,
+    timeout: u64,
+) -> vk::Result {
+    if events.is_null() || event_count == 0 {
+        return vk::Result::SUCCESS;
+    }
+    let handles: &[vk::Event] = unsafe { std::slice::from_raw_parts(events, event_count as usize) };
+    let deadline = timeout.saturating_add(now_nanos());
+    loop {
+        let mut ready = 0u32;
+        for event in handles {
+            let status = unsafe { (next.get_event_status)(device, *event) };
+            if status == vk::Result::EVENT_SET {
+                ready += 1;
+            }
+        }
+        let satisfied = if wait_all == vk::TRUE {
+            ready == event_count
+        } else {
+            ready > 0
+        };
+        if satisfied {
+            return vk::Result::SUCCESS;
+        }
+        if timeout == 0 || now_nanos() >= deadline {
+            return vk::Result::TIMEOUT;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64)
+}
+
 pub unsafe extern "system" fn set_event(device: vk::Device, event: vk::Event) -> vk::Result {
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -34,7 +76,10 @@ pub unsafe extern "system" fn wait_for_events(
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { (next.wait_for_events)(device, event_count, events, wait_all, timeout) };
+    let result = match state::next_function(next.wait_for_events, "vkWaitForEvents") {
+        Some(forward) => unsafe { forward(device, event_count, events, wait_all, timeout) },
+        None => unsafe { poll_events(&next, device, event_count, events, wait_all, timeout) },
+    };
     if result != vk::Result::SUCCESS || events.is_null() || event_count == 0 {
         return result;
     }
