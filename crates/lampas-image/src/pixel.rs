@@ -312,7 +312,7 @@ pub(crate) fn decode_rgba32f(
                 block::decode_surface(format, data, extent[0], extent[1])?
             }
             Some(crate::block::BlockCodec::Grid(_)) | Some(crate::block::BlockCodec::Volume(_)) => {
-                block::decode_grid(format, data, extent, row_pitch)
+                block::decode_grid(format, data, extent, row_pitch)?
             }
             None => {
                 return Err(Error::MissingDecoder {
@@ -322,7 +322,13 @@ pub(crate) fn decode_rgba32f(
         };
         return Ok(crate::view::FloatImage {
             width: extent[0],
-            height: extent[1] * extent[2],
+            height: extent[1]
+                .checked_mul(extent[2])
+                .ok_or(Error::ExtentTooLarge {
+                    width: extent[0],
+                    height: extent[1],
+                    depth: extent[2],
+                })?,
             pixels,
         });
     }
@@ -343,10 +349,17 @@ pub(crate) fn decode_rgba32f(
             }
         }
     };
+    layout.validate_surface(format, extent, row_pitch, data)?;
     let pixels = decode_elements(data, element, layout.element_bytes, row_pitch, &sampler);
     Ok(crate::view::FloatImage {
         width: element[0],
-        height: element[1] * element[2],
+        height: element[1]
+            .checked_mul(element[2])
+            .ok_or(Error::ExtentTooLarge {
+                width: extent[0],
+                height: extent[1],
+                depth: extent[2],
+            })?,
         pixels,
     })
 }

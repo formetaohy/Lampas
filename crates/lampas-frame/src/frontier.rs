@@ -22,7 +22,43 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
     if frame == 0 {
         return Ok(frontier);
     }
-    let mut pending: BTreeMap<ObjectId, Vec<FrontierSignal>> = BTreeMap::new();
+    let mut pending: BTreeMap<ObjectId, std::collections::VecDeque<FrontierSignal>> =
+        BTreeMap::new();
+    let mut waits: BTreeMap<ObjectId, Vec<u64>> = BTreeMap::new();
+    for operation in &capture.frame_ops {
+        if operation.frame_index() != frame {
+            continue;
+        }
+        match operation {
+            FrameOp::Submit(submission) => {
+                for wait in &submission.waits {
+                    waits.entry(wait.semaphore).or_default().push(wait.value);
+                }
+            }
+            FrameOp::SparseBind(bind) => {
+                for wait in &bind.waits {
+                    waits.entry(wait.semaphore).or_default().push(wait.value);
+                }
+            }
+            FrameOp::Present(present) => {
+                for wait in &present.waits {
+                    waits.entry(wait.semaphore).or_default().push(wait.value);
+                }
+            }
+            FrameOp::HostEvent(event) => {
+                if let HostEventKind::SemaphoreWait { semaphores } = &event.kind {
+                    for (semaphore, value) in semaphores {
+                        waits.entry(*semaphore).or_default().push(*value);
+                    }
+                }
+            }
+            FrameOp::Acquire(_)
+            | FrameOp::EventStates(_)
+            | FrameOp::HostImage(_)
+            | FrameOp::HostWrite(_)
+            | FrameOp::QueryPoolReset(_) => {}
+        }
+    }
     let mut history_frames: BTreeSet<u32> = BTreeSet::new();
     let timeline: BTreeSet<ObjectId> = capture
         .objects
@@ -46,7 +82,7 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
                     pending
                         .entry(signal.semaphore)
                         .or_default()
-                        .push(FrontierSignal {
+                        .push_back(FrontierSignal {
                             semaphore: signal.semaphore,
                             sequence: submission.sequence,
                             value: signal.value,
@@ -56,12 +92,15 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
             }
             FrameOp::Acquire(acquire) => {
                 if let Some(semaphore) = acquire.semaphore {
-                    pending.entry(semaphore).or_default().push(FrontierSignal {
-                        semaphore,
-                        sequence: acquire.sequence,
-                        value: 0,
-                        queue: Some(acquire.queue),
-                    });
+                    pending
+                        .entry(semaphore)
+                        .or_default()
+                        .push_back(FrontierSignal {
+                            semaphore,
+                            sequence: acquire.sequence,
+                            value: 0,
+                            queue: Some(acquire.queue),
+                        });
                 }
             }
             FrameOp::Present(present) => {
@@ -71,12 +110,15 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
             }
             FrameOp::HostEvent(event) => match &event.kind {
                 HostEventKind::SemaphoreSignal { semaphore, value } => {
-                    pending.entry(*semaphore).or_default().push(FrontierSignal {
-                        semaphore: *semaphore,
-                        sequence: event.sequence,
-                        value: *value,
-                        queue: None,
-                    });
+                    pending
+                        .entry(*semaphore)
+                        .or_default()
+                        .push_back(FrontierSignal {
+                            semaphore: *semaphore,
+                            sequence: event.sequence,
+                            value: *value,
+                            queue: None,
+                        });
                 }
                 HostEventKind::SemaphoreWait { semaphores } => {
                     for (semaphore, _) in semaphores {
@@ -93,7 +135,7 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
                     pending
                         .entry(signal.semaphore)
                         .or_default()
-                        .push(FrontierSignal {
+                        .push_back(FrontierSignal {
                             semaphore: signal.semaphore,
                             sequence: bind.sequence,
                             value: signal.value,
@@ -109,7 +151,38 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
     }
     let history = collect_history(capture, &history_frames)?;
     frontier.events = history.events;
-    let mut signals: Vec<FrontierSignal> = pending.into_values().flatten().collect();
+    let mut signals: Vec<FrontierSignal> = Vec::new();
+    for (semaphore, queue) in pending {
+        if timeline.contains(&semaphore) {
+            let Some(thresholds) = waits.get(&semaphore) else {
+                continue;
+            };
+            let list: Vec<FrontierSignal> = queue.into_iter().collect();
+            let distinct: BTreeSet<u64> = thresholds.iter().copied().collect();
+            let mut kept: Vec<usize> = Vec::new();
+            for threshold in distinct {
+                let earliest = list
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, signal)| signal.value >= threshold)
+                    .min_by_key(|(_, signal)| signal.sequence)
+                    .map(|(position, _)| position);
+                let latest = list
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, signal)| signal.value >= threshold)
+                    .max_by_key(|(_, signal)| signal.sequence)
+                    .map(|(position, _)| position);
+                kept.extend(earliest);
+                kept.extend(latest);
+            }
+            kept.sort_unstable();
+            kept.dedup();
+            signals.extend(kept.into_iter().map(|position| list[position].clone()));
+        } else if waits.contains_key(&semaphore) {
+            signals.extend(queue);
+        }
+    }
     signals.sort_by_key(|signal| signal.sequence);
     frontier.signals = signals;
     let families: BTreeMap<u32, u32> = capture
@@ -370,7 +443,7 @@ fn fold_accesses(capture: &Capture, accesses: Vec<FrontierAccess>) -> Vec<Fronti
 }
 
 fn consume(
-    pending: &mut BTreeMap<ObjectId, Vec<FrontierSignal>>,
+    pending: &mut BTreeMap<ObjectId, std::collections::VecDeque<FrontierSignal>>,
     semaphore: ObjectId,
     timeline: &BTreeSet<ObjectId>,
 ) {
@@ -380,10 +453,7 @@ fn consume(
     let Some(queue) = pending.get_mut(&semaphore) else {
         return;
     };
-    if queue.is_empty() {
-        return;
-    }
-    queue.remove(0);
+    queue.pop_front();
     if queue.is_empty() {
         pending.remove(&semaphore);
     }

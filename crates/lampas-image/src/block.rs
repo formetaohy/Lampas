@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::format::PixelFormat;
 use crate::pixel::BlockSize;
 
@@ -55,26 +55,76 @@ pub(crate) fn decode_grid(
     data: &[u8],
     extent: [u32; 3],
     row_pitch: u32,
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
     let block = format.block();
-    let columns = extent[0].div_ceil(block.width);
-    let rows = extent[1].div_ceil(block.height);
-    let slices = extent[2].div_ceil(block.depth);
-    let mut image = vec![0f32; extent[0] as usize * extent[1] as usize * extent[2] as usize * 4];
+    let columns = u64::from(extent[0].div_ceil(block.width));
+    let rows = u64::from(extent[1].div_ceil(block.height));
+    let slices = u64::from(extent[2].div_ceil(block.depth));
+    let row_bytes = columns * u64::from(block.bytes);
+    if u64::from(row_pitch) < row_bytes {
+        return Err(Error::RowPitch {
+            format: format.name(),
+            width: extent[0],
+            pitch: row_pitch,
+            minimum: u32::try_from(row_bytes).unwrap_or(u32::MAX),
+        });
+    }
+    let pitch = u64::from(row_pitch);
+    let needed = slices
+        .saturating_sub(1)
+        .checked_mul(rows)
+        .and_then(|before| before.checked_add(rows.saturating_sub(1)))
+        .and_then(|before| before.checked_mul(pitch))
+        .and_then(|base| base.checked_add(row_bytes));
+    if !needed.is_some_and(|needed| needed <= data.len() as u64) {
+        return Err(Error::Truncated {
+            format: format.name(),
+            width: extent[0],
+            height: extent[1],
+            pitch: row_pitch,
+            needed: needed.unwrap_or(u64::MAX),
+            available: data.len() as u64,
+        });
+    }
+    let texels = u64::from(extent[0])
+        .checked_mul(u64::from(extent[1]))
+        .and_then(|value| value.checked_mul(u64::from(extent[2])));
+    let Some(texels) = texels.and_then(|value| {
+        value
+            .checked_mul(4)
+            .and_then(|value| usize::try_from(value).ok())
+    }) else {
+        return Err(Error::ExtentTooLarge {
+            width: extent[0],
+            height: extent[1],
+            depth: extent[2],
+        });
+    };
+    let mut image = vec![0f32; texels];
     let mut scratch = [[0f32; 4]; MAX_BLOCK_PIXELS];
-    for slice in 0..slices {
-        for row in 0..rows {
-            for column in 0..columns {
-                let start = slice as usize * rows as usize * row_pitch as usize
-                    + row as usize * row_pitch as usize
-                    + column as usize * block.bytes as usize;
+    let rows_usize = rows as usize;
+    let slices_usize = slices as usize;
+    let columns_usize = columns as usize;
+    for slice in 0..slices_usize {
+        for row in 0..rows_usize {
+            for column in 0..columns_usize {
+                let start = ((slice * rows_usize + row) * row_pitch as usize)
+                    + column * block.bytes as usize;
                 let source = &data[start..start + block.bytes as usize];
                 decode_block(format, source, block, &mut scratch);
-                blit(&scratch, extent, block, column, row, slice, &mut image);
+                blit(
+                    &scratch,
+                    extent,
+                    block,
+                    column as u32,
+                    row as u32,
+                    slice as u32,
+                    &mut image,
+                );
             }
         }
     }
-    image
+    Ok(image)
 }
 
 fn decode_block(format: PixelFormat, source: &[u8], block: BlockSize, scratch: &mut [[f32; 4]]) {

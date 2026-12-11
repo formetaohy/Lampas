@@ -16,21 +16,33 @@ pub const RESTORE_DEPTH_FRAG_SPIRV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/restore_depth_frag.spv"));
 
 #[derive(Debug)]
-pub struct GpuError {
-    pub operation: &'static str,
-    pub result: vk::Result,
+pub enum GpuError {
+    Vulkan {
+        operation: &'static str,
+        result: vk::Result,
+    },
+    LayoutOverflow {
+        operation: &'static str,
+    },
 }
 
 impl std::fmt::Display for GpuError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} failed: {}", self.operation, self.result)
+        match self {
+            GpuError::Vulkan { operation, result } => {
+                write!(formatter, "{} failed: {}", operation, result)
+            }
+            GpuError::LayoutOverflow { operation } => {
+                write!(formatter, "{} exceeds the supported size bound", operation)
+            }
+        }
     }
 }
 
 impl std::error::Error for GpuError {}
 
 pub(crate) fn fail(operation: &'static str, result: vk::Result) -> GpuError {
-    GpuError { operation, result }
+    GpuError::Vulkan { operation, result }
 }
 
 pub(crate) fn create_module(
@@ -174,12 +186,21 @@ impl Extractor {
         height: u32,
         sample: u32,
         output_offset_bytes: u64,
-    ) {
-        let texels = u32::try_from(width as u64 * u64::from(height))
-            .expect("lampas multisample plane exceeds u32 texels");
-        let invocations = packing.invocations(width, height);
-        let output_lanes = u32::try_from(output_offset_bytes / 4)
-            .expect("lampas multisample staging offset exceeds u32 lanes");
+    ) -> Result<(), GpuError> {
+        let texels = u32::try_from(u64::from(width) * u64::from(height)).map_err(|_| {
+            GpuError::LayoutOverflow {
+                operation: "multisample extraction plane",
+            }
+        })?;
+        let invocations = u32::try_from(packing.invocations(width, height)).map_err(|_| {
+            GpuError::LayoutOverflow {
+                operation: "multisample extraction dispatch",
+            }
+        })?;
+        let output_lanes =
+            u32::try_from(output_offset_bytes / 4).map_err(|_| GpuError::LayoutOverflow {
+                operation: "multisample extraction staging offset",
+            })?;
         let (pipeline, kind) = match packing {
             SamplePacking::Color { texel_bytes } => (self.color_pipeline, texel_bytes),
             SamplePacking::Stencil8 => (self.stencil_pipeline, 0),
@@ -214,6 +235,7 @@ impl Extractor {
             );
             device.cmd_dispatch(command_buffer, dispatch_groups(invocations), 1, 1);
         }
+        Ok(())
     }
 }
 

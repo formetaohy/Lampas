@@ -219,15 +219,18 @@ pub(crate) fn apply_instrumentation(
         && let Some(output) = &instrumentation.mesh_output
     {
         let stride = u64::from(output.meshlet_stride);
-        let bytes: Vec<u8> = instrumentation
-            .prefixes
-            .iter()
-            .flat_map(|prefix| {
-                u32::try_from(prefix * stride)
-                    .expect("prefix offset fits")
-                    .to_le_bytes()
-            })
-            .collect();
+        let mut bytes: Vec<u8> = Vec::new();
+        for prefix in &instrumentation.prefixes {
+            let offset = prefix
+                .checked_mul(stride)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    Error::UnsupportedCapture(format!(
+                        "meshlet prefix {prefix} at stride {stride} exceeds the offset range the extraction buffer can hold"
+                    ))
+                })?;
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
         let length = bytes.len().min(state.bytes as usize) as u64;
         if length > 0 {
             let pointer = check("vkMapMemory", unsafe {
@@ -613,16 +616,14 @@ pub fn mesh_draws(
             let data = contents
                 .get(count_buffer)
                 .ok_or(Error::MissingObject(count_buffer.raw()))?;
-            let end = *count_offset as usize + 4;
-            if end > data.len() {
+            let Some(start) = usize::try_from(*count_offset)
+                .ok()
+                .filter(|start| start.checked_add(4).is_some_and(|end| end <= data.len()))
+            else {
                 return Err(Error::MissingObject(count_buffer.raw()));
-            }
-            let count = u32::from_le_bytes(
-                data[*count_offset as usize..end]
-                    .try_into()
-                    .expect("four bytes"),
-            )
-            .min(*max_draw_count);
+            };
+            let count = u32::from_le_bytes(data[start..start + 4].try_into().expect("four bytes"))
+                .min(*max_draw_count);
             expand_indirect(contents, *buffer, *offset, count, *max_draw_count, *stride)?
         }
         _ => {
@@ -647,10 +648,17 @@ fn expand_indirect(
         .ok_or(Error::MissingObject(buffer.raw()))?;
     let mut draws = Vec::new();
     for sub in 0..count {
-        let base = offset as usize + sub as usize * stride.max(12) as usize;
-        if base + 12 > data.len() {
+        let Some(base) = offset
+            .checked_add(u64::from(sub) * u64::from(stride.max(12)))
+            .and_then(|base| {
+                base.checked_add(12)
+                    .filter(|end| *end <= data.len() as u64)
+                    .map(|_| base)
+            })
+        else {
             break;
-        }
+        };
+        let base = base as usize;
         let read = |field: usize| {
             u32::from_le_bytes(
                 data[base + field * 4..base + field * 4 + 4]

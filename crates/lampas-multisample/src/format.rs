@@ -47,13 +47,11 @@ impl SamplePacking {
 
     pub const fn texels_per_invocation(self) -> u32 {
         match self {
-            Self::Color { texel_bytes } => {
-                if texel_bytes >= 4 {
-                    1
-                } else {
-                    4 / texel_bytes
-                }
-            }
+            Self::Color { texel_bytes } => match texel_bytes {
+                0 => 4,
+                1..=3 => 4 / texel_bytes,
+                _ => 1,
+            },
             Self::Depth16 => 2,
             Self::Depth24 | Self::Depth32Float => 1,
             Self::Stencil8 => 4,
@@ -66,14 +64,14 @@ impl SamplePacking {
             .saturating_mul(u64::from(self.texel_bytes()))
     }
 
-    pub fn invocations(self, width: u32, height: u32) -> u32 {
-        let texels = width as u64 * u64::from(height);
-        texels.div_ceil(u64::from(self.texels_per_invocation())) as u32
+    pub fn invocations(self, width: u32, height: u32) -> u64 {
+        let texels = u64::from(width) * u64::from(height);
+        texels.div_ceil(u64::from(self.texels_per_invocation()))
     }
 
     pub fn padded_plane_bytes(self, width: u32, height: u32) -> u64 {
         let bytes = self.plane_bytes(width, height);
-        bytes.div_ceil(4) * 4
+        bytes.div_ceil(4).saturating_mul(4)
     }
 }
 

@@ -179,9 +179,11 @@ impl Restorer {
         input_offset_bytes: u64,
         target_sample: u32,
         stencil_bit: u32,
-    ) {
-        let input_lanes = u32::try_from(input_offset_bytes / 4)
-            .expect("lampas multisample restore offset exceeds u32 lanes");
+    ) -> Result<(), GpuError> {
+        let input_lanes =
+            u32::try_from(input_offset_bytes / 4).map_err(|_| GpuError::LayoutOverflow {
+                operation: "multisample restore offset",
+            })?;
         let kind = match packing {
             SamplePacking::Stencil8 => 0,
             SamplePacking::Color { texel_bytes } => texel_bytes,
@@ -235,6 +237,7 @@ impl Restorer {
             }
             device.cmd_draw(command_buffer, 3, 1, 0, 0);
         }
+        Ok(())
     }
 }
 

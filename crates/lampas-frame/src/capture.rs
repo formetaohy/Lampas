@@ -290,6 +290,7 @@ pub struct Capture {
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
     pub blockers: Vec<String>,
     command_cache: CommandCache,
+    frame_op_index: FrameOpIndexCache,
 }
 
 #[derive(Clone)]
@@ -332,6 +333,87 @@ impl CommandCache {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(recording, commands);
+    }
+}
+
+#[derive(Default)]
+struct FrameOpBucket {
+    positions: Vec<usize>,
+    waited: BTreeSet<ObjectId>,
+    current: BTreeSet<ObjectId>,
+    acquires: Vec<(usize, Option<ObjectId>)>,
+}
+
+struct FrameOpIndex {
+    buckets: BTreeMap<u32, FrameOpBucket>,
+    sparse: Vec<usize>,
+}
+
+type FrameOpIndexEntry = Option<(usize, std::sync::Arc<FrameOpIndex>)>;
+
+#[derive(Clone, Default)]
+struct FrameOpIndexCache {
+    entries: std::sync::Arc<std::sync::RwLock<FrameOpIndexEntry>>,
+}
+
+impl std::fmt::Debug for FrameOpIndexCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let built = self
+            .entries
+            .read()
+            .map(|entries| entries.is_some())
+            .unwrap_or(false);
+        write!(formatter, "FrameOpIndexCache({built})")
+    }
+}
+
+impl FrameOpIndexCache {
+    fn build(&self, ops: &[FrameOp]) -> std::sync::Arc<FrameOpIndex> {
+        let stamp = ops.len();
+        {
+            let entries = self
+                .entries
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_stamp, index)) = entries.as_ref()
+                && *cached_stamp == stamp
+            {
+                return index.clone();
+            }
+        }
+        let mut buckets: BTreeMap<u32, FrameOpBucket> = BTreeMap::new();
+        let mut sparse = Vec::new();
+        for (position, operation) in ops.iter().enumerate() {
+            let bucket = buckets.entry(operation.frame_index()).or_default();
+            bucket.positions.push(position);
+            match operation {
+                FrameOp::Submit(submission) => {
+                    for wait in &submission.waits {
+                        bucket.waited.insert(wait.semaphore);
+                    }
+                }
+                FrameOp::Acquire(acquire) => {
+                    bucket.acquires.push((position, acquire.semaphore));
+                    if let Some(semaphore) = acquire.semaphore {
+                        bucket.current.insert(semaphore);
+                    }
+                }
+                FrameOp::SparseBind(_) => sparse.push(position),
+                FrameOp::Present(_)
+                | FrameOp::HostEvent(_)
+                | FrameOp::EventStates(_)
+                | FrameOp::HostImage(_)
+                | FrameOp::HostWrite(_)
+                | FrameOp::QueryPoolReset(_) => {}
+            }
+        }
+        let index = std::sync::Arc::new(FrameOpIndex { buckets, sparse });
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *entries = Some((stamp, index.clone()));
+        index
     }
 }
 
@@ -380,6 +462,7 @@ impl Capture {
             indirect2_layouts: BTreeMap::new(),
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
+            frame_op_index: FrameOpIndexCache::default(),
         }
     }
 
@@ -777,45 +860,35 @@ impl Capture {
     }
 
     pub fn frame_ops_for(&self, frame: u32) -> impl Iterator<Item = &FrameOp> {
-        let waited: BTreeSet<ObjectId> = self
-            .frame_ops
-            .iter()
-            .filter_map(|operation| match operation {
-                FrameOp::Submit(submission) if submission.frame_index == frame => {
-                    Some(submission.waits.iter().map(|wait| wait.semaphore))
+        let index = self.frame_op_index.build(&self.frame_ops);
+        let ops = &self.frame_ops;
+        let mut positions: Vec<usize> = Vec::new();
+        let bucket = index.buckets.get(&frame);
+        if let Some(bucket) = bucket {
+            positions.extend(bucket.positions.iter().copied());
+        }
+        positions.extend(
+            index
+                .sparse
+                .iter()
+                .copied()
+                .filter(|&position| ops[position].frame_index() < frame),
+        );
+        if let Some(bucket) = bucket
+            && !bucket.waited.is_empty()
+        {
+            for prior in index.buckets.range(..frame).map(|(_, bucket)| bucket) {
+                for &(position, semaphore) in &prior.acquires {
+                    if semaphore.is_some_and(|semaphore| {
+                        bucket.waited.contains(&semaphore) && !bucket.current.contains(&semaphore)
+                    }) {
+                        positions.push(position);
+                    }
                 }
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let current: BTreeSet<ObjectId> = self
-            .frame_ops
-            .iter()
-            .filter_map(|operation| match operation {
-                FrameOp::Acquire(acquire) if acquire.frame_index == frame => acquire.semaphore,
-                _ => None,
-            })
-            .collect();
-        self.frame_ops
-            .iter()
-            .filter(move |operation| match operation {
-                FrameOp::Acquire(acquire) => {
-                    acquire.frame_index == frame
-                        || acquire.semaphore.is_some_and(|semaphore| {
-                            acquire.frame_index < frame
-                                && waited.contains(&semaphore)
-                                && !current.contains(&semaphore)
-                        })
-                }
-                FrameOp::Submit(submission) => submission.frame_index == frame,
-                FrameOp::Present(present) => present.frame_index == frame,
-                FrameOp::HostEvent(event) => event.frame_index == frame,
-                FrameOp::EventStates(states) => states.frame_index == frame,
-                FrameOp::HostImage(event) => event.frame_index == frame,
-                FrameOp::HostWrite(write) => write.frame_index == frame,
-                FrameOp::QueryPoolReset(reset) => reset.frame_index == frame,
-                FrameOp::SparseBind(bind) => bind.frame_index <= frame,
-            })
+            }
+        }
+        positions.sort_unstable();
+        positions.into_iter().map(move |position| &ops[position])
     }
 
     pub fn presented_image(&self, frame: u32) -> Option<ObjectId> {

@@ -515,8 +515,8 @@ impl<'a> LayoutSolver<'a> {
 
     fn size_of(&mut self, type_id: u32) -> Option<u32> {
         match self.types.node(type_id)?.clone() {
-            TypeNode::Int { width, .. } | TypeNode::Float { width } => Some(width / 8),
-            TypeNode::Vector { component, count } => {
+            TypeNode::Int { .. } | TypeNode::Float { .. } => self.scalar_bytes(type_id),
+            TypeNode::Vector { component, count } if (2..=4).contains(&count) => {
                 self.scalar_bytes(component)?.checked_mul(count)
             }
             TypeNode::Matrix { column, count } => {
@@ -563,7 +563,7 @@ impl<'a> LayoutSolver<'a> {
             TypeNode::RuntimeArray { .. } => Some(0),
             TypeNode::Image { .. } | TypeNode::Sampler | TypeNode::SampledImage { .. } => None,
             TypeNode::Bool => Some(4),
-            TypeNode::Void | TypeNode::Other => None,
+            TypeNode::Vector { .. } | TypeNode::Void | TypeNode::Other => None,
         }
     }
 
@@ -576,10 +576,10 @@ impl<'a> LayoutSolver<'a> {
 
     fn alignment_of(&mut self, type_id: u32) -> Option<u32> {
         match self.types.node(type_id)?.clone() {
-            TypeNode::Int { width, .. } | TypeNode::Float { width } => Some(width / 8),
-            TypeNode::Vector { component, count } => self
+            TypeNode::Int { .. } | TypeNode::Float { .. } => self.scalar_bytes(type_id),
+            TypeNode::Vector { component, count } if (2..=4).contains(&count) => self
                 .scalar_bytes(component)?
-                .checked_mul(count.next_power_of_two()),
+                .checked_mul(count.checked_next_power_of_two()?),
             TypeNode::Matrix { column, .. } => self.alignment(column),
             TypeNode::Array { element, .. } => self.alignment(element),
             TypeNode::Struct { members } => {
@@ -595,6 +595,7 @@ impl<'a> LayoutSolver<'a> {
             TypeNode::Image { .. }
             | TypeNode::Sampler
             | TypeNode::SampledImage { .. }
+            | TypeNode::Vector { .. }
             | TypeNode::Void
             | TypeNode::Other => None,
         }
@@ -602,7 +603,8 @@ impl<'a> LayoutSolver<'a> {
 
     fn scalar_bytes(&self, type_id: u32) -> Option<u32> {
         match self.types.node(type_id)? {
-            TypeNode::Int { width, .. } | TypeNode::Float { width } => Some(width / 8),
+            TypeNode::Int { width, .. } if matches!(*width, 8 | 16 | 32 | 64) => Some(width / 8),
+            TypeNode::Float { width } if matches!(*width, 16 | 32 | 64) => Some(width / 8),
             _ => None,
         }
     }

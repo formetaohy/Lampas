@@ -1462,7 +1462,7 @@ impl Scene {
                 aspects,
                 image.initial_layout,
                 joint,
-            ),
+            )?,
         );
         Ok(())
     }

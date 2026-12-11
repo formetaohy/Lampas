@@ -892,17 +892,20 @@ fn record_extraction(
         &mut buffer_info,
     );
     unsafe { device.update_descriptor_sets(&writes, &[]) };
-    extraction.extractor.record(
-        device,
-        command,
-        set,
-        packing,
-        [0, 0],
-        extent[0],
-        extent[1],
-        sample,
-        destination,
-    );
+    extraction
+        .extractor
+        .record(
+            device,
+            command,
+            set,
+            packing,
+            [0, 0],
+            extent[0],
+            extent[1],
+            sample,
+            destination,
+        )
+        .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
     let visible = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
         .dst_access_mask(vk::AccessFlags::HOST_READ);

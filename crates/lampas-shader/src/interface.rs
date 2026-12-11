@@ -248,15 +248,17 @@ impl<'a> ShapeSolver<'a> {
 
     fn scalar_of(&self, type_id: u32) -> Result<ScalarType> {
         match self.types.node(type_id) {
-            Some(TypeNode::Int { width, signed }) => Ok(ScalarType {
-                kind: if *signed {
-                    ScalarKind::SignedInt
-                } else {
-                    ScalarKind::UnsignedInt
-                },
-                width: *width,
-            }),
-            Some(TypeNode::Float { width }) => Ok(ScalarType {
+            Some(TypeNode::Int { width, signed }) if matches!(*width, 8 | 16 | 32 | 64) => {
+                Ok(ScalarType {
+                    kind: if *signed {
+                        ScalarKind::SignedInt
+                    } else {
+                        ScalarKind::UnsignedInt
+                    },
+                    width: *width,
+                })
+            }
+            Some(TypeNode::Float { width }) if matches!(*width, 16 | 32 | 64) => Ok(ScalarType {
                 kind: ScalarKind::Float,
                 width: *width,
             }),
@@ -273,11 +275,13 @@ impl<'a> ShapeSolver<'a> {
             Some(TypeNode::Int { .. }) | Some(TypeNode::Float { .. }) | Some(TypeNode::Bool) => {
                 Ok(TypeShape::Scalar(self.scalar_of(type_id)?))
             }
-            Some(TypeNode::Vector { component, count }) => Ok(TypeShape::Vector {
-                scalar: self.scalar_of(component)?,
-                count,
-            }),
-            Some(TypeNode::Matrix { column, count }) => {
+            Some(TypeNode::Vector { component, count }) if (2..=4).contains(&count) => {
+                Ok(TypeShape::Vector {
+                    scalar: self.scalar_of(component)?,
+                    count,
+                })
+            }
+            Some(TypeNode::Matrix { column, count }) if (2..=4).contains(&count) => {
                 let column_shape = self.shape(column)?;
                 let TypeShape::Vector {
                     scalar,
@@ -286,8 +290,15 @@ impl<'a> ShapeSolver<'a> {
                 else {
                     return Err(Error::UnmirrorableType { type_id });
                 };
-                let column_size = scalar.size() * rows;
-                let column_stride = round_up(column_size, scalar.size());
+                let column_size = scalar
+                    .size()
+                    .checked_mul(rows)
+                    .ok_or(Error::LayoutOverflow)?;
+                let column_stride =
+                    round_up(column_size, scalar.size()).ok_or(Error::LayoutOverflow)?;
+                column_stride
+                    .checked_mul(count)
+                    .ok_or(Error::LayoutOverflow)?;
                 Ok(TypeShape::Matrix {
                     scalar,
                     column_count: count,
@@ -300,7 +311,14 @@ impl<'a> ShapeSolver<'a> {
                     .evaluate_length(length)
                     .ok_or(Error::UnknownArrayLength { length })?;
                 let element_shape = self.shape(element)?;
-                let stride = round_up(element_shape.size(), element_shape.align());
+                let stride = round_up(element_shape.size(), element_shape.align())
+                    .ok_or(Error::LayoutOverflow)?;
+                if length > 0 {
+                    stride
+                        .checked_mul(length - 1)
+                        .and_then(|total| total.checked_add(element_shape.size()))
+                        .ok_or(Error::LayoutOverflow)?;
+                }
                 Ok(TypeShape::Array {
                     element: Box::new(element_shape),
                     length,
@@ -313,7 +331,7 @@ impl<'a> ShapeSolver<'a> {
                 let mut end = 0u32;
                 for (index, member_type) in members.iter().enumerate() {
                     let shape = self.shape(*member_type)?;
-                    let offset = round_up(end, shape.align());
+                    let offset = round_up(end, shape.align()).ok_or(Error::LayoutOverflow)?;
                     let built_in = self
                         .decorations
                         .member_built_in(type_id, index as u32)
@@ -323,7 +341,10 @@ impl<'a> ShapeSolver<'a> {
                         index as u32,
                         Decoration::PerPrimitiveEXT,
                     );
-                    end = offset.max(end) + shape.size();
+                    end = offset
+                        .max(end)
+                        .checked_add(shape.size())
+                        .ok_or(Error::LayoutOverflow)?;
                     entries.push(StructMember {
                         shape,
                         offset,
@@ -338,7 +359,7 @@ impl<'a> ShapeSolver<'a> {
                     .unwrap_or(1);
                 Ok(TypeShape::Struct {
                     member: entries,
-                    size: round_up(end, align),
+                    size: round_up(end, align).ok_or(Error::LayoutOverflow)?,
                 })
             }
             _ => Err(Error::UnmirrorableType { type_id }),
@@ -346,11 +367,11 @@ impl<'a> ShapeSolver<'a> {
     }
 }
 
-fn round_up(value: u32, alignment: u32) -> u32 {
+fn round_up(value: u32, alignment: u32) -> Option<u32> {
     if alignment == 0 {
-        return value;
+        return Some(value);
     }
-    value.div_ceil(alignment) * alignment
+    value.div_ceil(alignment).checked_mul(alignment)
 }
 
 struct VariableRecord {

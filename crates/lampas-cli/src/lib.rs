@@ -1487,15 +1487,20 @@ fn mesh_indirect_patch(
             _ => None,
         });
     let mut writes = Vec::new();
-    if let Some(data) = content {
-        let base = offset as usize + sub as usize * stride.max(12) as usize;
-        if base + 12 <= data.len() {
-            writes.push(lampas_replay::mesh::MeshPatchWrite {
-                buffer,
-                offset,
-                bytes: data[base..base + 12].to_vec(),
-            });
-        }
+    if let Some(data) = content
+        && let Some(base) = offset
+            .checked_add(u64::from(sub) * u64::from(stride.max(12)))
+            .and_then(|base| {
+                base.checked_add(12)
+                    .filter(|end| *end <= data.len() as u64)
+                    .map(|_| base)
+            })
+    {
+        writes.push(lampas_replay::mesh::MeshPatchWrite {
+            buffer,
+            offset,
+            bytes: data[base as usize..base as usize + 12].to_vec(),
+        });
     }
     if let Some((count_buffer, count_offset)) = count_target {
         writes.push(lampas_replay::mesh::MeshPatchWrite {

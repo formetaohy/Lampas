@@ -135,14 +135,19 @@ pub struct InstrumentConfig {
     pub slots: u64,
 }
 
-fn collect_leaves(shape: &TypeShape) -> Vec<OutputLeaf> {
+const MAX_OUTPUT_LEAVES: usize = 1 << 16;
+
+fn collect_leaves(shape: &TypeShape) -> Result<Vec<OutputLeaf>> {
     fn walk(
         shape: &TypeShape,
         path: &mut Vec<u32>,
         base: u32,
         member_built_in: Option<MeshBuiltIn>,
         out: &mut Vec<OutputLeaf>,
-    ) {
+    ) -> Result<()> {
+        if out.len() >= MAX_OUTPUT_LEAVES {
+            return Err(Error::LayoutOverflow);
+        }
         match shape {
             TypeShape::Scalar(scalar) => out.push(OutputLeaf {
                 path: path.clone(),
@@ -166,10 +171,17 @@ fn collect_leaves(shape: &TypeShape) -> Vec<OutputLeaf> {
                 column_stride,
             } => {
                 for column in 0..*column_count {
+                    if out.len() >= MAX_OUTPUT_LEAVES {
+                        return Err(Error::LayoutOverflow);
+                    }
+                    let offset = column
+                        .checked_mul(*column_stride)
+                        .and_then(|extra| base.checked_add(extra))
+                        .ok_or(Error::LayoutOverflow)?;
                     path.push(column);
                     out.push(OutputLeaf {
                         path: path.clone(),
-                        offset: base + column * column_stride,
+                        offset,
                         kind: LeafKind::Vector {
                             scalar: *scalar,
                             count: *row_count,
@@ -185,30 +197,38 @@ fn collect_leaves(shape: &TypeShape) -> Vec<OutputLeaf> {
                 stride,
             } => {
                 for index in 0..*length {
+                    let offset = index
+                        .checked_mul(*stride)
+                        .and_then(|extra| base.checked_add(extra))
+                        .ok_or(Error::LayoutOverflow)?;
                     path.push(index);
-                    walk(element, path, base + index * stride, member_built_in, out);
+                    walk(element, path, offset, member_built_in, out)?;
                     path.pop();
                 }
             }
             TypeShape::Struct { member, .. } => {
                 for (index, entry) in member.iter().enumerate() {
+                    let offset = base
+                        .checked_add(entry.offset)
+                        .ok_or(Error::LayoutOverflow)?;
                     path.push(index as u32);
-                    walk(&entry.shape, path, base + entry.offset, entry.built_in, out);
+                    walk(&entry.shape, path, offset, entry.built_in, out)?;
                     path.pop();
                 }
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    walk(shape, &mut Vec::new(), 0, None, &mut out);
-    out
+    walk(shape, &mut Vec::new(), 0, None, &mut out)?;
+    Ok(out)
 }
 
-fn align16(value: u32) -> u32 {
-    value.div_ceil(16) * 16
+fn align16(value: u32) -> Option<u32> {
+    value.div_ceil(16).checked_mul(16)
 }
 
-fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> MeshOutput {
+fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> Result<MeshOutput> {
     let topology = interface
         .topology
         .unwrap_or(crate::interface::Topology::Triangle);
@@ -217,6 +237,11 @@ fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> MeshOutput {
     let mut indices_bytes = 0u32;
     let mut vertex_slot = Vec::new();
     let mut primitive_slot = Vec::new();
+    let region = |slot: &OutputSlot| -> Result<u32> {
+        slot.stride
+            .checked_mul(slot.array_length)
+            .ok_or(Error::LayoutOverflow)
+    };
     for variable in &interface.output {
         let slot = OutputSlot {
             variable: variable.id,
@@ -228,10 +253,10 @@ fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> MeshOutput {
             offset: 0,
             stride: variable.element_stride,
             array_length: variable.array_length,
-            leaf: collect_leaves(&variable.element),
+            leaf: collect_leaves(&variable.element)?,
         };
         if variable.indices() {
-            indices_bytes = align16(slot.region_size());
+            indices_bytes = align16(region(&slot)?).ok_or(Error::LayoutOverflow)?;
             let mut slot = slot;
             slot.offset = MESH_HEADER_BYTES;
             index_slot = Some(slot);
@@ -242,20 +267,26 @@ fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> MeshOutput {
         }
     }
     let indices_offset = MESH_HEADER_BYTES;
-    let mut cursor = MESH_HEADER_BYTES + indices_bytes;
+    let mut cursor = MESH_HEADER_BYTES
+        .checked_add(indices_bytes)
+        .ok_or(Error::LayoutOverflow)?;
     let vertex_data_offset = cursor;
     for slot in vertex_slot.iter_mut() {
-        cursor = align16(cursor);
+        cursor = align16(cursor).ok_or(Error::LayoutOverflow)?;
         slot.offset = cursor;
-        cursor += slot.region_size();
+        cursor = cursor
+            .checked_add(region(slot)?)
+            .ok_or(Error::LayoutOverflow)?;
     }
     let primitive_data_offset = cursor;
     for slot in primitive_slot.iter_mut() {
-        cursor = align16(cursor);
+        cursor = align16(cursor).ok_or(Error::LayoutOverflow)?;
         slot.offset = cursor;
-        cursor += slot.region_size();
+        cursor = cursor
+            .checked_add(region(slot)?)
+            .ok_or(Error::LayoutOverflow)?;
     }
-    MeshOutput {
+    Ok(MeshOutput {
         meshlet_stride: cursor,
         counts_offset: MESH_COUNTS_OFFSET,
         indices_offset,
@@ -269,7 +300,7 @@ fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> MeshOutput {
         primitive_slot,
         index_slot,
         spec_id,
-    }
+    })
 }
 
 pub fn instrument(words: &[u32], config: &InstrumentConfig) -> Result<Instrumented> {
@@ -763,7 +794,7 @@ impl<'a> GenContext<'a> {
         insertions: &mut Insertions,
     ) -> Result<()> {
         self.entries = entry_functions(emitter.edit, ExecutionModel::MeshEXT);
-        self.mesh_layout = assign_mesh_layout(self.interface, self.spec_id);
+        self.mesh_layout = assign_mesh_layout(self.interface, self.spec_id)?;
         let slot_offsets: HashMap<Word, u32> = self
             .mesh_layout
             .vertex_slot
@@ -1485,13 +1516,13 @@ impl<'a> GenContext<'a> {
             .as_ref()
             .map(|payload| payload.shape.size())
             .unwrap_or(0);
-        let payload_leaf = self
-            .interface
-            .payload
-            .as_ref()
-            .map(|payload| collect_leaves(&payload.shape))
-            .unwrap_or_default();
-        let slot_stride = TASK_PAYLOAD_OFFSET + align16(payload_bytes);
+        let payload_leaf = match self.interface.payload.as_ref() {
+            Some(payload) => collect_leaves(&payload.shape)?,
+            None => Vec::new(),
+        };
+        let slot_stride = TASK_PAYLOAD_OFFSET
+            .checked_add(align16(payload_bytes).ok_or(Error::LayoutOverflow)?)
+            .ok_or(Error::LayoutOverflow)?;
         self.task_layout = Some(TaskOutput {
             slot_stride,
             counts_offset: TASK_COUNTS_OFFSET,

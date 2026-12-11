@@ -395,7 +395,7 @@ fn record_color_pass(
         None,
         transient_framebuffers,
     )?;
-    restorer.record_graphics(
+    let recorded = restorer.record_graphics(
         device,
         command_buffer,
         pipeline,
@@ -408,6 +408,7 @@ fn record_color_pass(
         lampas_multisample::NO_STENCIL_BIT,
     );
     end_pass(device, command_buffer);
+    recorded.map_err(|error| Error::MultisampleRestore(error.to_string()))?;
     let barrier = vk::ImageMemoryBarrier::default()
         .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -593,7 +594,7 @@ fn record_depth_pass(
         None,
         transient_framebuffers,
     )?;
-    restorer.record_graphics(
+    let recorded = restorer.record_graphics(
         device,
         command_buffer,
         pipeline,
@@ -606,6 +607,7 @@ fn record_depth_pass(
         lampas_multisample::NO_STENCIL_BIT,
     );
     end_pass(device, command_buffer);
+    recorded.map_err(|error| Error::MultisampleRestore(error.to_string()))?;
     attachment_write_barrier(
         device,
         command_buffer,
@@ -690,7 +692,7 @@ fn record_stencil_passes(
             clear,
             transient_framebuffers,
         )?;
-        restorer.record_graphics(
+        let recorded = restorer.record_graphics(
             device,
             command_buffer,
             pipeline,
@@ -703,6 +705,7 @@ fn record_stencil_passes(
             bit,
         );
         end_pass(device, command_buffer);
+        recorded.map_err(|error| Error::MultisampleRestore(error.to_string()))?;
         attachment_write_barrier(
             device,
             command_buffer,

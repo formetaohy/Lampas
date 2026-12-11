@@ -4,9 +4,9 @@ use lampas_frame::Frame;
 use lampas_frame::capture::FrameOp;
 use lampas_image::ClearValue;
 use lampas_model::vulkan::{
-    Buffer, BufferCopy, BufferImageCopy, Command, EventDependency, HostEvent, HostEventKind,
-    HostWrite, Image, MemoryBinding, Object, QueueInfo, Recording, Semaphore, SemaphoreSignal,
-    SparseBind, Submission, SubmissionKind, SubresourceLayers, SubresourceRange,
+    Acquire, Buffer, BufferCopy, BufferImageCopy, Command, EventDependency, HostEvent,
+    HostEventKind, HostWrite, Image, MemoryBinding, Object, QueueInfo, Recording, Semaphore,
+    SemaphoreSignal, SparseBind, Submission, SubmissionKind, SubresourceLayers, SubresourceRange,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -456,4 +456,69 @@ fn sparse_bind_signal_orders_the_cross_queue_write_it_synchronizes() {
         Vec::new(),
     );
     assert!(!unordered_resources(&capture, 1).contains(&buffer()));
+}
+
+fn acquire(sequence: u64, frame: u32, semaphore: Option<ObjectId>) -> FrameOp {
+    FrameOp::Acquire(Acquire {
+        sequence,
+        queue: 0,
+        swapchain: ObjectId::NONE,
+        image: ObjectId::NONE,
+        image_index: 0,
+        semaphore,
+        device_group: false,
+        frame_index: frame,
+    })
+}
+
+fn sparse_bind(sequence: u64, frame: u32) -> FrameOp {
+    FrameOp::SparseBind(SparseBind {
+        sequence,
+        queue: 0,
+        frame_index: frame,
+        buffers: Vec::new(),
+        opaque_images: Vec::new(),
+        images: Vec::new(),
+        waits: Vec::new(),
+        signals: Vec::new(),
+    })
+}
+
+fn sequences(capture: &Capture, frame: u32) -> Vec<u64> {
+    capture
+        .frame_ops_for(frame)
+        .map(FrameOp::sequence)
+        .collect()
+}
+
+#[test]
+fn frame_ops_for_upgrades_cross_frame_acquire_and_accumulates_sparse_binds() {
+    let mut capture = capture();
+    capture.frame_ops.push(acquire(1, 0, Some(semaphore())));
+    capture.frame_ops.push(sparse_bind(2, 0));
+    submit(
+        &mut capture,
+        3,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        4,
+        0,
+        1,
+        2,
+        vec![fill(buffer())],
+        vec![signal(semaphore())],
+        Vec::new(),
+    );
+    assert_eq!(sequences(&capture, 1), vec![1, 2, 4]);
+    capture.frame_ops.push(sparse_bind(5, 1));
+    assert_eq!(sequences(&capture, 1), vec![1, 2, 4, 5]);
+    capture.frame_ops.push(acquire(6, 1, Some(semaphore())));
+    assert_eq!(sequences(&capture, 1), vec![2, 4, 5, 6]);
 }

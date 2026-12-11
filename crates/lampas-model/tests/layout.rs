@@ -77,7 +77,7 @@ fn layout_range_round_trip_preserves_fields() {
 
 #[test]
 fn new_layout_table_reports_uniform_ranges() {
-    let layouts = SubresourceLayouts::new(2, 3, ASPECT_COLOR, 5, false);
+    let layouts = SubresourceLayouts::new(2, 3, ASPECT_COLOR, 5, false).unwrap();
     assert_eq!(layouts.aspects(), ASPECT_COLOR);
     let ranges = layouts.ranges();
     assert_eq!(ranges.len(), 1);
@@ -88,7 +88,7 @@ fn new_layout_table_reports_uniform_ranges() {
 
 #[test]
 fn transitions_report_departure_from_initial_layout() {
-    let layouts = SubresourceLayouts::new(1, 1, ASPECT_COLOR, 0, false);
+    let layouts = SubresourceLayouts::new(1, 1, ASPECT_COLOR, 0, false).unwrap();
     let transitions = layouts.transitions(&color_range(), 5).unwrap();
     assert_eq!(transitions.len(), 1);
     assert_eq!(transitions[0].from, 0);
@@ -98,13 +98,13 @@ fn transitions_report_departure_from_initial_layout() {
 
 #[test]
 fn transitions_are_empty_when_layout_unchanged() {
-    let layouts = SubresourceLayouts::new(1, 1, ASPECT_COLOR, 5, false);
+    let layouts = SubresourceLayouts::new(1, 1, ASPECT_COLOR, 5, false).unwrap();
     assert!(layouts.transitions(&color_range(), 5).unwrap().is_empty());
 }
 
 #[test]
 fn set_then_transitions_only_cover_changed_subresources() {
-    let mut layouts = SubresourceLayouts::new(2, 1, ASPECT_COLOR, 0, false);
+    let mut layouts = SubresourceLayouts::new(2, 1, ASPECT_COLOR, 0, false).unwrap();
     let first_mip = SubresourceRange {
         level_count: 1,
         ..color_range()
@@ -118,7 +118,7 @@ fn set_then_transitions_only_cover_changed_subresources() {
 
 #[test]
 fn runs_split_where_layout_differs() {
-    let mut layouts = SubresourceLayouts::new(2, 2, ASPECT_COLOR, 1, false);
+    let mut layouts = SubresourceLayouts::new(2, 2, ASPECT_COLOR, 1, false).unwrap();
     layouts.set(
         &SubresourceRange {
             base_mip_level: 0,
@@ -147,7 +147,7 @@ fn runs_split_where_layout_differs() {
 
 #[test]
 fn runs_with_empty_aspect_mask_are_empty() {
-    let layouts = SubresourceLayouts::new(1, 1, ASPECT_COLOR, 0, false);
+    let layouts = SubresourceLayouts::new(1, 1, ASPECT_COLOR, 0, false).unwrap();
     assert!(
         layouts
             .runs(0, 0, REMAINING_MIP_LEVELS, 0, REMAINING_ARRAY_LAYERS)
@@ -157,7 +157,7 @@ fn runs_with_empty_aspect_mask_are_empty() {
 
 #[test]
 fn joint_depth_stencil_rejects_single_aspect_target_layout() {
-    let layouts = SubresourceLayouts::new(1, 1, ASPECT_DEPTH_STENCIL, 0, true);
+    let layouts = SubresourceLayouts::new(1, 1, ASPECT_DEPTH_STENCIL, 0, true).unwrap();
     let scope = SubresourceRange {
         aspect: ASPECT_DEPTH_STENCIL,
         base_mip_level: 0,
@@ -170,7 +170,7 @@ fn joint_depth_stencil_rejects_single_aspect_target_layout() {
 
 #[test]
 fn joint_depth_stencil_merges_joint_transitions() {
-    let layouts = SubresourceLayouts::new(1, 1, ASPECT_DEPTH_STENCIL, 0, true);
+    let layouts = SubresourceLayouts::new(1, 1, ASPECT_DEPTH_STENCIL, 0, true).unwrap();
     let scope = SubresourceRange {
         aspect: ASPECT_DEPTH_STENCIL,
         base_mip_level: 0,
@@ -235,10 +235,17 @@ fn merge_depth_stencil_keeps_unmatched_transitions() {
 
 #[test]
 fn zero_sized_table_clamps_to_single_subresource() {
-    let layouts = SubresourceLayouts::new(0, 0, ASPECT_COLOR, 2, false);
+    let layouts = SubresourceLayouts::new(0, 0, ASPECT_COLOR, 2, false).unwrap();
     let ranges = layouts.ranges();
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].layout, 2);
     assert_eq!(ranges[0].range.level_count, 1);
     assert_eq!(ranges[0].range.layer_count, 1);
+}
+
+#[test]
+fn oversized_table_is_rejected_instead_of_allocating() {
+    assert!(SubresourceLayouts::new(u32::MAX, u32::MAX, ASPECT_COLOR, 0, false).is_err());
+    assert!(SubresourceLayouts::new(1 << 16, 1 << 16, ASPECT_COLOR, 0, false).is_err());
+    assert!(SubresourceLayouts::new(1 << 20, 1, ASPECT_COLOR, 0, false).is_ok());
 }

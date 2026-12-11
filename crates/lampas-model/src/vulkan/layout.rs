@@ -10,11 +10,16 @@ pub const UNDEFINED_LAYOUT: u32 = 0;
 pub const REMAINING_MIP_LEVELS: u32 = u32::MAX;
 pub const REMAINING_ARRAY_LAYERS: u32 = u32::MAX;
 
-fn subresource_count(mip_levels: u32, array_layers: u32) -> usize {
-    let mip = usize::try_from(mip_levels).expect("lampas mip level count fits usize");
-    let layer = usize::try_from(array_layers).expect("lampas array layer count fits usize");
-    mip.checked_mul(layer)
-        .expect("lampas subresource count fits usize")
+fn subresource_count(mip_levels: u32, array_layers: u32) -> Result<usize> {
+    let count = u64::from(mip_levels) * u64::from(array_layers);
+    if count > crate::vulkan::object::MAX_IMAGE_SUBRESOURCES {
+        return Err(crate::error::Error::OutOfRange {
+            kind: "image subresource count",
+            value: count,
+            limit: crate::vulkan::object::MAX_IMAGE_SUBRESOURCES,
+        });
+    }
+    Ok(count as usize)
 }
 
 pub const ASPECT_COLOR: u32 = 1;
@@ -217,26 +222,21 @@ impl SubresourceLayouts {
         aspects: u32,
         layout: u32,
         joint_depth_stencil: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         let mip_levels = mip_levels.max(1);
         let array_layers = array_layers.max(1);
         let aspects = aspects & ALL_ASPECTS;
         let joint_depth_stencil =
             joint_depth_stencil && aspects & ASPECT_DEPTH_STENCIL == ASPECT_DEPTH_STENCIL;
-        let unit_stride = subresource_count(mip_levels, array_layers);
-        Self {
+        let unit_stride = subresource_count(mip_levels, array_layers)?;
+        Ok(Self {
             aspects,
             mip_levels,
             array_layers,
             unit_stride,
             joint_depth_stencil,
-            slots: vec![
-                layout;
-                unit_stride
-                    .checked_mul(6)
-                    .expect("lampas layout count fits usize")
-            ],
-        }
+            slots: vec![layout; unit_stride * 6],
+        })
     }
 
     pub fn aspects(&self) -> u32 {

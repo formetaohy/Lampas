@@ -2847,7 +2847,7 @@ impl Snapshot {
                 &mut buffer_info,
             );
             unsafe { device.update_descriptor_sets(&writes, &[]) };
-            extractor.record(
+            match extractor.record(
                 device,
                 command_buffer,
                 set,
@@ -2857,9 +2857,22 @@ impl Snapshot {
                 extent[1],
                 placement.sample,
                 placement.block_offset,
-            );
+            ) {
+                Ok(()) => {
+                    recorded.insert(position);
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "content snapshot extraction failed: {error}, so sample {} layer {} of image #{} was not captured",
+                        placement.sample, placement.array_layer, request.id
+                    ));
+                    gaps.push((
+                        request.id,
+                        lampas_model::vulkan::ContentGap::ExtractorUnavailable,
+                    ));
+                }
+            }
             slot.pending_views.push(view);
-            recorded.insert(position);
         }
         self.record_group_layouts(
             device,

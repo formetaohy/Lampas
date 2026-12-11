@@ -91,6 +91,9 @@ impl TypeIndex {
                     else {
                         continue;
                     };
+                    if !matches!(*width, 8 | 16 | 32 | 64) {
+                        continue;
+                    }
                     TypeNode::Int {
                         width: *width,
                         signed: *signed != 0,
@@ -100,6 +103,9 @@ impl TypeIndex {
                     let [Operand::LiteralBit32(width)] = instruction.operands.as_slice() else {
                         continue;
                     };
+                    if !matches!(*width, 16 | 32 | 64) {
+                        continue;
+                    }
                     TypeNode::Float { width: *width }
                 }
                 Op::TypeVector => {
@@ -108,6 +114,9 @@ impl TypeIndex {
                     else {
                         continue;
                     };
+                    if !(2..=4).contains(count) {
+                        continue;
+                    }
                     TypeNode::Vector {
                         component: *component,
                         count: *count,
@@ -119,6 +128,9 @@ impl TypeIndex {
                     else {
                         continue;
                     };
+                    if !(2..=4).contains(count) {
+                        continue;
+                    }
                     TypeNode::Matrix {
                         column: *column,
                         count: *count,

@@ -591,6 +591,25 @@ fn write_mesh_patch(
     patch: &crate::mesh::MeshPatch,
 ) -> Result<(), Error> {
     for write in &patch.writes {
+        let held = match capture.objects.get(write.buffer).map(|entry| &entry.object) {
+            Some(lampas_model::vulkan::Object::Buffer(buffer)) => buffer.size,
+            _ => {
+                return Err(Error::MissingObject(write.buffer.raw()));
+            }
+        };
+        let needed = write.bytes.len() as u64;
+        if write
+            .offset
+            .checked_add(needed)
+            .is_none_or(|end| end > held)
+        {
+            return Err(Error::BufferRange {
+                id: write.buffer.raw(),
+                limit: held,
+                size: needed,
+                offset: write.offset,
+            });
+        }
         let target = scene.buffer(write.buffer)?;
         let context = federation.object_realm(capture, write.buffer);
         let (queue, family) = context.upload_queue(capture, frame)?;
@@ -6288,17 +6307,19 @@ impl Replayer {
             );
             unsafe { device.update_descriptor_sets(&writes, &[]) };
             for sample in 0..samples {
-                extractor.record(
-                    device,
-                    command_buffer,
-                    set,
-                    packing,
-                    [window.offset[0], window.offset[1]],
-                    window.extent[0],
-                    window.extent[1],
-                    sample,
-                    u64::from(sample) * stride,
-                );
+                extractor
+                    .record(
+                        device,
+                        command_buffer,
+                        set,
+                        packing,
+                        [window.offset[0], window.offset[1]],
+                        window.extent[0],
+                        window.extent[1],
+                        sample,
+                        u64::from(sample) * stride,
+                    )
+                    .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
             }
             let write_barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -6750,17 +6771,19 @@ impl Replayer {
                     );
                     device.update_descriptor_sets(&writes, &[]);
                     let mip = lampas_image::mip_extent(*extent, layer.mip_level);
-                    extractor.record(
-                        device,
-                        command_buffer,
-                        *set,
-                        *packing,
-                        [0, 0],
-                        mip[0].max(1),
-                        mip[1].max(1),
-                        layer.sample,
-                        offsets[*index],
-                    );
+                    extractor
+                        .record(
+                            device,
+                            command_buffer,
+                            *set,
+                            *packing,
+                            [0, 0],
+                            mip[0].max(1),
+                            mip[1].max(1),
+                            layer.sample,
+                            offsets[*index],
+                        )
+                        .map_err(|error| Error::MultisampleRestore(error.to_string()))?;
                     let write_barrier = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                         .dst_access_mask(

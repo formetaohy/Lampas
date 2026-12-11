@@ -171,6 +171,37 @@ pub unsafe extern "system" fn destroy_buffer(
     state::destroy_object_shared(ObjectKind::Buffer, handle_of(buffer));
 }
 
+fn tracked_layouts(
+    mip_levels: u32,
+    array_layers: u32,
+    aspects: u32,
+    layout: u32,
+    joint_depth_stencil: bool,
+) -> lampas_model::vulkan::SubresourceLayouts {
+    match lampas_model::vulkan::SubresourceLayouts::new(
+        mip_levels,
+        array_layers,
+        aspects,
+        layout,
+        joint_depth_stencil,
+    ) {
+        Ok(layouts) => layouts,
+        Err(error) => {
+            state::blocker_now(format!(
+                "the captured image declares {mip_levels} mip levels and {array_layers} array layers, which the capture format rejects ({error}), so its layout tracking is incomplete and replay refuses this capture"
+            ));
+            lampas_model::vulkan::SubresourceLayouts::new(
+                1,
+                1,
+                aspects,
+                layout,
+                joint_depth_stencil,
+            )
+            .expect("single subresource layout always fits")
+        }
+    }
+}
+
 pub unsafe extern "system" fn create_image(
     device: vk::Device,
     create_info: *const vk::ImageCreateInfo<'_>,
@@ -228,7 +259,7 @@ pub unsafe extern "system" fn create_image(
         usage: used.usage.as_raw(),
         linear: used.tiling == vk::ImageTiling::LINEAR,
         sparse,
-        layouts: lampas_model::vulkan::SubresourceLayouts::new(
+        layouts: tracked_layouts(
             used.mip_levels,
             used.array_layers,
             aspects,
@@ -2162,7 +2193,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             usage: 0,
             linear: false,
             sparse: false,
-            layouts: lampas_model::vulkan::SubresourceLayouts::new(
+            layouts: tracked_layouts(
                 1,
                 template.array_layers,
                 aspects,

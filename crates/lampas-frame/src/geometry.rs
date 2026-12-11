@@ -652,7 +652,12 @@ impl Plan {
                 components: component_count(attribute.channels),
             })
             .collect();
-        let instance = draw.first_instance + selection.instance;
+        let instance = draw.first_instance.checked_add(selection.instance).ok_or(
+            Error::InstanceOutOfRange {
+                event: self.event,
+                count: draw.instance_count,
+            },
+        )?;
         let total = if self.indexed {
             draw.index_count
         } else {

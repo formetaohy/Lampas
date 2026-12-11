@@ -42,6 +42,8 @@ pub enum Error {
     MultipleEmits { count: u32 },
     #[error("payload type %{type_id} cannot be transferred between task and mesh modules")]
     UntransferablePayload { type_id: u32 },
+    #[error("spir-v layout size exceeds the supported bound")]
+    LayoutOverflow,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

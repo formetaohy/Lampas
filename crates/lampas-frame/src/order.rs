@@ -38,6 +38,20 @@ pub(crate) enum Space {
 }
 
 impl Space {
+    pub(crate) fn image(mips: u64, layers: u64, aspects: u32) -> Space {
+        let cells = mips.max(1).checked_mul(layers.max(1));
+        match cells {
+            Some(cells) if cells <= lampas_model::vulkan::object::MAX_IMAGE_SUBRESOURCES => {
+                Space::Image {
+                    mips: mips.max(1),
+                    layers: layers.max(1),
+                    aspects,
+                }
+            }
+            _ => Space::Opaque,
+        }
+    }
+
     pub(crate) fn len(self) -> u64 {
         match self {
             Self::Buffer { size } => size.max(1),
@@ -1962,35 +1976,49 @@ pub(crate) fn space_of(capture: &Capture, resource: ObjectId) -> Space {
             if aspects == 0 {
                 aspects = lampas_model::vulkan::layout::ASPECT_COLOR;
             }
-            Space::Image {
-                mips: u64::from(image.mip_levels),
-                layers: u64::from(image.array_layers),
+            Space::image(
+                u64::from(image.mip_levels),
+                u64::from(image.array_layers),
                 aspects,
-            }
+            )
         }
         _ => Space::Opaque,
     }
 }
 
+const MAX_ORDER_NODES: usize = 1 << 14;
+
+fn reach_bit(words: &[u64], stride: usize, row: usize, column: usize) -> bool {
+    words[row * stride + (column >> 6)] >> (column & 63) & 1 == 1
+}
+
+fn reach_set(words: &mut [u64], stride: usize, row: usize, column: usize) {
+    words[row * stride + (column >> 6)] |= 1 << (column & 63);
+}
+
 struct SubmissionOrder {
     index_of: BTreeMap<u64, usize>,
-    reachable: Vec<Vec<bool>>,
+    reachable: Vec<u64>,
+    words: usize,
     host_coverage: BTreeMap<u64, u64>,
 }
 
 struct Lattice {
     index_of: BTreeMap<u64, usize>,
     successors: Vec<Vec<usize>>,
-    reachable: Vec<Vec<bool>>,
+    reachable: Vec<u64>,
+    words: usize,
 }
 
 impl Lattice {
     fn new(index_of: BTreeMap<u64, usize>) -> Lattice {
         let size = index_of.len();
+        let words = size.div_ceil(64);
         Lattice {
             index_of,
             successors: vec![Vec::new(); size],
-            reachable: vec![vec![false; size]; size],
+            reachable: vec![0; size * words],
+            words,
         }
     }
 
@@ -2005,19 +2033,40 @@ impl Lattice {
         let Some((from, to)) = self.indices(producer, consumer) else {
             return;
         };
-        if self.successors[from].contains(&to) || self.reachable[to][from] {
+        if self.successors[from].contains(&to) || reach_bit(&self.reachable, self.words, to, from) {
             return;
         }
         self.successors[from].push(to);
-        let sources: Vec<usize> = (0..self.reachable.len())
-            .filter(|&origin| self.reachable[origin][from] || origin == from)
+        let size = self.successors.len();
+        let words = self.words;
+        let mut target_row: Vec<u64> = self.reachable[to * words..(to + 1) * words].to_vec();
+        target_row[to >> 6] |= 1 << (to & 63);
+        let sources: Vec<usize> = (0..size)
+            .filter(|&origin| origin == from || reach_bit(&self.reachable, words, origin, from))
             .collect();
-        let targets: Vec<usize> = (0..self.reachable.len())
-            .filter(|&end| self.reachable[to][end] || end == to)
-            .collect();
-        for source in sources {
-            for target in &targets {
-                self.reachable[source][*target] = true;
+        let dense = target_row.iter().map(|word| word.count_ones()).sum::<u32>() as usize >= words;
+        if dense {
+            for source in sources {
+                let row = &mut self.reachable[source * words..(source + 1) * words];
+                for (word, extra) in row.iter_mut().zip(&target_row) {
+                    *word |= *extra;
+                }
+            }
+        } else {
+            let mut targets = Vec::new();
+            for (slot, word) in target_row.iter().enumerate() {
+                let mut remaining = *word;
+                while remaining != 0 {
+                    targets.push(slot * 64 + remaining.trailing_zeros() as usize);
+                    remaining &= remaining - 1;
+                }
+            }
+            for source in sources {
+                for target in &targets {
+                    if *target < size {
+                        reach_set(&mut self.reachable, words, source, *target);
+                    }
+                }
             }
         }
     }
@@ -2031,7 +2080,7 @@ impl Lattice {
 
     fn ordered(&self, producer: u64, consumer: u64) -> bool {
         match self.indices(producer, consumer) {
-            Some((from, to)) => self.reachable[from][to],
+            Some((from, to)) => reach_bit(&self.reachable, self.words, from, to),
             None => false,
         }
     }
@@ -2063,9 +2112,7 @@ impl Lattice {
     }
 
     fn clear_reachable(&mut self) {
-        for row in self.reachable.iter_mut() {
-            row.fill(false);
-        }
+        self.reachable.fill(0);
     }
 }
 
@@ -2107,6 +2154,18 @@ impl SubmissionOrder {
         nodes.extend(frontier.accesses.iter().map(|access| access.sequence));
         nodes.sort_unstable();
         nodes.dedup();
+        if nodes.len() > MAX_ORDER_NODES {
+            warnings.push(
+                "the frame's submission ordering graph exceeds the supported node count, so the hazard analysis cannot trust any inferred ordering for this frame and reports every overlap as unproven"
+                    .to_owned(),
+            );
+            return Self {
+                index_of: BTreeMap::new(),
+                reachable: Vec::new(),
+                words: 0,
+                host_coverage: BTreeMap::new(),
+            };
+        }
         let mut lattice = Lattice::new(
             nodes
                 .iter()
@@ -2611,6 +2670,7 @@ impl SubmissionOrder {
         Self {
             index_of: lattice.index_of,
             reachable: lattice.reachable,
+            words: lattice.words,
             host_coverage,
         }
     }
@@ -2626,7 +2686,7 @@ impl SubmissionOrder {
             return false;
         }
         match (self.index_of.get(&producer), self.index_of.get(&consumer)) {
-            (Some(&from), Some(&to)) => self.reachable[from][to],
+            (Some(&from), Some(&to)) => reach_bit(&self.reachable, self.words, from, to),
             _ => false,
         }
     }
