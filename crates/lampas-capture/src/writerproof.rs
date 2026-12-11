@@ -77,13 +77,6 @@ impl Journal {
         };
         entry.poisoned || entry.writes.intersects(start, end)
     }
-
-    fn intersects(&mut self, memory: ObjectId, start: u64, end: u64) -> bool {
-        let Some(entry) = self.memories.get_mut(&memory) else {
-            return false;
-        };
-        entry.poisoned || entry.writes.intersects(start, end)
-    }
 }
 
 fn journal() -> &'static RwLock<Journal> {
@@ -166,8 +159,21 @@ pub fn poisoned(memory: ObjectId) -> bool {
         .is_some_and(|entry| entry.poisoned)
 }
 
-pub fn device_write_intersects(memory: ObjectId, start: u64, end: u64) -> bool {
-    journal_write().intersects(memory, start, end)
+pub fn device_write_overlaps(memory: ObjectId, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut journal = journal_write();
+    let Some(entry) = journal.memories.get_mut(&memory) else {
+        return Vec::new();
+    };
+    if entry.poisoned {
+        return vec![(start, end)];
+    }
+    entry
+        .writes
+        .map
+        .clipped(start, end.saturating_sub(start))
+        .into_iter()
+        .map(|(offset, size)| (offset, offset.saturating_add(size)))
+        .collect()
 }
 
 pub fn verdict(memory: ObjectId, start: u64, end: u64) -> Verdict {

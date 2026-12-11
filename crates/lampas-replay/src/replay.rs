@@ -7209,6 +7209,7 @@ fn instance_contents<'a>(
     capture: &'a Capture,
     frame: u32,
     build: &AccelerationStructureBuild,
+    stage: lampas_model::vulkan::ContentStage,
 ) -> Option<&'a [u8]> {
     for geometry in &build.geometries {
         let BuildGeometry::Instances { instances, .. } = geometry else {
@@ -7216,7 +7217,7 @@ fn instance_contents<'a>(
         };
         let snapshot = capture
             .resource_content(frame, instances.buffer)
-            .and_then(|content| content.preferred())?;
+            .and_then(|content| content.at(stage))?;
         let Content::Buffer { data, .. } = &snapshot.content else {
             return None;
         };
@@ -7225,26 +7226,66 @@ fn instance_contents<'a>(
     None
 }
 
+fn build_stage(
+    scan: &crate::scan::FrameScan,
+    structure: ObjectId,
+    build: &AccelerationStructureBuild,
+    frame_build: bool,
+) -> Result<lampas_model::vulkan::ContentStage, Error> {
+    use lampas_model::vulkan::ContentStage;
+    if !frame_build {
+        return Ok(ContentStage::Start);
+    }
+    let Some(positions) = scan.build_positions().get(&structure.raw()) else {
+        return Ok(ContentStage::End);
+    };
+    let writes = scan.write_positions();
+    for geometry in &build.geometries {
+        let BuildGeometry::Instances { instances, .. } = geometry else {
+            continue;
+        };
+        let buffer_writes = writes.get(&instances.buffer).cloned().unwrap_or_default();
+        for position in positions {
+            let before = buffer_writes.iter().any(|write| write < position);
+            let after = buffer_writes.iter().any(|write| write > position);
+            match (before, after) {
+                (true, true) => {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "an instance buffer of acceleration structure #{structure} is rewritten on both sides of its build in the captured frame, and the capture holds no intermediate snapshot to prove the build-time content"
+                    )));
+                }
+                (false, true) => return Ok(ContentStage::Start),
+                _ => {}
+            }
+        }
+    }
+    Ok(ContentStage::End)
+}
+
 fn acceleration_dependencies(
     capture: &Capture,
     scan: &crate::scan::FrameScan,
 ) -> Result<BTreeMap<ObjectId, BTreeSet<ObjectId>>, Error> {
     let addresses = acceleration_addresses(capture);
-    let mut builds: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
+    let mut builds: BTreeMap<ObjectId, Vec<(AccelerationStructureBuild, bool)>> = BTreeMap::new();
     for (structure, chain) in &capture.acceleration_builds {
-        builds.insert(*structure, chain.clone());
+        builds.insert(
+            *structure,
+            chain.iter().map(|build| (build.clone(), false)).collect(),
+        );
     }
     for build in scan.builds() {
         builds
             .entry(build.destination)
             .or_default()
-            .push(build.clone());
+            .push((build.clone(), true));
     }
     let mut dependencies: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
     for (structure, chain) in &builds {
         let mut needed = BTreeSet::new();
-        for build in chain {
-            let content = instance_contents(capture, scan.frame(), build);
+        for (build, frame_build) in chain {
+            let stage = build_stage(scan, *structure, build, *frame_build)?;
+            let content = instance_contents(capture, scan.frame(), build, stage);
             for reference in instance_references(build, content) {
                 let Some(id) = addresses.get(&reference).copied() else {
                     return Err(Error::UnsupportedCapture(format!(
@@ -7389,7 +7430,8 @@ fn verify_acceleration_structures(
     }
     let addresses = acceleration_addresses(capture);
     for build in scan.builds() {
-        let content = instance_contents(capture, scan.frame(), build);
+        let stage = build_stage(scan, build.destination, build, true)?;
+        let content = instance_contents(capture, scan.frame(), build, stage);
         for reference in instance_references(build, content) {
             let Some(id) = addresses.get(&reference).copied() else {
                 return Err(Error::UnsupportedCapture(format!(

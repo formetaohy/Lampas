@@ -2130,11 +2130,7 @@ impl SubmissionOrder {
                 sequences.sort_unstable();
                 sequences.dedup();
                 for window in sequences.windows(2) {
-                    let crosses = frame_sequences.contains(&window[0])
-                        != frame_sequences.contains(&window[1]);
-                    if crosses {
-                        node_edge(&index_of, &mut edges, window[0], window[1]);
-                    }
+                    node_edge(&index_of, &mut edges, window[0], window[1]);
                 }
             }
             let frontier_sequences: Vec<u64> = submission_queue

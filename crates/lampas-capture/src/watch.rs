@@ -305,6 +305,7 @@ pub fn map(
 pub struct Sweep {
     writes: Vec<(ObjectId, u64, Vec<u8>)>,
     pub uncovered: Vec<(ObjectId, u64, u64)>,
+    pub overlapping: Vec<(ObjectId, u64, u64)>,
 }
 
 impl Sweep {
@@ -320,6 +321,7 @@ impl Sweep {
         Self {
             writes: Vec::new(),
             uncovered: Vec::new(),
+            overlapping: Vec::new(),
         }
     }
 }
@@ -643,40 +645,38 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     let mut written: Vec<(u64, u64)> = Vec::new();
     for (start, bytes) in &segments {
         let end = start.saturating_add(bytes.len() as u64);
-        let quarantined = crate::writerproof::device_write_intersects(watch.memory, *start, end);
-        if !quarantined {
-            for (first, last, real) in watch.real_spans(*start, end, &mappings) {
-                let lower = usize::try_from(first - start).unwrap_or(0);
-                let upper = usize::try_from(last - start).unwrap_or(0);
-                if upper <= lower || upper > bytes.len() {
-                    continue;
-                }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes[lower..upper].as_ptr(),
-                        real as *mut u8,
-                        upper - lower,
-                    );
-                }
-                written.push((first, last));
+        for (first, last, real) in watch.real_spans(*start, end, &mappings) {
+            let lower = usize::try_from(first - start).unwrap_or(0);
+            let upper = usize::try_from(last - start).unwrap_or(0);
+            if upper <= lower || upper > bytes.len() {
+                continue;
             }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes[lower..upper].as_ptr(),
+                    real as *mut u8,
+                    upper - lower,
+                );
+            }
+            written.push((first, last));
         }
         let covered = watch
             .real_spans(*start, end, &mappings)
             .iter()
             .fold(0u64, |total, (first, last, _)| total + (last - first));
-        if covered < end - start && !quarantined {
+        if covered < end - start {
             sweep.uncovered.push((watch.memory, *start, end));
         }
-        if !quarantined {
-            let offset = usize::try_from(*start).unwrap_or(0);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    watch.baseline.ops().add(offset),
-                    bytes.len(),
-                );
-            }
+        let offset = usize::try_from(*start).unwrap_or(0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                watch.baseline.ops().add(offset),
+                bytes.len(),
+            );
+        }
+        for (first, last) in crate::writerproof::device_write_overlaps(watch.memory, *start, end) {
+            sweep.overlapping.push((watch.memory, first, last));
         }
     }
     let mut reprotect = Vec::new();

@@ -14,11 +14,17 @@ pub enum BuildEvent {
     Barrier,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BuildPosition(pub u64, pub u32);
+
 #[derive(Default)]
 pub struct FrameScan {
     frame: u32,
     recordings: BTreeSet<u32>,
     events: BTreeMap<u32, Vec<BuildEvent>>,
+    build_positions: std::collections::BTreeMap<u32, Vec<BuildPosition>>,
+    write_positions: std::collections::BTreeMap<ObjectId, Vec<BuildPosition>>,
+    positioned_builds: Vec<(BuildPosition, AccelerationStructureBuild)>,
 }
 
 impl FrameScan {
@@ -30,28 +36,44 @@ impl FrameScan {
         if !needs_scan(capture) {
             return Ok(scan);
         }
-        let mut pending: Vec<u32> = capture
+        let mut pending: Vec<(u64, u32)> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
                 FrameOp::Submit(submission) => Some(submission),
                 _ => None,
             })
-            .flat_map(|submission| submission.command_buffers.iter())
-            .map(|recording| recording.recording)
+            .flat_map(|submission| {
+                submission
+                    .command_buffers
+                    .iter()
+                    .map(move |recording| (submission.sequence, recording.recording))
+            })
             .collect();
-        while let Some(recording) = pending.pop() {
+        let mut clock: u32 = 0;
+        while let Some((sequence, recording)) = pending.pop() {
             if !scan.recordings.insert(recording) || !capture.recordings.contains_key(&recording) {
                 continue;
             }
+            clock += 1;
+            let base = BuildPosition(sequence, clock);
             let mut events = Vec::new();
-            for command in capture.command_stream(recording)? {
-                match &command? {
+            for (step, command) in capture.command_stream(recording)?.enumerate() {
+                let command = command?;
+                let position = BuildPosition(base.0, base.1.wrapping_add(step as u32));
+                match &command {
                     Command::ExecuteCommands { command_buffers } => {
                         for child in command_buffers {
-                            pending.push(child.recording);
+                            pending.push((sequence, child.recording));
                         }
                     }
                     Command::BuildAccelerationStructures { builds } => {
+                        for build in builds {
+                            scan.build_positions
+                                .entry(build.destination.raw())
+                                .or_default()
+                                .push(position);
+                            scan.positioned_builds.push((position, build.clone()));
+                        }
                         events.push(BuildEvent::Build(builds.clone()));
                     }
                     Command::Barrier {
@@ -63,6 +85,12 @@ impl FrameScan {
                         events.push(BuildEvent::Barrier);
                     }
                     _ => {}
+                }
+                for target in write_targets(&command) {
+                    scan.write_positions
+                        .entry(target)
+                        .or_default()
+                        .push(position);
                 }
             }
             scan.events.insert(recording, events);
@@ -114,6 +142,39 @@ fn needs_scan(capture: &Capture) -> bool {
                 Object::AccelerationStructure(_) | Object::RayTracingPipeline(_)
             )
         })
+}
+
+fn write_targets(command: &Command) -> Vec<ObjectId> {
+    match command {
+        Command::CopyBuffer { destination, .. } => vec![*destination],
+        Command::CopyBufferImage {
+            buffer,
+            to_image: true,
+            ..
+        } => vec![*buffer],
+        Command::CopyImage { destination, .. } => vec![*destination],
+        Command::BlitImage { destination, .. } => vec![*destination],
+        Command::ResolveImage { destination, .. } => vec![*destination],
+        Command::ClearColorImage { image, .. } => vec![*image],
+        Command::ClearDepthStencilImage { image, .. } => vec![*image],
+        Command::FillBuffer { buffer, .. } => vec![*buffer],
+        Command::UpdateBuffer { buffer, .. } => vec![*buffer],
+        _ => Vec::new(),
+    }
+}
+
+impl FrameScan {
+    pub fn build_positions(&self) -> &std::collections::BTreeMap<u32, Vec<BuildPosition>> {
+        &self.build_positions
+    }
+
+    pub fn write_positions(&self) -> &std::collections::BTreeMap<ObjectId, Vec<BuildPosition>> {
+        &self.write_positions
+    }
+
+    pub fn positioned_builds(&self) -> &[(BuildPosition, AccelerationStructureBuild)] {
+        &self.positioned_builds
+    }
 }
 
 pub fn orders_builds(

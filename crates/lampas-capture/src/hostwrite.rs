@@ -156,6 +156,12 @@ impl Layer {
                     .to_owned(),
             );
         }
+        if !sweep.overlapping.is_empty() {
+            self.warning(
+                "host writes overlapped ranges the device also wrote and were written back to the shadow, so replay attributes those bytes to the host"
+                    .to_owned(),
+            );
+        }
     }
 
     fn record_host_write(
