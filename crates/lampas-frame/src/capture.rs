@@ -214,6 +214,7 @@ pub enum FrameOp {
     Acquire(Acquire),
     Present(Present),
     HostEvent(HostEvent),
+    EventStates(lampas_model::vulkan::EventStates),
     HostImage(lampas_model::vulkan::HostImageEvent),
     HostWrite(lampas_model::vulkan::HostWrite),
     QueryPoolReset(lampas_model::vulkan::QueryPoolReset),
@@ -227,6 +228,7 @@ impl FrameOp {
             Self::Acquire(acquire) => acquire.sequence,
             Self::Present(present) => present.sequence,
             Self::HostEvent(event) => event.sequence,
+            Self::EventStates(states) => states.sequence,
             Self::HostImage(event) => event.sequence,
             Self::HostWrite(write) => write.sequence,
             Self::QueryPoolReset(reset) => reset.sequence,
@@ -240,6 +242,7 @@ impl FrameOp {
             Self::Acquire(acquire) => acquire.frame_index,
             Self::Present(present) => present.frame_index,
             Self::HostEvent(event) => event.frame_index,
+            Self::EventStates(states) => states.frame_index,
             Self::HostImage(event) => event.frame_index,
             Self::HostWrite(write) => write.frame_index,
             Self::QueryPoolReset(reset) => reset.frame_index,
@@ -342,6 +345,25 @@ impl Capture {
                 continue;
             }
             let chunk = reader.read_record_at(location.offset)?;
+            if chunk.id != lampas_format::ids::CONTENT {
+                continue;
+            }
+            let flat = lampas_model::vulkan::manifest::expand_manifest(&chunk.data, |key| {
+                reader.read_block(key)
+            })
+            .map_err(|failure| match failure {
+                lampas_model::vulkan::manifest::ExpandFailure::Manifest(error) => {
+                    Error::Model(error)
+                }
+                lampas_model::vulkan::manifest::ExpandFailure::Resolve(error) => {
+                    Error::Capture(error)
+                }
+            })?;
+            let chunk = lampas_format::Chunk {
+                id: chunk.id,
+                data: flat,
+                offset: chunk.offset,
+            };
             let Some(Record::Content(content)) = decode_record(&chunk)? else {
                 continue;
             };
@@ -552,6 +574,9 @@ impl Capture {
                 Record::HostEvent(event) => {
                     capture.frame_ops.push(FrameOp::HostEvent(event));
                 }
+                Record::EventStates(states) => {
+                    capture.frame_ops.push(FrameOp::EventStates(states));
+                }
                 Record::QueryPoolReset(reset) => {
                     capture.frame_ops.push(FrameOp::QueryPoolReset(reset));
                 }
@@ -719,6 +744,7 @@ impl Capture {
                 FrameOp::Submit(submission) => submission.frame_index == frame,
                 FrameOp::Present(present) => present.frame_index == frame,
                 FrameOp::HostEvent(event) => event.frame_index == frame,
+                FrameOp::EventStates(states) => states.frame_index == frame,
                 FrameOp::HostImage(event) => event.frame_index == frame,
                 FrameOp::HostWrite(write) => write.frame_index == frame,
                 FrameOp::QueryPoolReset(reset) => reset.frame_index == frame,
@@ -735,6 +761,7 @@ impl Capture {
                 | FrameOp::Acquire(_)
                 | FrameOp::Present(_)
                 | FrameOp::HostEvent(_)
+                | FrameOp::EventStates(_)
                 | FrameOp::HostImage(_)
                 | FrameOp::HostWrite(_)
                 | FrameOp::QueryPoolReset(_)
@@ -1198,14 +1225,14 @@ struct ContentCheck {
 impl ContentCheck {
     fn new() -> Self {
         Self {
-            verifier: Some(lampas_model::vulkan::ContentVerifier::new()),
+            verifier: Some(lampas_model::vulkan::ContentVerifier::manifest()),
         }
     }
 }
 
 impl lampas_format::ContentSink for ContentCheck {
     fn begin(&mut self) {
-        self.verifier = Some(lampas_model::vulkan::ContentVerifier::new());
+        self.verifier = Some(lampas_model::vulkan::ContentVerifier::manifest());
     }
 
     fn fragment(&mut self, payload: &[u8]) {

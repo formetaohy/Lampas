@@ -102,7 +102,7 @@ impl CapturePlan {
                         }
                     }
                 }
-                FrameOp::HostEvent(_) | FrameOp::QueryPoolReset(_) => {}
+                FrameOp::HostEvent(_) | FrameOp::EventStates(_) | FrameOp::QueryPoolReset(_) => {}
             }
         }
         let mut children: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();

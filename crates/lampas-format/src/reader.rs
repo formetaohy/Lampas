@@ -161,6 +161,19 @@ pub struct CaptureReader {
     locations: Vec<ContentLocation>,
     content_sink: Option<Box<dyn ContentSink>>,
     skip_commands: bool,
+    dedup: DedupFacts,
+}
+
+const DEDUP_CACHE_LIMIT_BYTES: u64 = 256 << 20;
+
+#[derive(Default)]
+struct DedupFacts {
+    blocks: BTreeSet<u64>,
+    index_offset: Option<u64>,
+    index_stored_len: u32,
+    entries: std::collections::HashMap<[u8; 16], u64>,
+    cache: std::collections::HashMap<[u8; 16], std::sync::Arc<Vec<u8>>>,
+    cache_bytes: u64,
 }
 
 impl CaptureReader {
@@ -227,6 +240,7 @@ impl CaptureReader {
             locations: Vec::new(),
             content_sink,
             skip_commands: false,
+            dedup: DedupFacts::default(),
         })
     }
 
@@ -283,6 +297,18 @@ impl CaptureReader {
             while self.position < self.limit {
                 let header = self.read_header()?.ok_or(Error::MissingEnd)?;
                 let offset = self.position - CHUNK_HEADER_LEN as u64;
+                if header.id == ids::DEDUP_BLOCK {
+                    self.dedup.blocks.insert(offset);
+                    self.skip_payload(&header)?;
+                    continue;
+                }
+                if header.id == ids::DEDUP_INDEX {
+                    self.dedup.index_offset = Some(offset);
+                    self.dedup.index_stored_len = header.stored_len;
+                    let data = self.read_payload(&header)?;
+                    self.parse_dedup_index(&data)?;
+                    continue;
+                }
                 if header.id == ids::CONTENT_HEADER {
                     if pending.is_some() {
                         return Err(Error::ContentPairing { offset });
@@ -318,6 +344,11 @@ impl CaptureReader {
             if pending.is_some() {
                 return Err(Error::ContentPairing { offset: self.limit });
             }
+            self.validate_dedup_index(
+                self.limit.saturating_sub(
+                    u64::from(self.dedup.index_stored_len) + CHUNK_HEADER_LEN as u64,
+                ),
+            )?;
         }
         self.seek_to(self.directory.end())?;
         self.limit = u64::MAX;
@@ -328,6 +359,31 @@ impl CaptureReader {
         self.read_end(&header)?;
         self.content_collected = true;
         Ok(&self.locations)
+    }
+
+    fn validate_dedup_index(&self, last_chunk_offset: u64) -> Result<(), Error> {
+        if self.dedup.index_offset.is_none() {
+            if self.dedup.blocks.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::DedupIndex(
+                "the capture carries dedup blocks without an index",
+            ));
+        }
+        if self.dedup.index_offset != Some(last_chunk_offset) {
+            return Err(Error::DedupIndex(
+                "the dedup index is not the final chunk of the contents section",
+            ));
+        }
+        for (key, offset) in &self.dedup.entries {
+            if !self.dedup.blocks.contains(offset) {
+                return Err(Error::DedupOffset {
+                    key: *key,
+                    offset: *offset,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn read_record_at(&mut self, offset: u64) -> Result<Chunk, Error> {
@@ -389,10 +445,24 @@ impl CaptureReader {
             }
             self.account(&header);
             let offset = self.position - CHUNK_HEADER_LEN as u64;
+            if header.id == ids::DEDUP_BLOCK {
+                self.dedup.blocks.insert(offset);
+            } else if header.id == ids::DEDUP_INDEX {
+                self.dedup.index_offset = Some(offset);
+                self.dedup.index_stored_len = header.stored_len;
+            }
             if header.id == ids::CONTENT
                 || header.id == ids::CONTENT_HEADER
                 || header.id == ids::CONTENT_SUMMARY
+                || header.id == ids::DEDUP_BLOCK
+                || header.id == ids::DEDUP_INDEX
             {
+                if header.id == ids::DEDUP_INDEX && self.verification != Verification::Complete {
+                    let data = self.read_payload(&header)?;
+                    self.parse_dedup_index(&data)?;
+                    start = None;
+                    continue;
+                }
                 let summary = if self.verification == Verification::Complete {
                     self.verify_content_chunk(&header, offset)?
                 } else if header.id == ids::CONTENT_SUMMARY {
@@ -488,11 +558,97 @@ impl CaptureReader {
                 }
                 self.read_payload(header).map(Some)
             }
+            ids::DEDUP_BLOCK => {
+                self.skip_payload(header)?;
+                Ok(None)
+            }
+            ids::DEDUP_INDEX => {
+                let data = self.read_payload(header)?;
+                self.parse_dedup_index(&data)?;
+                Ok(None)
+            }
             _ => {
                 self.read_payload(header)?;
                 Ok(None)
             }
         }
+    }
+
+    fn parse_dedup_index(&mut self, data: &[u8]) -> Result<(), Error> {
+        let mut reader = PayloadReader::new(data);
+        let count = reader
+            .u32()
+            .map_err(|_| Error::DedupIndex("the dedup index is truncated"))?
+            as usize;
+        for _ in 0..count {
+            let mut key = [0u8; 16];
+            for byte in &mut key {
+                *byte = reader
+                    .u8()
+                    .map_err(|_| Error::DedupIndex("the dedup index is truncated"))?;
+            }
+            let offset = reader
+                .u64()
+                .map_err(|_| Error::DedupIndex("the dedup index is truncated"))?;
+            if self.dedup.entries.insert(key, offset).is_some() {
+                return Err(Error::DedupIndex("the dedup index repeats a key"));
+            }
+        }
+        if reader.finish().is_err() {
+            return Err(Error::DedupIndex("the dedup index carries trailing bytes"));
+        }
+        Ok(())
+    }
+
+    pub fn read_block(&mut self, key: &[u8; 16]) -> Result<std::sync::Arc<Vec<u8>>, Error> {
+        if !self.finished {
+            return Err(Error::UnverifiedAccess);
+        }
+        if let Some(cached) = self.dedup.cache.get(key) {
+            return Ok(std::sync::Arc::clone(cached));
+        }
+        let Some(&offset) = self.dedup.entries.get(key) else {
+            return Err(Error::DedupOffset {
+                key: *key,
+                offset: 0,
+            });
+        };
+        if !self.dedup.blocks.contains(&offset) {
+            return Err(Error::DedupOffset { key: *key, offset });
+        }
+        self.seek_to(offset)?;
+        let header = self.read_header()?.ok_or(Error::MissingEnd)?;
+        if header.id != ids::DEDUP_BLOCK {
+            return Err(Error::DedupOffset { key: *key, offset });
+        }
+        let stored = self.read_payload(&header)?;
+        if stored.len() < 16 {
+            return Err(Error::DedupIndex(
+                "a dedup block payload is shorter than its key",
+            ));
+        }
+        let (stored_key, data) = stored.split_at(16);
+        if stored_key != key {
+            return Err(Error::DedupKey {
+                offset,
+                key: key.to_owned(),
+            });
+        }
+        if xxhash_rust::xxh3::xxh3_128(data).to_le_bytes() != *key {
+            return Err(Error::DedupKey {
+                offset,
+                key: key.to_owned(),
+            });
+        }
+        let data: Vec<u8> = data.to_vec();
+        let shared = std::sync::Arc::new(data);
+        if self.dedup.cache_bytes + shared.len() as u64 <= DEDUP_CACHE_LIMIT_BYTES {
+            self.dedup.cache_bytes += shared.len() as u64;
+            self.dedup
+                .cache
+                .insert(*key, std::sync::Arc::clone(&shared));
+        }
+        Ok(shared)
     }
 
     fn read_end(&mut self, header: &RawHeader) -> Result<Option<Chunk>, Error> {
@@ -551,6 +707,13 @@ impl CaptureReader {
             && hasher.digest128().to_le_bytes() != digest
         {
             return Err(Error::HashMismatch);
+        }
+        if let Some(section) = self.directory.find(SectionKind::Contents) {
+            self.validate_dedup_index(
+                section.end().saturating_sub(
+                    u64::from(self.dedup.index_stored_len) + CHUNK_HEADER_LEN as u64,
+                ),
+            )?;
         }
         self.chunks = self.chunks.saturating_add(1);
         self.finished = true;

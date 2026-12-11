@@ -4527,6 +4527,7 @@ pub fn complete_capture() {
         eprintln!("{}", crate::writerproof::report());
     }
     crate::dirty::reset();
+    crate::dedup::reset();
     crate::writerproof::reset();
     for data in tables().registry_read().devices.values() {
         data.sync.reset();

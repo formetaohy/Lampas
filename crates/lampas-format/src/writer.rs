@@ -16,7 +16,7 @@ use crate::spool::ChunkSpool;
 use crate::stream::{CATEGORY_SHIFT, CHUNK_HEADER_LEN, StreamStats};
 
 pub const MAGIC: [u8; 8] = *b"LAMPACAP";
-pub const FORMAT_VERSION: u8 = 31;
+pub const FORMAT_VERSION: u8 = 32;
 pub const HEADER_LEN: usize = 28;
 
 pub struct Section<'a> {
@@ -111,6 +111,22 @@ impl Drop for PublishedFile {
     }
 }
 
+pub const DEDUP_ENTRY_LEN: usize = 24;
+
+fn dedup_index_len(entries: usize) -> u64 {
+    (CHUNK_HEADER_LEN + 4 + entries * DEDUP_ENTRY_LEN) as u64
+}
+
+fn dedup_index_payload(entries: &[([u8; 16], u64)]) -> Vec<u8> {
+    let mut writer = PayloadWriter::new();
+    writer.u32(u32::try_from(entries.len()).expect("lampas dedup index fits the capture format"));
+    for (key, offset) in entries {
+        writer.bytes(key);
+        writer.u64(*offset);
+    }
+    writer.finish()
+}
+
 fn encode<W: Write>(
     file: &mut W,
     api: GraphicsApi,
@@ -119,16 +135,41 @@ fn encode<W: Write>(
     if sections.is_empty() {
         return Err(Error::EmptyDirectory);
     }
+    let mut dedup_entries: Vec<Vec<([u8; 16], u64)>> = Vec::with_capacity(sections.len());
+    for section in sections {
+        if section.kind != SectionKind::Contents {
+            dedup_entries.push(Vec::new());
+            continue;
+        }
+        let mut entries: Vec<([u8; 16], u64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for chunk in section.spool.scan()? {
+            let Some(key) = chunk.key else {
+                continue;
+            };
+            if seen.insert(key) {
+                entries.push((key, chunk.offset));
+            }
+        }
+        entries.sort_by_key(|(key, _)| *key);
+        dedup_entries.push(entries);
+    }
     let directory_len = SectionDirectory::encoded_len(sections.len());
     let mut cursor = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64;
     let mut entries = Vec::with_capacity(sections.len());
-    for section in sections {
-        let length = section.spool.len();
+    for (section, dedup) in sections.iter().zip(&dedup_entries) {
+        let length = section.spool.len()
+            + if dedup.is_empty() {
+                0
+            } else {
+                dedup_index_len(dedup.len())
+            };
+        let chunks = u64::from(section.spool.chunk_count()) + u64::from(!dedup.is_empty());
         entries.push(SectionEntry {
             kind: section.kind,
             offset: cursor,
             length,
-            chunks: u64::from(section.spool.chunk_count()),
+            chunks,
         });
         cursor = cursor.saturating_add(length);
     }
@@ -163,10 +204,32 @@ fn encode<W: Write>(
         stored_bytes: (CHUNK_HEADER_LEN + directory_len) as u64,
         ..StreamStats::default()
     };
-    for section in sections {
+    for (section, dedup) in sections.iter().zip(&dedup_entries) {
         section.spool.write_to(file, &mut hasher)?;
         chunks = chunks.saturating_add(u64::from(section.spool.chunk_count()));
         stats.merge(section.spool.stats());
+        if dedup.is_empty() {
+            continue;
+        }
+        let section_entry = directory
+            .entries()
+            .iter()
+            .find(|entry| entry.kind == section.kind)
+            .expect("lampas directory carries every written section");
+        let located: Vec<([u8; 16], u64)> = dedup
+            .iter()
+            .map(|(key, spool_offset)| (*key, section_entry.offset + spool_offset))
+            .collect();
+        let payload = dedup_index_payload(&located);
+        let record = chunk_record(ids::DEDUP_INDEX, &payload);
+        write_hashed(file, &mut hasher, &record)?;
+        chunks = chunks.saturating_add(1);
+        stats.account(
+            Category::Metadata,
+            payload.len() as u64,
+            payload.len() as u64,
+            false,
+        );
     }
 
     let mut end = PayloadWriter::new();

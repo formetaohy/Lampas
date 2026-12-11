@@ -2014,6 +2014,20 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;
             }
+            FrameOp::EventStates(states) => {
+                let signaled = states
+                    .states
+                    .iter()
+                    .filter(|(_, set)| *set)
+                    .map(|(event, _)| format!("#{}", event.raw()))
+                    .collect::<Vec<_>>();
+                out.push_str(&format!(
+                    "{} host event-states signaled={}\n",
+                    states.sequence,
+                    list(&signaled)
+                ));
+                rows += 1;
+            }
             FrameOp::HostImage(event) => {
                 let detail = match &event.op {
                     lampas_model::vulkan::HostImageOp::Transition(transitions) => {

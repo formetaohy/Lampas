@@ -239,6 +239,7 @@ struct Cell {
     writers: Vec<Access>,
     readers: Vec<Access>,
     ambiguous: bool,
+    polluted: bool,
 }
 
 struct Track {
@@ -905,6 +906,68 @@ fn dependency_chain_proves(
     second_access & current.reads == current.reads
 }
 
+fn flow_inflow(
+    tracks: &BTreeMap<ObjectId, Track>,
+    flows: &[crate::frame::DataFlow],
+    edge: &ResourceEdge,
+) -> bool {
+    let Some(destination) = tracks.get(&edge.resource) else {
+        return false;
+    };
+    let destination_intervals = destination.space.intervals(edge.span);
+    if destination_intervals.is_empty() {
+        return false;
+    }
+    for flow in flows {
+        if flow.destination != edge.resource {
+            continue;
+        }
+        let Some(source) = tracks.get(&flow.source) else {
+            continue;
+        };
+        if flow.bytewise {
+            let flow_destination = destination.space.intervals(flow.destination_span);
+            for &(start, end) in &destination_intervals {
+                for &(flow_start, flow_end) in &flow_destination {
+                    let overlap_start = start.max(flow_start);
+                    let overlap_end = end.min(flow_end);
+                    if overlap_start >= overlap_end {
+                        continue;
+                    }
+                    let source_start =
+                        flow.source_offset + (overlap_start - flow.destination_offset);
+                    let source_end = flow.source_offset + (overlap_end - flow.destination_offset);
+                    if source.pollution(source_start, source_end) {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            let overlap = destination
+                .space
+                .intervals(flow.destination_span)
+                .iter()
+                .any(|&(flow_start, flow_end)| {
+                    destination_intervals
+                        .iter()
+                        .any(|&(start, end)| start < flow_end && flow_start < end)
+                });
+            if !overlap {
+                continue;
+            }
+            if source
+                .space
+                .intervals(flow.source_span)
+                .iter()
+                .any(|&(start, end)| source.pollution(start, end))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn spans_cover(spans: &[(u64, u64)], start: u64, end: u64) -> bool {
     let mut cursor = start;
     for &(span_start, span_end) in spans {
@@ -932,6 +995,7 @@ impl Track {
                 writers: Vec::new(),
                 readers: Vec::new(),
                 ambiguous: false,
+                polluted: false,
             },
         );
         Self {
@@ -1018,6 +1082,7 @@ impl Track {
         seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
         resource: ObjectId,
         events: &[Event],
+        inflow: bool,
     ) {
         let access = Access {
             event: event.id.raw(),
@@ -1115,6 +1180,10 @@ impl Track {
                         cell.writers.push(access);
                         cell.readers = racing_readers;
                         cell.ambiguous = cell_unresolved;
+                        cell.polluted = match cell_unresolved {
+                            true => true,
+                            false => inflow,
+                        };
                     } else {
                         cell.readers.push(access);
                         cell.ambiguous |= cell_unresolved;
@@ -1122,6 +1191,12 @@ impl Track {
                 }
             }
         }
+    }
+
+    fn pollution(&self, start: u64, end: u64) -> bool {
+        self.cells
+            .range(start..end)
+            .any(|(_, cell)| cell.ambiguous || cell.polluted)
     }
 
     fn align(&mut self, start: u64, end: u64) {
@@ -1150,6 +1225,7 @@ impl Track {
                     writers: cell.writers,
                     readers: cell.readers,
                     ambiguous: cell.ambiguous,
+                    polluted: cell.polluted,
                 },
             );
         }
@@ -1238,7 +1314,7 @@ impl Track {
     fn unproven(&self) -> Vec<(u64, u64)> {
         let mut intervals: Vec<(u64, u64)> = Vec::new();
         for (key, cell) in &self.cells {
-            if !cell.ambiguous {
+            if !cell.ambiguous && !cell.polluted {
                 continue;
             }
             match intervals.last_mut() {
@@ -1299,7 +1375,7 @@ pub fn analyze(
         ) {
             continue;
         }
-        for edge in &event.edges {
+        for edge in event.edges.iter().filter(|edge| !edge.access.writes()) {
             if edge.resource.is_none() {
                 continue;
             }
@@ -1318,6 +1394,35 @@ pub fn analyze(
                     &mut seen,
                     edge.resource,
                     events,
+                    false,
+                );
+        }
+        let write_edges: Vec<&ResourceEdge> = event
+            .edges
+            .iter()
+            .filter(|edge| edge.access.writes() && !edge.resource.is_none())
+            .collect();
+        let mut inflows: Vec<bool> = Vec::with_capacity(write_edges.len());
+        for edge in &write_edges {
+            inflows.push(flow_inflow(&tracks, event.flows.as_slice(), edge));
+        }
+        for (edge, inflow) in write_edges.into_iter().zip(inflows) {
+            tracks
+                .entry(edge.resource)
+                .or_insert_with(|| Track::new(space_of(capture, edge.resource)))
+                .access(
+                    index,
+                    event,
+                    edge,
+                    &order,
+                    &barriers,
+                    &families,
+                    &instances,
+                    &mut conflicts,
+                    &mut seen,
+                    edge.resource,
+                    events,
+                    inflow,
                 );
         }
     }
@@ -1539,6 +1644,7 @@ impl SubmissionOrder {
                     }
                 }
                 FrameOp::HostWrite(_)
+                | FrameOp::EventStates(_)
                 | FrameOp::HostImage(_)
                 | FrameOp::QueryPoolReset(_)
                 | FrameOp::SparseBind(_) => {}

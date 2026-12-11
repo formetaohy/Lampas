@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -350,6 +350,54 @@ impl ChunkSpool {
         Ok(())
     }
 
+    pub fn scan(&self) -> Result<Vec<ScannedChunk>, Error> {
+        let mut reader = ScanReader::new(&self.parts, &self.open);
+        let mut chunks = Vec::new();
+        let total = self.len();
+        let mut position = 0u64;
+        while position < total {
+            let mut raw = [0u8; CHUNK_HEADER_LEN];
+            reader.read_exact(&mut raw)?;
+            let header = crate::reader::parse_raw_header(&raw)?;
+            let key = if header.id == crate::chunk::ids::DEDUP_BLOCK {
+                let mut stored = vec![0u8; header.stored_len as usize];
+                reader.read_exact(&mut stored)?;
+                let payload = crate::reader::decode_payload(&header, stored)?;
+                let key: [u8; 16] = payload
+                    .get(..16)
+                    .ok_or(Error::DedupIndex(
+                        "a dedup block payload is shorter than its key",
+                    ))?
+                    .try_into()
+                    .expect("lampas dedup key length is fixed");
+                if xxhash_rust::xxh3::xxh3_128(&payload[16..]).to_le_bytes() != key {
+                    return Err(Error::DedupIndex(
+                        "a dedup block payload does not match its key",
+                    ));
+                }
+                Some(key)
+            } else {
+                reader.skip(u64::from(header.stored_len))?;
+                None
+            };
+            chunks.push(ScannedChunk {
+                offset: position,
+                id: header.id,
+                stored_len: header.stored_len,
+                key,
+            });
+            position = position
+                .saturating_add(CHUNK_HEADER_LEN as u64)
+                .saturating_add(u64::from(header.stored_len));
+        }
+        if position != total {
+            return Err(Error::DedupIndex(
+                "the spool scan did not end on a chunk boundary",
+            ));
+        }
+        Ok(chunks)
+    }
+
     fn push_pieces(&mut self, pieces: &[Piece<'_>]) -> Result<(), Error> {
         for encoded in encode_pieces(pieces)? {
             self.append_encoded(encoded)?;
@@ -621,6 +669,110 @@ impl Drop for ChunkSpool {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+}
+
+pub struct ScannedChunk {
+    pub offset: u64,
+    pub id: ChunkId,
+    pub stored_len: u32,
+    pub key: Option<[u8; 16]>,
+}
+
+struct ScanReader<'a> {
+    parts: &'a [Part],
+    open: &'a [u8],
+    cursor: u64,
+    bases: Vec<u64>,
+    file: Option<(usize, File, u64)>,
+}
+
+impl<'a> ScanReader<'a> {
+    fn new(parts: &'a [Part], open: &'a [u8]) -> Self {
+        let mut bases = Vec::with_capacity(parts.len() + 1);
+        let mut base = 0u64;
+        for part in parts {
+            bases.push(base);
+            base = base.saturating_add(part.len());
+        }
+        bases.push(base);
+        Self {
+            parts,
+            open,
+            cursor: 0,
+            bases,
+            file: None,
+        }
+    }
+
+    fn skip(&mut self, length: u64) -> Result<(), Error> {
+        self.cursor = self.cursor.saturating_add(length);
+        Ok(())
+    }
+
+    fn read_exact(&mut self, mut target: &mut [u8]) -> Result<(), Error> {
+        while !target.is_empty() {
+            let mut base_index = 0usize;
+            while base_index + 1 < self.bases.len()
+                && self.cursor
+                    >= self.bases[base_index].saturating_add(self.parts[base_index].len())
+            {
+                base_index += 1;
+            }
+            if base_index < self.parts.len() {
+                let within = self.cursor - self.bases[base_index];
+                let available = self.parts[base_index].len() - within;
+                match &self.parts[base_index] {
+                    Part::Bytes(bytes) => {
+                        let take = available.min(target.len() as u64) as usize;
+                        let start = within as usize;
+                        target[..take].copy_from_slice(&bytes[start..start + take]);
+                        self.cursor += take as u64;
+                        target = &mut target[take..];
+                    }
+                    Part::File { path, .. } => {
+                        let index = base_index;
+                        let reopen = !matches!(
+                            &self.file,
+                            Some((open_index, _, _)) if *open_index == index
+                        );
+                        if reopen {
+                            let mut file = File::open(path)?;
+                            file.seek(SeekFrom::Start(within))?;
+                            self.file = Some((index, file, within));
+                        }
+                        let Some((_, file, position)) = self.file.as_mut() else {
+                            return Err(Error::Io(std::io::Error::other(
+                                "lampas spool scan lost its file",
+                            )));
+                        };
+                        if *position != within {
+                            file.seek(SeekFrom::Start(within))?;
+                            *position = within;
+                        }
+                        let take = available.min(target.len() as u64) as usize;
+                        file.read_exact(&mut target[..take])?;
+                        *position += take as u64;
+                        self.cursor += take as u64;
+                        target = &mut target[take..];
+                    }
+                }
+                continue;
+            }
+            let within = self.cursor - self.bases[self.parts.len()];
+            let available = self.open.len() as u64 - within.min(self.open.len() as u64);
+            if available == 0 {
+                return Err(Error::Io(std::io::Error::other(
+                    "lampas spool scan read past its end",
+                )));
+            }
+            let start = within as usize;
+            let take = available.min(target.len() as u64) as usize;
+            target[..take].copy_from_slice(&self.open[start..start + take]);
+            self.cursor += take as u64;
+            target = &mut target[take..];
+        }
+        Ok(())
     }
 }
 

@@ -495,6 +495,7 @@ fn execute_core(
         discarded: model.discarded_subresources(),
         nondeterministic: BTreeMap::new(),
         frame_resources: frame_resources(&model),
+        neutralized_events: BTreeSet::new(),
     };
     let instrumentation_realm = instrumentation
         .map(|(instrumentation, _)| {
@@ -810,6 +811,7 @@ struct Replayer {
     discarded: BTreeSet<(ObjectId, lampas_image::ImageAspect, u32, u32)>,
     nondeterministic: BTreeMap<ObjectId, Vec<crate::patch::Span>>,
     frame_resources: BTreeSet<ObjectId>,
+    neutralized_events: BTreeSet<ObjectId>,
 }
 
 impl Replayer {
@@ -2865,6 +2867,10 @@ impl Replayer {
                     .iter()
                     .map(|event| self.scene.event(*event))
                     .collect::<Result<_, _>>()?;
+                let dropped: Vec<bool> = events
+                    .iter()
+                    .map(|event| self.neutralized_events.contains(event))
+                    .collect();
                 if *sync2 {
                     if dependencies.len() != handles.len() {
                         return Err(Error::UnsupportedCommand(
@@ -2886,10 +2892,28 @@ impl Replayer {
                         .zip(dependencies)
                         .map(|(barriers, dependency)| barriers.info(dependency.dependency_flags))
                         .collect();
-                    unsafe {
-                        self.realm()
-                            .device
-                            .cmd_wait_events2(buffer, &handles, &infos);
+                    let kept: Vec<usize> = (0..handles.len())
+                        .filter(|index| !dropped[*index])
+                        .collect();
+                    if !kept.is_empty() {
+                        let kept_handles: Vec<vk::Event> =
+                            kept.iter().map(|index| handles[*index]).collect();
+                        let kept_infos: Vec<vk::DependencyInfo<'_>> =
+                            kept.iter().map(|index| infos[*index]).collect();
+                        unsafe {
+                            self.realm().device.cmd_wait_events2(
+                                buffer,
+                                &kept_handles,
+                                &kept_infos,
+                            );
+                        }
+                    }
+                    for index in (0..handles.len()).filter(|index| dropped[*index]) {
+                        unsafe {
+                            self.realm()
+                                .device
+                                .cmd_pipeline_barrier2(buffer, &infos[index]);
+                        }
                     }
                     for (image, range, layout) in updates {
                         self.scene.apply_layout(image, &range, layout);
@@ -3005,16 +3029,38 @@ impl Replayer {
                             updates.push((image, transition.range, barrier.new_layout));
                         }
                     }
+                    let source_stage =
+                        vk::PipelineStageFlags::from_raw(dependency.source_stage as u32);
+                    let destination_stage =
+                        vk::PipelineStageFlags::from_raw(dependency.destination_stage as u32);
+                    let kept: Vec<vk::Event> = handles
+                        .iter()
+                        .zip(&dropped)
+                        .filter(|(_, drop)| !**drop)
+                        .map(|(handle, _)| *handle)
+                        .collect();
                     unsafe {
-                        self.realm().device.cmd_wait_events(
-                            buffer,
-                            &handles,
-                            vk::PipelineStageFlags::from_raw(dependency.source_stage as u32),
-                            vk::PipelineStageFlags::from_raw(dependency.destination_stage as u32),
-                            &memory,
-                            &buffers,
-                            &images,
-                        );
+                        if kept.is_empty() {
+                            self.realm().device.cmd_pipeline_barrier(
+                                buffer,
+                                source_stage,
+                                destination_stage,
+                                vk::DependencyFlags::empty(),
+                                &memory,
+                                &buffers,
+                                &images,
+                            );
+                        } else {
+                            self.realm().device.cmd_wait_events(
+                                buffer,
+                                &kept,
+                                source_stage,
+                                destination_stage,
+                                &memory,
+                                &buffers,
+                                &images,
+                            );
+                        }
                     }
                     for (image, range, layout) in updates {
                         self.scene.apply_layout(image, &range, layout);
@@ -4558,16 +4604,7 @@ impl Replayer {
 
     fn apply_host_event(&self, event: &lampas_model::vulkan::HostEvent) -> Result<(), Error> {
         match &event.kind {
-            lampas_model::vulkan::HostEventKind::Event { event: target, set } => {
-                let handle = self.scene.event(*target)?;
-                let device = &self.federation.realm(self.scene.owner(*target)).device;
-                if *set {
-                    check("vkSetEvent", unsafe { device.set_event(handle) })?;
-                } else {
-                    check("vkResetEvent", unsafe { device.reset_event(handle) })?;
-                }
-                Ok(())
-            }
+            lampas_model::vulkan::HostEventKind::Event { .. } => Ok(()),
             lampas_model::vulkan::HostEventKind::SemaphoreSignal { semaphore, value } => {
                 let Some(handle) = self.scene.semaphores.get(semaphore).copied() else {
                     return Ok(());
@@ -4585,6 +4622,47 @@ impl Replayer {
             | lampas_model::vulkan::HostEventKind::SemaphoreWait { .. }
             | lampas_model::vulkan::HostEventKind::QueueIdle { .. }
             | lampas_model::vulkan::HostEventKind::FenceReset { .. } => Ok(()),
+        }
+    }
+
+    fn seed_event_states(&mut self, capture: &Capture, frame: u32) {
+        let mut seeds: Vec<(ObjectId, bool)> = Vec::new();
+        for operation in capture.frame_ops_for(frame) {
+            match operation {
+                lampas_frame::FrameOp::EventStates(states) => {
+                    seeds.extend(states.states.iter().copied());
+                }
+                lampas_frame::FrameOp::HostEvent(event) => {
+                    if let lampas_model::vulkan::HostEventKind::Event { event: target, .. } =
+                        &event.kind
+                    {
+                        self.neutralized_events.insert(*target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (target, signaled) in seeds {
+            if !signaled {
+                continue;
+            }
+            let Ok(handle) = self.scene.event(target) else {
+                continue;
+            };
+            let device = &self.federation.realm(self.scene.owner(target)).device;
+            if unsafe { device.set_event(handle) }.is_ok() {
+                self.neutralized_events.insert(target);
+            }
+        }
+        if !self.neutralized_events.is_empty() {
+            self.warnings.push(format!(
+                "the host modified event(s) {} during the captured frame, so their wait timing cannot be reproduced exactly; their waits in replay keep only the pipeline barrier effects, whose proof contribution is unchanged",
+                self.neutralized_events
+                    .iter()
+                    .map(|event| format!("#{}", event.raw()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
         }
     }
 
@@ -4678,6 +4756,7 @@ impl Replayer {
             }
             self.profile_events = profile_events(model);
         }
+        self.seed_event_states(capture, frame);
         let submissions: Vec<&Submission> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
@@ -4859,7 +4938,16 @@ impl Replayer {
         let mut host_ops: Vec<HostOp> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
-                lampas_frame::FrameOp::HostEvent(event) => Some(HostOp::Event(event.clone())),
+                lampas_frame::FrameOp::HostEvent(event) => {
+                    if matches!(
+                        event.kind,
+                        lampas_model::vulkan::HostEventKind::Event { .. }
+                    ) {
+                        None
+                    } else {
+                        Some(HostOp::Event(event.clone()))
+                    }
+                }
                 lampas_frame::FrameOp::QueryPoolReset(reset) => Some(HostOp::QueryReset(*reset)),
                 _ => None,
             })

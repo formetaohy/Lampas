@@ -597,6 +597,36 @@ impl HostEventKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventStates {
+    pub sequence: u64,
+    pub frame_index: u32,
+    pub states: Vec<(ObjectId, bool)>,
+}
+
+impl EventStates {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.sequence);
+        writer.u32(self.frame_index);
+        put_vec(writer, &self.states, |writer, (event, signaled)| {
+            writer.u32(event.raw());
+            writer.bool(*signaled);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sequence: reader.u64()?,
+            frame_index: reader.u32()?,
+            states: get_vec(reader, |reader| {
+                Ok((ObjectId::from_raw(reader.u32()?), reader.bool()?))
+            })?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostEvent {
     pub sequence: u64,
     pub frame_index: u32,

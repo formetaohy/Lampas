@@ -281,6 +281,7 @@ pub enum Record {
     Acquire(Acquire),
     Present(Present),
     HostEvent(HostEvent),
+    EventStates(crate::vulkan::EventStates),
     QueryPoolReset(crate::vulkan::QueryPoolReset),
     FrameBegin(u32),
     FrameEnd(u32),
@@ -337,6 +338,7 @@ impl Record {
             Self::Acquire(_) => ids::ACQUIRE,
             Self::Present(_) => ids::PRESENT,
             Self::HostEvent(_) => ids::HOST_EVENT,
+            Self::EventStates(_) => ids::EVENT_STATES,
             Self::QueryPoolReset(_) => ids::QUERY_POOL_RESET,
             Self::FrameBegin(_) => ids::FRAME_BEGIN,
             Self::FrameEnd(_) => ids::FRAME_END,
@@ -468,6 +470,7 @@ impl Record {
             Self::Acquire(acquire) => acquire.encode(&mut writer)?,
             Self::Present(present) => present.encode(&mut writer)?,
             Self::HostEvent(event) => event.encode(&mut writer)?,
+            Self::EventStates(states) => states.encode(&mut writer)?,
             Self::QueryPoolReset(reset) => reset.encode(&mut writer),
             Self::FrameBegin(index) | Self::FrameEnd(index) => writer.u32(*index),
             Self::QueryResult(result) => result.encode(&mut writer)?,
@@ -608,6 +611,8 @@ impl Record {
             Self::Present(Present::decode(&mut reader)?)
         } else if id == ids::HOST_EVENT {
             Self::HostEvent(HostEvent::decode(&mut reader)?)
+        } else if id == ids::EVENT_STATES {
+            Self::EventStates(crate::vulkan::EventStates::decode(&mut reader)?)
         } else if id == ids::QUERY_POOL_RESET {
             Self::QueryPoolReset(crate::vulkan::QueryPoolReset::decode(&mut reader)?)
         } else if id == ids::FRAME_BEGIN {

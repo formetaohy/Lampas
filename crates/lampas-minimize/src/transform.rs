@@ -122,6 +122,47 @@ fn copy_chunk(source: &mut RawFile, spool: &mut ChunkSpool, chunk: &RawChunk) ->
     Ok(())
 }
 
+fn read_assembled_payload(
+    source: &mut RawFile,
+    chunks: &[&RawChunk],
+    start: usize,
+) -> Result<(Vec<u8>, usize), Error> {
+    let first = chunks[start];
+    let stored = source.read_range(
+        first.offset + lampas_format::CHUNK_HEADER_LEN as u64,
+        u64::from(first.stored_len),
+    )?;
+    let mut payload = lampas_format::reader::decode_payload(&header_of(first), stored)?;
+    let mut consumed = 1;
+    if first.fragmented && !first.last {
+        loop {
+            let Some(chunk) = chunks.get(start + consumed) else {
+                return Err(Error::Model(lampas_model::Error::Binary(
+                    lampas_core::binary::Error::LengthOverflow(0),
+                )));
+            };
+            if chunk.id != first.id || !chunk.fragmented {
+                return Err(Error::Model(lampas_model::Error::Binary(
+                    lampas_core::binary::Error::LengthOverflow(0),
+                )));
+            }
+            let stored = source.read_range(
+                chunk.offset + lampas_format::CHUNK_HEADER_LEN as u64,
+                u64::from(chunk.stored_len),
+            )?;
+            payload.extend_from_slice(&lampas_format::reader::decode_payload(
+                &header_of(chunk),
+                stored,
+            )?);
+            consumed += 1;
+            if chunk.last {
+                break;
+            }
+        }
+    }
+    Ok((payload, consumed))
+}
+
 fn copy_contents(
     source: &mut RawFile,
     spool: &mut ChunkSpool,
@@ -131,10 +172,16 @@ fn copy_contents(
     let Some(section) = source.directory.find(SectionKind::Contents) else {
         return Ok(());
     };
-    let chunks = source.scan(section)?;
+    let scanned = source.scan(section)?;
+    let chunks: Vec<&RawChunk> = scanned.iter().collect();
+    let mut keeps: Vec<bool> = Vec::with_capacity(chunks.len());
     let mut keep_current = true;
-    for chunk in &chunks {
-        match chunk.id {
+    let mut needed_keys: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+    let mut index = 0usize;
+    while index < chunks.len() {
+        let chunk = chunks[index];
+        let mut consumed = 1usize;
+        let keep = match chunk.id {
             ids::CONTENT_HEADER => {
                 keep_current = match decoded_record(source, chunk)? {
                     Some(Record::ContentHeader {
@@ -146,16 +193,57 @@ fn copy_contents(
                     }
                     _ => true,
                 };
-                if keep_current {
+                keep_current
+            }
+            ids::CONTENT | ids::CONTENT_SUMMARY => keep_current,
+            _ => true,
+        };
+        if chunk.id == ids::CONTENT && keep {
+            let (payload, used) = read_assembled_payload(source, &chunks, index)?;
+            consumed = used;
+            for step in lampas_model::vulkan::manifest::parse_manifest(&payload)? {
+                if let lampas_model::vulkan::manifest::ManifestStep::Blocks { keys, .. } = step {
+                    needed_keys.extend(keys);
+                }
+            }
+        }
+        for offset in 0..consumed {
+            if index + offset < keeps.len() {
+                keeps[index + offset] = keep;
+            } else {
+                keeps.push(keep);
+            }
+        }
+        index += consumed;
+    }
+    let mut copied_keys: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+    for (position, chunk) in chunks.iter().enumerate() {
+        let keep = keeps.get(position).copied().unwrap_or(true);
+        match chunk.id {
+            ids::DEDUP_INDEX => {}
+            ids::DEDUP_BLOCK => {
+                let stored = source.read_range(
+                    chunk.offset + lampas_format::CHUNK_HEADER_LEN as u64,
+                    u64::from(chunk.stored_len),
+                )?;
+                let payload = lampas_format::reader::decode_payload(&header_of(chunk), stored)?;
+                if payload.len() < 16 {
+                    return Err(Error::Model(lampas_model::Error::Binary(
+                        lampas_core::binary::Error::LengthOverflow(payload.len()),
+                    )));
+                }
+                let key: [u8; 16] = payload[..16]
+                    .try_into()
+                    .expect("lampas dedup key length is fixed");
+                if needed_keys.contains(&key) && copied_keys.insert(key) {
                     copy_chunk(source, spool, chunk)?;
                 }
             }
-            ids::CONTENT | ids::CONTENT_SUMMARY => {
-                if keep_current {
+            _ => {
+                if keep {
                     copy_chunk(source, spool, chunk)?;
                 }
             }
-            _ => copy_chunk(source, spool, chunk)?,
         }
     }
     Ok(())

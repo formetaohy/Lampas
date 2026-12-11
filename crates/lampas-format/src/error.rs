@@ -98,6 +98,12 @@ pub enum Error {
     ContentInvalid { resource: u32, reason: String },
     #[error("capture file hash mismatch")]
     HashMismatch,
+    #[error("dedup index is invalid: {0}")]
+    DedupIndex(&'static str),
+    #[error("dedup block at offset {offset} carries key {key:?} that its index does not expect")]
+    DedupKey { offset: u64, key: [u8; 16] },
+    #[error("dedup index entry {key:?} points at offset {offset}, which is not a dedup block")]
+    DedupOffset { key: [u8; 16], offset: u64 },
     #[error("capture declares {declared} chunks but contains {actual}")]
     ChunkCount { declared: u64, actual: u64 },
     #[error("data after the end marker")]

@@ -2,6 +2,7 @@ pub mod command;
 pub mod content;
 pub mod host;
 pub mod layout;
+pub mod manifest;
 pub mod metadata;
 pub mod names;
 pub mod object;
@@ -62,8 +63,8 @@ pub use state::{
 };
 pub use stats::CaptureOverhead;
 pub use submit::{
-    Acquire, HostEvent, HostEventKind, Present, PresentSwapchain, QueryPoolReset, Recording,
-    RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal, SparseBind,
-    SparseBindBatch, SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission,
+    Acquire, EventStates, HostEvent, HostEventKind, Present, PresentSwapchain, QueryPoolReset,
+    Recording, RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal,
+    SparseBind, SparseBindBatch, SparseImageBatch, SparseImageBind, SparseMemoryBind, Submission,
     SubmissionKind,
 };

@@ -1562,6 +1562,54 @@ impl Layer {
         }
         self.extend_frame_stream(Record::FrameBegin(self.frame_index));
         self.frame_open = true;
+        self.seed_event_states();
+    }
+
+    fn seed_event_states(&mut self) {
+        if !self.captures_frame() {
+            return;
+        }
+        let mut states = Vec::new();
+        {
+            let pending = tables().pending_write();
+            let registry = tables().registry_read();
+            for (id, entry) in pending.iter() {
+                if !matches!(entry.object, Object::Event(_)) {
+                    continue;
+                }
+                let Some(handle) = tables().handles().handle(*id) else {
+                    continue;
+                };
+                let Some((raw, device)) = entry.device.and_then(|index| {
+                    registry
+                        .devices
+                        .iter()
+                        .find(|(_, data)| data.index == index)
+                        .map(|(raw, data)| (*raw, data))
+                }) else {
+                    continue;
+                };
+                let event = vk::Event::from_raw(handle as u64);
+                let status = unsafe {
+                    (device.next.get_event_status)(vk::Device::from_raw(raw as u64), event)
+                };
+                let signaled = match status {
+                    vk::Result::EVENT_SET => true,
+                    vk::Result::EVENT_RESET => false,
+                    _ => continue,
+                };
+                states.push((*id, signaled));
+            }
+        }
+        if states.is_empty() {
+            return;
+        }
+        let sequence = self.next_sequence();
+        self.extend_frame_stream(Record::EventStates(lampas_model::vulkan::EventStates {
+            sequence,
+            frame_index: self.frame_index,
+            states,
+        }));
     }
 
     fn seed_sparse_binds(&mut self, queue: vk::Queue) {

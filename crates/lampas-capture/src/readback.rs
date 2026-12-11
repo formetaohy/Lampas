@@ -4,17 +4,13 @@ use std::sync::Arc;
 
 use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
-use lampas_core::binary::PayloadSink;
 use lampas_format::{ChunkSpool, SpoolTarget, ids};
 use lampas_image::{AspectLayout, ImageAspect, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::layout::{
     LayoutRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT,
 };
-use lampas_model::vulkan::{
-    Content, ContentLayer, ContentSamples, ContentSnapshot, ContentStage, LayerData,
-    SubresourceRange,
-};
+use lampas_model::vulkan::{Content, ContentLayer, ContentSamples, ContentStage, SubresourceRange};
 
 use crate::ffi::{DeviceNext, InstanceNext};
 use crate::memory::HostMemory;
@@ -1047,46 +1043,189 @@ struct Recorded {
     extraction_gaps: Vec<(ObjectId, lampas_model::vulkan::ContentGap)>,
 }
 
-struct ItemData<'a> {
-    item: &'a Item,
+struct RunReader<'a> {
+    pieces: Option<&'a PieceSet>,
     prepared: Option<&'a PreparedRead>,
 }
 
-impl ItemData<'_> {
-    fn pieces(&self, layer: usize) -> Option<&PieceSet> {
-        match &self.item.captured.content {
-            Content::Buffer { .. } => self.item.buffer_pieces.as_ref(),
-            Content::Image { .. } | Content::Memory { .. } => {
-                self.item.layers.get(layer).and_then(Option::as_ref)
-            }
-        }
-    }
-}
-
-impl LayerData for ItemData<'_> {
-    fn layer_len(&self, layer: usize) -> usize {
-        self.pieces(layer).map_or(0, |set| set.size as usize)
+impl<'a> RunReader<'a> {
+    fn len(&self) -> u64 {
+        self.pieces.map_or(0, |set| set.size)
     }
 
-    fn layer_bytes(&self, layer: usize, sink: &mut dyn PayloadSink) {
-        let Some(set) = self.pieces(layer) else {
-            return;
+    fn read(&self, start: u64, len: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        let end = start + len as u64;
+        let Some(set) = self.pieces else {
+            scratch.clear();
+            scratch.resize(len, 0);
+            return scratch.as_slice();
         };
-        for piece in &set.pieces {
-            match &piece.source {
+        let covering: Vec<&Piece> = set
+            .pieces
+            .iter()
+            .filter(|piece| piece.start < end && piece.start + piece.len > start)
+            .collect();
+        if covering.len() == 1 {
+            let piece = covering[0];
+            let within = start - piece.start;
+            return match &piece.source {
                 PieceSource::Bytes { bytes, offset } => {
-                    let offset = *offset as usize;
-                    sink.bytes(&bytes[offset..offset + piece.len as usize]);
+                    let at = (*offset + within) as usize;
+                    &bytes[at..at + len]
                 }
                 PieceSource::Device { block, offset } => {
                     let prepared = self
                         .prepared
-                        .expect("lampas content feed reads a prepared staging block");
-                    sink.bytes(prepared.bytes(*block, *offset, piece.len));
+                        .expect("lampas dedup run reads a prepared staging block");
+                    prepared.bytes(*block, *offset + within, len as u64)
                 }
+            };
+        }
+        scratch.clear();
+        scratch.reserve(len);
+        let mut cursor = start;
+        for piece in covering {
+            let overlap_start = cursor.max(piece.start);
+            let overlap_end = end.min(piece.start + piece.len);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            let within = overlap_start - piece.start;
+            let take = (overlap_end - overlap_start) as usize;
+            match &piece.source {
+                PieceSource::Bytes { bytes, offset } => {
+                    let at = (*offset + within) as usize;
+                    scratch.extend_from_slice(&bytes[at..at + take]);
+                }
+                PieceSource::Device { block, offset } => {
+                    let prepared = self
+                        .prepared
+                        .expect("lampas dedup run reads a prepared staging block");
+                    scratch.extend_from_slice(prepared.bytes(
+                        *block,
+                        *offset + within,
+                        take as u64,
+                    ));
+                }
+            }
+            cursor = overlap_end;
+        }
+        assert!(
+            scratch.len() == len,
+            "lampas dedup run stitching must cover the full window its pieces claim"
+        );
+        scratch.as_slice()
+    }
+}
+
+fn dedup_run(
+    run: &RunReader<'_>,
+    stream: &mut ChunkSpool,
+    category: lampas_format::Category,
+    keys: &mut Vec<[u8; 16]>,
+    writer: &mut lampas_core::binary::Writer,
+) {
+    let total = run.len();
+    let mut window: Vec<u8> = Vec::new();
+    let mut position = 0u64;
+    while position < total {
+        let take = (total - position).min(crate::dedup::DEDUP_BLOCK_BYTES) as usize;
+        let bytes = run.read(position, take, &mut window);
+        let key = xxhash_rust::xxh3::xxh3_128(bytes).to_le_bytes();
+        if crate::dedup::dedup_table().insert_if_new(&key) {
+            let mut payload =
+                Vec::with_capacity(lampas_model::vulkan::manifest::DEDUP_KEY_BYTES + take);
+            payload.extend_from_slice(&key);
+            payload.extend_from_slice(bytes);
+            stream
+                .push(ids::DEDUP_BLOCK, category, &payload)
+                .expect("lampas dedup block encoding must succeed");
+        }
+        keys.push(key);
+        position += take as u64;
+    }
+    lampas_model::vulkan::manifest::encode_run_keys(writer, keys);
+}
+
+fn encode_manifest(
+    item: &Item,
+    prepared: Option<&PreparedRead>,
+    stream: &mut ChunkSpool,
+    stage: ContentStage,
+) -> Vec<u8> {
+    let category = item.captured.content.category();
+    let mut manifest = lampas_core::binary::Writer::new();
+    stage.encode(&mut manifest);
+    lampas_model::codec::put_vec(&mut manifest, &item.captured.layouts, |writer, layout| {
+        layout.encode(writer);
+        Ok(())
+    })
+    .expect("lampas content encoding must succeed");
+    item.captured
+        .completeness
+        .encode(&mut manifest)
+        .expect("lampas content encoding must succeed");
+    let mut keys = Vec::new();
+    match &item.captured.content {
+        Content::Buffer { buffer, .. } => {
+            manifest.u8(0);
+            manifest.u32(buffer.raw());
+            let run = RunReader {
+                pieces: item.buffer_pieces.as_ref(),
+                prepared,
+            };
+            let len = u32::try_from(run.len()).expect("lampas content fits the capture format");
+            manifest.u32(len);
+            dedup_run(&run, stream, category, &mut keys, &mut manifest);
+        }
+        Content::Image {
+            image,
+            format,
+            extent,
+            source_samples,
+            samples,
+            layers,
+        } => {
+            manifest.u8(1);
+            manifest.u32(image.raw());
+            manifest.u32(format.vulkan_code());
+            lampas_model::codec::put_uints(&mut manifest, extent);
+            manifest.u32(*source_samples);
+            samples.encode(&mut manifest);
+            manifest
+                .count(layers.len())
+                .expect("lampas content encoding must succeed");
+            for (index, layer) in layers.iter().enumerate() {
+                let run = RunReader {
+                    pieces: item.layers.get(index).and_then(Option::as_ref),
+                    prepared,
+                };
+                let len = u32::try_from(run.len()).expect("lampas content fits the capture format");
+                layer.encode_header(&mut manifest, len);
+                keys.clear();
+                dedup_run(&run, stream, category, &mut keys, &mut manifest);
+            }
+        }
+        Content::Memory { memory, ranges } => {
+            manifest.u8(2);
+            manifest.u32(memory.raw());
+            manifest
+                .count(ranges.len())
+                .expect("lampas content encoding must succeed");
+            for (index, range) in ranges.iter().enumerate() {
+                let run = RunReader {
+                    pieces: item.layers.get(index).and_then(Option::as_ref),
+                    prepared,
+                };
+                let len = u32::try_from(run.len()).expect("lampas content fits the capture format");
+                manifest.u64(range.offset);
+                manifest.u32(len);
+                keys.clear();
+                dedup_run(&run, stream, category, &mut keys, &mut manifest);
             }
         }
     }
+    manifest.finish()
 }
 
 impl Item {
@@ -1120,20 +1259,10 @@ impl Item {
                 samples: self.captured.content.samples(),
             },
         );
-        let mut record = stream.stream(ids::CONTENT, self.captured.content.category());
-        ContentSnapshot::encode_parts(
-            &mut record,
-            stage,
-            &self.captured.layouts,
-            &self.captured.completeness,
-            &self.captured.content,
-            &ItemData {
-                item: self,
-                prepared: prepared.map(Arc::as_ref),
-            },
-        )
-        .expect("lampas content encoding must succeed");
-        record.finish();
+        let manifest = encode_manifest(self, prepared.map(Arc::as_ref), &mut stream, stage);
+        stream
+            .push(ids::CONTENT, self.captured.content.category(), &manifest)
+            .expect("lampas content encoding must succeed");
         Some((stream, bytes))
     }
 }

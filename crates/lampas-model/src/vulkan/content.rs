@@ -17,7 +17,7 @@ pub struct ContentLayer {
 }
 
 impl ContentLayer {
-    fn encode_header(&self, writer: &mut Writer, data_len: u32) {
+    pub fn encode_header(&self, writer: &mut Writer, data_len: u32) {
         writer.u32(self.mip_level);
         writer.u32(self.array_layer);
         writer.u32(self.sample);
@@ -459,6 +459,7 @@ enum VerifyPhase {
     MemoryRangeCount,
     MemoryRangeOffset,
     MemoryRangeLength,
+    KeyCount,
     Done,
 }
 
@@ -485,6 +486,7 @@ impl VerifyPhase {
             Self::MemoryId | Self::MemoryRangeCount => "the captured memory header",
             Self::MemoryRangeOffset | Self::MemoryRangeLength => "a captured memory range header",
             Self::Gap => "a content gap",
+            Self::KeyCount => "a dedup block count",
             Self::Done => "the content payload",
         }
     }
@@ -505,6 +507,9 @@ pub struct ContentVerifier {
     ranges_left: u32,
     gaps_left: u32,
     failure: Option<Error>,
+    manifest: bool,
+    pending_len: u32,
+    pending_phase: VerifyPhase,
 }
 
 impl Default for ContentVerifier {
@@ -515,6 +520,14 @@ impl Default for ContentVerifier {
 
 impl ContentVerifier {
     pub fn new() -> Self {
+        Self::with_manifest(false)
+    }
+
+    pub fn manifest() -> Self {
+        Self::with_manifest(true)
+    }
+
+    fn with_manifest(manifest: bool) -> Self {
         Self {
             data: Vec::new(),
             start: 0,
@@ -530,7 +543,26 @@ impl ContentVerifier {
             ranges_left: 0,
             gaps_left: 0,
             failure: None,
+            manifest,
+            pending_len: 0,
+            pending_phase: VerifyPhase::Done,
         }
+    }
+
+    fn verify_key_count(&mut self, length: u32) -> Result<bool> {
+        let Some(count) = self.u32() else {
+            return Ok(false);
+        };
+        let expected = u64::from(length).div_ceil(crate::vulkan::manifest::DEDUP_BLOCK_BYTES);
+        if u64::from(count) != expected {
+            return Err(Error::OutOfRange {
+                kind: "dedup block count",
+                value: u64::from(count),
+                limit: expected,
+            });
+        }
+        self.skip = u64::from(count) * crate::vulkan::manifest::DEDUP_KEY_BYTES as u64;
+        Ok(true)
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -729,13 +761,20 @@ impl ContentVerifier {
                 let Some(length) = self.u32() else {
                     return Ok(false);
                 };
-                self.skip = u64::from(length);
                 self.ranges_left -= 1;
-                self.phase = if self.ranges_left == 0 {
+                let next = if self.ranges_left == 0 {
                     VerifyPhase::Done
                 } else {
                     VerifyPhase::MemoryRangeOffset
                 };
+                if self.manifest {
+                    self.pending_len = length;
+                    self.pending_phase = next;
+                    self.phase = VerifyPhase::KeyCount;
+                } else {
+                    self.skip = u64::from(length);
+                    self.phase = next;
+                }
             }
             VerifyPhase::BufferId => {
                 let Some(id) = self.u32() else {
@@ -748,8 +787,14 @@ impl ContentVerifier {
                 let Some(length) = self.u32() else {
                     return Ok(false);
                 };
-                self.skip = u64::from(length);
-                self.phase = VerifyPhase::Done;
+                if self.manifest {
+                    self.pending_len = length;
+                    self.pending_phase = VerifyPhase::Done;
+                    self.phase = VerifyPhase::KeyCount;
+                } else {
+                    self.skip = u64::from(length);
+                    self.phase = VerifyPhase::Done;
+                }
             }
             VerifyPhase::ImageId => {
                 let Some(id) = self.u32() else {
@@ -886,12 +931,26 @@ impl ContentVerifier {
                 let Some(length) = self.u32() else {
                     return Ok(false);
                 };
-                self.skip = u64::from(length);
-                self.phase = VerifyPhase::LayerMip;
                 self.layers_left -= 1;
-                if self.layers_left == 0 {
-                    self.phase = VerifyPhase::Done;
+                let next = if self.layers_left == 0 {
+                    VerifyPhase::Done
+                } else {
+                    VerifyPhase::LayerMip
+                };
+                if self.manifest {
+                    self.pending_len = length;
+                    self.pending_phase = next;
+                    self.phase = VerifyPhase::KeyCount;
+                } else {
+                    self.skip = u64::from(length);
+                    self.phase = next;
                 }
+            }
+            VerifyPhase::KeyCount => {
+                if !self.verify_key_count(self.pending_len)? {
+                    return Ok(false);
+                }
+                self.phase = self.pending_phase;
             }
             VerifyPhase::Done => return Ok(false),
         }

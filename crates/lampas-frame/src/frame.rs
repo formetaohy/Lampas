@@ -854,6 +854,57 @@ fn ownership_transfer(source: u32, destination: u32) -> Option<OwnershipTransfer
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataFlow {
+    pub source: ObjectId,
+    pub source_span: ResourceSpan,
+    pub destination: ObjectId,
+    pub destination_span: ResourceSpan,
+    pub bytewise: bool,
+    pub source_offset: u64,
+    pub destination_offset: u64,
+    pub length: u64,
+}
+
+impl DataFlow {
+    pub const fn mixing(
+        source: ObjectId,
+        source_span: ResourceSpan,
+        destination: ObjectId,
+        destination_span: ResourceSpan,
+    ) -> Self {
+        Self {
+            source,
+            source_span,
+            destination,
+            destination_span,
+            bytewise: false,
+            source_offset: 0,
+            destination_offset: 0,
+            length: 0,
+        }
+    }
+
+    pub const fn bytes(
+        source: ObjectId,
+        source_offset: u64,
+        destination: ObjectId,
+        destination_offset: u64,
+        length: u64,
+    ) -> Self {
+        Self {
+            source,
+            source_span: ResourceSpan::bytes(source_offset, length),
+            destination,
+            destination_span: ResourceSpan::bytes(destination_offset, length),
+            bytewise: true,
+            source_offset,
+            destination_offset,
+            length,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Event {
     pub id: EventId,
@@ -874,6 +925,7 @@ pub struct Event {
     pub layer_count: u32,
     pub edges: Vec<ResourceEdge>,
     pub syncs: Vec<SyncPoint>,
+    pub flows: Vec<DataFlow>,
     pub state: Option<std::sync::Arc<DrawState>>,
     pub query: Option<QueryAnnotation>,
     pub draw: Option<DrawCall>,
@@ -1242,9 +1294,10 @@ fn dedup_bda_writes(events: &mut [Event]) {
 fn host_image_event(
     capture: &Capture,
     event: &HostImageEvent,
-) -> (String, Vec<ResourceEdge>, Vec<SyncPoint>) {
+) -> (String, Vec<ResourceEdge>, Vec<SyncPoint>, Vec<DataFlow>) {
     let mut edges = Vec::new();
     let mut syncs = Vec::new();
+    let mut flows = Vec::new();
     match &event.op {
         HostImageOp::Transition(transitions) => {
             for transition in transitions {
@@ -1288,28 +1341,30 @@ fn host_image_event(
         }
         HostImageOp::Copy(regions) => {
             for region in regions {
-                edges.push(
-                    ResourceEdge::read_span(
-                        region.source,
-                        image_span(
-                            capture,
-                            region.source,
-                            Some(SubresourceRange::of_layers(region.source_subresource)),
-                        ),
-                    )
-                    .detailed(crate::access::HOST_READ_DETAIL),
+                let source_span = image_span(
+                    capture,
+                    region.source,
+                    Some(SubresourceRange::of_layers(region.source_subresource)),
+                );
+                let destination_span = image_span(
+                    capture,
+                    region.destination,
+                    Some(SubresourceRange::of_layers(region.destination_subresource)),
                 );
                 edges.push(
-                    ResourceEdge::write_span(
-                        region.destination,
-                        image_span(
-                            capture,
-                            region.destination,
-                            Some(SubresourceRange::of_layers(region.destination_subresource)),
-                        ),
-                    )
-                    .detailed(crate::access::HOST_WRITE_DETAIL),
+                    ResourceEdge::read_span(region.source, source_span)
+                        .detailed(crate::access::HOST_READ_DETAIL),
                 );
+                edges.push(
+                    ResourceEdge::write_span(region.destination, destination_span)
+                        .detailed(crate::access::HOST_WRITE_DETAIL),
+                );
+                flows.push(DataFlow::mixing(
+                    region.source,
+                    source_span,
+                    region.destination,
+                    destination_span,
+                ));
             }
         }
     }
@@ -1336,7 +1391,7 @@ fn host_image_event(
             regions.len()
         ),
     };
-    (label, merge_edges(edges), merge_syncs(syncs))
+    (label, merge_edges(edges), merge_syncs(syncs), flows)
 }
 
 fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
@@ -1364,6 +1419,7 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
             }
             FrameOp::Present(_)
             | FrameOp::HostEvent(_)
+            | FrameOp::EventStates(_)
             | FrameOp::HostImage(_)
             | FrameOp::HostWrite(_)
             | FrameOp::QueryPoolReset(_)
@@ -1388,6 +1444,7 @@ fn link_dependencies(capture: &Capture, frame: u32, queues: &mut [QueueTree]) {
             }
             FrameOp::Acquire(_)
             | FrameOp::HostEvent(_)
+            | FrameOp::EventStates(_)
             | FrameOp::HostImage(_)
             | FrameOp::HostWrite(_)
             | FrameOp::QueryPoolReset(_)
@@ -1569,6 +1626,7 @@ impl Frame {
                 FrameOp::Acquire(acquire) => (acquire.queue, acquire.sequence),
                 FrameOp::Present(present) => (present.queue, present.sequence),
                 FrameOp::HostEvent(event) => (HOST_QUEUE, event.sequence),
+                FrameOp::EventStates(states) => (HOST_QUEUE, states.sequence),
                 FrameOp::HostImage(event) => (HOST_QUEUE, event.sequence),
                 FrameOp::HostWrite(write) => (HOST_QUEUE, write.sequence),
                 FrameOp::QueryPoolReset(reset) => (HOST_QUEUE, reset.sequence),
@@ -1692,10 +1750,20 @@ impl Frame {
                         };
                     }
                 }
+                FrameOp::EventStates(states) => {
+                    walker.begin_command_buffer();
+                    let signaled = states.states.iter().filter(|(_, set)| *set).count();
+                    let label = format!(
+                        "Event states at frame start ({signaled} of {} signaled)",
+                        states.states.len()
+                    );
+                    walker.push_leaf_with(EventKind::Marker, label, Vec::new());
+                }
                 FrameOp::HostImage(event) => {
                     walker.begin_command_buffer();
-                    let (label, edges, syncs) = host_image_event(capture, event);
-                    walker.push_leaf_syncs(EventKind::HostImage, label, edges, syncs);
+                    let (label, edges, syncs, flows) = host_image_event(capture, event);
+                    let index = walker.push_leaf_syncs(EventKind::HostImage, label, edges, syncs);
+                    walker.events[index].flows = flows;
                 }
                 FrameOp::HostWrite(write) => {
                     walker.begin_command_buffer();
@@ -2026,6 +2094,7 @@ impl<'a> Walker<'a> {
             },
             edges: Vec::new(),
             syncs: Vec::new(),
+            flows: Vec::new(),
             state: None,
             query: None,
             draw: None,
@@ -3259,33 +3328,57 @@ impl<'a> Walker<'a> {
             } => {
                 let label = format!("CopyBuffer({} regions)", regions.len());
                 let mut edges = Vec::new();
+                let mut flows = Vec::new();
                 for region in regions {
+                    let source_span = buffer_span(
+                        self.capture,
+                        *source,
+                        region.source_offset,
+                        Some(region.size),
+                    );
+                    let destination_span = buffer_span(
+                        self.capture,
+                        *destination,
+                        region.destination_offset,
+                        Some(region.size),
+                    );
                     edges.push(
-                        ResourceEdge::read_span(
+                        ResourceEdge::read_span(*source, source_span)
+                            .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    );
+                    edges.push(
+                        ResourceEdge::write_span(*destination, destination_span)
+                            .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
+                    if let (
+                        ResourceSpan::Bytes {
+                            offset: source_start,
+                            ..
+                        },
+                        ResourceSpan::Bytes {
+                            offset: destination_start,
+                            size: length,
+                        },
+                    ) = (source_span, destination_span)
+                    {
+                        flows.push(DataFlow::bytes(
                             *source,
-                            buffer_span(
-                                self.capture,
-                                *source,
-                                region.source_offset,
-                                Some(region.size),
-                            ),
-                        )
-                        .detailed(crate::access::TRANSFER_READ_DETAIL),
-                    );
-                    edges.push(
-                        ResourceEdge::write_span(
+                            source_start,
                             *destination,
-                            buffer_span(
-                                self.capture,
-                                *destination,
-                                region.destination_offset,
-                                Some(region.size),
-                            ),
-                        )
-                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
-                    );
+                            destination_start,
+                            length,
+                        ));
+                    } else {
+                        flows.push(DataFlow::mixing(
+                            *source,
+                            source_span,
+                            *destination,
+                            destination_span,
+                        ));
+                    }
                 }
-                self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
             }
             Command::CopyBufferImage {
                 buffer,
@@ -3301,6 +3394,7 @@ impl<'a> Walker<'a> {
                 };
                 let label = format!("{kind}({} regions)", regions.len());
                 let mut edges = Vec::new();
+                let mut flows = Vec::new();
                 for region in regions {
                     let span = image_span(
                         self.capture,
@@ -3318,6 +3412,7 @@ impl<'a> Walker<'a> {
                                 ResourceEdge::write_span(*image, span)
                                     .detailed(crate::access::TRANSFER_WRITE_DETAIL),
                             );
+                            flows.push(DataFlow::mixing(*buffer, bytes, *image, span));
                         }
                         false => {
                             edges.push(
@@ -3328,10 +3423,12 @@ impl<'a> Walker<'a> {
                                 ResourceEdge::write_span(*buffer, bytes)
                                     .detailed(crate::access::TRANSFER_WRITE_DETAIL),
                             );
+                            flows.push(DataFlow::mixing(*image, span, *buffer, bytes));
                         }
                     }
                 }
-                self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
             }
             Command::CopyImage {
                 source,
@@ -3341,31 +3438,35 @@ impl<'a> Walker<'a> {
             } => {
                 let label = format!("CopyImage({} regions)", regions.len());
                 let mut edges = Vec::new();
+                let mut flows = Vec::new();
                 for region in regions {
-                    edges.push(
-                        ResourceEdge::read_span(
-                            *source,
-                            image_span(
-                                self.capture,
-                                *source,
-                                Some(SubresourceRange::of_layers(region.source_subresource)),
-                            ),
-                        )
-                        .detailed(crate::access::TRANSFER_READ_DETAIL),
+                    let source_span = image_span(
+                        self.capture,
+                        *source,
+                        Some(SubresourceRange::of_layers(region.source_subresource)),
+                    );
+                    let destination_span = image_span(
+                        self.capture,
+                        *destination,
+                        Some(SubresourceRange::of_layers(region.destination_subresource)),
                     );
                     edges.push(
-                        ResourceEdge::write_span(
-                            *destination,
-                            image_span(
-                                self.capture,
-                                *destination,
-                                Some(SubresourceRange::of_layers(region.destination_subresource)),
-                            ),
-                        )
-                        .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                        ResourceEdge::read_span(*source, source_span)
+                            .detailed(crate::access::TRANSFER_READ_DETAIL),
                     );
+                    edges.push(
+                        ResourceEdge::write_span(*destination, destination_span)
+                            .detailed(crate::access::TRANSFER_WRITE_DETAIL),
+                    );
+                    flows.push(DataFlow::mixing(
+                        *source,
+                        source_span,
+                        *destination,
+                        destination_span,
+                    ));
                 }
-                self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
             }
             Command::BlitImage {
                 source,
@@ -3375,31 +3476,35 @@ impl<'a> Walker<'a> {
             } => {
                 let label = format!("BlitImage({} regions)", regions.len());
                 let mut edges = Vec::new();
+                let mut flows = Vec::new();
                 for region in regions {
-                    edges.push(
-                        ResourceEdge::read_span(
-                            *source,
-                            image_span(
-                                self.capture,
-                                *source,
-                                Some(SubresourceRange::of_layers(region.source_subresource)),
-                            ),
-                        )
-                        .detailed(crate::access::BLIT_READ_DETAIL),
+                    let source_span = image_span(
+                        self.capture,
+                        *source,
+                        Some(SubresourceRange::of_layers(region.source_subresource)),
+                    );
+                    let destination_span = image_span(
+                        self.capture,
+                        *destination,
+                        Some(SubresourceRange::of_layers(region.destination_subresource)),
                     );
                     edges.push(
-                        ResourceEdge::write_span(
-                            *destination,
-                            image_span(
-                                self.capture,
-                                *destination,
-                                Some(SubresourceRange::of_layers(region.destination_subresource)),
-                            ),
-                        )
-                        .detailed(crate::access::BLIT_WRITE_DETAIL),
+                        ResourceEdge::read_span(*source, source_span)
+                            .detailed(crate::access::BLIT_READ_DETAIL),
                     );
+                    edges.push(
+                        ResourceEdge::write_span(*destination, destination_span)
+                            .detailed(crate::access::BLIT_WRITE_DETAIL),
+                    );
+                    flows.push(DataFlow::mixing(
+                        *source,
+                        source_span,
+                        *destination,
+                        destination_span,
+                    ));
                 }
-                self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
             }
             Command::ResolveImage {
                 source,
@@ -3409,31 +3514,35 @@ impl<'a> Walker<'a> {
             } => {
                 let label = format!("ResolveImage({} regions)", regions.len());
                 let mut edges = Vec::new();
+                let mut flows = Vec::new();
                 for region in regions {
-                    edges.push(
-                        ResourceEdge::read_span(
-                            *source,
-                            image_span(
-                                self.capture,
-                                *source,
-                                Some(SubresourceRange::of_layers(region.source_subresource)),
-                            ),
-                        )
-                        .detailed(crate::access::RESOLVE_READ_DETAIL),
+                    let source_span = image_span(
+                        self.capture,
+                        *source,
+                        Some(SubresourceRange::of_layers(region.source_subresource)),
+                    );
+                    let destination_span = image_span(
+                        self.capture,
+                        *destination,
+                        Some(SubresourceRange::of_layers(region.destination_subresource)),
                     );
                     edges.push(
-                        ResourceEdge::write_span(
-                            *destination,
-                            image_span(
-                                self.capture,
-                                *destination,
-                                Some(SubresourceRange::of_layers(region.destination_subresource)),
-                            ),
-                        )
-                        .detailed(crate::access::RESOLVE_WRITE_DETAIL),
+                        ResourceEdge::read_span(*source, source_span)
+                            .detailed(crate::access::RESOLVE_READ_DETAIL),
                     );
+                    edges.push(
+                        ResourceEdge::write_span(*destination, destination_span)
+                            .detailed(crate::access::RESOLVE_WRITE_DETAIL),
+                    );
+                    flows.push(DataFlow::mixing(
+                        *source,
+                        source_span,
+                        *destination,
+                        destination_span,
+                    ));
                 }
-                self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                let index = self.push_leaf_with(EventKind::Copy, label, merge_edges(edges));
+                self.events[index].flows = flows;
             }
             Command::ClearColorImage { image, ranges, .. } => {
                 let label = format!(

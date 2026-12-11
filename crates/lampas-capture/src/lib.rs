@@ -4,6 +4,7 @@ mod clock;
 mod coherence;
 mod command;
 mod coverage;
+mod dedup;
 mod dirty;
 mod dispatch;
 mod emit;
