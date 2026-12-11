@@ -576,6 +576,95 @@ fn sequential_analysis_matches_fresh_analysis_per_frame() {
 }
 
 #[test]
+fn middle_reader_between_two_ordered_readers_still_conflicts_with_cross_queue_write() {
+    let mut capture = capture();
+    capture.objects.insert(
+        id(33),
+        Some(0),
+        "second-semaphore".to_owned(),
+        Object::Semaphore(Semaphore {
+            timeline: false,
+            initial_value: 0,
+        }),
+    );
+    let read = || Command::CopyBuffer {
+        source: buffer(),
+        destination: second_buffer(),
+        regions: vec![BufferCopy {
+            source_offset: 0,
+            destination_offset: 0,
+            size: 16,
+        }],
+    };
+    submit(
+        &mut capture,
+        1,
+        1,
+        0,
+        1,
+        vec![read()],
+        Vec::new(),
+        vec![signal(semaphore())],
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        0,
+        2,
+        vec![read()],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        3,
+        1,
+        0,
+        3,
+        vec![read()],
+        vec![signal(id(33))],
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        4,
+        0,
+        0,
+        4,
+        vec![fill(buffer())],
+        vec![signal(semaphore())],
+        vec![signal(id(33))],
+    );
+    assert!(unordered_resources(&capture, 0).contains(&buffer()));
+}
+
+#[test]
+fn frame_with_more_submissions_than_the_former_node_cap_stays_proven_on_one_queue() {
+    let mut capture = capture();
+    for sequence in 1..=20_000u64 {
+        submit(
+            &mut capture,
+            sequence,
+            0,
+            0,
+            sequence as u32,
+            vec![fill(buffer())],
+            Vec::new(),
+            Vec::new(),
+        );
+    }
+    let built = Frame::build(&capture, 0).unwrap();
+    assert!(built.unordered.is_empty());
+    assert!(
+        !built
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("node count"))
+    );
+}
+
+#[test]
 fn frame_ops_for_upgrades_cross_frame_acquire_and_accumulates_sparse_binds() {
     let mut capture = capture();
     capture.frame_ops.push(acquire(1, 0, Some(semaphore())));

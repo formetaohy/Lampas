@@ -189,7 +189,7 @@ impl JobState {
 
 enum Progress {
     Tracking(InFlight),
-    Finished(Resolved),
+    Finished(Box<Resolved>),
 }
 
 pub struct Shared {
@@ -199,7 +199,7 @@ pub struct Shared {
 
 impl Shared {
     fn deposit(&self, resolved: Resolved) {
-        lock(&self.progress).insert(resolved.sequence, Progress::Finished(resolved));
+        lock(&self.progress).insert(resolved.sequence, Progress::Finished(Box::new(resolved)));
         self.ready.notify_all();
     }
 
@@ -539,7 +539,7 @@ impl Executor {
             return None;
         }
         match progress.remove(&sequence) {
-            Some(Progress::Finished(resolved)) => Some(resolved),
+            Some(Progress::Finished(resolved)) => Some(*resolved),
             _ => None,
         }
     }
@@ -550,7 +550,7 @@ impl Executor {
             match progress.get(&sequence) {
                 Some(Progress::Finished(_)) => {
                     if let Some(Progress::Finished(resolved)) = progress.remove(&sequence) {
-                        return Some(resolved);
+                        return Some(*resolved);
                     }
                 }
                 Some(Progress::Tracking(_)) => {

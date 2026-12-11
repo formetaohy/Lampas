@@ -137,22 +137,10 @@ fn encode<W: Write>(
     }
     let mut dedup_entries: Vec<Vec<([u8; 16], u64)>> = Vec::with_capacity(sections.len());
     for section in sections {
-        if section.kind != SectionKind::Contents {
-            dedup_entries.push(Vec::new());
-            continue;
-        }
-        let mut entries: Vec<([u8; 16], u64)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for chunk in section.spool.scan()? {
-            let Some(key) = chunk.key else {
-                continue;
-            };
-            if seen.insert(key) {
-                entries.push((key, chunk.offset));
-            }
-        }
-        entries.sort_by_key(|(key, _)| *key);
-        dedup_entries.push(entries);
+        dedup_entries.push(match section.kind == SectionKind::Contents {
+            true => section.spool.dedup_index(),
+            false => Vec::new(),
+        });
     }
     let directory_len = SectionDirectory::encoded_len(sections.len());
     let mut cursor = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + directory_len) as u64;

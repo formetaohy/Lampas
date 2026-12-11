@@ -361,13 +361,52 @@ fn raw_file_read_range_rejects_reads_past_the_file() {
 }
 
 #[test]
-fn spool_scan_reports_dedup_block_keys() {
+fn spool_dedup_index_registers_blocks_at_append_time() {
     let fixture = build_fixture("scan");
-    let scanned = fixture.contents.scan().unwrap();
-    assert_eq!(scanned.len(), 1);
-    assert_eq!(scanned[0].id, ids::DEDUP_BLOCK);
+    let index = fixture.contents.dedup_index();
+    assert_eq!(index.len(), 1);
     let expected = xxhash_rust::xxh3::xxh3_128(b"shared-block").to_le_bytes();
-    assert_eq!(scanned[0].key, Some(expected));
+    assert_eq!(index[0], (expected, 0));
+}
+
+#[test]
+fn spool_dedup_index_keeps_first_offset_and_rebases_on_merge() {
+    let path = unique_path("dedup-merge");
+    let target = SpoolTarget::beside(&path);
+    let mut left = ChunkSpool::new(&target);
+    left.push(
+        ids::DEDUP_BLOCK,
+        Category::Texture,
+        &dedup_payload(b"alpha"),
+    )
+    .unwrap();
+    left.push(
+        ids::DEDUP_BLOCK,
+        Category::Texture,
+        &dedup_payload(b"alpha"),
+    )
+    .unwrap();
+    let left_len = left.len();
+    let mut right = ChunkSpool::new(&target);
+    right
+        .push(ids::DEDUP_BLOCK, Category::Texture, &dedup_payload(b"beta"))
+        .unwrap();
+    right
+        .push(
+            ids::DEDUP_BLOCK,
+            Category::Texture,
+            &dedup_payload(b"alpha"),
+        )
+        .unwrap();
+    let right_len = right.len();
+    left.merge(right).unwrap();
+    let index = left.dedup_index();
+    let alpha = xxhash_rust::xxh3::xxh3_128(b"alpha").to_le_bytes();
+    let beta = xxhash_rust::xxh3::xxh3_128(b"beta").to_le_bytes();
+    assert_eq!(index.len(), 2);
+    assert!(index.contains(&(alpha, 0)));
+    assert!(index.contains(&(beta, left_len)));
+    assert_eq!(left.len(), left_len + right_len);
 }
 
 #[test]

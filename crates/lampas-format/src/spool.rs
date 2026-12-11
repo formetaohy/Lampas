@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +103,7 @@ pub struct Encoded {
     raw: u64,
     stored: u64,
     compressed: bool,
+    dedup_key: Option<[u8; 16]>,
 }
 
 pub struct ChunkSpool {
@@ -110,6 +112,8 @@ pub struct ChunkSpool {
     open: Vec<u8>,
     chunks: u32,
     stats: StreamStats,
+    dedup_entries: Vec<([u8; 16], u64)>,
+    dedup_seen: HashSet<[u8; 16]>,
 }
 
 impl ChunkSpool {
@@ -120,6 +124,8 @@ impl ChunkSpool {
             open: Vec::new(),
             chunks: 0,
             stats: StreamStats::default(),
+            dedup_entries: Vec::new(),
+            dedup_seen: HashSet::new(),
         }
     }
 
@@ -133,6 +139,18 @@ impl ChunkSpool {
 
     pub fn stats(&self) -> &StreamStats {
         &self.stats
+    }
+
+    pub fn dedup_index(&self) -> Vec<([u8; 16], u64)> {
+        let mut entries = self.dedup_entries.clone();
+        entries.sort_by_key(|(key, _)| *key);
+        entries
+    }
+
+    fn register_dedup(&mut self, key: [u8; 16], offset: u64) {
+        if self.dedup_seen.insert(key) {
+            self.dedup_entries.push((key, offset));
+        }
     }
 
     pub fn chunk_count(&self) -> u32 {
@@ -200,6 +218,10 @@ impl ChunkSpool {
     }
 
     pub fn append_encoded(&mut self, encoded: Encoded) -> Result<(), Error> {
+        if let Some(key) = encoded.dedup_key {
+            let offset = self.len();
+            self.register_dedup(key, offset);
+        }
         self.append(&encoded.bytes)?;
         self.chunks = self
             .chunks
@@ -224,6 +246,16 @@ impl ChunkSpool {
                 id: chunk.id,
                 size: bytes.len() as u64,
             });
+        }
+        if chunk.id == crate::chunk::ids::DEDUP_BLOCK {
+            let mut raw = [0u8; CHUNK_HEADER_LEN];
+            raw.copy_from_slice(&bytes[..CHUNK_HEADER_LEN]);
+            let header = crate::reader::parse_raw_header(&raw)?;
+            let payload =
+                crate::reader::decode_payload(&header, bytes[CHUNK_HEADER_LEN..].to_vec())?;
+            let key = dedup_key_of(&payload)?;
+            let offset = self.len();
+            self.register_dedup(key, offset);
         }
         self.append(bytes)?;
         self.chunks = self
@@ -319,6 +351,7 @@ impl ChunkSpool {
         if other.chunks == 0 {
             return Ok(());
         }
+        let base = self.len();
         let chunks = self
             .chunks
             .checked_add(other.chunks)
@@ -326,12 +359,19 @@ impl ChunkSpool {
         if self.chunks == 0 {
             self.parts = std::mem::take(&mut other.parts);
             self.open = std::mem::take(&mut other.open);
+            self.dedup_entries = std::mem::take(&mut other.dedup_entries);
+            self.dedup_seen = std::mem::take(&mut other.dedup_seen);
         } else {
             self.seal_open();
             self.parts.append(&mut other.parts);
             if !other.open.is_empty() {
                 self.open.extend_from_slice(&other.open);
                 self.spill_open()?;
+            }
+            for (key, offset) in std::mem::take(&mut other.dedup_entries) {
+                if self.dedup_seen.insert(key) {
+                    self.dedup_entries.push((key, base + offset));
+                }
             }
         }
         self.chunks = chunks;
@@ -348,60 +388,6 @@ impl ChunkSpool {
             hasher.update(&self.open);
         }
         Ok(())
-    }
-
-    pub fn scan(&self) -> Result<Vec<ScannedChunk>, Error> {
-        let mut reader = ScanReader::new(&self.parts, &self.open);
-        let mut chunks = Vec::new();
-        let total = self.len();
-        let mut position = 0u64;
-        while position < total {
-            let mut raw = [0u8; CHUNK_HEADER_LEN];
-            reader.read_exact(&mut raw)?;
-            let header = crate::reader::parse_raw_header(&raw)?;
-            crate::reader::validate_chunk_sizes(&header)?;
-            crate::reader::validate_chunk_span(
-                &header,
-                position.saturating_add(CHUNK_HEADER_LEN as u64),
-                total,
-            )?;
-            let key = if header.id == crate::chunk::ids::DEDUP_BLOCK {
-                let mut stored = vec![0u8; header.stored_len as usize];
-                reader.read_exact(&mut stored)?;
-                let payload = crate::reader::decode_payload(&header, stored)?;
-                let key: [u8; 16] = payload
-                    .get(..16)
-                    .ok_or(Error::DedupIndex(
-                        "a dedup block payload is shorter than its key",
-                    ))?
-                    .try_into()
-                    .expect("lampas dedup key length is fixed");
-                if xxhash_rust::xxh3::xxh3_128(&payload[16..]).to_le_bytes() != key {
-                    return Err(Error::DedupIndex(
-                        "a dedup block payload does not match its key",
-                    ));
-                }
-                Some(key)
-            } else {
-                reader.skip(u64::from(header.stored_len))?;
-                None
-            };
-            chunks.push(ScannedChunk {
-                offset: position,
-                id: header.id,
-                stored_len: header.stored_len,
-                key,
-            });
-            position = position
-                .saturating_add(CHUNK_HEADER_LEN as u64)
-                .saturating_add(u64::from(header.stored_len));
-        }
-        if position != total {
-            return Err(Error::DedupIndex(
-                "the spool scan did not end on a chunk boundary",
-            ));
-        }
-        Ok(chunks)
     }
 
     fn push_pieces(&mut self, pieces: &[Piece<'_>]) -> Result<(), Error> {
@@ -433,6 +419,12 @@ impl ChunkSpool {
             id,
             size: stored.len() as u64,
         })?;
+        if id == crate::chunk::ids::DEDUP_BLOCK {
+            let payload = stored_payload(id, raw_len, checksum, stored, compressed)?;
+            let key = dedup_key_of(&payload)?;
+            let offset = self.len();
+            self.register_dedup(key, offset);
+        }
         let bytes = chunk_record(
             id, category, part, last, fragmented, raw_len, checksum, stored_len, stored, compressed,
         );
@@ -678,111 +670,6 @@ impl Drop for ChunkSpool {
     }
 }
 
-pub struct ScannedChunk {
-    pub offset: u64,
-    pub id: ChunkId,
-    pub stored_len: u32,
-    pub key: Option<[u8; 16]>,
-}
-
-struct ScanReader<'a> {
-    parts: &'a [Part],
-    open: &'a [u8],
-    cursor: u64,
-    part: usize,
-    bases: Vec<u64>,
-    file: Option<(usize, File, u64)>,
-}
-
-impl<'a> ScanReader<'a> {
-    fn new(parts: &'a [Part], open: &'a [u8]) -> Self {
-        let mut bases = Vec::with_capacity(parts.len() + 1);
-        let mut base = 0u64;
-        for part in parts {
-            bases.push(base);
-            base = base.saturating_add(part.len());
-        }
-        bases.push(base);
-        Self {
-            parts,
-            open,
-            cursor: 0,
-            part: 0,
-            bases,
-            file: None,
-        }
-    }
-
-    fn skip(&mut self, length: u64) -> Result<(), Error> {
-        self.cursor = self.cursor.saturating_add(length);
-        Ok(())
-    }
-
-    fn read_exact(&mut self, mut target: &mut [u8]) -> Result<(), Error> {
-        while !target.is_empty() {
-            while self.part < self.parts.len()
-                && self.cursor >= self.bases[self.part].saturating_add(self.parts[self.part].len())
-            {
-                self.part += 1;
-            }
-            let base_index = self.part;
-            if base_index < self.parts.len() {
-                let within = self.cursor - self.bases[base_index];
-                let available = self.parts[base_index].len() - within;
-                match &self.parts[base_index] {
-                    Part::Bytes(bytes) => {
-                        let take = available.min(target.len() as u64) as usize;
-                        let start = within as usize;
-                        target[..take].copy_from_slice(&bytes[start..start + take]);
-                        self.cursor += take as u64;
-                        target = &mut target[take..];
-                    }
-                    Part::File { path, .. } => {
-                        let index = base_index;
-                        let reopen = !matches!(
-                            &self.file,
-                            Some((open_index, _, _)) if *open_index == index
-                        );
-                        if reopen {
-                            let mut file = File::open(path)?;
-                            file.seek(SeekFrom::Start(within))?;
-                            self.file = Some((index, file, within));
-                        }
-                        let Some((_, file, position)) = self.file.as_mut() else {
-                            return Err(Error::Io(std::io::Error::other(
-                                "lampas spool scan lost its file",
-                            )));
-                        };
-                        if *position != within {
-                            file.seek(SeekFrom::Start(within))?;
-                            *position = within;
-                        }
-                        let take = available.min(target.len() as u64) as usize;
-                        file.read_exact(&mut target[..take])?;
-                        *position += take as u64;
-                        self.cursor += take as u64;
-                        target = &mut target[take..];
-                    }
-                }
-                continue;
-            }
-            let within = self.cursor - self.bases[self.parts.len()];
-            let available = self.open.len() as u64 - within.min(self.open.len() as u64);
-            if available == 0 {
-                return Err(Error::Io(std::io::Error::other(
-                    "lampas spool scan read past its end",
-                )));
-            }
-            let start = within as usize;
-            let take = available.min(target.len() as u64) as usize;
-            target[..take].copy_from_slice(&self.open[start..start + take]);
-            self.cursor += take as u64;
-            target = &mut target[take..];
-        }
-        Ok(())
-    }
-}
-
 fn encode_pieces(pieces: &[Piece<'_>]) -> Result<Vec<Encoded>, Error> {
     let sizes: Vec<usize> = pieces.iter().map(|piece| piece.payload.len()).collect();
     let total: usize = sizes.iter().sum();
@@ -860,7 +747,48 @@ fn encode_piece(piece: &Piece<'_>) -> Result<Encoded, Error> {
         raw: u64::from(raw_len),
         stored: u64::from(stored_len),
         compressed: compressed.is_some(),
+        dedup_key: match piece.id == crate::chunk::ids::DEDUP_BLOCK {
+            true => Some(dedup_key_of(piece.payload)?),
+            false => None,
+        },
     })
+}
+
+fn dedup_key_of(payload: &[u8]) -> Result<[u8; 16], Error> {
+    let key: [u8; 16] = payload
+        .get(..16)
+        .ok_or(Error::DedupIndex(
+            "a dedup block payload is shorter than its key",
+        ))?
+        .try_into()
+        .expect("lampas dedup key length is fixed");
+    if xxhash_rust::xxh3::xxh3_128(&payload[16..]).to_le_bytes() != key {
+        return Err(Error::DedupIndex(
+            "a dedup block payload does not match its key",
+        ));
+    }
+    Ok(key)
+}
+
+fn stored_payload(
+    id: ChunkId,
+    raw_len: u32,
+    checksum: u64,
+    stored: &[u8],
+    compressed: bool,
+) -> Result<Vec<u8>, Error> {
+    let data = match compressed {
+        true => zstd::bulk::decompress(stored, raw_len as usize)
+            .map_err(|_| Error::Decompress { id })?,
+        false => stored.to_vec(),
+    };
+    if data.len() != raw_len as usize {
+        return Err(Error::PayloadOverflow { id });
+    }
+    if xxhash_rust::xxh3::xxh3_64(&data) != checksum {
+        return Err(Error::Checksum { id });
+    }
+    Ok(data)
 }
 
 fn chunk_record(

@@ -249,27 +249,15 @@ struct TransferPair {
     acquire: TransferOp,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ReaderPair {
-    first: Access,
-    latest: Access,
-}
-
-fn record_read(readers: &mut BTreeMap<u32, ReaderPair>, access: Access) {
-    readers
-        .entry(access.pos.queue)
-        .and_modify(|pair| pair.latest = access)
-        .or_insert(ReaderPair {
-            first: access,
-            latest: access,
-        });
+fn record_read(readers: &mut BTreeMap<u32, Vec<Access>>, access: Access) {
+    readers.entry(access.pos.queue).or_default().push(access);
 }
 
 #[derive(Clone, Debug)]
 struct Cell {
     end: u64,
     writers: Vec<Access>,
-    readers: BTreeMap<u32, ReaderPair>,
+    readers: BTreeMap<u32, Vec<Access>>,
     ambiguous: bool,
     polluted: bool,
 }
@@ -1396,11 +1384,8 @@ impl Track {
                 let stop = cell.end;
                 let previous_writers = cell.writers.clone();
                 let mut previous_readers: Vec<Access> = Vec::new();
-                for pair in cell.readers.values() {
-                    previous_readers.push(pair.first);
-                    if pair.latest.pos.key() != pair.first.pos.key() {
-                        previous_readers.push(pair.latest);
-                    }
+                for readers in cell.readers.values() {
+                    previous_readers.extend(readers.iter().copied());
                 }
                 let mut cell_unresolved = false;
                 let mut racing_writers: Vec<Access> = Vec::new();
@@ -1986,39 +1971,77 @@ pub(crate) fn space_of(capture: &Capture, resource: ObjectId) -> Space {
     }
 }
 
-const MAX_ORDER_NODES: usize = 1 << 14;
+const ORDER_CACHE_LIMIT: usize = 1 << 16;
 
-fn reach_bit(words: &[u64], stride: usize, row: usize, column: usize) -> bool {
-    words[row * stride + (column >> 6)] >> (column & 63) & 1 == 1
+struct ReachScratch {
+    marks: Vec<u32>,
+    epoch: u32,
+    stack: Vec<usize>,
 }
 
-fn reach_set(words: &mut [u64], stride: usize, row: usize, column: usize) {
-    words[row * stride + (column >> 6)] |= 1 << (column & 63);
+impl ReachScratch {
+    fn new(size: usize) -> ReachScratch {
+        ReachScratch {
+            marks: vec![0; size],
+            epoch: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn reaches(&mut self, successors: &[Vec<usize>], from: usize, to: usize) -> bool {
+        if from == to {
+            return false;
+        }
+        if self.marks.len() != successors.len() {
+            self.marks.resize(successors.len(), 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.marks.fill(0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        self.stack.clear();
+        self.stack.push(from);
+        self.marks[from] = epoch;
+        while let Some(node) = self.stack.pop() {
+            for &next in &successors[node] {
+                if next == to {
+                    return true;
+                }
+                if self.marks[next] != epoch {
+                    self.marks[next] = epoch;
+                    self.stack.push(next);
+                }
+            }
+        }
+        false
+    }
 }
 
 struct SubmissionOrder {
     index_of: BTreeMap<u64, usize>,
-    reachable: Vec<u64>,
-    words: usize,
+    successors: Vec<Vec<usize>>,
+    rank: Vec<u32>,
+    acyclic: bool,
+    scratch: std::cell::RefCell<ReachScratch>,
+    cache: std::cell::RefCell<BTreeMap<(usize, usize), bool>>,
     host_coverage: BTreeMap<u64, u64>,
 }
 
 struct Lattice {
     index_of: BTreeMap<u64, usize>,
     successors: Vec<Vec<usize>>,
-    reachable: Vec<u64>,
-    words: usize,
+    scratch: ReachScratch,
 }
 
 impl Lattice {
     fn new(index_of: BTreeMap<u64, usize>) -> Lattice {
         let size = index_of.len();
-        let words = size.div_ceil(64);
         Lattice {
             index_of,
             successors: vec![Vec::new(); size],
-            reachable: vec![0; size * words],
-            words,
+            scratch: ReachScratch::new(size),
         }
     }
 
@@ -2033,41 +2056,21 @@ impl Lattice {
         let Some((from, to)) = self.indices(producer, consumer) else {
             return;
         };
-        if self.successors[from].contains(&to) || reach_bit(&self.reachable, self.words, to, from) {
+        if self.successors[from].contains(&to) {
+            return;
+        }
+        if self.scratch.reaches(&self.successors, to, from) {
             return;
         }
         self.successors[from].push(to);
-        let size = self.successors.len();
-        let words = self.words;
-        let mut target_row: Vec<u64> = self.reachable[to * words..(to + 1) * words].to_vec();
-        target_row[to >> 6] |= 1 << (to & 63);
-        let sources: Vec<usize> = (0..size)
-            .filter(|&origin| origin == from || reach_bit(&self.reachable, words, origin, from))
-            .collect();
-        let dense = target_row.iter().map(|word| word.count_ones()).sum::<u32>() as usize >= words;
-        if dense {
-            for source in sources {
-                let row = &mut self.reachable[source * words..(source + 1) * words];
-                for (word, extra) in row.iter_mut().zip(&target_row) {
-                    *word |= *extra;
-                }
-            }
-        } else {
-            let mut targets = Vec::new();
-            for (slot, word) in target_row.iter().enumerate() {
-                let mut remaining = *word;
-                while remaining != 0 {
-                    targets.push(slot * 64 + remaining.trailing_zeros() as usize);
-                    remaining &= remaining - 1;
-                }
-            }
-            for source in sources {
-                for target in &targets {
-                    if *target < size {
-                        reach_set(&mut self.reachable, words, source, *target);
-                    }
-                }
-            }
+    }
+
+    fn insert_forward(&mut self, producer: u64, consumer: u64) {
+        let Some((from, to)) = self.indices(producer, consumer) else {
+            return;
+        };
+        if !self.successors[from].contains(&to) {
+            self.successors[from].push(to);
         }
     }
 
@@ -2078,14 +2081,14 @@ impl Lattice {
         }
     }
 
-    fn ordered(&self, producer: u64, consumer: u64) -> bool {
+    fn ordered(&mut self, producer: u64, consumer: u64) -> bool {
         match self.indices(producer, consumer) {
-            Some((from, to)) => reach_bit(&self.reachable, self.words, from, to),
+            Some((from, to)) => self.scratch.reaches(&self.successors, from, to),
             None => false,
         }
     }
 
-    fn consistent(&self) -> bool {
+    fn topological_order(&self) -> Option<Vec<usize>> {
         let mut indegree: Vec<usize> = vec![0; self.successors.len()];
         for row in &self.successors {
             for &successor in row {
@@ -2098,9 +2101,9 @@ impl Lattice {
             .filter(|(_, degree)| **degree == 0)
             .map(|(node, _)| node)
             .collect();
-        let mut visited = 0usize;
+        let mut order = Vec::with_capacity(self.successors.len());
         while let Some(node) = queue.pop_front() {
-            visited += 1;
+            order.push(node);
             for &successor in &self.successors[node] {
                 indegree[successor] -= 1;
                 if indegree[successor] == 0 {
@@ -2108,11 +2111,10 @@ impl Lattice {
                 }
             }
         }
-        visited == self.successors.len()
-    }
-
-    fn clear_reachable(&mut self) {
-        self.reachable.fill(0);
+        match order.len() == self.successors.len() {
+            true => Some(order),
+            false => None,
+        }
     }
 }
 
@@ -2154,18 +2156,6 @@ impl SubmissionOrder {
         nodes.extend(frontier.accesses.iter().map(|access| access.sequence));
         nodes.sort_unstable();
         nodes.dedup();
-        if nodes.len() > MAX_ORDER_NODES {
-            warnings.push(
-                "the frame's submission ordering graph exceeds the supported node count, so the hazard analysis cannot trust any inferred ordering for this frame and reports every overlap as unproven"
-                    .to_owned(),
-            );
-            return Self {
-                index_of: BTreeMap::new(),
-                reachable: Vec::new(),
-                words: 0,
-                host_coverage: BTreeMap::new(),
-            };
-        }
         let mut lattice = Lattice::new(
             nodes
                 .iter()
@@ -2299,7 +2289,7 @@ impl SubmissionOrder {
                 sequences.sort_unstable();
                 sequences.dedup();
                 for window in sequences.windows(2) {
-                    lattice.insert(window[0], window[1]);
+                    lattice.insert_forward(window[0], window[1]);
                 }
             }
             let frontier_sequences: Vec<u64> = submission_queue
@@ -2315,7 +2305,7 @@ impl SubmissionOrder {
                     if frontier_sequence < *frame_sequence
                         && queue_of(*frame_sequence) == Some(frontier_queue)
                     {
-                        lattice.insert(frontier_sequence, *frame_sequence);
+                        lattice.insert_forward(frontier_sequence, *frame_sequence);
                     }
                 }
             }
@@ -2450,13 +2440,6 @@ impl SubmissionOrder {
             {
                 lattice.insert(latest, demand.consumer);
             }
-        }
-        if !lattice.consistent() {
-            warnings.push(
-                "submission ordering edges form a cycle, so the hazard analysis cannot trust any inferred ordering for this frame and reports every overlap as unproven"
-                    .to_owned(),
-            );
-            lattice.clear_reachable();
         }
         let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();
         {
@@ -2667,10 +2650,30 @@ impl SubmissionOrder {
                 }
             }
         }
+        let (rank, acyclic) = match lattice.topological_order() {
+            Some(order) => {
+                let mut rank = vec![0u32; order.len()];
+                for (position, node) in order.iter().enumerate() {
+                    rank[*node] = u32::try_from(position).unwrap_or(u32::MAX);
+                }
+                (rank, true)
+            }
+            None => {
+                warnings.push(
+                    "submission ordering edges form a cycle, so the hazard analysis cannot trust any inferred ordering for this frame and reports every overlap as unproven"
+                        .to_owned(),
+                );
+                (vec![0u32; lattice.successors.len()], false)
+            }
+        };
+        let size = lattice.successors.len();
         Self {
             index_of: lattice.index_of,
-            reachable: lattice.reachable,
-            words: lattice.words,
+            successors: lattice.successors,
+            rank,
+            acyclic,
+            scratch: std::cell::RefCell::new(ReachScratch::new(size)),
+            cache: std::cell::RefCell::new(BTreeMap::new()),
             host_coverage,
         }
     }
@@ -2682,12 +2685,28 @@ impl SubmissionOrder {
     }
 
     fn ordered(&self, producer: u64, consumer: u64) -> bool {
-        if producer == consumer {
+        if producer == consumer || !self.acyclic {
             return false;
         }
-        match (self.index_of.get(&producer), self.index_of.get(&consumer)) {
-            (Some(&from), Some(&to)) => reach_bit(&self.reachable, self.words, from, to),
-            _ => false,
+        let (Some(&from), Some(&to)) = (self.index_of.get(&producer), self.index_of.get(&consumer))
+        else {
+            return false;
+        };
+        if from == to || self.rank[from] >= self.rank[to] {
+            return false;
         }
+        if let Some(&hit) = self.cache.borrow().get(&(from, to)) {
+            return hit;
+        }
+        let reached = self
+            .scratch
+            .borrow_mut()
+            .reaches(&self.successors, from, to);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= ORDER_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert((from, to), reached);
+        reached
     }
 }
