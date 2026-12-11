@@ -289,6 +289,50 @@ pub struct Capture {
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
     pub indirect2_layouts: BTreeMap<(u32, u32), lampas_model::vulkan::Indirect2Dispatch>,
     pub blockers: Vec<String>,
+    command_cache: CommandCache,
+}
+
+#[derive(Clone)]
+pub struct CommandCache {
+    entries: std::sync::Arc<
+        std::sync::RwLock<BTreeMap<u32, std::sync::Arc<Vec<lampas_model::vulkan::Command>>>>,
+    >,
+}
+
+impl Default for CommandCache {
+    fn default() -> Self {
+        Self {
+            entries: std::sync::Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+        }
+    }
+}
+
+impl std::fmt::Debug for CommandCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .entries
+            .read()
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        write!(formatter, "CommandCache({count})")
+    }
+}
+
+impl CommandCache {
+    fn get(&self, recording: u32) -> Option<std::sync::Arc<Vec<lampas_model::vulkan::Command>>> {
+        self.entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&recording)
+            .cloned()
+    }
+
+    fn insert(&self, recording: u32, commands: std::sync::Arc<Vec<lampas_model::vulkan::Command>>) {
+        self.entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(recording, commands);
+    }
 }
 
 impl Capture {
@@ -443,6 +487,7 @@ impl Capture {
             buffer_addresses: BTreeMap::new(),
             indirect2_layouts: BTreeMap::new(),
             blockers: Vec::new(),
+            command_cache: CommandCache::default(),
         };
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
@@ -791,7 +836,19 @@ impl Capture {
             .get(&recording)
             .copied()
             .ok_or(Error::MissingRun { recording })?;
-        crate::stream::CommandStream::open(&self.path, recording, entry)
+        if let Some(commands) = self.command_cache.get(recording) {
+            return Ok(crate::stream::CommandStream::cached(recording, commands));
+        }
+        let stream = crate::stream::CommandStream::open(&self.path, recording, entry)?;
+        let mut decoded: Vec<lampas_model::vulkan::Command> =
+            Vec::with_capacity(stream.len() as usize);
+        for command in stream {
+            decoded.push(command?);
+        }
+        let commands = std::sync::Arc::new(decoded);
+        self.command_cache
+            .insert(recording, std::sync::Arc::clone(&commands));
+        Ok(crate::stream::CommandStream::cached(recording, commands))
     }
 
     pub fn command_count(&self, recording: u32) -> u32 {

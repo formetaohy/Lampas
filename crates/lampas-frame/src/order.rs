@@ -314,85 +314,224 @@ fn pass_attribution(events: &[Event], index: usize) -> Option<(usize, u32)> {
     }
 }
 
-fn event_pairings(events: &[Event]) -> BTreeMap<usize, Vec<EventSignal>> {
-    let mut signals: BTreeMap<ObjectId, Vec<(usize, u32, u64, u64)>> = BTreeMap::new();
-    let mut waits: Vec<(usize, u32, Vec<ObjectId>)> = Vec::new();
-    let mut device_resets: BTreeMap<ObjectId, Vec<(usize, u32)>> = BTreeMap::new();
-    let mut host_resets: BTreeMap<ObjectId, u64> = BTreeMap::new();
+#[derive(Clone, Copy, Debug)]
+enum EventProducer {
+    Device {
+        index: usize,
+        queue: u32,
+        submission: u64,
+        stage: u64,
+    },
+    Host {
+        index: usize,
+        submission: u64,
+    },
+}
+
+impl EventProducer {
+    fn index(self) -> usize {
+        match self {
+            Self::Device { index, .. } | Self::Host { index, .. } => index,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EventReset {
+    Device {
+        index: usize,
+        queue: u32,
+        submission: u64,
+    },
+    Host {
+        index: usize,
+        submission: u64,
+    },
+}
+
+fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, Vec<EventSignal>> {
+    let mut sets: BTreeMap<ObjectId, Vec<EventProducer>> = BTreeMap::new();
+    let mut resets: BTreeMap<ObjectId, Vec<EventReset>> = BTreeMap::new();
+    let mut waits: Vec<(usize, u32, u64, Vec<ObjectId>)> = Vec::new();
     for (index, event) in events.iter().enumerate() {
         match &event.device_event {
             Some(DeviceEvent::Set {
                 event: object,
                 stage,
             }) => {
-                signals.entry(*object).or_default().push((
-                    index,
-                    event.queue,
-                    event.submission,
-                    *stage,
-                ));
+                sets.entry(*object)
+                    .or_default()
+                    .push(EventProducer::Device {
+                        index,
+                        queue: event.queue,
+                        submission: event.submission,
+                        stage: *stage,
+                    });
             }
             Some(DeviceEvent::Wait { events: objects }) => {
-                waits.push((index, event.queue, objects.clone()));
+                waits.push((index, event.queue, event.submission, objects.clone()));
             }
             Some(DeviceEvent::Reset { event: object, .. }) => {
-                device_resets
-                    .entry(*object)
-                    .or_default()
-                    .push((index, event.queue));
+                resets.entry(*object).or_default().push(EventReset::Device {
+                    index,
+                    queue: event.queue,
+                    submission: event.submission,
+                });
+            }
+            Some(DeviceEvent::HostSet { event: object }) => {
+                sets.entry(*object).or_default().push(EventProducer::Host {
+                    index,
+                    submission: event.submission,
+                });
             }
             Some(DeviceEvent::HostReset { event: object }) => {
-                let entry = host_resets.entry(*object).or_insert(0);
-                *entry = (*entry).max(event.submission);
+                resets.entry(*object).or_default().push(EventReset::Host {
+                    index,
+                    submission: event.submission,
+                });
             }
-            Some(DeviceEvent::HostSet { .. }) | None => {}
+            None => {}
         }
     }
+    let reset_kills = |reset: &EventReset,
+                       producer: &EventProducer,
+                       wait_index: usize,
+                       order: &SubmissionOrder|
+     -> bool {
+        if reset_index(reset) >= wait_index {
+            return false;
+        }
+        if reset_index(reset) < producer.index() {
+            return false;
+        }
+        match (reset, producer) {
+            (
+                EventReset::Device {
+                    queue,
+                    submission: reset_submission,
+                    ..
+                },
+                EventProducer::Device {
+                    queue: set_queue,
+                    submission: set_submission,
+                    ..
+                },
+            ) => {
+                if queue == set_queue {
+                    return true;
+                }
+                !order.ordered(*reset_submission, *set_submission)
+            }
+            (
+                EventReset::Device {
+                    submission: reset_submission,
+                    ..
+                },
+                EventProducer::Host {
+                    submission: set_submission,
+                    ..
+                },
+            )
+            | (
+                EventReset::Host {
+                    submission: reset_submission,
+                    ..
+                },
+                EventProducer::Host {
+                    submission: set_submission,
+                    ..
+                },
+            ) => set_submission < reset_submission,
+            (
+                EventReset::Host {
+                    submission: reset_submission,
+                    ..
+                },
+                EventProducer::Device {
+                    submission: set_submission,
+                    ..
+                },
+            ) => set_submission < reset_submission,
+        }
+    };
     let mut pairings: BTreeMap<usize, Vec<EventSignal>> = BTreeMap::new();
-    for (wait_index, wait_queue, objects) in waits {
-        let mut matched = Vec::new();
+    for (wait_index, wait_queue, wait_submission, objects) in waits {
+        let mut matched: Vec<EventSignal> = Vec::new();
         for object in objects {
-            let Some(candidates) = signals.get(&object) else {
+            let Some(candidates) = sets.get(&object) else {
                 continue;
             };
-            let host_reset = host_resets.get(&object).copied().unwrap_or(0);
-            let resets = device_resets.get(&object);
-            let mut best: Option<(usize, u64, u64)> = None;
-            for &(set_index, set_queue, set_sequence, stage) in candidates {
-                if set_queue != wait_queue || set_index >= wait_index {
-                    continue;
-                }
-                if host_reset >= set_sequence {
-                    continue;
-                }
-                let reset_kills = resets.is_some_and(|list| {
-                    list.iter().any(
-                        |&(reset_index, reset_queue)| match reset_queue == wait_queue {
-                            true => reset_index > set_index && reset_index < wait_index,
-                            false => true,
-                        },
-                    )
-                });
-                if reset_kills {
-                    continue;
-                }
-                let newer =
-                    best.is_none_or(|chosen| (set_sequence, set_index) > (chosen.1, chosen.0));
-                if newer {
-                    best = Some((set_index, set_sequence, stage));
+            let invalidations = resets.get(&object);
+            let surviving: Vec<EventProducer> = candidates
+                .iter()
+                .copied()
+                .filter(|producer| producer.index() < wait_index)
+                .filter(|producer| {
+                    !invalidations.is_some_and(|list| {
+                        list.iter()
+                            .any(|reset| reset_kills(reset, producer, wait_index, order))
+                    })
+                })
+                .collect();
+            let mut provable: Vec<EventSignal> = Vec::new();
+            let mut fallback: Vec<EventSignal> = Vec::new();
+            for producer in surviving {
+                match producer {
+                    EventProducer::Device {
+                        index,
+                        queue,
+                        submission,
+                        stage,
+                    } => {
+                        let signal = EventSignal {
+                            set_index: index,
+                            set_sequence: submission,
+                            set_scope: stage,
+                        };
+                        if queue == wait_queue || order.ordered(submission, wait_submission) {
+                            provable.push(signal);
+                        } else {
+                            fallback.push(signal);
+                        }
+                    }
+                    EventProducer::Host { index, submission } => {
+                        if submission < wait_submission {
+                            provable.push(EventSignal {
+                                set_index: index,
+                                set_sequence: submission,
+                                set_scope: access::stage::HOST,
+                            });
+                        } else {
+                            fallback.push(EventSignal {
+                                set_index: index,
+                                set_sequence: submission,
+                                set_scope: access::stage::HOST,
+                            });
+                        }
+                    }
                 }
             }
-            if let Some((set_index, set_sequence, stage)) = best {
-                matched.push(EventSignal {
-                    set_index,
-                    set_sequence,
-                    set_scope: stage,
-                });
+            if provable.is_empty() && fallback.len() == 1 {
+                provable.push(fallback[0]);
+            }
+            for signal in provable {
+                if !matched.iter().any(|existing| {
+                    existing.set_index == signal.set_index
+                        && existing.set_sequence == signal.set_sequence
+                }) {
+                    matched.push(signal);
+                }
             }
         }
         pairings.insert(wait_index, matched);
     }
     pairings
+}
+
+fn reset_index(reset: &EventReset) -> usize {
+    match reset {
+        EventReset::Device { index, .. } | EventReset::Host { index, .. } => *index,
+    }
 }
 
 struct Barriers {
@@ -541,6 +680,40 @@ fn chain_proves(links: &[Link], previous: Access, current: Access, needs_visibil
     final_dst_access & (current.reads | current.writes) == (current.reads | current.writes)
 }
 
+fn logically_latest_graphics(mask: u64) -> Option<usize> {
+    let mut latest: Option<usize> = None;
+    for chain in [
+        &access::stage::PRIMITIVE_CHAIN[..],
+        &access::stage::MESH_CHAIN[..],
+    ] {
+        for (rank, stage) in chain.iter().enumerate() {
+            if mask & stage == 0 {
+                continue;
+            }
+            let position = rank + 1;
+            if latest.is_none_or(|current| position > current) {
+                latest = Some(position);
+            }
+        }
+    }
+    latest
+}
+
+fn event_inclusion_holds(set_stage: u64, wait_source_stage: u64) -> bool {
+    let set_expanded = access::first_scope_stages(set_stage);
+    let wait_expanded = access::first_scope_stages(wait_source_stage);
+    if set_expanded & !wait_expanded == 0 {
+        return true;
+    }
+    match (
+        logically_latest_graphics(set_stage),
+        logically_latest_graphics(wait_source_stage),
+    ) {
+        (Some(set_latest), Some(wait_latest)) => set_latest <= wait_latest,
+        _ => false,
+    }
+}
+
 fn event_proves(
     link: Link,
     signal: EventSignal,
@@ -555,11 +728,15 @@ fn event_proves(
     if first_stage == access::stage::NONE {
         return false;
     }
-    let set_scope = access::first_scope_stages(signal.set_scope);
-    if set_scope & !first_stage != 0 {
+    if !event_inclusion_holds(signal.set_scope, link.masks.source_stage) {
         return false;
     }
-    if previous.stage & set_scope != previous.stage {
+    let set_scope = access::first_scope_stages(signal.set_scope);
+    let visibility_scope = set_scope & first_stage;
+    if visibility_scope == access::stage::NONE {
+        return false;
+    }
+    if previous.stage & visibility_scope != previous.stage {
         return false;
     }
     let set_pos = QueuePos {
@@ -1334,7 +1511,7 @@ pub fn analyze(
 ) -> Vec<UnorderedSpan> {
     validate_queue_order(events);
     let order = SubmissionOrder::build(capture, frame);
-    let pairings = event_pairings(events);
+    let pairings = event_pairings(events, &order);
     let barriers = Barriers::build(capture, events, &pairings);
     let instances = pass_instances(capture, events);
     let families: BTreeMap<u32, u32> = capture
@@ -1650,26 +1827,184 @@ impl SubmissionOrder {
                 | FrameOp::SparseBind(_) => {}
             }
         }
-        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        for (consumer, semaphore, value) in waits {
-            let Some(&consumer_index) = index_of.get(&consumer) else {
-                continue;
-            };
+        let mut submission_queue: BTreeMap<u64, u32> = BTreeMap::new();
+        for submission in &submissions {
+            submission_queue.insert(submission.sequence, submission.queue);
+        }
+        let queue_of = |sequence: u64| -> Option<u32> { submission_queue.get(&sequence).copied() };
+        let mut waits_with_queue: Vec<(u64, ObjectId, u64, Option<u32>)> = waits
+            .iter()
+            .map(|(consumer, semaphore, value)| {
+                (*consumer, *semaphore, *value, queue_of(*consumer))
+            })
+            .collect();
+        waits_with_queue.sort_unstable();
+
+        let node_edge = |nodes: &BTreeMap<u64, usize>,
+                         edges: &mut Vec<(u64, u64)>,
+                         producer: u64,
+                         consumer: u64| {
+            if producer == consumer {
+                return;
+            }
+            if !nodes.contains_key(&producer) || !nodes.contains_key(&consumer) {
+                return;
+            }
+            if !edges.contains(&(producer, consumer)) {
+                edges.push((producer, consumer));
+            }
+        };
+        let reachability = |nodes: &BTreeMap<u64, usize>, edges: &[(u64, u64)]| -> Vec<Vec<bool>> {
+            let size = nodes.len();
+            let mut successors: Vec<Vec<usize>> = vec![Vec::new(); size];
+            for &(producer, consumer) in edges {
+                if let (Some(&from), Some(&to)) = (nodes.get(&producer), nodes.get(&consumer))
+                    && !successors[from].contains(&to)
+                {
+                    successors[from].push(to);
+                }
+            }
+            let mut reachable = vec![vec![false; size]; size];
+            for (start, row) in reachable.iter_mut().enumerate() {
+                let mut pending: Vec<usize> = vec![start];
+                while let Some(node) = pending.pop() {
+                    for successor in successors[node].iter().copied() {
+                        if row[successor] {
+                            continue;
+                        }
+                        row[successor] = true;
+                        pending.push(successor);
+                    }
+                }
+            }
+            reachable
+        };
+        let ordered_in = |reachable: &[Vec<bool>],
+                          nodes: &BTreeMap<u64, usize>,
+                          producer: u64,
+                          consumer: u64|
+         -> bool {
+            match (nodes.get(&producer), nodes.get(&consumer)) {
+                (Some(&from), Some(&to)) => from != to && reachable[from][to],
+                _ => false,
+            }
+        };
+
+        let mut edges: Vec<(u64, u64)> = Vec::new();
+        struct WaitDemand {
+            consumer: u64,
+            cross_fallback: Vec<u64>,
+            satisfied: bool,
+        }
+        let mut demands: Vec<WaitDemand> = Vec::new();
+        for &(consumer, semaphore, value, consumer_queue) in &waits_with_queue {
             let Some(candidates) = signals.get(&semaphore) else {
                 continue;
             };
+            let is_timeline = timeline.contains(&semaphore);
+            let mut trivial: Vec<u64> = Vec::new();
+            let mut fallback: Vec<u64> = Vec::new();
             for (producer, signal_value) in candidates {
-                let Some(&producer_index) = index_of.get(producer) else {
-                    continue;
-                };
-                if timeline.contains(&semaphore) {
-                    if *signal_value < value {
-                        continue;
-                    }
-                } else if producer >= &consumer {
+                if is_timeline && *signal_value < value {
                     continue;
                 }
-                successors[producer_index].push(consumer_index);
+                if edges.contains(&(*producer, consumer)) || trivial.contains(producer) {
+                    continue;
+                }
+                let producer_queue = queue_of(*producer);
+                let host_producer = producer_queue.is_none();
+                let same_queue = consumer_queue.is_some() && producer_queue == consumer_queue;
+                if (same_queue || host_producer) && *producer < consumer {
+                    trivial.push(*producer);
+                } else if !fallback.contains(producer) {
+                    fallback.push(*producer);
+                }
+            }
+            let had_trivial = !trivial.is_empty();
+            for producer in trivial {
+                node_edge(&index_of, &mut edges, producer, consumer);
+            }
+            demands.push(WaitDemand {
+                consumer,
+                cross_fallback: fallback,
+                satisfied: had_trivial,
+            });
+        }
+        loop {
+            let reachable = reachability(&index_of, &edges);
+            let mut added = false;
+            for &(consumer, semaphore, value, consumer_queue) in &waits_with_queue {
+                let Some(candidates) = signals.get(&semaphore) else {
+                    continue;
+                };
+                let is_timeline = timeline.contains(&semaphore);
+                for (producer, signal_value) in candidates {
+                    if is_timeline && *signal_value < value {
+                        continue;
+                    }
+                    if edges.contains(&(*producer, consumer)) {
+                        continue;
+                    }
+                    if *producer == consumer {
+                        continue;
+                    }
+                    let cross = match (consumer_queue, queue_of(*producer)) {
+                        (Some(consumer_queue), Some(producer_queue)) => {
+                            producer_queue != consumer_queue
+                        }
+                        _ => false,
+                    };
+                    if !cross {
+                        continue;
+                    }
+                    if ordered_in(&reachable, &index_of, *producer, consumer) {
+                        node_edge(&index_of, &mut edges, *producer, consumer);
+                        added = true;
+                        if let Some(demand) = demands
+                            .iter_mut()
+                            .find(|demand| demand.consumer == consumer)
+                        {
+                            demand.satisfied = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        for demand in &demands {
+            if demand.satisfied || demand.cross_fallback.is_empty() {
+                continue;
+            }
+            if demand.cross_fallback.len() == 1 {
+                node_edge(
+                    &index_of,
+                    &mut edges,
+                    demand.cross_fallback[0],
+                    demand.consumer,
+                );
+                continue;
+            }
+            let Some(&latest) = demand.cross_fallback.iter().max() else {
+                continue;
+            };
+            if demand
+                .cross_fallback
+                .iter()
+                .filter(|producer| **producer == latest)
+                .count()
+                == 1
+            {
+                node_edge(&index_of, &mut edges, latest, demand.consumer);
+            }
+        }
+        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for &(producer, consumer) in &edges {
+            if let (Some(&from), Some(&to)) = (index_of.get(&producer), index_of.get(&consumer))
+                && !successors[from].contains(&to)
+            {
+                successors[from].push(to);
             }
         }
         let mut reachable = vec![vec![false; nodes.len()]; nodes.len()];
@@ -1699,6 +2034,13 @@ impl SubmissionOrder {
                     .and_modify(|covered| *covered = (*covered).min(wait))
                     .or_insert(wait);
             };
+            let fence_armed = |fence: ObjectId, before: u64| -> Option<u64> {
+                submissions
+                    .iter()
+                    .filter(|submission| submission.fence == fence && submission.sequence < before)
+                    .map(|submission| submission.sequence)
+                    .max()
+            };
             for operation in capture.frame_ops_for(frame) {
                 let FrameOp::HostEvent(event) = operation else {
                     continue;
@@ -1713,15 +2055,15 @@ impl SubmissionOrder {
                     }
                     lampas_model::vulkan::HostEventKind::FenceWait { fences, .. } => {
                         for fence in fences {
-                            let latest = submissions
-                                .iter()
-                                .filter(|submission| {
-                                    submission.fence == *fence
-                                        && submission.sequence < event.sequence
-                                })
-                                .max_by_key(|submission| submission.sequence);
-                            if let Some(submission) = latest {
-                                covers(submission.sequence, event.sequence);
+                            if let Some(armed) = fence_armed(*fence, event.sequence) {
+                                covers(armed, event.sequence);
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::FenceReset { fences } => {
+                        for fence in fences {
+                            if let Some(armed) = fence_armed(*fence, event.sequence) {
+                                covers(armed, event.sequence);
                             }
                         }
                     }
@@ -1774,9 +2116,8 @@ impl SubmissionOrder {
                             }
                         }
                     }
-                    lampas_model::vulkan::HostEventKind::Event { .. } => {}
-                    lampas_model::vulkan::HostEventKind::SemaphoreSignal { .. }
-                    | lampas_model::vulkan::HostEventKind::FenceReset { .. } => {}
+                    lampas_model::vulkan::HostEventKind::Event { .. }
+                    | lampas_model::vulkan::HostEventKind::SemaphoreSignal { .. } => {}
                 }
             }
         }

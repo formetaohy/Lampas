@@ -15,6 +15,7 @@ const PROTECTED: u8 = 0;
 const OPEN: u8 = 1;
 const SCANNING: u8 = 2;
 const DIRTY: u8 = 3;
+const GAP_MERGE_TOLERANCE: u64 = 256;
 
 #[derive(Clone)]
 pub struct Mapping {
@@ -346,6 +347,21 @@ pub(crate) fn seed_pages_locked(memory: ObjectId, start: u64, end: u64) {
     }
 }
 
+pub fn read_shadow(memory: ObjectId, offset: u64, len: u64) -> Option<Vec<u8>> {
+    let watch = find(memory)?;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if offset.saturating_add(len) > watch.size {
+        return None;
+    }
+    let start = usize::try_from(offset).ok()?;
+    let length = usize::try_from(len).ok()?;
+    let base = watch.shadow.ops();
+    let slice = unsafe { std::slice::from_raw_parts(base.add(start), length) };
+    Some(slice.to_vec())
+}
+
 pub fn scan() -> Sweep {
     if !any_open() {
         return Sweep::empty();
@@ -588,11 +604,30 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     let mut runs: Vec<(u64, Vec<u8>, bool)> = Vec::with_capacity(segments.len());
     for (start, bytes, fast) in segments {
         match runs.last_mut() {
-            Some((tail_start, tail_bytes, tail_fast))
-                if *tail_fast == fast
-                    && tail_start.saturating_add(tail_bytes.len() as u64) == start =>
-            {
-                tail_bytes.extend_from_slice(&bytes);
+            Some((tail_start, tail_bytes, tail_fast)) if *tail_fast == fast => {
+                let tail_end = tail_start.saturating_add(tail_bytes.len() as u64);
+                if tail_end >= start {
+                    let overlap =
+                        usize::try_from((tail_end - start).min(bytes.len() as u64)).unwrap_or(0);
+                    tail_bytes.extend_from_slice(&bytes[overlap..]);
+                    continue;
+                }
+                let gap = start - tail_end;
+                if gap <= GAP_MERGE_TOLERANCE {
+                    let fill_start = usize::try_from(tail_end).unwrap_or(0);
+                    let fill_len = usize::try_from(gap).unwrap_or(0);
+                    let base = watch.shadow.ops();
+                    if fill_start.saturating_add(fill_len)
+                        <= usize::try_from(watch.size).unwrap_or(0)
+                    {
+                        let fill =
+                            unsafe { std::slice::from_raw_parts(base.add(fill_start), fill_len) };
+                        tail_bytes.extend_from_slice(fill);
+                        tail_bytes.extend_from_slice(&bytes);
+                        continue;
+                    }
+                }
+                runs.push((start, bytes, fast));
             }
             _ => runs.push((start, bytes, fast)),
         }

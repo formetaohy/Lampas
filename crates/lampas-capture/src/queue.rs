@@ -482,6 +482,10 @@ pub unsafe extern "system" fn submit(
         return unsafe { (next.queue_submit)(queue, submit_count, submits, fence) };
     };
     let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
+    {
+        let _order = crate::order::submission_order();
+        state::layer().scan_watches();
+    }
     let captures = scan_submit_captures(submits, lampas_model::vulkan::SubmissionKind::Submit);
     let result = unsafe {
         submit_impl(
@@ -522,6 +526,10 @@ pub unsafe extern "system" fn submit2(
         return unsafe { next_submit(queue, submit_count, submits, fence) };
     };
     let submits = unsafe { std::slice::from_raw_parts(submits, submit_count as usize) };
+    {
+        let _order = crate::order::submission_order();
+        state::layer().scan_watches();
+    }
     let captures = scan_semaphore_captures(submits);
     let result = unsafe {
         submit_impl(

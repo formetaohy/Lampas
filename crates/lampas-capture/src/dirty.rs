@@ -38,11 +38,27 @@ impl DirtyRanges {
             tail += 1;
         }
         self.ranges.splice(first..tail, [(start, end)]);
-        if self.ranges.len() > SPAN_LIMIT {
-            let lower = self.ranges.first().map(|&(lo, _)| lo).unwrap_or(0);
-            let upper = self.ranges.last().map(|&(_, hi)| hi).unwrap_or(0);
-            self.ranges.clear();
-            self.ranges.push((lower, upper));
+        let mut tolerance = 256u64;
+        while self.ranges.len() > SPAN_LIMIT {
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len());
+            for &(lo, hi) in &self.ranges {
+                match merged.last_mut() {
+                    Some((last_lo, last_hi)) if lo.saturating_sub(*last_hi) <= tolerance => {
+                        *last_hi = hi.max(*last_hi);
+                        *last_lo = lo.min(*last_lo);
+                    }
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            if merged.len() == self.ranges.len() {
+                let lower = merged.first().map(|&(lo, _)| lo).unwrap_or(0);
+                let upper = merged.last().map(|&(_, hi)| hi).unwrap_or(0);
+                self.ranges.clear();
+                self.ranges.push((lower, upper));
+                break;
+            }
+            self.ranges = merged;
+            tolerance = tolerance.saturating_mul(4);
         }
     }
 

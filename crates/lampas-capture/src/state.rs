@@ -122,6 +122,7 @@ pub struct DescriptorWrite {
     pub size: u64,
     pub kind: DescriptorKind,
     pub content: DescriptorContent,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -1026,11 +1027,13 @@ type WriteEntry = ((ObjectId, u64), DescriptorWrite);
 pub struct DescriptorWriteTable {
     pub writes: BTreeMap<(ObjectId, u64), DescriptorWrite>,
     pub opaque: BTreeMap<ObjectId, Vec<(u64, u64)>>,
+    pub molested: BTreeMap<ObjectId, Vec<(u64, u64)>>,
+    pub descriptor_memories: BTreeSet<ObjectId>,
     pub generation: u64,
 }
 
 impl DescriptorWriteTable {
-    fn opaque_insert(&mut self, memory: ObjectId, start: u64, end: u64) {
+    pub(crate) fn opaque_insert(&mut self, memory: ObjectId, start: u64, end: u64) {
         if end <= start {
             return;
         }
@@ -1039,7 +1042,7 @@ impl DescriptorWriteTable {
         crate::sparse::merge_ranges(spans);
     }
 
-    fn opaque_clip(&mut self, memory: ObjectId, start: u64, end: u64) {
+    pub(crate) fn opaque_clip(&mut self, memory: ObjectId, start: u64, end: u64) {
         if end <= start {
             return;
         }
@@ -1072,6 +1075,38 @@ impl DescriptorWriteTable {
         spans
             .iter()
             .any(|&(span_start, span_end)| span_end > start && span_start < end)
+    }
+
+    pub(crate) fn molest(&mut self, memory: ObjectId, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let spans = self.molested.entry(memory).or_default();
+        spans.push((start, end));
+        crate::sparse::merge_ranges(spans);
+    }
+
+    pub(crate) fn heal(&mut self, memory: ObjectId, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let Some(spans) = self.molested.get_mut(&memory) else {
+            return;
+        };
+        let mut clipped: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for &(span_start, span_end) in spans.iter() {
+            if span_end <= start || span_start >= end {
+                clipped.push((span_start, span_end));
+                continue;
+            }
+            if span_start < start {
+                clipped.push((span_start, start));
+            }
+            if span_end > end {
+                clipped.push((end, span_end));
+            }
+        }
+        *spans = clipped;
     }
 }
 
@@ -1123,20 +1158,16 @@ impl HostWriteRanges {
             return;
         }
         let ranges = self.ranges.entry(memory).or_default();
-        let mut first = start;
-        let mut last = end;
-        let mut kept = Vec::with_capacity(ranges.len() + 1);
-        for &(lo, hi) in ranges.iter() {
-            if hi < first || lo > last {
-                kept.push((lo, hi));
-            } else {
-                first = first.min(lo);
-                last = last.max(hi);
-            }
+        let first = ranges.partition_point(|&(_, hi)| hi < start);
+        let mut start = start;
+        let mut end = end;
+        let mut tail = first;
+        while tail < ranges.len() && ranges[tail].0 <= end {
+            start = start.min(ranges[tail].0);
+            end = end.max(ranges[tail].1);
+            tail += 1;
         }
-        kept.push((first, last));
-        kept.sort_unstable();
-        *ranges = kept;
+        ranges.splice(first..tail, [(start, end)]);
     }
 
     pub fn of(&self, memory: ObjectId) -> &[(u64, u64)] {
@@ -1259,6 +1290,8 @@ impl Tables {
             descriptor_writes: RwLock::new(DescriptorWriteTable {
                 writes: BTreeMap::new(),
                 opaque: BTreeMap::new(),
+                molested: BTreeMap::new(),
+                descriptor_memories: BTreeSet::new(),
                 generation: 0,
             }),
             framebuffer_images: RwLock::new(HashMap::new()),
@@ -1774,20 +1807,33 @@ pub fn record_descriptor_write_shared(
     let Some((memory, offset)) = memory_at_pointer(pointer, size) else {
         return;
     };
+    let bytes = crate::watch::read_shadow(memory, offset, size).unwrap_or_default();
+    crate::descblob::observe_write(kind, &content, &bytes);
     let mut table = tables()
         .descriptor_writes
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     table.opaque_clip(memory, offset, offset.saturating_add(size));
+    table.heal(memory, offset, offset.saturating_add(size));
+    table.descriptor_memories.insert(memory);
     table.writes.insert(
         (memory, offset),
         DescriptorWrite {
             size,
             kind,
             content,
+            bytes,
         },
     );
     table.generation = table.generation.saturating_add(1);
+}
+
+pub fn sweep_descriptor_writes_shared(memory: ObjectId, segments: &[(u64, u64)]) {
+    let mut table = tables()
+        .descriptor_writes
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    crate::descblob::apply_sweep(&mut table, memory, segments);
 }
 
 pub fn destroy_command_pool_shared(pool: usize) {
@@ -2028,36 +2074,8 @@ pub fn forget_memory_writes_shared(memory: ObjectId) {
         table.writes.remove(&key);
     }
     table.opaque.remove(&memory);
-}
-
-pub fn invalidate_descriptor_writes_shared(memory: ObjectId, start: u64, end: u64) {
-    if end <= start {
-        return;
-    }
-    let mut table = tables()
-        .descriptor_writes
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let overlapped: Vec<(ObjectId, u64)> = table
-        .writes
-        .range((memory, 0)..(memory, end))
-        .filter(|((_, offset), write)| offset.saturating_add(write.size) > start)
-        .map(|(key, _)| *key)
-        .collect();
-    let tracked = table
-        .writes
-        .range((memory, 0)..=(memory, u64::MAX))
-        .next()
-        .is_some();
-    let was_opaque = table.opaque_intersects(memory, start, end);
-    if overlapped.is_empty() && !tracked && !was_opaque {
-        return;
-    }
-    for key in overlapped {
-        table.writes.remove(&key);
-    }
-    table.opaque_insert(memory, start, end);
-    table.generation = table.generation.saturating_add(1);
+    table.molested.remove(&memory);
+    table.descriptor_memories.remove(&memory);
 }
 
 pub fn object_id_of(kind: ObjectKind, handle: usize) -> ObjectId {
@@ -2497,7 +2515,19 @@ pub fn resolve_descriptor_buffer_set_shared(
         ));
     }
     let base = buffer_object.memory.offset.saturating_add(offset);
-    let (writes, opaque) = {
+    {
+        let mut table = tables()
+            .descriptor_writes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::descblob::probe_region(
+            &mut table,
+            memory,
+            base,
+            base.saturating_add(descriptor_buffer.size),
+        );
+    }
+    let (writes, molested) = {
         let table = tables()
             .descriptor_writes
             .read()
@@ -2507,13 +2537,8 @@ pub fn resolve_descriptor_buffer_set_shared(
             .range((memory, 0)..=(memory, u64::MAX))
             .map(|(key, write)| (*key, write.clone()))
             .collect();
-        let opaque = table.opaque.get(&memory).cloned().unwrap_or_default();
-        (writes, opaque)
-    };
-    let opaque_hit = |lower: u64, upper: u64| {
-        opaque
-            .iter()
-            .any(|&(span_start, span_end)| span_end > lower && span_start < upper)
+        let molested = table.molested.get(&memory).cloned().unwrap_or_default();
+        (writes, molested)
     };
     let span_stride = |lower: u64, upper: u64| {
         writes
@@ -2550,12 +2575,6 @@ pub fn resolve_descriptor_buffer_set_shared(
         }
         let lower = base.saturating_add(*start);
         let upper = base.saturating_add(end).max(lower);
-        if opaque_hit(lower, upper) {
-            return Err(format!(
-                "host memory writes overwrote descriptor bytes of binding {} in set layout #{layout} outside the descriptor write API, so the descriptors there cannot be reconstructed",
-                binding.binding
-            ));
-        }
         let stride = span_stride(lower, upper);
         let variable =
             binding.flags & vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT.as_raw() != 0;
@@ -2578,6 +2597,20 @@ pub fn resolve_descriptor_buffer_set_shared(
             binding: binding.binding,
             count,
         });
+        let corrupted = molested.iter().any(|&(span_start, span_end)| {
+            if span_end <= lower || span_start >= upper {
+                return false;
+            }
+            !writes.iter().any(|(key, write)| {
+                key.1 <= span_start && key.1.saturating_add(write.size) >= span_end
+            })
+        });
+        if corrupted {
+            return Err(format!(
+                "host memory writes overwrote descriptor bytes of binding {} in set layout #{layout} outside the descriptor write API, so the descriptors there cannot be reconstructed",
+                binding.binding
+            ));
+        }
         let mut written = 0u32;
         for (key, write) in writes
             .iter()

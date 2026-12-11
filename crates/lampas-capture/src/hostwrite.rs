@@ -112,12 +112,15 @@ impl Layer {
     }
 
     pub fn commit_sweep(&mut self, sweep: crate::watch::Sweep) {
+        let mut hits: std::collections::BTreeMap<ObjectId, Vec<(u64, u64)>> =
+            std::collections::BTreeMap::new();
         for (memory, start, bytes) in sweep.writes() {
-            state::invalidate_descriptor_writes_shared(
-                *memory,
-                *start,
-                start.saturating_add(bytes.len() as u64),
-            );
+            hits.entry(*memory)
+                .or_default()
+                .push((*start, start.saturating_add(bytes.len() as u64)));
+        }
+        for (memory, segments) in hits {
+            state::sweep_descriptor_writes_shared(memory, &segments);
         }
         let mut attributed = Vec::new();
         for (memory, start, bytes) in sweep.writes() {

@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use lampas_format::{RecordCursor, ids};
 use lampas_model::CommandBlockDecoder;
@@ -12,24 +13,48 @@ pub struct CommandRunEntry {
     pub commands: u32,
 }
 
+enum Source {
+    File {
+        cursor: RecordCursor,
+        block: Option<CommandBlockDecoder>,
+    },
+    Memory {
+        commands: Arc<Vec<Command>>,
+        position: usize,
+    },
+}
+
 pub struct CommandStream {
-    cursor: RecordCursor,
+    source: Source,
     recording: u32,
     remaining: u32,
-    block: Option<CommandBlockDecoder>,
 }
 
 impl CommandStream {
     pub fn open(path: &Path, recording: u32, entry: CommandRunEntry) -> Result<Self, Error> {
         let cursor = RecordCursor::open(path, entry.offset, u64::MAX)?;
         let mut stream = Self {
-            cursor,
+            source: Source::File {
+                cursor,
+                block: None,
+            },
             recording,
             remaining: entry.commands,
-            block: None,
         };
         stream.expect_header()?;
         Ok(stream)
+    }
+
+    pub fn cached(recording: u32, commands: Arc<Vec<Command>>) -> Self {
+        let remaining = u32::try_from(commands.len()).unwrap_or(u32::MAX);
+        Self {
+            source: Source::Memory {
+                commands,
+                position: 0,
+            },
+            recording,
+            remaining,
+        }
     }
 
     pub fn recording(&self) -> u32 {
@@ -45,7 +70,10 @@ impl CommandStream {
     }
 
     fn expect_header(&mut self) -> Result<(), Error> {
-        let chunk = self.cursor.next_record()?.ok_or(Error::StreamTruncated {
+        let Source::File { cursor, .. } = &mut self.source else {
+            return Ok(());
+        };
+        let chunk = cursor.next_record()?.ok_or(Error::StreamTruncated {
             recording: self.recording,
         })?;
         if chunk.id != ids::COMMAND_BUFFER {
@@ -70,33 +98,36 @@ impl CommandStream {
         Ok(())
     }
 
-    fn load_block(&mut self) -> Result<bool, Error> {
-        let Some(chunk) = self.cursor.next_record()? else {
-            return Ok(false);
-        };
-        if chunk.id != ids::COMMAND {
-            return Err(Error::StreamOrder {
-                recording: self.recording,
-                chunk: chunk.id,
-            });
+    fn load_block(
+        cursor: &mut RecordCursor,
+        recording: u32,
+        remaining: u32,
+    ) -> Result<Option<CommandBlockDecoder>, Error> {
+        loop {
+            let Some(chunk) = cursor.next_record()? else {
+                return Ok(None);
+            };
+            if chunk.id != ids::COMMAND {
+                return Err(Error::StreamOrder {
+                    recording,
+                    chunk: chunk.id,
+                });
+            }
+            let decoder = CommandBlockDecoder::new(chunk.data)?;
+            if decoder.recording() != recording {
+                return Err(Error::StreamRecording {
+                    expected: recording,
+                    found: decoder.recording(),
+                });
+            }
+            if decoder.remaining() == 0 {
+                continue;
+            }
+            if decoder.remaining() as u32 > remaining {
+                return Err(Error::StreamCount { recording });
+            }
+            return Ok(Some(decoder));
         }
-        let decoder = CommandBlockDecoder::new(chunk.data)?;
-        if decoder.recording() != self.recording {
-            return Err(Error::StreamRecording {
-                expected: self.recording,
-                found: decoder.recording(),
-            });
-        }
-        if decoder.remaining() == 0 {
-            return Ok(true);
-        }
-        if decoder.remaining() as u32 > self.remaining {
-            return Err(Error::StreamCount {
-                recording: self.recording,
-            });
-        }
-        self.block = Some(decoder);
-        Ok(true)
     }
 }
 
@@ -107,23 +138,34 @@ impl Iterator for CommandStream {
         if self.remaining == 0 {
             return None;
         }
-        loop {
-            if let Some(block) = self.block.as_mut() {
-                if let Some(command) = block.next() {
-                    self.remaining -= 1;
-                    return Some(command.map_err(Error::Model));
-                }
-                self.block = None;
+        match &mut self.source {
+            Source::Memory { commands, position } => {
+                let command = commands.get(*position).cloned()?;
+                *position += 1;
+                self.remaining = self.remaining.saturating_sub(1);
+                Some(Ok(command))
             }
-            match self.load_block() {
-                Ok(true) => continue,
-                Ok(false) => {
-                    return Some(Err(Error::StreamTruncated {
-                        recording: self.recording,
-                    }));
+            Source::File { cursor, block } => loop {
+                if let Some(active) = block.as_mut() {
+                    if let Some(command) = active.next() {
+                        self.remaining -= 1;
+                        return Some(command.map_err(Error::Model));
+                    }
+                    *block = None;
                 }
-                Err(error) => return Some(Err(error)),
-            }
+                match Self::load_block(cursor, self.recording, self.remaining) {
+                    Ok(Some(decoder)) => {
+                        *block = Some(decoder);
+                        continue;
+                    }
+                    Ok(None) => {
+                        return Some(Err(Error::StreamTruncated {
+                            recording: self.recording,
+                        }));
+                    }
+                    Err(error) => return Some(Err(error)),
+                }
+            },
         }
     }
 

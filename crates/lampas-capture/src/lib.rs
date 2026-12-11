@@ -5,6 +5,7 @@ mod coherence;
 mod command;
 mod coverage;
 mod dedup;
+mod descblob;
 mod dirty;
 mod dispatch;
 mod emit;

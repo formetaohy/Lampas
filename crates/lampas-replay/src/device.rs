@@ -29,7 +29,7 @@ impl Profile {
         let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
         let instance = capture.instance.as_ref();
         let (core, blocks) = split_core(&device.enabled_features);
-        Ok(Self {
+        let mut profile = Self {
             instance_api_version: instance
                 .map(|instance| instance.api_version)
                 .unwrap_or(device.api_version),
@@ -42,7 +42,144 @@ impl Profile {
             core,
             blocks,
             queues: device.queue_families.clone(),
-        })
+        };
+        profile.normalize();
+        Ok(profile)
+    }
+
+    fn normalize(&mut self) {
+        const VULKAN12: u32 =
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
+        macro_rules! word {
+            ($member:ident) => {
+                (std::mem::offset_of!(vk::PhysicalDeviceVulkan12Features<'static>, $member)
+                    - HEADER_BYTES)
+                    / 4
+            };
+        }
+        let spans: [(u32, usize, usize); 13] = [
+            (
+                vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT.as_raw()
+                    as u32,
+                word!(buffer_device_address),
+                word!(vulkan_memory_model),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES.as_raw() as u32,
+                word!(storage_buffer8_bit_access),
+                word!(shader_buffer_int64_atomics),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES.as_raw() as u32,
+                word!(shader_buffer_int64_atomics),
+                word!(shader_float16),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES.as_raw() as u32,
+                word!(shader_float16),
+                word!(shader_input_attachment_array_dynamic_indexing),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES.as_raw() as u32,
+                word!(shader_input_attachment_array_dynamic_indexing),
+                word!(sampler_filter_minmax),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES.as_raw() as u32,
+                word!(scalar_block_layout),
+                word!(imageless_framebuffer),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES.as_raw() as u32,
+                word!(imageless_framebuffer),
+                word!(uniform_buffer_standard_layout),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES.as_raw()
+                    as u32,
+                word!(uniform_buffer_standard_layout),
+                word!(shader_subgroup_extended_types),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES.as_raw()
+                    as u32,
+                word!(separate_depth_stencil_layouts),
+                word!(host_query_reset),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES.as_raw() as u32,
+                word!(host_query_reset),
+                word!(timeline_semaphore),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES.as_raw() as u32,
+                word!(timeline_semaphore),
+                word!(buffer_device_address),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR.as_raw()
+                    as u32,
+                word!(buffer_device_address),
+                word!(vulkan_memory_model),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES.as_raw() as u32,
+                word!(vulkan_memory_model),
+                word!(shader_output_viewport_index),
+            ),
+        ];
+        let existing = self
+            .blocks
+            .iter()
+            .position(|block| block.structure_type == VULKAN12);
+        let mut promotions: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+        let mut removals: Vec<usize> = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            if Some(index) == existing {
+                continue;
+            }
+            let Some((_, start, end)) = spans
+                .iter()
+                .find(|(kind, _, _)| *kind == block.structure_type)
+            else {
+                continue;
+            };
+            let width = end - start;
+            let mut values = vec![0u32; width];
+            for (word, value) in block.values.iter().enumerate().take(width) {
+                values[word] = *value;
+            }
+            promotions.push((*start, width, values));
+            removals.push(index);
+        }
+        if promotions.is_empty() {
+            return;
+        }
+        let vulkan12_index = match existing {
+            Some(index) => index,
+            None if self.device_api_version >= vk::API_VERSION_1_2 => {
+                self.blocks.push(FeatureBlock::of(
+                    VULKAN12,
+                    "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES",
+                    Vec::new(),
+                ));
+                self.blocks.len() - 1
+            }
+            None => return,
+        };
+        let block = &mut self.blocks[vulkan12_index];
+        for (start, width, values) in &promotions {
+            let needed = start + width;
+            block.values.resize(block.values.len().max(needed), 0);
+            for (word, value) in values.iter().enumerate() {
+                if *value != 0 {
+                    block.values[start + word] = *value;
+                }
+            }
+        }
+        for index in removals.into_iter().rev() {
+            self.blocks.remove(index);
+        }
     }
 
     pub fn shared(capture: &Capture) -> Result<Self, Error> {
@@ -58,18 +195,26 @@ impl Profile {
     }
 
     pub fn require_buffer_device_address(&mut self) {
+        self.adopt_buffer_device_address();
+        self.normalize();
+    }
+
+    fn adopt_buffer_device_address(&mut self) {
         const VULKAN12: u32 =
             vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
         const KHR_BDA: u32 =
-            vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES.as_raw() as u32;
-        const OFFSET: usize = 56;
-        const VULKAN12_WORDS: usize = 62;
+            vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR.as_raw() as u32;
+        const OFFSET: usize = (std::mem::offset_of!(
+            vk::PhysicalDeviceVulkan12Features<'static>,
+            buffer_device_address
+        ) - HEADER_BYTES)
+            / 4;
         if let Some(block) = self
             .blocks
             .iter_mut()
             .find(|block| block.structure_type == VULKAN12)
         {
-            block.values.resize(VULKAN12_WORDS, 0);
+            block.values.resize(block.values.len().max(OFFSET + 1), 0);
             block.values[OFFSET] = 1;
             return;
         }
@@ -86,7 +231,7 @@ impl Profile {
             return;
         }
         if self.device_api_version >= vk::API_VERSION_1_2 {
-            let mut values = vec![0u32; VULKAN12_WORDS];
+            let mut values = vec![0u32; OFFSET + 1];
             values[OFFSET] = 1;
             self.blocks.push(FeatureBlock::of(
                 VULKAN12,
@@ -111,6 +256,11 @@ impl Profile {
     }
 
     pub fn require_timeline_semaphore(&mut self) {
+        self.adopt_timeline_semaphore();
+        self.normalize();
+    }
+
+    fn adopt_timeline_semaphore(&mut self) {
         const VULKAN12: u32 =
             vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
         const KHR_TIMELINE: u32 =
@@ -123,7 +273,7 @@ impl Profile {
             .iter_mut()
             .find(|block| block.structure_type == VULKAN12)
         {
-            block.values.resize(offset + 1, 0);
+            block.values.resize(block.values.len().max(offset + 1), 0);
             block.values[offset] = 1;
             return;
         }

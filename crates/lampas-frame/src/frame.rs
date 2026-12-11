@@ -2280,20 +2280,29 @@ impl<'a> Walker<'a> {
             }
         }
         self.stack.clear();
-        if !device_edges.is_empty()
-            && let Some((queue, submission)) = last_device_submission(capture, frame)
-        {
-            self.enter_queue(queue, submission);
-            let barrier_label = format!(
-                "capture snapshot visibility for {} device-routed resource(s)",
-                device_edges.len()
-            );
-            self.push_leaf_syncs(EventKind::Snapshot, barrier_label, Vec::new(), device_syncs);
-            let label = format!(
-                "capture snapshot reads {} device-routed resource(s)",
-                device_edges.len()
-            );
-            self.push_leaf_syncs(EventKind::Snapshot, label, device_edges, Vec::new());
+        if !device_edges.is_empty() {
+            let anchor = last_device_submission(capture, frame).or_else(|| {
+                let queue = capture.queues.keys().copied().min()?;
+                let latest = capture
+                    .frame_ops_for(frame)
+                    .map(FrameOp::sequence)
+                    .max()
+                    .unwrap_or(0);
+                Some((queue, latest.saturating_add(1)))
+            });
+            if let Some((queue, submission)) = anchor {
+                self.enter_queue(queue, submission);
+                let barrier_label = format!(
+                    "capture snapshot visibility for {} device-routed resource(s)",
+                    device_edges.len()
+                );
+                self.push_leaf_syncs(EventKind::Snapshot, barrier_label, Vec::new(), device_syncs);
+                let label = format!(
+                    "capture snapshot reads {} device-routed resource(s)",
+                    device_edges.len()
+                );
+                self.push_leaf_syncs(EventKind::Snapshot, label, device_edges, Vec::new());
+            }
         }
         if !host_edges.is_empty() {
             let latest = capture
