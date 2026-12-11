@@ -491,6 +491,90 @@ fn sequences(capture: &Capture, frame: u32) -> Vec<u64> {
         .collect()
 }
 
+fn multi_frame_capture() -> Capture {
+    let mut capture = capture();
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        1,
+        2,
+        vec![fill(buffer())],
+        Vec::new(),
+        vec![signal(semaphore())],
+    );
+    submit(
+        &mut capture,
+        3,
+        0,
+        2,
+        3,
+        vec![fill(second_buffer())],
+        vec![signal(semaphore())],
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        4,
+        1,
+        3,
+        4,
+        vec![Command::CopyBuffer {
+            source: buffer(),
+            destination: second_buffer(),
+            regions: vec![BufferCopy {
+                source_offset: 0,
+                destination_offset: 0,
+                size: 16,
+            }],
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture
+}
+
+#[test]
+fn sequential_analysis_matches_fresh_analysis_per_frame() {
+    let sequential = multi_frame_capture();
+    let mut sequential_results = Vec::new();
+    for frame in 0..4 {
+        sequential_results.push(Frame::build(&sequential, frame).unwrap().unordered);
+    }
+    for frame in 0..4 {
+        let fresh = multi_frame_capture();
+        assert_eq!(
+            Frame::build(&fresh, frame).unwrap().unordered,
+            sequential_results[frame as usize],
+            "frame {frame}"
+        );
+    }
+    assert_eq!(
+        Frame::build(&sequential, 1).unwrap().unordered,
+        sequential_results[1]
+    );
+    assert!(
+        sequential_results[1]
+            .iter()
+            .any(|span| span.resource == buffer())
+    );
+    assert!(
+        !sequential_results[2]
+            .iter()
+            .any(|span| span.resource == buffer())
+    );
+}
+
 #[test]
 fn frame_ops_for_upgrades_cross_frame_acquire_and_accumulates_sparse_binds() {
     let mut capture = capture();

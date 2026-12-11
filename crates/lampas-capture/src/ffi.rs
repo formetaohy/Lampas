@@ -1461,6 +1461,7 @@ pub type FnCopyImageToImage =
     unsafe extern "system" fn(vk::Device, *const vk::CopyImageToImageInfoEXT<'_>) -> vk::Result;
 
 pub struct DeviceNext {
+    pub device: vk::Device,
     pub destroy_device: FnDestroyDevice,
     pub create_buffer: FnCreateBuffer,
     pub destroy_buffer: FnDestroyBuffer,
@@ -1793,6 +1794,7 @@ impl DeviceNext {
                 }};
             }
             Self {
+                device,
                 destroy_device: load!(c"vkDestroyDevice"),
                 create_buffer: load!(c"vkCreateBuffer"),
                 destroy_buffer: load!(c"vkDestroyBuffer"),

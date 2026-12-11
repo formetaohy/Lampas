@@ -1238,7 +1238,7 @@ impl Replayer {
         let pass_mark = passes.len();
         let mut commands = capture.command_stream(recording)?;
         let mut cut = false;
-        for command in &mut commands {
+        while let Some(command) = commands.next_command() {
             if self
                 .remaining
                 .is_some_and(|remaining| remaining.commands == 0)

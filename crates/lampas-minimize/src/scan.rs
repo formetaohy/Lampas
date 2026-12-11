@@ -108,12 +108,12 @@ impl CapturePlan {
         let mut children: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for recording in capture.recordings.keys().copied().collect::<Vec<_>>() {
             let mut set = BTreeSet::new();
-            if let Ok(stream) = capture.command_stream(recording) {
-                for command in stream {
+            if let Ok(mut stream) = capture.command_stream(recording) {
+                while let Some(command) = stream.next_command() {
                     let Ok(command) = command else {
                         break;
                     };
-                    if let Command::ExecuteCommands { command_buffers } = command {
+                    if let Command::ExecuteCommands { command_buffers } = &*command {
                         for child in command_buffers {
                             set.insert(child.recording);
                         }
@@ -149,16 +149,18 @@ impl CapturePlan {
         }
         let mut stream_actions = BTreeSet::new();
         for recording in live.iter().copied() {
-            let Ok(stream) = capture.command_stream(recording) else {
+            let Ok(mut stream) = capture.command_stream(recording) else {
                 continue;
             };
-            for (ordinal, command) in stream.enumerate() {
+            let mut ordinal = 0usize;
+            while let Some(command) = stream.next_command() {
                 let Ok(command) = command else {
                     break;
                 };
                 if command.is_action() {
                     stream_actions.insert((recording, ordinal as u32));
                 }
+                ordinal += 1;
             }
         }
         let mut units: BTreeMap<(u32, u32), Unit> = BTreeMap::new();

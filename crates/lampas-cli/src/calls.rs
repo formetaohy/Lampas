@@ -1,13 +1,14 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use lampas_frame::{Capture, FrameOp};
 
-pub struct Call {
+pub struct Call<'a> {
     pub sequence: u64,
     pub queue: u32,
     pub recording: u32,
     pub depth: u32,
-    pub command: lampas_model::vulkan::Command,
+    pub command: Cow<'a, lampas_model::vulkan::Command>,
 }
 
 pub fn visit(
@@ -48,9 +49,9 @@ fn walk(
         return Ok(());
     }
     let mut stream = capture.command_stream(recording)?;
-    for command in stream.by_ref() {
+    while let Some(command) = stream.next_command() {
         let command = command?;
-        let children = match &command {
+        let children = match &*command {
             lampas_model::vulkan::Command::ExecuteCommands { command_buffers } => {
                 command_buffers.clone()
             }

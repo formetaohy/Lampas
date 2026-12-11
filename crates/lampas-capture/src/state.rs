@@ -4247,6 +4247,10 @@ pub fn with_command_buffer<R>(
     }
 }
 
+pub fn command_buffer_next(command_buffer: vk::CommandBuffer) -> Option<Arc<DeviceNext>> {
+    command_buffer_table_value(command_buffer.as_raw() as usize).map(|(_, next, _)| next)
+}
+
 pub fn queue_next(queue: vk::Queue) -> Option<Arc<DeviceNext>> {
     queue_data_of(queue).map(|data| data.next)
 }

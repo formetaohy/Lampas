@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -131,25 +132,23 @@ impl CommandStream {
     }
 }
 
-impl Iterator for CommandStream {
-    type Item = Result<Command, Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl CommandStream {
+    pub fn next_command(&mut self) -> Option<Result<Cow<'_, Command>, Error>> {
         if self.remaining == 0 {
             return None;
         }
         match &mut self.source {
             Source::Memory { commands, position } => {
-                let command = commands.get(*position).cloned()?;
+                let command = commands.get(*position)?;
                 *position += 1;
                 self.remaining = self.remaining.saturating_sub(1);
-                Some(Ok(command))
+                Some(Ok(Cow::Borrowed(command)))
             }
             Source::File { cursor, block } => loop {
                 if let Some(active) = block.as_mut() {
                     if let Some(command) = active.next() {
                         self.remaining -= 1;
-                        return Some(command.map_err(Error::Model));
+                        return Some(command.map(Cow::Owned).map_err(Error::Model));
                     }
                     *block = None;
                 }
@@ -168,10 +167,4 @@ impl Iterator for CommandStream {
             },
         }
     }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining as usize, Some(self.remaining as usize))
-    }
 }
-
-impl ExactSizeIterator for CommandStream {}

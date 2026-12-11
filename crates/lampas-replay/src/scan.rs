@@ -57,10 +57,13 @@ impl FrameScan {
             clock += 1;
             let base = BuildPosition(sequence, clock);
             let mut events = Vec::new();
-            for (step, command) in capture.command_stream(recording)?.enumerate() {
+            let mut stream = capture.command_stream(recording)?;
+            let mut step = 0usize;
+            while let Some(command) = stream.next_command() {
                 let command = command?;
                 let position = BuildPosition(base.0, base.1.wrapping_add(step as u32));
-                match &command {
+                step += 1;
+                match &*command {
                     Command::ExecuteCommands { command_buffers } => {
                         for child in command_buffers {
                             pending.push((sequence, child.recording));

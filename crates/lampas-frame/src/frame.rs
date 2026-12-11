@@ -2425,7 +2425,7 @@ impl<'a> Walker<'a> {
         let index_before = self.recording_index;
         self.recording = recording;
         self.recording_index = 0;
-        for command in stream.by_ref() {
+        while let Some(command) = stream.next_command() {
             if self.ordinal_count >= MAX_EXECUTED_COMMANDS {
                 self.budget = Some(CommandBudget {
                     recording,

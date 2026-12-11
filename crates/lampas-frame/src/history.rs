@@ -1924,15 +1924,15 @@ fn walk(
         return Ok(());
     }
     let mut stream = capture.command_stream(recording)?;
-    for command in &mut stream {
+    while let Some(command) = stream.next_command() {
         let command = command?;
         let current = *ordinal;
         *ordinal = ordinal.saturating_add(1);
         if wanted.contains(&current) {
-            commands.insert(current, command);
+            commands.insert(current, command.into_owned());
             continue;
         }
-        if let Command::ExecuteCommands { command_buffers } = &command {
+        if let Command::ExecuteCommands { command_buffers } = &*command {
             for child in command_buffers {
                 walk(capture, child.recording, visited, ordinal, wanted, commands)?;
             }

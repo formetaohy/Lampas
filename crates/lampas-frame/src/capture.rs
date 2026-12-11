@@ -291,6 +291,26 @@ pub struct Capture {
     pub blockers: Vec<String>,
     command_cache: CommandCache,
     frame_op_index: FrameOpIndexCache,
+    frontier_cache: FrontierCache,
+}
+
+type FrontierStamp = (usize, usize, usize, usize);
+type FrontierCacheEntry = Option<(FrontierStamp, crate::frontier::FrontierState)>;
+
+#[derive(Clone, Default)]
+struct FrontierCache {
+    entries: std::sync::Arc<std::sync::RwLock<FrontierCacheEntry>>,
+}
+
+impl std::fmt::Debug for FrontierCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let built = self
+            .entries
+            .read()
+            .map(|entries| entries.is_some())
+            .unwrap_or(false);
+        write!(formatter, "FrontierCache({built})")
+    }
 }
 
 #[derive(Clone)]
@@ -463,6 +483,7 @@ impl Capture {
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
             frame_op_index: FrameOpIndexCache::default(),
+            frontier_cache: FrontierCache::default(),
         }
     }
 
@@ -859,6 +880,27 @@ impl Capture {
         }
     }
 
+    pub(crate) fn frontier_cache_lock(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, FrontierCacheEntry> {
+        self.frontier_cache
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn ops_of_frame(&self, frame: u32) -> Vec<&FrameOp> {
+        let index = self.frame_op_index.build(&self.frame_ops);
+        match index.buckets.get(&frame) {
+            Some(bucket) => bucket
+                .positions
+                .iter()
+                .map(|&position| &self.frame_ops[position])
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     pub fn frame_ops_for(&self, frame: u32) -> impl Iterator<Item = &FrameOp> {
         let index = self.frame_op_index.build(&self.frame_ops);
         let ops = &self.frame_ops;
@@ -959,11 +1001,11 @@ impl Capture {
         if let Some(commands) = self.command_cache.get(recording) {
             return Ok(crate::stream::CommandStream::cached(recording, commands));
         }
-        let stream = crate::stream::CommandStream::open(&self.path, recording, entry)?;
+        let mut stream = crate::stream::CommandStream::open(&self.path, recording, entry)?;
         let mut decoded: Vec<lampas_model::vulkan::Command> =
             Vec::with_capacity(stream.len() as usize);
-        for command in stream {
-            decoded.push(command?);
+        while let Some(command) = stream.next_command() {
+            decoded.push(command?.into_owned());
         }
         let commands = std::sync::Arc::new(decoded);
         self.command_cache

@@ -6,7 +6,9 @@ use crate::order::{
 };
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{HostEventKind, Object};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+type ReleaseKey = (ObjectId, u32, u32, u32, Vec<(u64, u64)>);
 
 struct ReleaseHalf {
     resource: ObjectId,
@@ -17,69 +19,91 @@ struct ReleaseHalf {
     destination_family: u32,
 }
 
-pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::Error> {
-    let mut frontier = Frontier::default();
-    if frame == 0 {
-        return Ok(frontier);
-    }
-    let mut pending: BTreeMap<ObjectId, std::collections::VecDeque<FrontierSignal>> =
-        BTreeMap::new();
-    let mut waits: BTreeMap<ObjectId, Vec<u64>> = BTreeMap::new();
-    for operation in &capture.frame_ops {
-        if operation.frame_index() != frame {
-            continue;
+#[derive(Clone, Default)]
+struct FoldCell {
+    writer: Option<usize>,
+    readers: BTreeMap<u32, usize>,
+}
+
+struct FoldResource {
+    cells: BTreeMap<u64, (u64, FoldCell)>,
+}
+
+pub(crate) struct FrontierState {
+    advanced: u32,
+    pending: BTreeMap<ObjectId, VecDeque<FrontierSignal>>,
+    timeline: BTreeSet<ObjectId>,
+    latest_event: BTreeMap<ObjectId, FrontierEvent>,
+    latest_release: BTreeMap<ReleaseKey, ReleaseHalf>,
+    families: BTreeMap<u32, u32>,
+    folds: BTreeMap<ObjectId, FoldResource>,
+    accesses: Vec<FrontierAccess>,
+}
+
+impl FrontierState {
+    fn new(capture: &Capture) -> Self {
+        Self {
+            advanced: 0,
+            pending: BTreeMap::new(),
+            timeline: capture
+                .objects
+                .iter()
+                .filter_map(|entry| match &entry.object {
+                    Object::Semaphore(semaphore) if semaphore.timeline => Some(entry.id),
+                    _ => None,
+                })
+                .collect(),
+            latest_event: BTreeMap::new(),
+            latest_release: BTreeMap::new(),
+            families: capture
+                .queues
+                .values()
+                .map(|info| (info.id, info.family))
+                .collect(),
+            folds: BTreeMap::new(),
+            accesses: Vec::new(),
         }
+    }
+
+    fn advance(&mut self, capture: &Capture, target: u32) -> Result<(), crate::Error> {
+        while self.advanced < target {
+            let frame = self.advanced;
+            for operation in capture.ops_of_frame(frame) {
+                self.absorb_operation(operation);
+            }
+            let events = Frame::walk_events(capture, frame)?;
+            let mut frame_accesses: Vec<FrontierAccess> = Vec::new();
+            for (position, event) in events.iter().enumerate() {
+                let mut halves: Vec<ReleaseHalf> = Vec::new();
+                convert_event(
+                    capture,
+                    event,
+                    position,
+                    &mut self.latest_event,
+                    &mut halves,
+                    &mut frame_accesses,
+                );
+                for half in halves {
+                    self.absorb_release(half);
+                }
+            }
+            frame_accesses.sort_by_key(|entry| (entry.sequence, entry.index));
+            for access in frame_accesses {
+                self.insert_access(capture, access);
+            }
+            self.advanced += 1;
+        }
+        Ok(())
+    }
+
+    fn absorb_operation(&mut self, operation: &FrameOp) {
         match operation {
             FrameOp::Submit(submission) => {
                 for wait in &submission.waits {
-                    waits.entry(wait.semaphore).or_default().push(wait.value);
-                }
-            }
-            FrameOp::SparseBind(bind) => {
-                for wait in &bind.waits {
-                    waits.entry(wait.semaphore).or_default().push(wait.value);
-                }
-            }
-            FrameOp::Present(present) => {
-                for wait in &present.waits {
-                    waits.entry(wait.semaphore).or_default().push(wait.value);
-                }
-            }
-            FrameOp::HostEvent(event) => {
-                if let HostEventKind::SemaphoreWait { semaphores } = &event.kind {
-                    for (semaphore, value) in semaphores {
-                        waits.entry(*semaphore).or_default().push(*value);
-                    }
-                }
-            }
-            FrameOp::Acquire(_)
-            | FrameOp::EventStates(_)
-            | FrameOp::HostImage(_)
-            | FrameOp::HostWrite(_)
-            | FrameOp::QueryPoolReset(_) => {}
-        }
-    }
-    let mut history_frames: BTreeSet<u32> = BTreeSet::new();
-    let timeline: BTreeSet<ObjectId> = capture
-        .objects
-        .iter()
-        .filter_map(|entry| match &entry.object {
-            Object::Semaphore(semaphore) if semaphore.timeline => Some(entry.id),
-            _ => None,
-        })
-        .collect();
-    for operation in &capture.frame_ops {
-        if operation.frame_index() >= frame {
-            continue;
-        }
-        history_frames.insert(operation.frame_index());
-        match operation {
-            FrameOp::Submit(submission) => {
-                for wait in &submission.waits {
-                    consume(&mut pending, wait.semaphore, &timeline);
+                    consume(&mut self.pending, wait.semaphore, &self.timeline);
                 }
                 for signal in &submission.signals {
-                    pending
+                    self.pending
                         .entry(signal.semaphore)
                         .or_default()
                         .push_back(FrontierSignal {
@@ -92,7 +116,7 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
             }
             FrameOp::Acquire(acquire) => {
                 if let Some(semaphore) = acquire.semaphore {
-                    pending
+                    self.pending
                         .entry(semaphore)
                         .or_default()
                         .push_back(FrontierSignal {
@@ -105,12 +129,12 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
             }
             FrameOp::Present(present) => {
                 for wait in &present.waits {
-                    consume(&mut pending, wait.semaphore, &timeline);
+                    consume(&mut self.pending, wait.semaphore, &self.timeline);
                 }
             }
             FrameOp::HostEvent(event) => match &event.kind {
                 HostEventKind::SemaphoreSignal { semaphore, value } => {
-                    pending
+                    self.pending
                         .entry(*semaphore)
                         .or_default()
                         .push_back(FrontierSignal {
@@ -122,17 +146,17 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
                 }
                 HostEventKind::SemaphoreWait { semaphores } => {
                     for (semaphore, _) in semaphores {
-                        consume(&mut pending, *semaphore, &timeline);
+                        consume(&mut self.pending, *semaphore, &self.timeline);
                     }
                 }
                 _ => {}
             },
             FrameOp::SparseBind(bind) => {
                 for wait in &bind.waits {
-                    consume(&mut pending, wait.semaphore, &timeline);
+                    consume(&mut self.pending, wait.semaphore, &self.timeline);
                 }
                 for signal in &bind.signals {
-                    pending
+                    self.pending
                         .entry(signal.semaphore)
                         .or_default()
                         .push_back(FrontierSignal {
@@ -149,51 +173,10 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
             | FrameOp::QueryPoolReset(_) => {}
         }
     }
-    let history = collect_history(capture, &history_frames)?;
-    frontier.events = history.events;
-    let mut signals: Vec<FrontierSignal> = Vec::new();
-    for (semaphore, queue) in pending {
-        if timeline.contains(&semaphore) {
-            let Some(thresholds) = waits.get(&semaphore) else {
-                continue;
-            };
-            let list: Vec<FrontierSignal> = queue.into_iter().collect();
-            let distinct: BTreeSet<u64> = thresholds.iter().copied().collect();
-            let mut kept: Vec<usize> = Vec::new();
-            for threshold in distinct {
-                let earliest = list
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, signal)| signal.value >= threshold)
-                    .min_by_key(|(_, signal)| signal.sequence)
-                    .map(|(position, _)| position);
-                let latest = list
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, signal)| signal.value >= threshold)
-                    .max_by_key(|(_, signal)| signal.sequence)
-                    .map(|(position, _)| position);
-                kept.extend(earliest);
-                kept.extend(latest);
-            }
-            kept.sort_unstable();
-            kept.dedup();
-            signals.extend(kept.into_iter().map(|position| list[position].clone()));
-        } else if waits.contains_key(&semaphore) {
-            signals.extend(queue);
-        }
-    }
-    signals.sort_by_key(|signal| signal.sequence);
-    frontier.signals = signals;
-    let families: BTreeMap<u32, u32> = capture
-        .queues
-        .values()
-        .map(|info| (info.id, info.family))
-        .collect();
-    let mut latest: BTreeMap<ReleaseKey, ReleaseHalf> = BTreeMap::new();
-    for half in history.halves {
-        if families.get(&half.queue).copied() != Some(half.source_family) {
-            continue;
+
+    fn absorb_release(&mut self, half: ReleaseHalf) {
+        if self.families.get(&half.queue).copied() != Some(half.source_family) {
+            return;
         }
         let key = (
             half.resource,
@@ -202,63 +185,194 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
             half.queue,
             half.spans.clone(),
         );
-        match latest.get(&key) {
+        match self.latest_release.get(&key) {
             Some(existing) if existing.submission > half.submission => {}
             _ => {
-                latest.insert(key, half);
+                self.latest_release.insert(key, half);
             }
         }
     }
-    frontier.releases = latest
-        .into_values()
-        .map(|half| FrontierRelease {
-            resource: half.resource,
-            queue: half.queue,
-            submission: half.submission,
-            spans: half.spans,
-            source_family: half.source_family,
-            destination_family: half.destination_family,
-        })
-        .collect();
-    let mut accesses = history.accesses;
-    accesses.sort_by_key(|entry| (entry.sequence, entry.index));
-    frontier.accesses = fold_accesses(capture, accesses);
-    Ok(frontier)
-}
 
-type ReleaseKey = (ObjectId, u32, u32, u32, Vec<(u64, u64)>);
-
-struct CollectedHistory {
-    events: Vec<FrontierEvent>,
-    halves: Vec<ReleaseHalf>,
-    accesses: Vec<FrontierAccess>,
-}
-
-fn collect_history(
-    capture: &Capture,
-    history_frames: &BTreeSet<u32>,
-) -> Result<CollectedHistory, crate::Error> {
-    let mut latest_event: BTreeMap<ObjectId, FrontierEvent> = BTreeMap::new();
-    let mut halves: Vec<ReleaseHalf> = Vec::new();
-    let mut accesses: Vec<FrontierAccess> = Vec::new();
-    for &previous in history_frames {
-        let events = Frame::walk_events(capture, previous)?;
-        for (position, event) in events.iter().enumerate() {
-            convert_event(
-                capture,
-                event,
-                position,
-                &mut latest_event,
-                &mut halves,
-                &mut accesses,
-            );
+    fn insert_access(&mut self, capture: &Capture, access: FrontierAccess) {
+        let position = self.accesses.len();
+        let resource = access.resource;
+        let length = space_of(capture, resource).len();
+        let fold = self.folds.entry(resource).or_insert_with(|| {
+            let mut cells: BTreeMap<u64, (u64, FoldCell)> = BTreeMap::new();
+            cells.insert(0, (length, FoldCell::default()));
+            FoldResource { cells }
+        });
+        let cells = &mut fold.cells;
+        for &(start, end) in &access.spans {
+            if start >= end || start >= length {
+                continue;
+            }
+            let end = end.min(length);
+            for boundary in [start, end] {
+                if cells.contains_key(&boundary) {
+                    continue;
+                }
+                let Some((key, (stop, owner))) = cells
+                    .range(..boundary)
+                    .next_back()
+                    .map(|(key, value)| (*key, value.clone()))
+                else {
+                    continue;
+                };
+                if boundary >= stop {
+                    continue;
+                }
+                cells.insert(key, (boundary, owner.clone()));
+                cells.insert(boundary, (stop, owner));
+            }
+            for (_, cell) in cells.range_mut(start..end) {
+                if access.write {
+                    cell.1.writer = Some(position);
+                    cell.1.readers.clear();
+                } else {
+                    cell.1.readers.insert(access.queue, position);
+                }
+            }
         }
+        let mut stored = access;
+        stored.spans = Vec::new();
+        self.accesses.push(stored);
     }
-    Ok(CollectedHistory {
-        events: latest_event.into_values().collect(),
-        halves,
-        accesses,
-    })
+
+    fn snapshot(&self, capture: &Capture, frame: u32) -> Frontier {
+        let mut frontier = Frontier::default();
+        let mut waits: BTreeMap<ObjectId, Vec<u64>> = BTreeMap::new();
+        for operation in capture.ops_of_frame(frame) {
+            match operation {
+                FrameOp::Submit(submission) => {
+                    for wait in &submission.waits {
+                        waits.entry(wait.semaphore).or_default().push(wait.value);
+                    }
+                }
+                FrameOp::SparseBind(bind) => {
+                    for wait in &bind.waits {
+                        waits.entry(wait.semaphore).or_default().push(wait.value);
+                    }
+                }
+                FrameOp::Present(present) => {
+                    for wait in &present.waits {
+                        waits.entry(wait.semaphore).or_default().push(wait.value);
+                    }
+                }
+                FrameOp::HostEvent(event) => {
+                    if let HostEventKind::SemaphoreWait { semaphores } = &event.kind {
+                        for (semaphore, value) in semaphores {
+                            waits.entry(*semaphore).or_default().push(*value);
+                        }
+                    }
+                }
+                FrameOp::Acquire(_)
+                | FrameOp::EventStates(_)
+                | FrameOp::HostImage(_)
+                | FrameOp::HostWrite(_)
+                | FrameOp::QueryPoolReset(_) => {}
+            }
+        }
+        let mut signals: Vec<FrontierSignal> = Vec::new();
+        for (semaphore, queue) in &self.pending {
+            if self.timeline.contains(semaphore) {
+                let Some(thresholds) = waits.get(semaphore) else {
+                    continue;
+                };
+                let distinct: BTreeSet<u64> = thresholds.iter().copied().collect();
+                let mut kept: Vec<usize> = Vec::new();
+                for threshold in distinct {
+                    let earliest = queue
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, signal)| signal.value >= threshold)
+                        .min_by_key(|(_, signal)| signal.sequence)
+                        .map(|(position, _)| position);
+                    let latest = queue
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, signal)| signal.value >= threshold)
+                        .max_by_key(|(_, signal)| signal.sequence)
+                        .map(|(position, _)| position);
+                    kept.extend(earliest);
+                    kept.extend(latest);
+                }
+                kept.sort_unstable();
+                kept.dedup();
+                signals.extend(kept.into_iter().map(|position| queue[position].clone()));
+            } else if waits.contains_key(semaphore) {
+                signals.extend(queue.iter().cloned());
+            }
+        }
+        signals.sort_by_key(|signal| signal.sequence);
+        frontier.signals = signals;
+        frontier.events = self.latest_event.values().cloned().collect();
+        frontier.releases = self
+            .latest_release
+            .values()
+            .map(|half| FrontierRelease {
+                resource: half.resource,
+                queue: half.queue,
+                submission: half.submission,
+                spans: half.spans.clone(),
+                source_family: half.source_family,
+                destination_family: half.destination_family,
+            })
+            .collect();
+        let mut spans: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
+        for fold in self.folds.values() {
+            for (&start, &(stop, ref cell)) in &fold.cells {
+                if let Some(position) = cell.writer {
+                    push_span(&mut spans, position, start, stop);
+                }
+                for &position in cell.readers.values() {
+                    push_span(&mut spans, position, start, stop);
+                }
+            }
+        }
+        let mut accesses: Vec<FrontierAccess> = spans
+            .into_iter()
+            .map(|(position, spans)| {
+                let mut entry = self.accesses[position].clone();
+                entry.spans = spans;
+                entry
+            })
+            .collect();
+        accesses.sort_by_key(|entry| (entry.sequence, entry.index));
+        frontier.accesses = accesses;
+        frontier
+    }
+}
+
+fn push_span(spans: &mut BTreeMap<usize, Vec<(u64, u64)>>, position: usize, start: u64, stop: u64) {
+    let covered = spans.entry(position).or_default();
+    match covered.last_mut() {
+        Some(last) if last.1 == start => last.1 = stop,
+        _ => covered.push((start, stop)),
+    }
+}
+
+pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::Error> {
+    if frame == 0 {
+        return Ok(Frontier::default());
+    }
+    let stamp = (
+        capture.frame_ops.len(),
+        capture.objects.len(),
+        capture.recordings.len(),
+        capture.queues.len(),
+    );
+    let mut cache = capture.frontier_cache_lock();
+    let reset = match cache.as_ref() {
+        Some((cached, state)) => *cached != stamp || frame < state.advanced,
+        None => true,
+    };
+    if reset {
+        *cache = Some((stamp, FrontierState::new(capture)));
+    }
+    let (_, state) = cache.as_mut().expect("frontier cache was just populated");
+    state.advance(capture, frame)?;
+    Ok(state.snapshot(capture, frame))
 }
 
 fn convert_event(
@@ -362,88 +476,8 @@ fn convert_event(
     }
 }
 
-#[derive(Clone, Default)]
-struct FoldCell {
-    writer: Option<usize>,
-    readers: BTreeMap<u32, usize>,
-}
-
-fn fold_accesses(capture: &Capture, accesses: Vec<FrontierAccess>) -> Vec<FrontierAccess> {
-    let mut resources: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
-    for (position, entry) in accesses.iter().enumerate() {
-        resources.entry(entry.resource).or_default().push(position);
-    }
-    let mut spans: Vec<Vec<(u64, u64)>> = vec![Vec::new(); accesses.len()];
-    for positions in resources.values() {
-        let resource = accesses[positions[0]].resource;
-        let length = space_of(capture, resource).len();
-        let mut cells: BTreeMap<u64, (u64, FoldCell)> = BTreeMap::new();
-        cells.insert(0, (length, FoldCell::default()));
-        for &position in positions {
-            let access = &accesses[position];
-            for &(start, end) in &access.spans {
-                if start >= end || start >= length {
-                    continue;
-                }
-                let end = end.min(length);
-                for boundary in [start, end] {
-                    if cells.contains_key(&boundary) {
-                        continue;
-                    }
-                    let Some((key, (stop, owner))) = cells
-                        .range(..boundary)
-                        .next_back()
-                        .map(|(key, value)| (*key, value.clone()))
-                    else {
-                        continue;
-                    };
-                    if boundary >= stop {
-                        continue;
-                    }
-                    cells.insert(key, (boundary, owner.clone()));
-                    cells.insert(boundary, (stop, owner));
-                }
-                for (_, cell) in cells.range_mut(start..end) {
-                    if access.write {
-                        cell.1.writer = Some(position);
-                        cell.1.readers.clear();
-                    } else {
-                        cell.1.readers.insert(access.queue, position);
-                    }
-                }
-            }
-        }
-        let mut covered: Vec<(u64, u64, usize)> = Vec::new();
-        for (&start, &(stop, ref cell)) in &cells {
-            if let Some(position) = cell.writer {
-                covered.push((start, stop, position));
-            }
-            for &position in cell.readers.values() {
-                covered.push((start, stop, position));
-            }
-        }
-        for (start, stop, position) in covered {
-            match spans[position].last_mut() {
-                Some(last) if last.1 == start => last.1 = stop,
-                _ => spans[position].push((start, stop)),
-            }
-        }
-    }
-    accesses
-        .into_iter()
-        .enumerate()
-        .filter_map(|(position, mut entry)| {
-            if spans[position].is_empty() {
-                return None;
-            }
-            entry.spans = std::mem::take(&mut spans[position]);
-            Some(entry)
-        })
-        .collect()
-}
-
 fn consume(
-    pending: &mut BTreeMap<ObjectId, std::collections::VecDeque<FrontierSignal>>,
+    pending: &mut BTreeMap<ObjectId, VecDeque<FrontierSignal>>,
     semaphore: ObjectId,
     timeline: &BTreeSet<ObjectId>,
 ) {

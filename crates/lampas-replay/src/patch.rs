@@ -185,7 +185,9 @@ impl Patcher {
             if !capture.recordings.contains_key(recording) {
                 continue;
             }
-            for (ordinal, command) in capture.command_stream(*recording)?.enumerate() {
+            let mut stream = capture.command_stream(*recording)?;
+            let mut ordinal = 0usize;
+            while let Some(command) = stream.next_command() {
                 let command = command?;
                 declare_positions(
                     capture,
@@ -195,6 +197,7 @@ impl Patcher {
                     &mut memory,
                     &mut positions,
                 )?;
+                ordinal += 1;
             }
         }
         for chain in capture.acceleration_builds.values() {
@@ -865,13 +868,14 @@ fn propagate_copies(
             if !capture.recordings.contains_key(recording) {
                 continue;
             }
-            for command in capture.command_stream(*recording)? {
+            let mut stream = capture.command_stream(*recording)?;
+            while let Some(command) = stream.next_command() {
                 let command = command?;
                 let Command::CopyBuffer {
                     source,
                     destination,
                     regions,
-                } = &command
+                } = &*command
                 else {
                     continue;
                 };

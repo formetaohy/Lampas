@@ -828,9 +828,10 @@ impl Scene {
 
     fn acceleration_structure_size(&self, capture: &Capture, id: ObjectId) -> Result<u64, Error> {
         for recording in capture.command_runs.keys() {
-            for command in capture.command_stream(*recording)? {
+            let mut stream = capture.command_stream(*recording)?;
+            while let Some(command) = stream.next_command() {
                 let command = command?;
-                let Command::BuildAccelerationStructures { builds } = &command else {
+                let Command::BuildAccelerationStructures { builds } = &*command else {
                     continue;
                 };
                 let Some(build) = builds.iter().find(|build| build.destination == id) else {
