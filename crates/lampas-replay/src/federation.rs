@@ -4,7 +4,7 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 
-use crate::device::Profile;
+use crate::device::DevicePlan;
 use crate::error::Error;
 use crate::realm::Realm;
 
@@ -101,7 +101,21 @@ impl Federation {
         if capture.devices.is_empty() {
             return Err(Error::NoDevice);
         }
-        let shared = Profile::shared(capture)?;
+        let plans: Vec<DevicePlan> = (0..capture.devices.len())
+            .map(|index| DevicePlan::of(capture, index))
+            .collect::<Result<_, Error>>()?;
+        Self::create_planned(&plans, validate, buffer_device_address)
+    }
+
+    pub fn create_planned(
+        plans: &[DevicePlan],
+        validate: bool,
+        buffer_device_address: bool,
+    ) -> Result<Self, Error> {
+        if plans.is_empty() {
+            return Err(Error::NoDevice);
+        }
+        let shared = plans[0].profile.clone();
         let entry =
             unsafe { ash::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
         trace("entry loaded");
@@ -221,32 +235,58 @@ impl Federation {
             None
         };
         let mut warnings: Vec<String> = Vec::new();
-        let mut realms = Vec::with_capacity(capture.devices.len());
-        for index in 0..capture.devices.len() {
-            match Realm::create(
-                &entry,
-                &instance,
-                capture,
-                index,
-                buffer_device_address,
-                &mut warnings,
-            ) {
-                Ok(realm) => realms.push(realm),
+        let mut realms = Vec::with_capacity(plans.len());
+        let mut first_error: Option<Error> = None;
+        let results: Vec<Result<(Vec<String>, Realm), Error>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(plans.len());
+            for plan in plans {
+                handles.push(scope.spawn(|| {
+                    let mut local_warnings = Vec::new();
+                    let result = Realm::create_planned(
+                        &entry,
+                        &instance,
+                        plan,
+                        buffer_device_address,
+                        &mut local_warnings,
+                    );
+                    result.map(|realm| (local_warnings, realm))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .expect("lampas realm creation thread must not panic")
+                })
+                .collect()
+        });
+        for result in results {
+            match result {
+                Ok((mut local_warnings, realm)) => {
+                    warnings.append(&mut local_warnings);
+                    realms.push(realm);
+                }
                 Err(error) => {
-                    drop(realms);
-                    if let Some(validation) = validation.as_ref() {
-                        unsafe {
-                            validation
-                                .loader
-                                .destroy_debug_utils_messenger(validation.messenger, None);
-                            instance.destroy_instance(None);
-                        }
-                    } else {
-                        unsafe { instance.destroy_instance(None) };
+                    if first_error.is_none() {
+                        first_error = Some(error);
                     }
-                    return Err(error);
                 }
             }
+        }
+        if let Some(error) = first_error {
+            drop(realms);
+            if let Some(validation) = validation.as_ref() {
+                unsafe {
+                    validation
+                        .loader
+                        .destroy_debug_utils_messenger(validation.messenger, None);
+                    instance.destroy_instance(None);
+                }
+            } else {
+                unsafe { instance.destroy_instance(None) };
+            }
+            return Err(error);
         }
         Ok(Self {
             entry,

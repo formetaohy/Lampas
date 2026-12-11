@@ -407,7 +407,7 @@ fn serve_encode(lanes: Arc<Lanes>) {
 
 pub struct Executor {
     lanes: Arc<Lanes>,
-    prepare_worker: Option<JoinHandle<()>>,
+    prepare_workers: Vec<JoinHandle<()>>,
     encode_workers: Vec<JoinHandle<()>>,
     sequence: u64,
 }
@@ -425,13 +425,16 @@ impl Executor {
                 map: Mutex::new(BTreeMap::new()),
             },
         });
-        let prepare_worker = {
+        let mut prepare_workers = Vec::new();
+        for index in 0..worker_count() {
             let lanes = Arc::clone(&lanes);
-            std::thread::Builder::new()
-                .name("lampas-readback-prepare".to_owned())
-                .spawn(move || serve_prepare(lanes))
-                .expect("lampas readback prepare worker must start")
-        };
+            prepare_workers.push(
+                std::thread::Builder::new()
+                    .name(format!("lampas-readback-prepare-{index}"))
+                    .spawn(move || serve_prepare(lanes))
+                    .expect("lampas readback prepare worker must start"),
+            );
+        }
         let mut encode_workers = Vec::new();
         for index in 0..worker_count() {
             let lanes = Arc::clone(&lanes);
@@ -444,7 +447,7 @@ impl Executor {
         }
         Self {
             lanes,
-            prepare_worker: Some(prepare_worker),
+            prepare_workers,
             encode_workers,
             sequence: 0,
         }
@@ -573,7 +576,7 @@ impl Drop for Executor {
     fn drop(&mut self) {
         self.lanes.prepare.close();
         self.lanes.encode.close();
-        if let Some(worker) = self.prepare_worker.take() {
+        for worker in std::mem::take(&mut self.prepare_workers) {
             let _ = worker.join();
         }
         for worker in std::mem::take(&mut self.encode_workers) {

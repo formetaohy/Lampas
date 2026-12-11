@@ -11,15 +11,31 @@ pub enum Coverage {
 }
 
 #[derive(Clone, Default)]
-pub struct DirtyRanges {
-    ranges: Vec<(u64, u64)>,
+pub struct IntervalMap {
+    ranges: BTreeMap<u64, u64>,
     whole: bool,
 }
 
-const SPAN_LIMIT: usize = 512;
+impl IntervalMap {
+    pub fn is_empty(&self) -> bool {
+        !self.whole && self.ranges.is_empty()
+    }
 
-impl DirtyRanges {
-    pub fn note(&mut self, start: u64, end: u64) {
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        if self.whole {
+            Coverage::Whole
+        } else if self.ranges.is_empty() {
+            Coverage::Clean
+        } else {
+            Coverage::Ranges
+        }
+    }
+
+    pub fn insert(&mut self, start: u64, end: u64) {
         if end == u64::MAX {
             self.whole = true;
             self.ranges.clear();
@@ -28,90 +44,139 @@ impl DirtyRanges {
         if self.whole || end <= start {
             return;
         }
-        let first = self.ranges.partition_point(|&(_, hi)| hi < start);
         let mut start = start;
         let mut end = end;
-        let mut tail = first;
-        while tail < self.ranges.len() && self.ranges[tail].0 <= end {
-            start = start.min(self.ranges[tail].0);
-            end = end.max(self.ranges[tail].1);
-            tail += 1;
+        if let Some((&pred_start, &pred_end)) = self.ranges.range(..=start).next_back()
+            && pred_end >= start
+        {
+            start = pred_start;
+            end = end.max(pred_end);
+            self.ranges.remove(&pred_start);
         }
-        self.ranges.splice(first..tail, [(start, end)]);
-        let mut tolerance = 256u64;
-        while self.ranges.len() > SPAN_LIMIT {
-            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len());
-            for &(lo, hi) in &self.ranges {
-                match merged.last_mut() {
-                    Some((last_lo, last_hi)) if lo.saturating_sub(*last_hi) <= tolerance => {
-                        *last_hi = hi.max(*last_hi);
-                        *last_lo = lo.min(*last_lo);
-                    }
-                    _ => merged.push((lo, hi)),
-                }
+        let overlapping: Vec<u64> = self
+            .ranges
+            .range(start..=end)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in overlapping {
+            if let Some(&existing_end) = self.ranges.get(&key) {
+                end = end.max(existing_end);
+                self.ranges.remove(&key);
             }
-            if merged.len() == self.ranges.len() {
-                let lower = merged.first().map(|&(lo, _)| lo).unwrap_or(0);
-                let upper = merged.last().map(|&(_, hi)| hi).unwrap_or(0);
-                self.ranges.clear();
-                self.ranges.push((lower, upper));
-                break;
-            }
-            self.ranges = merged;
-            tolerance = tolerance.saturating_mul(4);
         }
-    }
-
-    pub fn coverage(&self) -> Coverage {
-        if self.whole {
-            return Coverage::Whole;
-        }
-        if self.ranges.is_empty() {
-            Coverage::Clean
-        } else {
-            Coverage::Ranges
-        }
-    }
-
-    pub fn merged(&self) -> Vec<(u64, u64)> {
-        self.ranges.clone()
+        self.ranges.insert(start, end);
     }
 
     pub fn subtract(&mut self, start: u64, end: u64) {
-        if end <= start {
+        if end <= start || self.whole {
             return;
         }
-        let mut kept = Vec::with_capacity(self.ranges.len());
-        for &(lo, hi) in &self.ranges {
-            if hi <= start || lo >= end {
-                kept.push((lo, hi));
-                continue;
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        if let Some((&pred_start, &pred_end)) = self.ranges.range(..=start).next_back()
+            && pred_end > start
+        {
+            self.ranges.remove(&pred_start);
+            if pred_start < start {
+                pieces.push((pred_start, start));
             }
-            if lo < start {
-                kept.push((lo, start));
-            }
-            if hi > end {
-                kept.push((end, hi));
+            if pred_end > end {
+                pieces.push((end, pred_end));
             }
         }
-        self.ranges = kept;
+        let overlapping: Vec<(u64, u64)> = self
+            .ranges
+            .range(start..end)
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        for (key, value) in overlapping {
+            self.ranges.remove(&key);
+            if value > end {
+                pieces.push((end, value));
+            }
+        }
+        for (piece_start, piece_end) in pieces {
+            self.ranges.insert(piece_start, piece_end);
+        }
     }
 
-    pub fn clip(&self, offset: u64, size: u64) -> Vec<(u64, u64)> {
+    pub fn intersects(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        if self.whole {
+            return true;
+        }
+        if let Some((_, &pred_end)) = self.ranges.range(..=start).next_back()
+            && pred_end > start
+        {
+            return true;
+        }
+        self.ranges
+            .range(start..end)
+            .next()
+            .is_some_and(|(&key, _)| key < end)
+    }
+
+    pub fn clipped(&self, offset: u64, size: u64) -> Vec<(u64, u64)> {
         let end = offset.saturating_add(size);
         match self.coverage() {
             Coverage::Clean => Vec::new(),
             Coverage::Whole => vec![(offset, size)],
-            Coverage::Ranges => self
-                .merged()
-                .iter()
-                .filter_map(|&(lo, hi)| {
+            Coverage::Ranges => {
+                let mut out = Vec::new();
+                if let Some((&pred_start, &pred_end)) = self.ranges.range(..=offset).next_back()
+                    && pred_end > offset
+                {
+                    let first = pred_start.max(offset);
+                    let last = pred_end.min(end);
+                    if last > first {
+                        out.push((first, last - first));
+                    }
+                }
+                for (&lo, &hi) in self.ranges.range(offset..end) {
                     let first = lo.max(offset);
                     let last = hi.min(end);
-                    (last > first).then_some((first, last - first))
-                })
-                .collect(),
+                    if last > first {
+                        out.push((first, last - first));
+                    }
+                }
+                out
+            }
         }
+    }
+
+    pub fn ranges(&self) -> Vec<(u64, u64)> {
+        self.ranges
+            .iter()
+            .map(|(&start, &end)| (start, end))
+            .collect()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct DirtyRanges {
+    pub map: IntervalMap,
+}
+
+impl DirtyRanges {
+    pub fn note(&mut self, start: u64, end: u64) {
+        self.map.insert(start, end);
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        self.map.coverage()
+    }
+
+    pub fn subtract(&mut self, start: u64, end: u64) {
+        self.map.subtract(start, end);
+    }
+
+    pub fn clip(&self, offset: u64, size: u64) -> Vec<(u64, u64)> {
+        self.map.clipped(offset, size)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 }
 
@@ -234,13 +299,13 @@ impl DirtyTracker {
         let Some(entry) = self.resources.get_mut(&resource) else {
             return;
         };
-        if entry.whole {
+        if entry.map.is_whole() {
             return;
         }
         for &(start, end) in ranges {
             entry.subtract(start, end);
         }
-        if entry.ranges.is_empty() {
+        if entry.is_empty() {
             self.resources.remove(&resource);
         }
     }
@@ -683,7 +748,7 @@ pub fn clip_ranges(resource: ObjectId, offset: u64, size: u64) -> Clip {
     {
         return Clip::Full;
     }
-    if baseline_buffer_bytes(resource).is_none() {
+    if !baseline_buffer_covers(resource, offset, offset.saturating_add(size)) {
         return Clip::Full;
     }
     let Some(dirty) = tracker.dirty(resource) else {
@@ -811,7 +876,7 @@ impl MemoryCoverage {
 
 #[derive(Default)]
 pub struct ResourceBaseline {
-    pub buffer: Option<Arc<Vec<u8>>>,
+    pub buffer: MemoryCoverage,
     pub memory: MemoryCoverage,
     pub image_layers: BTreeMap<(u32, u32, u32, u32), Arc<Vec<u8>>>,
 }
@@ -821,21 +886,45 @@ fn baselines() -> &'static RwLock<BTreeMap<ObjectId, ResourceBaseline>> {
     BASELINES.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
-pub fn baseline_buffer_bytes(resource: ObjectId) -> Option<Arc<Vec<u8>>> {
+pub fn baseline_buffer_view(
+    resource: ObjectId,
+    start: u64,
+    end: u64,
+) -> Vec<(u64, Arc<Vec<u8>>, u64)> {
     baselines()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&resource)
-        .and_then(|baseline| baseline.buffer.clone())
+        .map(|baseline| baseline.buffer.pieces(start, end))
+        .unwrap_or_default()
 }
 
-pub fn set_buffer_baseline(resource: ObjectId, bytes: Arc<Vec<u8>>) {
+pub fn baseline_buffer_covers(resource: ObjectId, start: u64, end: u64) -> bool {
+    if end <= start {
+        return true;
+    }
+    let table = baselines()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table
+        .get(&resource)
+        .is_some_and(|baseline| baseline.buffer.uncovered(start, end).is_empty())
+}
+
+pub fn insert_buffer_span(
+    resource: ObjectId,
+    start: u64,
+    len: u64,
+    bytes: Arc<Vec<u8>>,
+    offset: u64,
+) {
     baselines()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .entry(resource)
         .or_default()
-        .buffer = Some(bytes);
+        .buffer
+        .insert(start, len, bytes, offset);
 }
 
 pub fn baseline_memory_view(

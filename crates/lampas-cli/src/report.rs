@@ -2010,6 +2010,9 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                             .collect::<Vec<_>>()
                             .join(" ")
                     ),
+                    lampas_model::vulkan::HostEventKind::EventWait { event: target } => {
+                        format!("wait event {}", label(capture, *target))
+                    }
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;

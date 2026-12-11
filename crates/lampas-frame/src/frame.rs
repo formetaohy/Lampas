@@ -944,6 +944,7 @@ pub enum DeviceEvent {
     Wait { events: Vec<ObjectId> },
     HostSet { event: ObjectId },
     HostReset { event: ObjectId },
+    HostWait { event: ObjectId },
 }
 
 const fn carries_pass(kind: EventKind) -> bool {
@@ -1739,6 +1740,13 @@ impl Frame {
                                 format!("Reset fence(s) {names} on the host"),
                             )
                         }
+                        lampas_model::vulkan::HostEventKind::EventWait { event: target } => (
+                            EventKind::Event,
+                            format!(
+                                "Wait for event {} on the host",
+                                capture.object_label(*target)
+                            ),
+                        ),
                     };
                     let index = walker.push_leaf_with(kind, label, Vec::new());
                     if let lampas_model::vulkan::HostEventKind::Event { event: target, set } =
@@ -1748,6 +1756,12 @@ impl Frame {
                             true => Some(DeviceEvent::HostSet { event: *target }),
                             false => Some(DeviceEvent::HostReset { event: *target }),
                         };
+                    }
+                    if let lampas_model::vulkan::HostEventKind::EventWait { event: target } =
+                        &event.kind
+                    {
+                        walker.events[index].device_event =
+                            Some(DeviceEvent::HostWait { event: *target });
                     }
                 }
                 FrameOp::EventStates(states) => {

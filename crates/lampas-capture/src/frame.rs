@@ -1348,13 +1348,9 @@ impl Layer {
         let binding = buffer.memory;
         let memory = binding.memory?;
         let end = binding.offset.saturating_add(binding.size);
-        let overlaps = {
-            let ranges = tables().host_write_ranges_read();
-            ranges
-                .of(memory)
-                .iter()
-                .any(|&(start, stop)| start < end && binding.offset < stop)
-        };
+        let overlaps = tables()
+            .host_write_ranges_read()
+            .intersects(memory, binding.offset, end);
         if !overlaps {
             return None;
         }

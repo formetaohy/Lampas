@@ -19,8 +19,10 @@ pub mod schedule;
 pub mod transfer;
 pub mod verify;
 
+pub use device::DevicePlan;
 pub use error::Error;
+pub use federation::Federation;
 pub use replay::{
     Boundary, BufferRange, BufferRead, Comparison, Options, Profile, ProfileSpan, QueryComparison,
-    Report, ValidationReport, profile_frame, read_buffers, replay,
+    Report, ValidationReport, profile_frame, read_buffers, replay, replay_with_federation,
 };

@@ -24,6 +24,44 @@ pub unsafe extern "system" fn set_event(device: vk::Device, event: vk::Event) ->
     result
 }
 
+pub unsafe extern "system" fn wait_for_events(
+    device: vk::Device,
+    event_count: u32,
+    events: *const vk::Event,
+    wait_all: vk::Bool32,
+    timeout: u64,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let result = unsafe { (next.wait_for_events)(device, event_count, events, wait_all, timeout) };
+    if result != vk::Result::SUCCESS || events.is_null() || event_count == 0 {
+        return result;
+    }
+    let all = wait_all == vk::TRUE;
+    let mut handles: Vec<vk::Event> =
+        unsafe { std::slice::from_raw_parts(events, event_count as usize) }.to_vec();
+    if !all {
+        handles.retain(|event| {
+            let status = unsafe { (next.get_event_status)(device, *event) };
+            status == vk::Result::EVENT_SET
+        });
+        if handles.len() != 1 {
+            return result;
+        }
+    }
+    let _order = crate::order::submission_order();
+    let mut layer = state::layer();
+    for handle in handles {
+        let target = layer.object_id(ObjectKind::Event, handle.as_raw() as usize);
+        if target.is_none() {
+            return result;
+        }
+        layer.record_host_wait(lampas_model::vulkan::HostEventKind::EventWait { event: target });
+    }
+    result
+}
+
 pub unsafe extern "system" fn reset_event(device: vk::Device, event: vk::Event) -> vk::Result {
     let Some(next) = state::device_next(device) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;

@@ -508,6 +508,7 @@ pub enum HostEventKind {
     QueueIdle { queue: u32 },
     SemaphoreSignal { semaphore: ObjectId, value: u64 },
     FenceReset { fences: Vec<ObjectId> },
+    EventWait { event: ObjectId },
 }
 
 impl HostEventKind {
@@ -517,6 +518,7 @@ impl HostEventKind {
     const QUEUE_IDLE: u8 = 3;
     const SEMAPHORE_SIGNAL: u8 = 4;
     const FENCE_RESET: u8 = 5;
+    const EVENT_WAIT: u8 = 6;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -557,6 +559,10 @@ impl HostEventKind {
                     Ok(())
                 })?;
             }
+            Self::EventWait { event } => {
+                writer.u8(Self::EVENT_WAIT);
+                writer.u32(event.raw());
+            }
         }
         Ok(())
     }
@@ -585,6 +591,9 @@ impl HostEventKind {
             },
             Self::FENCE_RESET => Self::FenceReset {
                 fences: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            },
+            Self::EVENT_WAIT => Self::EventWait {
+                event: ObjectId::from_raw(reader.u32()?),
             },
             kind => {
                 return Err(crate::error::Error::UnknownTag {

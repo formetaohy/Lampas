@@ -371,6 +371,9 @@ fn event_pairings(events: &[Event], order: &SubmissionOrder) -> BTreeMap<usize, 
             Some(DeviceEvent::Wait { events: objects }) => {
                 waits.push((index, event.queue, event.submission, objects.clone()));
             }
+            Some(DeviceEvent::HostWait { event: object }) => {
+                waits.push((index, HOST_QUEUE, event.submission, vec![*object]));
+            }
             Some(DeviceEvent::Reset { event: object, .. }) => {
                 resets.entry(*object).or_default().push(EventReset::Device {
                     index,
@@ -1895,6 +1898,7 @@ impl SubmissionOrder {
             consumer: u64,
             cross_fallback: Vec<u64>,
             satisfied: bool,
+            latest_sound: bool,
         }
         let mut demands: Vec<WaitDemand> = Vec::new();
         for &(consumer, semaphore, value, consumer_queue) in &waits_with_queue {
@@ -1928,6 +1932,7 @@ impl SubmissionOrder {
                 consumer,
                 cross_fallback: fallback,
                 satisfied: had_trivial,
+                latest_sound: is_timeline,
             });
         }
         loop {
@@ -1984,6 +1989,9 @@ impl SubmissionOrder {
                     demand.cross_fallback[0],
                     demand.consumer,
                 );
+                continue;
+            }
+            if !demand.latest_sound {
                 continue;
             }
             let Some(&latest) = demand.cross_fallback.iter().max() else {
@@ -2113,6 +2121,23 @@ impl SubmissionOrder {
                                         covers(submission.sequence, event.sequence);
                                     }
                                 }
+                            }
+                        }
+                    }
+                    lampas_model::vulkan::HostEventKind::EventWait { event: target } => {
+                        for operation in capture.frame_ops_for(frame) {
+                            let FrameOp::HostEvent(producer_event) = operation else {
+                                continue;
+                            };
+                            let lampas_model::vulkan::HostEventKind::Event {
+                                event: produced,
+                                set: true,
+                            } = &producer_event.kind
+                            else {
+                                continue;
+                            };
+                            if *produced == *target && producer_event.sequence < event.sequence {
+                                covers(producer_event.sequence, event.sequence);
                             }
                         }
                     }

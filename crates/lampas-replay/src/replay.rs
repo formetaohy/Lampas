@@ -154,7 +154,25 @@ pub enum QueryProvenance {
 }
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
-    let (mut replayer, model) = execute(capture, options)?;
+    let (replayer, model) = execute(capture, options)?;
+    finish_replay(capture, options, replayer, model)
+}
+
+pub fn replay_with_federation(
+    capture: &Capture,
+    options: &Options,
+    federation: crate::federation::Federation,
+) -> Result<Report, Error> {
+    let (replayer, model) = execute_with_federation(capture, options, federation)?;
+    finish_replay(capture, options, replayer, model)
+}
+
+fn finish_replay(
+    capture: &Capture,
+    options: &Options,
+    mut replayer: Replayer,
+    model: lampas_frame::Frame,
+) -> Result<Report, Error> {
     let frame = model.frame;
     let unordered = model.unordered.clone();
     trace("queries");
@@ -332,6 +350,15 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, lampas_fra
     Ok((replayer, model))
 }
 
+fn execute_with_federation(
+    capture: &Capture,
+    options: &Options,
+    federation: crate::federation::Federation,
+) -> Result<(Replayer, lampas_frame::Frame), Error> {
+    let (replayer, model, _) = execute_core_with(capture, options, None, Some(federation))?;
+    Ok((replayer, model))
+}
+
 fn capture_has_ray_tracing(capture: &Capture) -> bool {
     capture.objects.iter().any(|entry| {
         matches!(
@@ -348,6 +375,18 @@ fn execute_core(
         &crate::mesh::MeshInstrumentation,
         Option<&crate::mesh::MeshPatch>,
     )>,
+) -> Result<(Replayer, lampas_frame::Frame, Option<Vec<u8>>), Error> {
+    execute_core_with(capture, options, instrumentation, None)
+}
+
+fn execute_core_with(
+    capture: &Capture,
+    options: &Options,
+    instrumentation: Option<(
+        &crate::mesh::MeshInstrumentation,
+        Option<&crate::mesh::MeshPatch>,
+    )>,
+    provided_federation: Option<crate::federation::Federation>,
 ) -> Result<(Replayer, lampas_frame::Frame, Option<Vec<u8>>), Error> {
     if !capture.blockers.is_empty() {
         return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
@@ -373,11 +412,14 @@ fn execute_core(
     let model = lampas_frame::Frame::build(capture, frame)?;
     verify_acceleration_structures(capture, &scan)?;
     trace("create federation");
-    let federation = crate::federation::Federation::create_with(
-        capture,
-        options.validate,
-        instrumentation.is_some(),
-    )?;
+    let federation = match provided_federation {
+        Some(federation) => federation,
+        None => crate::federation::Federation::create_with(
+            capture,
+            options.validate,
+            instrumentation.is_some(),
+        )?,
+    };
     trace("create scene");
     let mut warnings = capture.warnings.clone();
     warnings.extend(federation.warnings.iter().cloned());
@@ -4604,7 +4646,8 @@ impl Replayer {
 
     fn apply_host_event(&self, event: &lampas_model::vulkan::HostEvent) -> Result<(), Error> {
         match &event.kind {
-            lampas_model::vulkan::HostEventKind::Event { .. } => Ok(()),
+            lampas_model::vulkan::HostEventKind::Event { .. }
+            | lampas_model::vulkan::HostEventKind::EventWait { .. } => Ok(()),
             lampas_model::vulkan::HostEventKind::SemaphoreSignal { semaphore, value } => {
                 let Some(handle) = self.scene.semaphores.get(semaphore).copied() else {
                     return Ok(());
@@ -4942,6 +4985,7 @@ impl Replayer {
                     if matches!(
                         event.kind,
                         lampas_model::vulkan::HostEventKind::Event { .. }
+                            | lampas_model::vulkan::HostEventKind::EventWait { .. }
                     ) {
                         None
                     } else {

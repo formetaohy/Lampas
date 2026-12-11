@@ -541,6 +541,7 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkResetFences" => entry(crate::wait::reset_fences as *const ()),
         b"vkGetFenceStatus" => entry(crate::wait::get_fence_status as *const ()),
         b"vkGetEventStatus" => entry(crate::wait::get_event_status as *const ()),
+        b"vkWaitForEvents" => entry(crate::event::wait_for_events as *const ()),
         b"vkGetSemaphoreCounterValue" | b"vkGetSemaphoreCounterValueKHR" => {
             entry(crate::wait::get_semaphore_counter_value as *const ())
         }

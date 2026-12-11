@@ -13,6 +13,15 @@ pub(crate) const CORE_TYPE: u32 = vk::StructureType::PHYSICAL_DEVICE_FEATURES_2.
 const CORE_WORDS: usize = size_of::<vk::PhysicalDeviceFeatures>() / 4;
 const PROPERTIES_2_EXTENSION: &str = "VK_KHR_get_physical_device_properties2";
 
+#[derive(Clone)]
+pub struct DevicePlan {
+    pub device_index: usize,
+    pub profile: Profile,
+    pub queues: Vec<lampas_model::vulkan::QueueInfo>,
+    pub target_physical_name: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct Profile {
     instance_api_version: u32,
     device_api_version: u32,
@@ -22,6 +31,30 @@ pub struct Profile {
     core: Vec<u32>,
     blocks: Vec<FeatureBlock>,
     queues: Vec<DeviceQueue>,
+}
+
+impl DevicePlan {
+    pub fn of(capture: &Capture, device_index: usize) -> Result<Self, Error> {
+        Ok(Self {
+            device_index,
+            profile: Profile::of(capture, device_index)?,
+            queues: capture
+                .queues
+                .values()
+                .filter(|info| info.device as usize == device_index)
+                .copied()
+                .collect(),
+            target_physical_name: capture
+                .devices
+                .get(device_index)
+                .and_then(|device| {
+                    capture
+                        .physical_devices
+                        .get(device.physical_device as usize)
+                })
+                .map(|physical| physical.name.clone()),
+        })
+    }
 }
 
 impl Profile {

@@ -18,41 +18,16 @@ impl Verdict {
 
 #[derive(Default)]
 struct MemoryWrites {
-    ranges: Vec<(u64, u64)>,
-    whole: bool,
+    map: crate::dirty::IntervalMap,
 }
 
 impl MemoryWrites {
     fn insert(&mut self, start: u64, end: u64) {
-        if end == u64::MAX {
-            self.whole = true;
-            self.ranges.clear();
-            return;
-        }
-        if self.whole || end <= start {
-            return;
-        }
-        self.ranges.push((start, end));
-        if self.ranges.len() > 64 {
-            self.compact();
-        }
+        self.map.insert(start, end);
     }
 
-    fn compact(&mut self) {
-        crate::sparse::merge_ranges(&mut self.ranges);
-    }
-
-    fn intersects(&mut self, start: u64, end: u64) -> bool {
-        if end <= start {
-            return false;
-        }
-        if self.whole {
-            return true;
-        }
-        if self.ranges.len() > 16 {
-            self.compact();
-        }
-        self.ranges.iter().any(|&(lo, hi)| hi > start && lo < end)
+    fn intersects(&self, start: u64, end: u64) -> bool {
+        self.map.intersects(start, end)
     }
 }
 
@@ -97,6 +72,13 @@ impl Journal {
     }
 
     fn unproven(&mut self, memory: ObjectId, start: u64, end: u64) -> bool {
+        let Some(entry) = self.memories.get_mut(&memory) else {
+            return false;
+        };
+        entry.poisoned || entry.writes.intersects(start, end)
+    }
+
+    fn intersects(&mut self, memory: ObjectId, start: u64, end: u64) -> bool {
         let Some(entry) = self.memories.get_mut(&memory) else {
             return false;
         };
@@ -182,6 +164,10 @@ pub fn poisoned(memory: ObjectId) -> bool {
         .memories
         .get(&memory)
         .is_some_and(|entry| entry.poisoned)
+}
+
+pub fn device_write_intersects(memory: ObjectId, start: u64, end: u64) -> bool {
+    journal_write().intersects(memory, start, end)
 }
 
 pub fn verdict(memory: ObjectId, start: u64, end: u64) -> Verdict {
@@ -270,13 +256,12 @@ pub fn memory_summary(memory: ObjectId) -> String {
     let Some(entry) = journal.memories.get_mut(&memory) else {
         return format!("memory #{}: no recorded device writes", memory.raw());
     };
-    let mut ranges = entry.writes.ranges.clone();
-    crate::sparse::merge_ranges(&mut ranges);
+    let ranges = entry.writes.map.ranges();
     let covered: u64 = ranges.iter().map(|(lo, hi)| hi - lo).sum();
     format!(
         "memory #{}: {} written bytes across {} ranges{}{}",
         memory.raw(),
-        if entry.writes.whole {
+        if entry.writes.map.is_whole() {
             "whole".to_owned()
         } else {
             covered.to_string()

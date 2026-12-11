@@ -490,7 +490,6 @@ fn coverage(start: u64, end: u64, mappings: &[Mapping]) -> (bool, bool) {
 
 struct PageScan {
     page: usize,
-    fast: bool,
     segments: Vec<(u64, Vec<u8>)>,
 }
 
@@ -545,20 +544,18 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             continue;
         }
         let (covered, full) = coverage(start, end, &mappings);
-        let fast = crate::writerproof::verdict(watch.memory, start, end).fast() && full && covered;
-        if !fast {
-            assert!(
-                watch.baseline_seeded(*page),
-                "lampas writer proof invariant: unproven scan pages must carry a baseline"
-            );
+        let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
+        let use_real_reference = proven && full && covered;
+        if !use_real_reference && !watch.baseline_seeded(*page) {
+            watch.seed_page(*page, &mappings);
         }
-        crate::writerproof::account_page(fast, length as u64);
+        crate::writerproof::account_page(use_real_reference, length as u64);
         let page_size = platform::page_size() as usize;
         let shadow = unsafe {
             std::slice::from_raw_parts(watch.shadow.ops().add(*page * page_size), length)
         };
         let mut segments = Vec::new();
-        if fast {
+        if use_real_reference {
             let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
             for (first, last, real) in watch.real_spans(start, end, &mappings) {
                 if last <= first {
@@ -590,21 +587,20 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         }
         scans.push(PageScan {
             page: *page,
-            fast,
             segments,
         });
     }
-    let mut segments: Vec<(u64, Vec<u8>, bool)> = Vec::new();
+    let mut segments: Vec<(u64, Vec<u8>)> = Vec::new();
     for scan in &scans {
         for (base, bytes) in &scan.segments {
-            segments.push((*base, bytes.clone(), scan.fast));
+            segments.push((*base, bytes.clone()));
         }
     }
-    segments.sort_unstable_by_key(|(start, _, _)| *start);
-    let mut runs: Vec<(u64, Vec<u8>, bool)> = Vec::with_capacity(segments.len());
-    for (start, bytes, fast) in segments {
+    segments.sort_unstable_by_key(|(start, _)| *start);
+    let mut runs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(segments.len());
+    for (start, bytes) in segments {
         match runs.last_mut() {
-            Some((tail_start, tail_bytes, tail_fast)) if *tail_fast == fast => {
+            Some((tail_start, tail_bytes)) => {
                 let tail_end = tail_start.saturating_add(tail_bytes.len() as u64);
                 if tail_end >= start {
                     let overlap =
@@ -627,9 +623,9 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                         continue;
                     }
                 }
-                runs.push((start, bytes, fast));
+                runs.push((start, bytes));
             }
-            _ => runs.push((start, bytes, fast)),
+            _ => runs.push((start, bytes)),
         }
     }
     let segments = runs;
@@ -645,31 +641,34 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         }
     }
     let mut written: Vec<(u64, u64)> = Vec::new();
-    for (start, bytes, fast) in &segments {
+    for (start, bytes) in &segments {
         let end = start.saturating_add(bytes.len() as u64);
-        for (first, last, real) in watch.real_spans(*start, end, &mappings) {
-            let lower = usize::try_from(first - start).unwrap_or(0);
-            let upper = usize::try_from(last - start).unwrap_or(0);
-            if upper <= lower || upper > bytes.len() {
-                continue;
+        let quarantined = crate::writerproof::device_write_intersects(watch.memory, *start, end);
+        if !quarantined {
+            for (first, last, real) in watch.real_spans(*start, end, &mappings) {
+                let lower = usize::try_from(first - start).unwrap_or(0);
+                let upper = usize::try_from(last - start).unwrap_or(0);
+                if upper <= lower || upper > bytes.len() {
+                    continue;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes[lower..upper].as_ptr(),
+                        real as *mut u8,
+                        upper - lower,
+                    );
+                }
+                written.push((first, last));
             }
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes[lower..upper].as_ptr(),
-                    real as *mut u8,
-                    upper - lower,
-                );
-            }
-            written.push((first, last));
         }
         let covered = watch
             .real_spans(*start, end, &mappings)
             .iter()
             .fold(0u64, |total, (first, last, _)| total + (last - first));
-        if covered < end - start && !fast {
+        if covered < end - start && !quarantined {
             sweep.uncovered.push((watch.memory, *start, end));
         }
-        if !fast {
+        if !quarantined {
             let offset = usize::try_from(*start).unwrap_or(0);
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -720,7 +719,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
         domain.flush(written, &windows);
     }
     drop(_critical);
-    for (start, bytes, _) in segments {
+    for (start, bytes) in segments {
         sweep.writes.push((watch.memory, start, bytes));
     }
 }

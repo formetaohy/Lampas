@@ -381,6 +381,10 @@ pub fn apply_sweep(table: &mut DescriptorWriteTable, memory: ObjectId, segments:
         .iter()
         .any(|&(start, end)| table.opaque_intersects(memory, start, end));
     if !has_entries && !opaque_hit && !gated {
+        for &(start, end) in segments {
+            table.opaque_insert(memory, start, end);
+        }
+        table.descriptor_memories.insert(memory);
         return;
     }
     let mut touched = false;

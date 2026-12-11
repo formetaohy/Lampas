@@ -1,9 +1,0 @@
-feat: mesh shader geometry extraction and memory-range verification
-
-- extract mesh shader output through BDA-instrumented replay pipelines
-- capture host-written memory ranges as verifiable memory object content
-- merge pixel-history writers sharing one probe ordinal into one replay
-- truncate pixel-history probes at writer ordinals instead of event ends
-- scan watch pages in place, dropping the per-page snapshot copy
-- skip watch scans and recording retention when nothing can change
-- report zero-byte comparisons explicitly instead of silent success

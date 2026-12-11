@@ -812,11 +812,35 @@ impl Item {
                     let Some(set) = &self.buffer_pieces else {
                         continue;
                     };
-                    let bytes = self.compose(prepared, set);
-                    crate::state::account_stitch(set.size);
-                    let shared = Arc::new(bytes);
-                    self.buffer_pieces = Some(PieceSet::bytes(set.size, Arc::clone(&shared)));
-                    crate::dirty::set_buffer_baseline(id, shared);
+                    let pieces: Vec<(u64, u64, PieceSource)> = set
+                        .pieces
+                        .iter()
+                        .map(|piece| (piece.start, piece.len, piece.source.clone()))
+                        .collect();
+                    for (start, len, source) in pieces {
+                        if len == 0 {
+                            continue;
+                        }
+                        match source {
+                            PieceSource::Bytes { bytes, offset } => {
+                                crate::dirty::insert_buffer_span(id, start, len, bytes, offset);
+                            }
+                            PieceSource::Device { block, offset } => {
+                                let prepared = prepared.expect(
+                                    "lampas buffer baseline writeback requires a prepared staging read",
+                                );
+                                let copied = prepared.bytes(block, offset, len).to_vec();
+                                crate::state::account_stitch(len);
+                                crate::dirty::insert_buffer_span(
+                                    id,
+                                    start,
+                                    len,
+                                    Arc::new(copied),
+                                    0,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -869,29 +893,6 @@ impl Item {
                 }
             }
         }
-    }
-
-    fn compose(&self, prepared: Option<&Arc<PreparedRead>>, set: &PieceSet) -> Vec<u8> {
-        let mut bytes = vec![0u8; set.size as usize];
-        for piece in &set.pieces {
-            let start = piece.start as usize;
-            let end = start + piece.len as usize;
-            match &piece.source {
-                PieceSource::Bytes {
-                    bytes: source,
-                    offset,
-                } => {
-                    let offset = *offset as usize;
-                    bytes[start..end].copy_from_slice(&source[offset..offset + piece.len as usize]);
-                }
-                PieceSource::Device { block, offset } => {
-                    let prepared = prepared
-                        .expect("lampas piece composition requires a prepared staging read");
-                    bytes[start..end].copy_from_slice(prepared.bytes(*block, *offset, piece.len));
-                }
-            }
-        }
-        bytes
     }
 }
 
@@ -1848,15 +1849,28 @@ impl Snapshot {
                         });
                         continue;
                     }
-                    let anchor = crate::dirty::baseline_buffer_bytes(placement.request.id)
-                        .expect("lampas inherit copy plan implies a baseline buffer exists");
-                    item.buffer_pieces = Some(PieceSet::bytes(size, anchor));
+                    let anchor = crate::dirty::baseline_buffer_view(placement.request.id, 0, size);
+                    assert!(
+                        anchor.iter().map(|(len, _, _)| *len).sum::<u64>() == size,
+                        "lampas inherit copy plan implies full baseline buffer coverage"
+                    );
+                    let mut pieces = Vec::new();
+                    let mut cursor = 0u64;
+                    for (len, bytes, offset) in anchor {
+                        pieces.push(Piece {
+                            start: cursor,
+                            len,
+                            source: PieceSource::Bytes { bytes, offset },
+                        });
+                        cursor += len;
+                    }
+                    item.buffer_pieces = Some(PieceSet { size, pieces });
                     continue;
                 }
                 if recorded.is_none() {
                     continue;
                 }
-                let baseline = crate::dirty::baseline_buffer_bytes(placement.request.id);
+                let buffer_id = placement.request.id;
                 let block = placement.block;
                 let block_offset = placement.block_offset;
                 let set = compose_pieces(
@@ -1866,13 +1880,11 @@ impl Snapshot {
                         block,
                         offset: block_offset + start,
                     },
-                    move |start, len| match &baseline {
-                        Some(bytes) => vec![BaselineSlice {
-                            len,
-                            bytes: Arc::clone(bytes),
-                            offset: start,
-                        }],
-                        None => Vec::new(),
+                    move |start, len| {
+                        crate::dirty::baseline_buffer_view(buffer_id, start, start + len)
+                            .into_iter()
+                            .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
+                            .collect()
                     },
                 );
                 item.buffer_pieces = Some(set);
@@ -2168,11 +2180,11 @@ impl Snapshot {
         for request in &self.memories {
             for (index, &(range_offset, size)) in request.ranges.iter().enumerate() {
                 let end = range_offset.saturating_add(size);
-                let host_written = crate::state::tables()
-                    .host_write_ranges_read()
-                    .of(request.id)
-                    .iter()
-                    .any(|&(lo, hi)| lo < end && range_offset < hi);
+                let host_written = crate::state::tables().host_write_ranges_read().intersects(
+                    request.id,
+                    range_offset,
+                    end,
+                );
                 let route = if host_written {
                     Route::Host
                 } else {
@@ -2994,10 +3006,27 @@ impl Snapshot {
                     }
                     continue;
                 }
-                let anchor = crate::dirty::baseline_buffer_bytes(placement.request.id)
-                    .expect("lampas inherit host copy plan implies a baseline buffer exists");
+                let anchor =
+                    crate::dirty::baseline_buffer_view(placement.request.id, 0, placement.size);
+                assert!(
+                    anchor.iter().map(|(len, _, _)| *len).sum::<u64>() == placement.size,
+                    "lampas inherit host copy plan implies full baseline buffer coverage"
+                );
                 if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
-                    item.buffer_pieces = Some(PieceSet::bytes(placement.size, anchor));
+                    let mut pieces = Vec::new();
+                    let mut cursor = 0u64;
+                    for (len, bytes, offset) in anchor {
+                        pieces.push(Piece {
+                            start: cursor,
+                            len,
+                            source: PieceSource::Bytes { bytes, offset },
+                        });
+                        cursor += len;
+                    }
+                    item.buffer_pieces = Some(PieceSet {
+                        size: placement.size,
+                        pieces,
+                    });
                 }
                 continue;
             }
@@ -3032,7 +3061,7 @@ impl Snapshot {
             crate::state::account_copy(copied_len, placement.size);
             if let Some(Some(item)) = items.get_mut(buffer_items[position]) {
                 let bytes = Arc::new(data);
-                let baseline = crate::dirty::baseline_buffer_bytes(placement.request.id);
+                let buffer_id = placement.request.id;
                 let set = compose_pieces(
                     placement.size,
                     &placement.segments,
@@ -3052,13 +3081,11 @@ impl Snapshot {
                             }
                         }
                     },
-                    move |start, len| match &baseline {
-                        Some(bytes) => vec![BaselineSlice {
-                            len,
-                            bytes: Arc::clone(bytes),
-                            offset: start,
-                        }],
-                        None => Vec::new(),
+                    move |start, len| {
+                        crate::dirty::baseline_buffer_view(buffer_id, start, start + len)
+                            .into_iter()
+                            .map(|(len, bytes, offset)| BaselineSlice { len, bytes, offset })
+                            .collect()
                     },
                 );
                 item.buffer_pieces = Some(set);

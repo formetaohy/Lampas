@@ -1149,6 +1149,8 @@ pub type FnWaitSemaphores = for<'a> unsafe extern "system" fn(
 pub type FnGetFenceStatus = unsafe extern "system" fn(vk::Device, vk::Fence) -> vk::Result;
 pub type FnResetFences = unsafe extern "system" fn(vk::Device, u32, *const vk::Fence) -> vk::Result;
 pub type FnGetEventStatus = unsafe extern "system" fn(vk::Device, vk::Event) -> vk::Result;
+pub type FnWaitForEvents =
+    unsafe extern "system" fn(vk::Device, u32, *const vk::Event, vk::Bool32, u64) -> vk::Result;
 pub type FnGetSemaphoreCounterValue =
     unsafe extern "system" fn(vk::Device, vk::Semaphore, *mut u64) -> vk::Result;
 pub type FnSignalSemaphore =
@@ -1578,6 +1580,7 @@ pub struct DeviceNext {
     pub wait_semaphores: Option<FnWaitSemaphores>,
     pub get_fence_status: FnGetFenceStatus,
     pub get_event_status: FnGetEventStatus,
+    pub wait_for_events: FnWaitForEvents,
     pub get_semaphore_counter_value: Option<FnGetSemaphoreCounterValue>,
     pub signal_semaphore: Option<FnSignalSemaphore>,
     pub queue_present: Option<FnQueuePresent>,
@@ -1932,6 +1935,7 @@ impl DeviceNext {
                 wait_semaphores: load_alias!(c"vkWaitSemaphores", c"vkWaitSemaphoresKHR"),
                 get_fence_status: load!(c"vkGetFenceStatus"),
                 get_event_status: load!(c"vkGetEventStatus"),
+                wait_for_events: load!(c"vkWaitForEvents"),
                 get_semaphore_counter_value: load_alias!(
                     c"vkGetSemaphoreCounterValue",
                     c"vkGetSemaphoreCounterValueKHR"

@@ -865,25 +865,38 @@ pub fn run() -> Result<(), Error> {
                     None => return Err(Error::NoPresentedImage(capture.clone())),
                 },
             };
-            data.attach_content(&capture, |frame, id, stage| {
-                frame == index
-                    && match stage {
-                        ContentStage::Start => true,
-                        ContentStage::End => !skip_compare || id == readback,
-                    }
-            })?;
-            let report = lampas_replay::replay(
-                &data,
-                &lampas_replay::Options {
-                    compare: !skip_compare,
-                    validate,
-                    profile: false,
-                    boundary,
-                    target: Some(readback),
-                    frame: Some(index),
-                    variant: None,
-                },
-            )?;
+            let plans: Vec<lampas_replay::DevicePlan> = (0..data.devices.len())
+                .map(|device_index| lampas_replay::DevicePlan::of(&data, device_index))
+                .collect::<Result<_, _>>()?;
+            let options = lampas_replay::Options {
+                compare: !skip_compare,
+                validate,
+                profile: false,
+                boundary,
+                target: Some(readback),
+                frame: Some(index),
+                variant: None,
+            };
+            let federation =
+                std::thread::scope(|scope| -> Result<lampas_replay::Federation, Error> {
+                    let plans_ref = &plans;
+                    let federation_thread = scope.spawn(|| {
+                        lampas_replay::Federation::create_planned(plans_ref, validate, false)
+                    });
+                    let attach_result = data.attach_content(&capture, |frame, id, stage| {
+                        frame == index
+                            && match stage {
+                                ContentStage::Start => true,
+                                ContentStage::End => !skip_compare || id == readback,
+                            }
+                    });
+                    let federation_result = federation_thread
+                        .join()
+                        .expect("lampas federation creation thread must not panic");
+                    attach_result?;
+                    Ok(federation_result?)
+                })?;
+            let report = lampas_replay::replay_with_federation(&data, &options, federation)?;
             if let Some(path) = out.as_ref() {
                 content::write_image(
                     report.width,

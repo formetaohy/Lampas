@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use ash::vk;
 use lampas_frame::Capture;
 
-use crate::device::Profile;
+use crate::device::{DevicePlan, Profile};
 use crate::error::{Error, check};
 
 pub struct Realm {
@@ -39,12 +39,24 @@ impl Realm {
         buffer_device_address: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
-        let mut profile = Profile::of(capture, device_index)?;
+        let plan = DevicePlan::of(capture, device_index)?;
+        Self::create_planned(entry, instance, &plan, buffer_device_address, warnings)
+    }
+
+    pub fn create_planned(
+        entry: &ash::Entry,
+        instance: &ash::Instance,
+        plan: &DevicePlan,
+        buffer_device_address: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, Error> {
+        let device_index = plan.device_index;
+        let mut profile = plan.profile.clone();
         if buffer_device_address {
             profile.require_buffer_device_address();
         }
         profile.require_timeline_semaphore();
-        let physical = select_physical_device(instance, capture, device_index, warnings)?;
+        let physical = select_physical_device(instance, plan, warnings)?;
         trace(&format!("device {device_index} physical selected"));
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
@@ -79,10 +91,7 @@ impl Realm {
             );
             families.insert(queue.index, queue.queue_count());
         }
-        for info in capture.queues.values() {
-            if info.device as usize != device_index {
-                continue;
-            }
+        for info in &plan.queues {
             if families
                 .get(&info.family)
                 .is_none_or(|count| info.index >= *count)
@@ -145,7 +154,7 @@ impl Realm {
         trace("device created");
         match Self::fill(
             instance,
-            capture,
+            plan,
             device_index,
             device,
             physical,
@@ -163,7 +172,7 @@ impl Realm {
 
     fn fill(
         instance: &ash::Instance,
-        capture: &Capture,
+        plan: &DevicePlan,
         device_index: usize,
         device: ash::Device,
         physical: vk::PhysicalDevice,
@@ -190,14 +199,10 @@ impl Realm {
         for (family, count) in families {
             for index in 0..*count {
                 let queue = unsafe { device.get_device_queue(*family, index) };
-                if let Some(id) = capture
+                if let Some(id) = plan
                     .queues
-                    .values()
-                    .find(|info| {
-                        info.device as usize == device_index
-                            && info.family == *family
-                            && info.index == index
-                    })
+                    .iter()
+                    .find(|info| info.family == *family && info.index == index)
                     .map(|info| info.id)
                 {
                     queues.insert(id, queue);
@@ -521,8 +526,7 @@ fn version_text(version: u32) -> String {
 
 fn select_physical_device(
     instance: &ash::Instance,
-    capture: &Capture,
-    device_index: usize,
+    plan: &DevicePlan,
     warnings: &mut Vec<String>,
 ) -> Result<vk::PhysicalDevice, Error> {
     let devices =
@@ -530,15 +534,7 @@ fn select_physical_device(
             call: "vkEnumeratePhysicalDevices",
             source,
         })?;
-    let target = capture
-        .devices
-        .get(device_index)
-        .and_then(|device| {
-            capture
-                .physical_devices
-                .get(device.physical_device as usize)
-        })
-        .map(|device| device.name.as_str());
+    let target = plan.target_physical_name.as_deref();
     if let Some(target) = target
         && let Some(device) = devices.iter().copied().find(|device| {
             let properties = unsafe { instance.get_physical_device_properties(*device) };

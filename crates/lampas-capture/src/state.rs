@@ -1149,29 +1149,25 @@ impl FrameResources {
 
 #[derive(Default)]
 pub struct HostWriteRanges {
-    ranges: BTreeMap<ObjectId, Vec<(u64, u64)>>,
+    ranges: BTreeMap<ObjectId, crate::dirty::IntervalMap>,
 }
 
 impl HostWriteRanges {
     pub fn insert(&mut self, memory: ObjectId, start: u64, end: u64) {
-        if end <= start {
-            return;
-        }
-        let ranges = self.ranges.entry(memory).or_default();
-        let first = ranges.partition_point(|&(_, hi)| hi < start);
-        let mut start = start;
-        let mut end = end;
-        let mut tail = first;
-        while tail < ranges.len() && ranges[tail].0 <= end {
-            start = start.min(ranges[tail].0);
-            end = end.max(ranges[tail].1);
-            tail += 1;
-        }
-        ranges.splice(first..tail, [(start, end)]);
+        self.ranges.entry(memory).or_default().insert(start, end);
     }
 
-    pub fn of(&self, memory: ObjectId) -> &[(u64, u64)] {
-        self.ranges.get(&memory).map(Vec::as_slice).unwrap_or(&[])
+    pub fn of(&self, memory: ObjectId) -> Vec<(u64, u64)> {
+        self.ranges
+            .get(&memory)
+            .map(|map| map.ranges())
+            .unwrap_or_default()
+    }
+
+    pub fn intersects(&self, memory: ObjectId, start: u64, end: u64) -> bool {
+        self.ranges
+            .get(&memory)
+            .is_some_and(|map| map.intersects(start, end))
     }
 
     pub fn remove(&mut self, memory: ObjectId) {
