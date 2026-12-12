@@ -955,64 +955,100 @@ fn memory_coverage(capture: &Capture, frame: u32, buffer: ObjectId) -> Vec<(u64,
         .collect()
 }
 
+struct CopyEdge {
+    source: ObjectId,
+    destination: ObjectId,
+    regions: Vec<lampas_model::vulkan::BufferCopy>,
+}
+
 fn propagate_copies(
     capture: &Capture,
     recordings: &BTreeSet<u32>,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
 ) -> Result<(), Error> {
-    let kind_code = |kind: PatchKind| match kind {
-        PatchKind::Handle => 0u8,
-        PatchKind::Reference => 1,
-        PatchKind::Address => 2,
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for recording in recordings {
-            if !capture.recordings.contains_key(recording) {
+    let mut edges = Vec::new();
+    for recording in recordings {
+        if !capture.recordings.contains_key(recording) {
+            continue;
+        }
+        let mut stream = capture.command_stream(*recording)?;
+        while let Some(command) = stream.next_command() {
+            let command = command?;
+            let Command::CopyBuffer {
+                source,
+                destination,
+                regions,
+            } = &*command
+            else {
                 continue;
-            }
-            let mut stream = capture.command_stream(*recording)?;
-            while let Some(command) = stream.next_command() {
-                let command = command?;
-                let Command::CopyBuffer {
-                    source,
-                    destination,
-                    regions,
-                } = &*command
-                else {
-                    continue;
-                };
-                let Some(destination_positions) = positions.get(destination).cloned() else {
-                    continue;
-                };
-                for region in regions {
-                    let start = region.destination_offset;
-                    let end = start.saturating_add(region.size);
-                    let mut mapped: Vec<PatchPosition> = Vec::new();
-                    for position in &destination_positions {
-                        if position.offset < start || position.offset >= end {
-                            continue;
-                        }
-                        let offset = region
-                            .source_offset
-                            .checked_add(position.offset - start)
-                            .ok_or_else(|| {
-                                Error::UnsupportedCapture(format!(
-                                    "copy into buffer #{} maps a patch position at offset {} beyond its own byte space",
-                                    destination.raw(),
-                                    position.offset
-                                ))
-                            })?;
-                        mapped.push(PatchPosition {
-                            offset,
-                            kind: position.kind,
-                        });
-                    }
-                    if mapped.is_empty() {
+            };
+            edges.push(CopyEdge {
+                source: *source,
+                destination: *destination,
+                regions: regions.clone(),
+            });
+        }
+    }
+    propagate_positions(&edges, positions)
+}
+
+fn propagate_positions(
+    edges: &[CopyEdge],
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    fn kind_code(kind: PatchKind) -> u8 {
+        match kind {
+            PatchKind::Handle => 0,
+            PatchKind::Reference => 1,
+            PatchKind::Address => 2,
+        }
+    }
+    let mut by_destination: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
+    for (index, edge) in edges.iter().enumerate() {
+        by_destination
+            .entry(edge.destination)
+            .or_default()
+            .push(index);
+    }
+    let mut queue: std::collections::VecDeque<ObjectId> = positions.keys().copied().collect();
+    let mut queued: BTreeSet<ObjectId> = queue.iter().copied().collect();
+    while let Some(destination) = queue.pop_front() {
+        queued.remove(&destination);
+        let Some(edge_indices) = by_destination.get(&destination) else {
+            continue;
+        };
+        let destination_positions = positions.get(&destination).cloned().unwrap_or_default();
+        for &index in edge_indices {
+            let edge = &edges[index];
+            for region in &edge.regions {
+                let start = region.destination_offset;
+                let end = start.saturating_add(region.size);
+                let mut mapped: Vec<PatchPosition> = Vec::new();
+                for position in &destination_positions {
+                    if position.offset < start || position.offset >= end {
                         continue;
                     }
-                    let entry = positions.entry(*source).or_default();
+                    let offset = region
+                        .source_offset
+                        .checked_add(position.offset - start)
+                        .ok_or_else(|| {
+                            Error::UnsupportedCapture(format!(
+                                "copy into buffer #{} maps a patch position at offset {} beyond its own byte space",
+                                destination.raw(),
+                                position.offset
+                            ))
+                        })?;
+                    mapped.push(PatchPosition {
+                        offset,
+                        kind: position.kind,
+                    });
+                }
+                if mapped.is_empty() {
+                    continue;
+                }
+                let mut grew = false;
+                {
+                    let entry = positions.entry(edge.source).or_default();
                     let known: BTreeSet<(u64, u8)> = entry
                         .iter()
                         .map(|position| (position.offset, kind_code(position.kind)))
@@ -1023,8 +1059,11 @@ fn propagate_copies(
                             continue;
                         }
                         entry.push(position);
-                        changed = true;
+                        grew = true;
                     }
+                }
+                if grew && queued.insert(edge.source) {
+                    queue.push_back(edge.source);
                 }
             }
         }
@@ -1034,7 +1073,9 @@ fn propagate_copies(
 
 #[cfg(test)]
 mod tests {
-    use super::{AddressSpace, CapturedRange, PatchKind, PatchPosition, apply};
+    use super::{
+        AddressSpace, CapturedRange, CopyEdge, PatchKind, PatchPosition, apply, propagate_positions,
+    };
     use crate::error::Error;
     use lampas_core::ObjectId;
     use std::collections::BTreeMap;
@@ -1206,6 +1247,82 @@ mod tests {
             &mut alien,
             buffer(),
         );
+        assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
+    }
+
+    fn edge(
+        source: u32,
+        destination: u32,
+        source_offset: u64,
+        destination_offset: u64,
+        size: u64,
+    ) -> CopyEdge {
+        CopyEdge {
+            source: ObjectId::from_raw(source),
+            destination: ObjectId::from_raw(destination),
+            regions: vec![lampas_model::vulkan::BufferCopy {
+                source_offset,
+                destination_offset,
+                size,
+            }],
+        }
+    }
+
+    fn offsets(positions: &BTreeMap<ObjectId, Vec<PatchPosition>>, id: u32) -> Vec<u64> {
+        let mut values: Vec<u64> = positions
+            .get(&ObjectId::from_raw(id))
+            .map(|entries| entries.iter().map(|position| position.offset).collect())
+            .unwrap_or_default();
+        values.sort_unstable();
+        values
+    }
+
+    #[test]
+    fn propagation_follows_copy_chains_to_the_fixed_point() {
+        let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::from([(
+            ObjectId::from_raw(3),
+            vec![PatchPosition {
+                offset: 16,
+                kind: PatchKind::Handle,
+            }],
+        )]);
+        let edges = vec![
+            edge(2, 3, 100, 0, 64),
+            edge(1, 2, 0, 116, 8),
+            edge(4, 1, 40, 500, 64),
+        ];
+        propagate_positions(&edges, &mut positions).unwrap();
+        assert_eq!(offsets(&positions, 2), vec![116]);
+        assert_eq!(offsets(&positions, 1), vec![0]);
+        assert!(offsets(&positions, 4).is_empty());
+    }
+
+    #[test]
+    fn propagation_terminates_on_copy_cycles() {
+        let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::from([(
+            ObjectId::from_raw(1),
+            vec![PatchPosition {
+                offset: 8,
+                kind: PatchKind::Reference,
+            }],
+        )]);
+        let edges = vec![edge(2, 1, 0, 0, 64), edge(1, 2, 8, 0, 64)];
+        propagate_positions(&edges, &mut positions).unwrap();
+        assert_eq!(offsets(&positions, 2), vec![8, 16, 24, 32, 40, 48, 56]);
+        assert_eq!(offsets(&positions, 1), vec![8, 16, 24, 32, 40, 48, 56, 64]);
+    }
+
+    #[test]
+    fn propagation_overflow_fails_fast() {
+        let mut positions: BTreeMap<ObjectId, Vec<PatchPosition>> = BTreeMap::from([(
+            ObjectId::from_raw(2),
+            vec![PatchPosition {
+                offset: 8,
+                kind: PatchKind::Address,
+            }],
+        )]);
+        let edges = vec![edge(1, 2, u64::MAX, 0, 16)];
+        let result = propagate_positions(&edges, &mut positions);
         assert!(matches!(result, Err(Error::UnsupportedCapture(_))));
     }
 }

@@ -514,51 +514,61 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
     );
     candidates.sort_unstable();
     candidates.dedup();
-    let _critical = fault_critical();
-    let mut claimed = Vec::new();
-    for page in candidates {
-        if !matches!(watch.states[page].load(Ordering::Acquire), OPEN | DIRTY) {
-            continue;
-        }
-        watch.shadow.seal_page(page);
-        if watch.states[page]
-            .compare_exchange(OPEN, SCANNING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-            || watch.states[page]
-                .compare_exchange(DIRTY, SCANNING, Ordering::AcqRel, Ordering::Acquire)
+    let claimed: Vec<(usize, bool)>;
+    let mappings: Vec<Mapping>;
+    {
+        let _critical = fault_critical();
+        mappings = watch
+            .mappings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut pages = Vec::new();
+        for page in candidates {
+            if !matches!(watch.states[page].load(Ordering::Acquire), OPEN | DIRTY) {
+                continue;
+            }
+            watch.shadow.seal_page(page);
+            if watch.states[page]
+                .compare_exchange(OPEN, SCANNING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-        {
-            claimed.push(page);
+                || watch.states[page]
+                    .compare_exchange(DIRTY, SCANNING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                pages.push(page);
+            }
         }
+        if pages.is_empty() {
+            return;
+        }
+        crate::writerproof::account_scan();
+        let mut claimed_pages = Vec::with_capacity(pages.len());
+        for page in pages {
+            let start = page as u64 * platform::page_size();
+            let end = (start + platform::page_size()).min(watch.size);
+            let (covered, full) = coverage(start, end, &mappings);
+            let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
+            let fast = proven && full && covered;
+            if !fast && !watch.baseline_seeded(page) {
+                watch.seed_page(page, &mappings);
+            }
+            claimed_pages.push((page, fast));
+        }
+        claimed = claimed_pages;
     }
-    if claimed.is_empty() {
-        return;
-    }
-    crate::writerproof::account_scan();
-    let mappings = watch
-        .mappings
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
     let mut scans: Vec<PageScan> = Vec::new();
-    for page in &claimed {
-        let start = *page as u64 * platform::page_size();
+    for &(page, use_real_reference) in &claimed {
+        let start = page as u64 * platform::page_size();
         let end = (start + platform::page_size()).min(watch.size);
         let length = usize::try_from(end - start).unwrap_or(0);
         if length == 0 {
             continue;
         }
-        let (covered, full) = coverage(start, end, &mappings);
-        let proven = crate::writerproof::verdict(watch.memory, start, end).fast();
-        let use_real_reference = proven && full && covered;
-        if !use_real_reference && !watch.baseline_seeded(*page) {
-            watch.seed_page(*page, &mappings);
-        }
         crate::writerproof::account_page(use_real_reference, length as u64);
         let page_size = platform::page_size() as usize;
-        let shadow = unsafe {
-            std::slice::from_raw_parts(watch.shadow.ops().add(*page * page_size), length)
-        };
+        let shadow =
+            unsafe { std::slice::from_raw_parts(watch.shadow.ops().add(page * page_size), length) };
         let mut segments = Vec::new();
         if use_real_reference {
             let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -582,7 +592,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             segments.append(&mut pieces);
         } else {
             let baseline = unsafe {
-                std::slice::from_raw_parts(watch.baseline.ops().add(*page * page_size), length)
+                std::slice::from_raw_parts(watch.baseline.ops().add(page * page_size), length)
             };
             let mut spans: Vec<(u64, usize, usize)> = Vec::new();
             collect_diff(shadow, baseline, start, 0, &mut spans);
@@ -590,10 +600,7 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
                 segments.push((base, shadow[first..last].to_vec()));
             }
         }
-        scans.push(PageScan {
-            page: *page,
-            segments,
-        });
+        scans.push(PageScan { page, segments });
     }
     let mut segments: Vec<(u64, Vec<u8>)> = Vec::new();
     for scan in &scans {
@@ -682,36 +689,39 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             sweep.overlapping.push((watch.memory, first, last));
         }
     }
-    let mut reprotect = Vec::new();
-    let mut release = Vec::new();
-    let mut reopen = Vec::new();
-    for scan in &scans {
-        let page = scan.page;
-        let state = &watch.states[page];
-        match state.load(Ordering::Acquire) {
-            SCANNING => {
-                state.store(PROTECTED, Ordering::Release);
-                if watch.open.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    open_watches().fetch_sub(1, Ordering::AcqRel);
+    {
+        let _critical = fault_critical();
+        let mut reprotect = Vec::new();
+        let mut release = Vec::new();
+        let mut reopen = Vec::new();
+        for scan in &scans {
+            let page = scan.page;
+            let state = &watch.states[page];
+            match state.load(Ordering::Acquire) {
+                SCANNING => {
+                    state.store(PROTECTED, Ordering::Release);
+                    if watch.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        open_watches().fetch_sub(1, Ordering::AcqRel);
+                    }
+                    reprotect.push(page);
+                    if watch.baseline_seeded(page) {
+                        release.push(page);
+                    }
                 }
-                reprotect.push(page);
-                if watch.baseline_seeded(page) {
-                    release.push(page);
+                DIRTY => {
+                    state.store(OPEN, Ordering::Release);
+                    reopen.push(page);
                 }
+                _ => {}
             }
-            DIRTY => {
-                state.store(OPEN, Ordering::Release);
-                reopen.push(page);
-            }
-            _ => {}
         }
+        for page in reopen {
+            watch.shadow.open_page(page);
+            watch.queue_dirty(page);
+        }
+        watch.shadow.discard_pages(&reprotect);
+        watch.baseline.release_pages(&release);
     }
-    for page in reopen {
-        watch.shadow.open_page(page);
-        watch.queue_dirty(page);
-    }
-    watch.shadow.discard_pages(&reprotect);
-    watch.baseline.release_pages(&release);
     if !written.is_empty()
         && let Some(domain) = crate::coherence::memory_domain(watch.memory)
     {
@@ -721,7 +731,6 @@ fn scan_watch(watch: &Arc<Watch>, sweep: &mut Sweep) {
             .collect();
         domain.flush(written, &windows);
     }
-    drop(_critical);
     for (start, bytes) in segments {
         sweep.writes.push((watch.memory, start, bytes));
     }

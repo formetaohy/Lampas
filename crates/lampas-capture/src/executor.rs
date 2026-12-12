@@ -102,6 +102,10 @@ impl<T> TaskQueue<T> {
         }
     }
 
+    fn try_pop(&self) -> Option<T> {
+        lock(&self.tasks).pop_front()
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.ready.notify_all();
@@ -423,34 +427,42 @@ impl Jobs {
     }
 }
 
+fn prepare_once(task: PrepareTask, lanes: &Lanes) {
+    let (sequence, indices) = match &task {
+        PrepareTask::Read { sequence, read } => (*sequence, read.items.clone()),
+        PrepareTask::Stitch { sequence, indices } => (*sequence, indices.clone()),
+    };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(task, lanes))).is_err()
+        && let Some(job) = lanes.jobs.get(&sequence)
+    {
+        job.warn(format!(
+            "content snapshot {sequence} preparation panicked and the worker survived it"
+        ));
+        countdown(&job, sequence, lanes, indices);
+    }
+}
+
 fn serve_prepare(lanes: Arc<Lanes>) {
     while let Some(task) = lanes.prepare.pop() {
-        let (sequence, indices) = match &task {
-            PrepareTask::Read { sequence, read } => (*sequence, read.items.clone()),
-            PrepareTask::Stitch { sequence, indices } => (*sequence, indices.clone()),
-        };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(task, &lanes))).is_err()
-            && let Some(job) = lanes.jobs.get(&sequence)
-        {
-            job.warn(format!(
-                "content snapshot {sequence} preparation panicked and the worker survived it"
-            ));
-            countdown(&job, sequence, &lanes, indices);
-        }
+        prepare_once(task, &lanes);
+    }
+}
+
+fn encode_once(task: EncodeTask, lanes: &Lanes) {
+    let sequence = task.sequence;
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(task, lanes))).is_err()
+        && let Some(job) = lanes.jobs.get(&sequence)
+    {
+        job.warn(format!(
+            "content snapshot {sequence} encoding panicked and the worker survived it"
+        ));
+        job.finish_item(sequence, lanes);
     }
 }
 
 fn serve_encode(lanes: Arc<Lanes>) {
     while let Some(task) = lanes.encode.pop() {
-        let sequence = task.sequence;
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(task, &lanes))).is_err()
-            && let Some(job) = lanes.jobs.get(&sequence)
-        {
-            job.warn(format!(
-                "content snapshot {sequence} encoding panicked and the worker survived it"
-            ));
-            job.finish_item(sequence, &lanes);
-        }
+        encode_once(task, &lanes);
     }
 }
 
@@ -474,24 +486,31 @@ impl Executor {
                 map: Mutex::new(BTreeMap::new()),
             },
         });
+        let count = worker_count();
         let mut prepare_workers = Vec::new();
-        for index in 0..worker_count() {
+        for index in 0..count {
             let lanes = Arc::clone(&lanes);
-            prepare_workers.push(
-                std::thread::Builder::new()
-                    .name(format!("lampas-readback-prepare-{index}"))
-                    .spawn(move || serve_prepare(lanes))
-                    .expect("lampas readback prepare worker must start"),
-            );
+            if let Ok(worker) = std::thread::Builder::new()
+                .name(format!("lampas-readback-prepare-{index}"))
+                .spawn(move || serve_prepare(lanes))
+            {
+                prepare_workers.push(worker);
+            }
         }
         let mut encode_workers = Vec::new();
-        for index in 0..worker_count() {
+        for index in 0..count {
             let lanes = Arc::clone(&lanes);
-            encode_workers.push(
-                std::thread::Builder::new()
-                    .name(format!("lampas-readback-encode-{index}"))
-                    .spawn(move || serve_encode(lanes))
-                    .expect("lampas readback encode worker must start"),
+            if let Ok(worker) = std::thread::Builder::new()
+                .name(format!("lampas-readback-encode-{index}"))
+                .spawn(move || serve_encode(lanes))
+            {
+                encode_workers.push(worker);
+            }
+        }
+        if prepare_workers.is_empty() || encode_workers.is_empty() {
+            crate::state::warning_now(
+                "a lampas readback worker could not start, so the missing readback lanes run synchronously on the submitting thread instead"
+                    .to_owned(),
             );
         }
         Self {
@@ -572,8 +591,44 @@ impl Executor {
         }
         if total == 0 {
             job.assemble(sequence, &self.lanes);
+        } else if self.prepare_workers.is_empty() || self.encode_workers.is_empty() {
+            self.drain_inline(sequence);
         }
         sequence
+    }
+
+    fn finished(&self, sequence: u64) -> bool {
+        matches!(
+            lock(&self.lanes.shared.progress).get(&sequence),
+            Some(Progress::Finished(_))
+        )
+    }
+
+    fn drain_inline(&self, sequence: u64) {
+        loop {
+            if self.finished(sequence) {
+                return;
+            }
+            let mut progressed = false;
+            if self.prepare_workers.is_empty() {
+                while let Some(task) = self.lanes.prepare.try_pop() {
+                    prepare_once(task, &self.lanes);
+                    progressed = true;
+                }
+            }
+            if self.encode_workers.is_empty() {
+                while let Some(task) = self.lanes.encode.try_pop() {
+                    encode_once(task, &self.lanes);
+                    progressed = true;
+                }
+            }
+            if self.finished(sequence) {
+                return;
+            }
+            if !progressed {
+                std::thread::yield_now();
+            }
+        }
     }
 
     pub fn shared(&self) -> Arc<Shared> {
@@ -737,5 +792,31 @@ mod tests {
         let resolved = finished(&lanes, 4).expect("missing item still deposits a finished result");
         assert_eq!(resolved.stream.chunk_count(), 0);
         assert_eq!(resolved.bytes, 5);
+    }
+
+    #[test]
+    fn executor_without_workers_finishes_inline() {
+        let mut executor = Executor {
+            lanes: lanes(),
+            prepare_workers: Vec::new(),
+            encode_workers: Vec::new(),
+            sequence: 0,
+        };
+        let sequence = executor.submit(Pending {
+            sequence: 0,
+            stage: ContentStage::Start,
+            frame_index: 0,
+            spool: SpoolTarget::temporary(),
+            warnings: Vec::new(),
+            device_resources: BTreeSet::new(),
+            memories: BTreeSet::new(),
+            items: vec![None],
+            hosts: vec![0],
+            reads: Vec::new(),
+        });
+        let resolved = executor
+            .take(sequence)
+            .expect("synchronous submission deposits a finished result");
+        assert_eq!(resolved.sequence, sequence);
     }
 }

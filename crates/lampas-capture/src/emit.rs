@@ -194,15 +194,12 @@ pub fn note_query(
     if pool.is_none() {
         return;
     }
-    state.queries.entry(pool).or_default().extend(indices);
+    state.queries.note(pool, indices);
 }
 
 pub fn reset_queries(state: &mut RecordingState, pool: ObjectId, first: u32, count: u32) {
-    if !pool.is_none()
-        && let Some(indices) = state.queries.get_mut(&pool)
-    {
-        let end = first.saturating_add(count);
-        indices.retain(|index| *index < first || *index >= end);
+    if !pool.is_none() {
+        state.queries.reset(pool, first, count);
     }
 }
 
@@ -228,7 +225,7 @@ pub fn typed_color_clear(
 
 pub fn collect_storage_targets(
     bindings: &[lampas_model::vulkan::DescriptorBindingContent],
-    targets: &mut std::collections::BTreeSet<ObjectId>,
+    targets: &mut impl Extend<ObjectId>,
 ) {
     use lampas_model::vulkan::{DescriptorContent, DescriptorKind};
     for binding in bindings {
@@ -244,20 +241,20 @@ pub fn collect_storage_targets(
         }
         match &binding.content {
             DescriptorContent::Buffer { buffer, .. } => {
-                targets.insert(*buffer);
+                targets.extend([*buffer]);
             }
             DescriptorContent::Image { view, .. } => {
                 if let Some(image) = image_of_view_shared(*view) {
-                    targets.insert(image);
+                    targets.extend([image]);
                 }
             }
             DescriptorContent::TexelBuffer { view } => {
                 if let Some(buffer) = buffer_of_view_shared(*view) {
-                    targets.insert(buffer);
+                    targets.extend([buffer]);
                 }
             }
             DescriptorContent::TexelBufferRange { buffer, .. } => {
-                targets.insert(*buffer);
+                targets.extend([*buffer]);
             }
             _ => {}
         }

@@ -562,18 +562,113 @@ pub enum ColorState {
     InheritedFormats(Vec<u32>),
 }
 
+pub struct JournalVec<T> {
+    sealed: Vec<Arc<Vec<T>>>,
+    open: Vec<T>,
+}
+
+impl<T> Default for JournalVec<T> {
+    fn default() -> Self {
+        Self {
+            sealed: Vec::new(),
+            open: Vec::new(),
+        }
+    }
+}
+
+impl<T> JournalVec<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, value: T) {
+        self.open.push(value);
+    }
+
+    pub fn insert(&mut self, value: T) {
+        self.open.push(value);
+    }
+}
+
+impl<T> Extend<T> for JournalVec<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        self.open.extend(iter);
+    }
+}
+
+impl<T: Clone> JournalVec<T> {
+    fn seal(&mut self) -> JournalSnapshot<T> {
+        if !self.open.is_empty() {
+            self.sealed.push(Arc::new(std::mem::take(&mut self.open)));
+        }
+        if self.sealed.len() > 64 {
+            let total: usize = self.sealed.iter().map(|chunk| chunk.len()).sum();
+            let mut merged = Vec::with_capacity(total);
+            for chunk in self.sealed.drain(..) {
+                merged.extend_from_slice(&chunk);
+            }
+            self.sealed.push(Arc::new(merged));
+        }
+        JournalSnapshot {
+            chunks: Arc::new(self.sealed.clone()),
+            total: self.sealed.iter().map(|chunk| chunk.len()).sum(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct JournalSnapshot<T> {
+    chunks: Arc<Vec<Arc<Vec<T>>>>,
+    total: usize,
+}
+
+impl<T> JournalSnapshot<T> {
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.total
+    }
+}
+
+enum QueryEvent {
+    Note(ObjectId, Vec<u32>),
+    Reset(ObjectId, u32, u32),
+}
+
+#[derive(Default)]
+pub struct QueryJournal {
+    pending: Vec<QueryEvent>,
+}
+
+impl QueryJournal {
+    pub fn note(&mut self, pool: ObjectId, indices: impl IntoIterator<Item = u32>) {
+        self.pending
+            .push(QueryEvent::Note(pool, indices.into_iter().collect()));
+    }
+
+    pub fn reset(&mut self, pool: ObjectId, first: u32, count: u32) {
+        self.pending.push(QueryEvent::Reset(pool, first, count));
+    }
+}
+
 pub struct RecordingScan {
     pub generation: u32,
-    pub resources: Arc<Vec<ObjectId>>,
-    pub updates: Arc<Vec<RecordingUpdate>>,
-    pub children: Arc<BTreeSet<u32>>,
-    pub descriptor_sets: Arc<BTreeSet<ObjectId>>,
-    pub descriptor_buffers: Arc<BTreeSet<(ObjectId, u64, ObjectId)>>,
-    pub storage_targets: Arc<BTreeSet<ObjectId>>,
+    pub resources: JournalSnapshot<ObjectId>,
+    pub updates: JournalSnapshot<RecordingUpdate>,
+    pub children: JournalSnapshot<u32>,
+    pub descriptor_sets: JournalSnapshot<ObjectId>,
+    pub descriptor_buffers: JournalSnapshot<(ObjectId, u64, ObjectId)>,
+    pub storage_targets: JournalSnapshot<ObjectId>,
     pub queries: Arc<BTreeMap<ObjectId, BTreeSet<u32>>>,
-    pub indirect2: Arc<Vec<(u32, lampas_model::vulkan::BufferSlice)>>,
-    pub range_arrays: Arc<Vec<(lampas_core::ObjectId, u64, u64)>>,
-    pub transfer_writes: Arc<Vec<WriteNote>>,
+    pub indirect2: JournalSnapshot<(u32, lampas_model::vulkan::BufferSlice)>,
+    pub range_arrays: JournalSnapshot<(lampas_core::ObjectId, u64, u64)>,
+    pub transfer_writes: JournalSnapshot<WriteNote>,
     pub shader_writes: bool,
 }
 
@@ -624,18 +719,18 @@ impl WriteNote {
 }
 
 pub struct RecordingState {
-    pub updates: Vec<RecordingUpdate>,
-    pub resources: Vec<ObjectId>,
+    pub updates: JournalVec<RecordingUpdate>,
+    pub resources: JournalVec<ObjectId>,
     pub passes: Vec<(ObjectId, ObjectId, Vec<ObjectId>)>,
     pub colors: ColorState,
-    pub children: BTreeSet<u32>,
-    pub descriptor_sets: BTreeSet<ObjectId>,
-    pub descriptor_buffers: BTreeSet<(ObjectId, u64, ObjectId)>,
-    pub storage_targets: BTreeSet<ObjectId>,
-    pub queries: BTreeMap<ObjectId, BTreeSet<u32>>,
-    pub indirect2: Vec<(u32, lampas_model::vulkan::BufferSlice)>,
-    pub range_arrays: Vec<(lampas_core::ObjectId, u64, u64)>,
-    pub transfer_writes: Vec<WriteNote>,
+    pub children: JournalVec<u32>,
+    pub descriptor_sets: JournalVec<ObjectId>,
+    pub descriptor_buffers: JournalVec<(ObjectId, u64, ObjectId)>,
+    pub storage_targets: JournalVec<ObjectId>,
+    pub queries: QueryJournal,
+    pub indirect2: JournalVec<(u32, lampas_model::vulkan::BufferSlice)>,
+    pub range_arrays: JournalVec<(lampas_core::ObjectId, u64, u64)>,
+    pub transfer_writes: JournalVec<WriteNote>,
     pub shader_writes: bool,
     pub commands: u32,
 }
@@ -643,18 +738,18 @@ pub struct RecordingState {
 impl RecordingState {
     pub fn new(colors: ColorState) -> Self {
         Self {
-            updates: Vec::new(),
-            resources: Vec::new(),
+            updates: JournalVec::new(),
+            resources: JournalVec::new(),
             passes: Vec::new(),
             colors,
-            children: BTreeSet::new(),
-            descriptor_sets: BTreeSet::new(),
-            descriptor_buffers: BTreeSet::new(),
-            storage_targets: BTreeSet::new(),
-            queries: BTreeMap::new(),
-            indirect2: Vec::new(),
-            range_arrays: Vec::new(),
-            transfer_writes: Vec::new(),
+            children: JournalVec::new(),
+            descriptor_sets: JournalVec::new(),
+            descriptor_buffers: JournalVec::new(),
+            storage_targets: JournalVec::new(),
+            queries: QueryJournal::default(),
+            indirect2: JournalVec::new(),
+            range_arrays: JournalVec::new(),
+            transfer_writes: JournalVec::new(),
             shader_writes: false,
             commands: 0,
         }
@@ -679,6 +774,7 @@ pub struct RecordingBuffer {
     pub superseded: bool,
     pub referenced: bool,
     pub scan_cache: Option<Arc<RecordingScan>>,
+    pub query_mirror: BTreeMap<ObjectId, BTreeSet<u32>>,
 }
 
 impl RecordingBuffer {
@@ -688,18 +784,39 @@ impl RecordingBuffer {
         {
             return Arc::clone(cache);
         }
+        let queries = if self.state.queries.pending.is_empty() {
+            match &self.scan_cache {
+                Some(cache) => Arc::clone(&cache.queries),
+                None => Arc::new(BTreeMap::new()),
+            }
+        } else {
+            for event in std::mem::take(&mut self.state.queries.pending) {
+                match event {
+                    QueryEvent::Note(pool, indices) => {
+                        self.query_mirror.entry(pool).or_default().extend(indices);
+                    }
+                    QueryEvent::Reset(pool, first, count) => {
+                        if let Some(indices) = self.query_mirror.get_mut(&pool) {
+                            let end = first.saturating_add(count);
+                            indices.retain(|index| *index < first || *index >= end);
+                        }
+                    }
+                }
+            }
+            Arc::new(self.query_mirror.clone())
+        };
         let scan = Arc::new(RecordingScan {
             generation: self.commands,
-            resources: Arc::new(self.state.resources.clone()),
-            updates: Arc::new(self.state.updates.clone()),
-            children: Arc::new(self.state.children.clone()),
-            descriptor_sets: Arc::new(self.state.descriptor_sets.clone()),
-            descriptor_buffers: Arc::new(self.state.descriptor_buffers.clone()),
-            storage_targets: Arc::new(self.state.storage_targets.clone()),
-            queries: Arc::new(self.state.queries.clone()),
-            indirect2: Arc::new(self.state.indirect2.clone()),
-            range_arrays: Arc::new(self.state.range_arrays.clone()),
-            transfer_writes: Arc::new(self.state.transfer_writes.clone()),
+            resources: self.state.resources.seal(),
+            updates: self.state.updates.seal(),
+            children: self.state.children.seal(),
+            descriptor_sets: self.state.descriptor_sets.seal(),
+            descriptor_buffers: self.state.descriptor_buffers.seal(),
+            storage_targets: self.state.storage_targets.seal(),
+            queries,
+            indirect2: self.state.indirect2.seal(),
+            range_arrays: self.state.range_arrays.seal(),
+            transfer_writes: self.state.transfer_writes.seal(),
             shader_writes: self.state.shader_writes,
         });
         self.scan_cache = Some(Arc::clone(&scan));
@@ -4603,6 +4720,7 @@ pub fn detach_capture(
                     superseded: buffer.superseded,
                     referenced: buffer.referenced,
                     scan_cache: None,
+                    query_mirror: BTreeMap::new(),
                 }
             })
             .collect()
@@ -4688,4 +4806,39 @@ pub fn overhead_segments() -> (u64, u64, u64, u64) {
         table.overhead_join_nanos.load(Ordering::Relaxed),
         table.overhead_finalize_nanos.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::JournalVec;
+
+    #[test]
+    fn sealed_snapshot_is_isolated_from_later_appends() {
+        let mut journal: JournalVec<u32> = JournalVec::new();
+        journal.push(1);
+        journal.insert(2);
+        let first = journal.seal();
+        journal.push(3);
+        let second = journal.seal();
+        assert_eq!(first.iter().copied().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(second.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(first.len(), 2);
+        assert!(!first.is_empty());
+        assert!(JournalVec::<u32>::new().seal().is_empty());
+    }
+
+    #[test]
+    fn seal_compacts_many_chunks_without_changing_order() {
+        let mut journal: JournalVec<u32> = JournalVec::new();
+        for value in 0..200u32 {
+            journal.push(value);
+            journal.seal();
+        }
+        let snapshot = journal.seal();
+        assert_eq!(snapshot.len(), 200);
+        assert_eq!(
+            snapshot.iter().copied().collect::<Vec<_>>(),
+            (0..200u32).collect::<Vec<_>>()
+        );
+    }
 }

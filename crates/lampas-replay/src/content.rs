@@ -138,16 +138,16 @@ struct Patched {
 }
 
 impl Patched {
-    fn buffer_image(
-        &mut self,
+    fn buffer_image<'a>(
+        &'a mut self,
         patcher: &mut Patcher,
         buffer: ObjectId,
         data: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<&'a [u8], Error> {
         if let std::collections::btree_map::Entry::Vacant(entry) = self.buffers.entry(buffer) {
             entry.insert(patcher.patched_content(buffer, data)?);
         }
-        Ok(self.buffers.get(&buffer).expect("patched image").clone())
+        Ok(self.buffers.get(&buffer).expect("patched image"))
     }
 
     fn memory(
@@ -424,19 +424,7 @@ fn write_chunk(
 ) -> Result<(), Error> {
     let base = pointer.cast::<u8>();
     for (job, offset) in &chunk.jobs {
-        enum Bytes<'a> {
-            Borrowed(&'a [u8]),
-            Owned(Vec<u8>),
-        }
-        impl Bytes<'_> {
-            fn slice(&self) -> &[u8] {
-                match self {
-                    Self::Borrowed(data) => data,
-                    Self::Owned(data) => data,
-                }
-            }
-        }
-        let (source, length) = match job {
+        let (source, length): (&[u8], usize) = match job {
             Job::Buffer {
                 buffer,
                 offset,
@@ -453,13 +441,13 @@ fn write_chunk(
                 let length = left.min(*size as usize);
                 let bytes = if patcher.needs(*buffer) {
                     let image = patched.buffer_image(patcher, *buffer, data)?;
-                    Bytes::Owned(image[start..start + length].to_vec())
+                    &image[start..start + length]
                 } else {
-                    Bytes::Borrowed(&data[start..start + length])
+                    &data[start..start + length]
                 };
                 (bytes, length)
             }
-            Job::Image { layer, .. } => (Bytes::Borrowed(layer.data.as_slice()), layer.data.len()),
+            Job::Image { layer, .. } => (layer.data.as_slice(), layer.data.len()),
             Job::Memory {
                 memory,
                 range,
@@ -487,19 +475,15 @@ fn write_chunk(
                         *offset == range.offset && data.len() == range.data.len()
                     });
                 let bytes = match segment {
-                    Some((_, data)) => Bytes::Borrowed(&data[start..start + length]),
-                    None => Bytes::Borrowed(&range.data[start..start + length]),
+                    Some((_, data)) => &data[start..start + length],
+                    None => &range.data[start..start + length],
                 };
                 (bytes, length)
             }
         };
         if length != 0 {
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.slice().as_ptr(),
-                    base.add(*offset as usize),
-                    length,
-                );
+                std::ptr::copy_nonoverlapping(source.as_ptr(), base.add(*offset as usize), length);
             }
         }
     }

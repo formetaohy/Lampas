@@ -2004,6 +2004,7 @@ pub fn begin_recording_shared(
         superseded: false,
         referenced: false,
         scan_cache: None,
+        query_mirror: std::collections::BTreeMap::new(),
     }));
     tables().recordings_write().insert(recording, entry.clone());
     let victim = {
